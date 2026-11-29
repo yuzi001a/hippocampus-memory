@@ -607,16 +607,28 @@ def _format_iso_ts(raw: Any) -> str:
     return str(raw or "")
 
 
+_DETERMINISTIC_ERROR_CODES = frozenset({
+    "invalid_api_key",
+    "authentication_error",
+    "permission_error",
+    "invalid_request_error",
+    "context_length_exceeded",
+    "model_not_found",
+    "unsupported_model",
+    "content_filter",
+})
+
+_DETERMINISTIC_HTTP_STATUS_RE = re.compile(
+    r"\b(?:http(?:/\d(?:\.\d)?)?\s+|status(?:[\s_]+code)?\s*[:=]?\s*)(?:400|401|403|404|422)\b"
+    r"|\b(?:400\s+bad\s+request|401\s+unauthorized|403\s+forbidden)\b",
+    re.IGNORECASE,
+)
+
 _DETERMINISTIC_ERROR_TOKENS = (
-    "401",
-    "403",
-    "http 400",
-    "status 400",
-    "400 bad request",
-    "bad request",
     "invalid api key",
     "invalid_api_key",
     "authentication failed",
+    "authentication_error",
     "unauthorized",
     "content_filter",
     "content filter",
@@ -631,15 +643,22 @@ def _is_deterministic_llm_error(exc: BaseException) -> bool:
     """Return True only for explicit auth/config/HTTP-4xx upstream LLM errors.
 
     Unknown SDK exceptions (including bare ValueError/JSONDecodeError from truncated
-    responses) default to transient so valid user memories are never permanently skipped.
+    responses, even if the message contains numbers like 'char 401') default to
+    transient so valid user memories are never permanently skipped.
     """
     status = getattr(exc, "status_code", None)
     if status is None:
         status = getattr(getattr(exc, "response", None), "status_code", None)
     if status in (400, 401, 403, 404, 422):
         return True
-    msg = str(exc).lower()
-    return any(tok in msg for tok in _DETERMINISTIC_ERROR_TOKENS)
+    err_code = str(getattr(exc, "code", "") or "").strip().lower()
+    if err_code in _DETERMINISTIC_ERROR_CODES:
+        return True
+    msg = str(exc)
+    if _DETERMINISTIC_HTTP_STATUS_RE.search(msg):
+        return True
+    msg_low = msg.lower()
+    return any(tok in msg_low for tok in _DETERMINISTIC_ERROR_TOKENS)
 
 
 def _is_deterministic_error(exc: BaseException) -> bool:

@@ -2971,7 +2971,7 @@ def test_pr72_poison_qa_dead_letter_unblocks_queue_while_transient_never_dead_le
         if '"qa_id": 20' in content:
             raise RuntimeError("503 service unavailable")
         if '"qa_id": 21' in content:
-            raise ValueError("upstream response truncated at char 400")
+            raise ValueError("upstream response truncated at char 401")
         return json.dumps(
             {
                 "action": "create",
@@ -3016,7 +3016,8 @@ def test_pr72_poison_qa_dead_letter_unblocks_queue_while_transient_never_dead_le
         assert r4["failed_qa_ids"] == [20]
         assert r4["dead_letter_qa_ids"] == [10]
 
-    # Advance past qa_20 so qa_21 (bare ValueError from upstream) is tested across 4 calls: must NEVER dead-letter
+    # Advance past qa_20 so qa_21 (bare ValueError with 'char 401' from upstream) is tested across 4 calls:
+    # must NEVER dead-letter
     rows.pop(2)
     (state_dir / "topic_v2_state.json").write_text(
         json.dumps({"last_qa_id": 20, "baseline_initialized": True, "dead_letter_qa_ids": [10]}),
@@ -3030,6 +3031,23 @@ def test_pr72_poison_qa_dead_letter_unblocks_queue_while_transient_never_dead_le
         assert r5["failed_qa_ids"] == [21]
         assert r5["dead_letter_qa_ids"] == [10]
         assert r5["newly_dead_lettered_qa_ids"] == []
+
+    from v3core.topic_v2 import _is_deterministic_llm_error
+
+    assert _is_deterministic_llm_error(RuntimeError("HTTP 401 Unauthorized")) is True
+    assert _is_deterministic_llm_error(RuntimeError("403 Forbidden")) is True
+    assert _is_deterministic_llm_error(ValueError("upstream response truncated at char 401")) is False
+    assert _is_deterministic_llm_error(ValueError("upstream response truncated at char 403")) is False
+    assert _is_deterministic_llm_error(ValueError("bad request id parse error")) is False
+
+    class _StatusErr(Exception):
+        status_code = 403
+
+    class _CodeErr(Exception):
+        code = "invalid_api_key"
+
+    assert _is_deterministic_llm_error(_StatusErr("forbidden")) is True
+    assert _is_deterministic_llm_error(_CodeErr("auth failed")) is True
 
 
 def test_pr72_degraded_recall_hydrates_superseded_qas_from_local_dossiers(tmp_path: Path):
