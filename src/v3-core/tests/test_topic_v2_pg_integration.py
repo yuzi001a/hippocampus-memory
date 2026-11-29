@@ -2380,3 +2380,234 @@ def test_pg_pr71_r5_local_reprocess_queue_migrated_to_pg(
         lqa2, rids2 = cur.fetchone()
         assert int(lqa2) == qa_after2
         assert list(rids2) == []
+
+
+def test_pg_pr72_multihop_supersedes_kind_and_dead_letter_and_degraded_recall(
+    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path
+):
+    """PG16 integration test for PR #72 backlog hardening:
+    1) Same-batch multi-hop A -> B -> C preserves SupersededClaim.kind in PG topic_claims
+       and records explicit 'supersedes' links for every hop in topic_claim_evidence.
+    2) Deterministic poison QA is quarantined into PG topic_v2_state.dead_letter_qa_ids after
+       max_qa_failures=3, unblocking subsequent valid QAs.
+    3) Degraded recall hydration falls back to local topic_v2_dossiers.json when PG fails.
+    """
+    from v3core.topic_v2 import fetch_pg_superseded_qa_ids
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
+        cur.execute("DELETE FROM public.topic_claims")
+        cur.execute("DELETE FROM public.topic_claim_evidence")
+        cur.execute("DELETE FROM public.topics")
+        cur.execute("DELETE FROM public.topic_v2_state")
+        lease.connection.commit()
+
+    data_dir = tmp_path / "pr72_pg"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "topic_v2_state.json").write_text(
+        json.dumps({"last_qa_id": 0, "baseline_initialized": True}),
+        encoding="utf-8",
+    )
+
+    t0 = datetime.now(timezone.utc) - timedelta(minutes=10)
+    qa_a = _insert_qa(
+        pg_pool,
+        source_id=f"{_QA_PREFIX}pr72_a",
+        session_id="sess_pr72",
+        turn_id=1,
+        question="缓存约束是什么？",
+        answer="初期规则：只用 Memcached-V1。",
+        ts=t0,
+    )
+    qa_b = _insert_qa(
+        pg_pool,
+        source_id=f"{_QA_PREFIX}pr72_b",
+        session_id="sess_pr72",
+        turn_id=2,
+        question="缓存规则变更？",
+        answer="改为使用 Redis-V6。",
+        ts=t0 + timedelta(minutes=1),
+    )
+    qa_c = _insert_qa(
+        pg_pool,
+        source_id=f"{_QA_PREFIX}pr72_c",
+        session_id="sess_pr72",
+        turn_id=3,
+        question="最新缓存选型？",
+        answer="最终升级为 Valkey-V8。",
+        ts=t0 + timedelta(minutes=2),
+    )
+
+    created_topic_id = {"tid": ""}
+
+    def _multihop_llm(messages: list[dict[str, str]]) -> str:
+        payload = json.loads(messages[-1]["content"])
+        qid = int(payload["qa_id"])
+        if qid == qa_a:
+            return json.dumps(
+                {
+                    "action": "create",
+                    "target_topic_id": "",
+                    "topic_title": "缓存选型",
+                    "update_type": "add",
+                    "claim_text": "初期规则：只用 Memcached-V1。",
+                    "keywords": ["Memcached-V1"],
+                },
+                ensure_ascii=False,
+            )
+        cands = payload.get("candidate_topics") or []
+        tid = cands[0]["topic_id"]
+        created_topic_id["tid"] = tid
+        active_claims = cands[0].get("active_claims") or []
+        target_cid = active_claims[0]["claim_id"] if active_claims else ""
+        if qid == qa_b:
+            return json.dumps(
+                {
+                    "action": "attach",
+                    "target_topic_id": tid,
+                    "topic_title": "缓存选型",
+                    "update_type": "evolve",
+                    "claim_text": "改为使用 Redis-V6。",
+                    "replaces_claim_ids": [target_cid],
+                    "replaces_text": "Memcached-V1",
+                    "reason": "升级为 Redis-V6",
+                    "keywords": ["Redis-V6"],
+                },
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {
+                "action": "attach",
+                "target_topic_id": tid,
+                "topic_title": "缓存选型",
+                "update_type": "evolve",
+                "claim_text": "最终升级为 Valkey-V8。",
+                "replaces_claim_ids": [target_cid],
+                "replaces_text": "Redis-V6",
+                "reason": "升级为 Valkey-V8",
+                "keywords": ["Valkey-V8"],
+            },
+            ensure_ascii=False,
+        )
+
+    res1 = consolidate_pg_incremental(
+        pg_store,
+        embed_fn=_EMBED_FN,
+        llm_fn=_multihop_llm,
+        state_dir=data_dir,
+        dry_run=False,
+        embed_model="pr72-fp",
+        backfill_history=True,
+    )
+    assert res1["processed_qas"] == 3
+    assert res1["superseded_claims"] == 2
+    assert res1["new_last_qa_id"] == qa_c
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute(
+            "SELECT claim_id, claim_text, kind, status FROM public.topic_claims WHERE topic_id = %s",
+            (created_topic_id["tid"],),
+        )
+        rows = cur.fetchall()
+        by_text = {r[1]: (r[0], r[2], r[3]) for r in rows}
+        cid_a, kind_a, st_a = by_text["初期规则：只用 Memcached-V1"]
+        cid_b, kind_b, st_b = by_text["改为使用 Redis-V6"]
+        cid_c, kind_c, st_c = by_text["最终升级为 Valkey-V8"]
+        assert st_a == "superseded" and kind_a == "fact"
+        assert st_b == "superseded" and kind_b == "decision"
+        assert st_c == "active" and kind_c == "decision"
+
+        cur.execute(
+            "SELECT claim_id, qa_id FROM public.topic_claim_evidence "
+            "WHERE topic_id = %s AND relation = 'supersedes'",
+            (created_topic_id["tid"],),
+        )
+        sup_links = {(r[0], int(r[1])) for r in cur.fetchall()}
+        assert (cid_a, qa_b) in sup_links
+        assert (cid_b, qa_c) in sup_links
+
+    # 2. Degraded recall fallback when PG is unreachable
+    class _BrokenPg:
+        def lease(self, timeout: float = 10.0):
+            raise RuntimeError("pg offline")
+
+    assert fetch_pg_superseded_qa_ids(
+        _BrokenPg(), [qa_a, qa_b, qa_c], state_dir=data_dir
+    ) == {qa_a, qa_b}
+
+    # 3. Deterministic poison QA quarantined into PG topic_v2_state.dead_letter_qa_ids
+    qa_poison = _insert_qa(
+        pg_pool,
+        source_id=f"{_QA_PREFIX}pr72_poison",
+        session_id="sess_pr72",
+        turn_id=4,
+        question="毒丸问题",
+        answer="毒丸答案",
+        ts=t0 + timedelta(minutes=3),
+    )
+    qa_good = _insert_qa(
+        pg_pool,
+        source_id=f"{_QA_PREFIX}pr72_good",
+        session_id="sess_pr72",
+        turn_id=5,
+        question="后续正常问题？",
+        answer="后续正常采用 ClickHouse-V24。",
+        ts=t0 + timedelta(minutes=4),
+    )
+
+    def _poison_llm(messages: list[dict[str, str]]) -> str:
+        payload = json.loads(messages[-1]["content"])
+        if int(payload["qa_id"]) == qa_poison:
+            return "invalid-json"
+        return json.dumps(
+            {
+                "action": "create",
+                "target_topic_id": "",
+                "topic_title": "分析引擎",
+                "update_type": "add",
+                "claim_text": "后续正常采用 ClickHouse-V24。",
+                "keywords": ["ClickHouse-V24"],
+            },
+            ensure_ascii=False,
+        )
+
+    for _ in range(2):
+        r_fail = consolidate_pg_incremental(
+            pg_store,
+            embed_fn=_EMBED_FN,
+            llm_fn=_poison_llm,
+            state_dir=data_dir,
+            max_qa_failures=3,
+        )
+        assert r_fail["failed_qa_ids"] == [qa_poison]
+        assert r_fail["new_last_qa_id"] == qa_c
+
+    r_dl = consolidate_pg_incremental(
+        pg_store,
+        embed_fn=_EMBED_FN,
+        llm_fn=_poison_llm,
+        state_dir=data_dir,
+        max_qa_failures=3,
+    )
+    assert r_dl["newly_dead_lettered_qa_ids"] == [qa_poison]
+    assert r_dl["new_last_qa_id"] == qa_poison
+
+    r_good = consolidate_pg_incremental(
+        pg_store,
+        embed_fn=_EMBED_FN,
+        llm_fn=_poison_llm,
+        state_dir=data_dir,
+        max_qa_failures=3,
+    )
+    assert r_good["new_last_qa_id"] == qa_good
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("SELECT dead_letter_qa_ids FROM public.topic_v2_state WHERE state_key = 'default'")
+        assert qa_poison in list(cur.fetchone()[0])
+        cur.execute(
+            "SELECT claim_text FROM public.topic_claims WHERE status = 'active' AND claim_text LIKE %s",
+            ("%ClickHouse-V24%",),
+        )
+        assert cur.fetchone() is not None

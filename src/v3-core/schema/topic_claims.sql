@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS public.topic_v2_state (
     failed_qa_ids          JSONB        NOT NULL DEFAULT '[]'::jsonb,
     reprocess_qa_ids       JSONB        NOT NULL DEFAULT '[]'::jsonb,
     reprocess_qa_versions  JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    dead_letter_qa_ids     JSONB        NOT NULL DEFAULT '[]'::jsonb,
     updated_at             TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
@@ -64,3 +65,6 @@ ALTER TABLE public.topic_v2_state
 
 ALTER TABLE public.topic_v2_state
     ADD COLUMN IF NOT EXISTS reprocess_qa_versions JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE public.topic_v2_state
+    ADD COLUMN IF NOT EXISTS dead_letter_qa_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
