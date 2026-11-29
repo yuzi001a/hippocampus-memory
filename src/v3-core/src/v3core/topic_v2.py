@@ -526,6 +526,45 @@ class GatewayLLMStats:
         }
 
 
+#: Output budget for the Phase 1 distill call.
+#:
+#: Reasoning tokens are billed against this same budget on channels that think by
+#: default, so an 800-token cap leaves too little room for the JSON body on long
+#: answers: the reply comes back empty (reasoning ate the whole budget) or ends
+#: mid-object, and the payload then fails JSON parsing.  2,600 leaves ~1,500+
+#: tokens of body after a typical reasoning phase while staying far below the
+#: provider ceiling.
+_PHASE1_DEFAULT_MAX_TOKENS = 2600
+
+
+def _cfg_value(cfg: Any, section: str, key: str) -> Any:
+    """Read ``<section>.<key>`` from a mapping cfg or a config object cfg."""
+    if cfg is None:
+        return None
+    sec = cfg.get(section) if isinstance(cfg, Mapping) else getattr(cfg, section, None)
+    if isinstance(sec, Mapping):
+        return sec.get(key)
+    return getattr(sec, key, None) if sec is not None else None
+
+
+def resolve_phase1_max_tokens(cfg: Any = None) -> int:
+    """Resolve the Phase 1 output budget.
+
+    Order: explicit ``topic_v2.llm_max_tokens`` -> ``_PHASE1_DEFAULT_MAX_TOKENS``.
+    A value <= 0 or an unparsable value falls back to the default so a typo can
+    never silently disable the budget.
+    """
+    raw = _cfg_value(cfg, "topic_v2", "llm_max_tokens")
+    try:
+        if raw is not None:
+            val = int(raw)
+            if val > 0:
+                return val
+    except (TypeError, ValueError):
+        pass
+    return _PHASE1_DEFAULT_MAX_TOKENS
+
+
 class GatewayLLMAdapter:
     """Callable wrapper around ``v3core.llm_gateway.invoke_simple`` with telemetry."""
 
@@ -534,7 +573,7 @@ class GatewayLLMAdapter:
         llm_cfg: Mapping[str, Any],
         *,
         cfg: Any = None,
-        max_tokens: int = 800,
+        max_tokens: int = _PHASE1_DEFAULT_MAX_TOKENS,
         temperature: float = 0.1,
         timeout: float = 60.0,
     ) -> None:
@@ -544,11 +583,15 @@ class GatewayLLMAdapter:
         self.temperature = float(temperature)
         self.timeout = float(timeout)
         self.stats = GatewayLLMStats()
+        #: Diagnostic metadata for the most recent call (finish reason / usage /
+        #: text size).  Never contains the response body, only sizes and counters.
+        self.last_response_meta: dict[str, Any] = {}
 
     def __call__(self, messages: list[dict[str, str]]) -> str:
         from .llm_gateway import invoke_simple
 
         self.stats.calls += 1
+        self.last_response_meta = {}
         res = invoke_simple(
             self.llm_cfg,
             messages,
@@ -574,23 +617,49 @@ class GatewayLLMAdapter:
             self.stats.errors.append(err_msg)
             raise RuntimeError(err_msg)
         self.stats.succeeded += 1
-        return str(res.text or "")
+        text = str(res.text or "")
+        completion_tokens = 0
+        reasoning_tokens = 0
+        if isinstance(usage, Mapping):
+            completion_tokens = int(
+                usage.get("completion_tokens") or usage.get("output_tokens") or 0
+            )
+            details = usage.get("completion_tokens_details")
+            if isinstance(details, Mapping):
+                reasoning_tokens = int(details.get("reasoning_tokens") or 0)
+        self.last_response_meta = {
+            "finish_reason": str(getattr(res, "finish_reason", "") or ""),
+            "text_chars": len(text),
+            "completion_tokens": completion_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "max_tokens": self.max_tokens,
+        }
+        return text
 
 
 def make_gateway_llm_fn(
     cfg: Any = None,
     *,
     llm_cfg: Mapping[str, Any] | None = None,
-    max_tokens: int = 800,
+    max_tokens: int | None = None,
     temperature: float = 0.1,
     timeout: float = 60.0,
 ) -> GatewayLLMAdapter:
-    """Build a telemetry-equipped ``llm_fn(messages) -> str`` backed by ``llm_gateway``."""
+    """Build a telemetry-equipped ``llm_fn(messages) -> str`` backed by ``llm_gateway``.
+
+    ``max_tokens=None`` (the default) resolves the Phase 1 output budget from
+    ``topic_v2.llm_max_tokens`` and otherwise uses
+    ``_PHASE1_DEFAULT_MAX_TOKENS``.  The budget must stay large enough for the
+    JSON body *after* the model's reasoning phase; passing ``None`` explicitly
+    is how call sites get the resolver instead of a hardcoded 800.
+    """
     from .llm_gateway import resolve_simple_llm_cfg
 
     resolved = dict(llm_cfg) if llm_cfg is not None else resolve_simple_llm_cfg(cfg)
     if not resolved:
         raise RuntimeError("topic_v2: LLM configuration or API key is missing")
+    if max_tokens is None:
+        max_tokens = resolve_phase1_max_tokens(cfg)
     return GatewayLLMAdapter(
         resolved,
         cfg=cfg,
@@ -636,6 +705,10 @@ _DETERMINISTIC_ERROR_TOKENS = (
     "context_length_exceeded",
     "model_not_found",
     "unsupported_model",
+    # Missing/blank model (llm_gateway raises "config_error: 未配置模型") never
+    # self-heals: retrying it only burns the worker's recovery budget before the
+    # same pause, so classify it as deterministic and stop loudly on the first hit.
+    "config_error",
 )
 
 
@@ -689,6 +762,18 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
         return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
+
+
+def _clip_for_log(raw: Any, limit: int = 120) -> str:
+    """Collapse a model reply to a single short line for diagnostics.
+
+    Bounded on purpose: the log needs the *shape* of the failure (empty, prose,
+    half an object), not a copy of the answer text.
+    """
+    s = " ".join(str(raw or "").split())
+    if len(s) <= limit:
+        return s or "<empty>"
+    return s[:limit] + f"...(+{len(s) - limit} chars)"
 
 
 def _derive_topic_title(question: str, answer: str) -> str:
@@ -933,7 +1018,34 @@ class TopicConsolidatorV2:
         # counter (max_qa_failures) so repeated malformed outputs cannot wedge the queue.
         data = _extract_json_object(raw)
         if not data:
-            self._last_llm_failure_kind = "deterministic"
+            # A budget-truncated reply (reasoning consumed max_tokens, or nothing came
+            # back at all) is a scale problem, not a content-deterministic one.  Classify
+            # it transient so the QA is retried later instead of being dead-lettered
+            # forever, and always leave the diagnostics in the log — the silent form of
+            # this failure is indistinguishable from "the model had nothing to say".
+            meta = dict(getattr(self.llm_fn, "last_response_meta", None) or {})
+            finish_reason = str(meta.get("finish_reason") or "")
+            text_chars = int(meta.get("text_chars") or 0)
+            # Only the gateway adapter can tell us *why* the reply was unusable.  Without
+            # its metadata stay conservative (deterministic) rather than retrying an
+            # unknown failure forever; with it, an exhausted budget is transient.
+            reported_truncation = finish_reason.lower() == "length" or (
+                "text_chars" in meta and text_chars <= 0
+            )
+            self._last_llm_failure_kind = "transient" if reported_truncation else "deterministic"
+            logger.warning(
+                "topic_v2: Phase 1 output is not parseable JSON for qa_id=%s "
+                "(raw_chars=%d finish_reason=%s completion_tokens=%s reasoning_tokens=%s "
+                "max_tokens=%s classified=%s): %s",
+                qa_id,
+                len(str(raw or "")),
+                finish_reason or "-",
+                meta.get("completion_tokens", "-"),
+                meta.get("reasoning_tokens", "-"),
+                meta.get("max_tokens", "-"),
+                self._last_llm_failure_kind,
+                _clip_for_log(raw),
+            )
             return None
 
         raw_action = data.get("action")
