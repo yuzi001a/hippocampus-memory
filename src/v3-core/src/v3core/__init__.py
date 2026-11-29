@@ -3735,6 +3735,8 @@ class V3Core:
             return wake_ev
 
     def _topic_v2_worker_loop(self) -> None:
+        from .topic_v2 import _is_deterministic_error
+
         stop_ev = self._topic_v2_stop
         wake_ev = self._topic_v2_wake
         busy_ev = self._topic_v2_busy
@@ -3743,9 +3745,13 @@ class V3Core:
         retry_base = float(getattr(self, "_topic_v2_retry_base_s", 2.0))
         recovery_base = float(getattr(self, "_topic_v2_recovery_cooldown_s", 30.0))
         recovery_max = float(getattr(self, "_topic_v2_recovery_max_s", 300.0))
+        max_recovery_cycles = int(getattr(self, "_topic_v2_max_recovery_cycles", 5))
         pending_retry_at: float | None = None
         cooldown_step = 0
+        recovery_cycles = 0
+        is_recovery_wake = False
         self._topic_v2_pending_recovery = False
+        self._topic_v2_paused_reason = ""
 
         while not stop_ev.is_set():
             wait_s = 0.5
@@ -3753,6 +3759,7 @@ class V3Core:
                 remaining = pending_retry_at - time.monotonic()
                 if remaining <= 0.0:
                     pending_retry_at = None
+                    is_recovery_wake = True
                     wake_ev.set()
                 else:
                     wait_s = min(0.5, remaining)
@@ -3760,19 +3767,38 @@ class V3Core:
                 if not wake_ev.wait(timeout=wait_s):
                     if pending_retry_at is not None and time.monotonic() >= pending_retry_at:
                         pending_retry_at = None
+                        is_recovery_wake = True
                         wake_ev.set()
                     continue
             while wake_ev.is_set() and not stop_ev.is_set():
                 busy_ev.set()
                 wake_ev.clear()
+                if is_recovery_wake:
+                    is_recovery_wake = False
+                else:
+                    recovery_cycles = 0
+                    cooldown_step = 0
+                    self._topic_v2_paused_reason = ""
                 try:
                     retry_attempt = 0
                     batches = 0
                     exhausted_failure = False
+                    deterministic_abort = False
                     while not stop_ev.is_set() and not getattr(self, "_topic_v2_stop_requested", False):
                         try:
                             res = self.consolidate_topics_v2(dry_run=False, batch_limit=batch_size) or {}
                         except Exception as e:
+                            if _is_deterministic_error(e):
+                                deterministic_abort = True
+                                pending_retry_at = None
+                                self._topic_v2_pending_recovery = False
+                                self._topic_v2_paused_reason = f"deterministic_error:{type(e).__name__}"
+                                logger.error(
+                                    "_topic_v2_worker halted on deterministic error (%s): %s",
+                                    type(e).__name__,
+                                    _safe_err(e)[:120],
+                                )
+                                break
                             logger.warning("_topic_v2_worker consolidation error: %s", _safe_err(e)[:100])
                             if retry_attempt >= 2:
                                 exhausted_failure = True
@@ -3792,8 +3818,10 @@ class V3Core:
                             continue
                         retry_attempt = 0
                         cooldown_step = 0
+                        recovery_cycles = 0
                         pending_retry_at = None
                         self._topic_v2_pending_recovery = False
+                        self._topic_v2_paused_reason = ""
                         batches += 1
                         processed = int(res.get("processed_qas") or 0)
                         if processed >= batch_size:
@@ -3802,15 +3830,32 @@ class V3Core:
                                 break
                             continue
                         break
-                    if exhausted_failure and not stop_ev.is_set() and not getattr(self, "_topic_v2_stop_requested", False):
-                        delay = min(recovery_base * (2 ** cooldown_step), recovery_max)
-                        pending_retry_at = time.monotonic() + max(0.01, delay)
-                        cooldown_step = min(cooldown_step + 1, 6)
-                        self._topic_v2_pending_recovery = True
-                        logger.warning(
-                            "_topic_v2_worker retries exhausted; scheduled automatic recovery in %.1fs",
-                            delay,
-                        )
+                    if (
+                        exhausted_failure
+                        and not deterministic_abort
+                        and not stop_ev.is_set()
+                        and not getattr(self, "_topic_v2_stop_requested", False)
+                    ):
+                        if max_recovery_cycles > 0 and recovery_cycles >= max_recovery_cycles:
+                            pending_retry_at = None
+                            self._topic_v2_pending_recovery = False
+                            self._topic_v2_paused_reason = "recovery_budget_exhausted"
+                            logger.warning(
+                                "_topic_v2_worker exhausted %d recovery cycles; pausing auto-recovery until next flush",
+                                max_recovery_cycles,
+                            )
+                        else:
+                            delay = min(recovery_base * (2 ** cooldown_step), recovery_max)
+                            pending_retry_at = time.monotonic() + max(0.01, delay)
+                            cooldown_step = min(cooldown_step + 1, 6)
+                            recovery_cycles += 1
+                            self._topic_v2_pending_recovery = True
+                            logger.warning(
+                                "_topic_v2_worker retries exhausted; scheduled automatic recovery %d/%d in %.1fs",
+                                recovery_cycles,
+                                max_recovery_cycles,
+                                delay,
+                            )
                 finally:
                     busy_ev.clear()
 

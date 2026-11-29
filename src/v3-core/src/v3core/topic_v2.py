@@ -207,6 +207,7 @@ class SupersededClaim:
     superseded_at: str = ""
     evidence_qa_ids: list[int] = field(default_factory=list)
     claim_id: str = ""
+    kind: str = "decision"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -215,6 +216,7 @@ class SupersededClaim:
             "reason": self.reason,
             "superseded_at": self.superseded_at,
             "evidence_qa_ids": list(self.evidence_qa_ids),
+            "kind": self.kind or "decision",
         }
         if self.claim_id:
             out["claim_id"] = self.claim_id
@@ -229,6 +231,7 @@ class SupersededClaim:
             superseded_at=str(data.get("superseded_at") or ""),
             evidence_qa_ids=[int(x) for x in (data.get("evidence_qa_ids") or [])],
             claim_id=str(data.get("claim_id") or ""),
+            kind=str(data.get("kind") or "decision"),
         )
 
 
@@ -376,6 +379,7 @@ class ConsolidationReport:
     skipped_qas: int
     max_qa_id: int
     failed_qa_ids: tuple[int, ...] = ()
+    deterministic_failed_qa_ids: tuple[int, ...] = ()
 
 
 def encode_topic_v2_header(dossier: TopicDossier) -> str:
@@ -601,6 +605,28 @@ def _format_iso_ts(raw: Any) -> str:
         dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return str(raw or "")
+
+
+_DETERMINISTIC_ERROR_TOKENS = (
+    "401",
+    "403",
+    "400",
+    "invalid api key",
+    "invalid_api_key",
+    "authentication failed",
+    "unauthorized",
+    "content_filter",
+    "content filter",
+    "bad request",
+)
+
+
+def _is_deterministic_error(exc: BaseException) -> bool:
+    """Return True for non-transient errors (auth/config/validation) that will never self-heal."""
+    if isinstance(exc, (ValueError, TypeError, KeyError, AttributeError, ImportError, PermissionError)):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _DETERMINISTIC_ERROR_TOKENS)
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
@@ -852,6 +878,7 @@ class TopicConsolidatorV2:
             },
             ensure_ascii=False,
         )
+        self._last_llm_failure_kind = ""
         try:
             raw = self.llm_fn(
                 [
@@ -860,18 +887,22 @@ class TopicConsolidatorV2:
                 ]
             )
         except Exception as exc:
+            self._last_llm_failure_kind = "deterministic" if _is_deterministic_error(exc) else "transient"
             logger.warning("topic_v2: Phase 1 LLM call failed for qa_id=%s: %s", qa_id, str(exc)[:140])
             return None
         data = _extract_json_object(raw)
         if not data:
+            self._last_llm_failure_kind = "deterministic"
             return None
 
         raw_action = data.get("action")
         if not isinstance(raw_action, str) or not raw_action.strip():
+            self._last_llm_failure_kind = "deterministic"
             logger.warning("topic_v2: Phase 1 JSON missing explicit action for qa_id=%s", qa_id)
             return None
         action = raw_action.strip().lower()
         if action not in ("attach", "create", "skip"):
+            self._last_llm_failure_kind = "deterministic"
             logger.warning("topic_v2: Phase 1 JSON invalid action=%r for qa_id=%s", raw_action, qa_id)
             return None
 
@@ -879,20 +910,24 @@ class TopicConsolidatorV2:
         if action == "skip":
             update_type = str(raw_utype or "skip").strip().lower() or "skip"
             if update_type != "skip":
+                self._last_llm_failure_kind = "deterministic"
                 logger.warning("topic_v2: Phase 1 skip JSON has non-skip update_type=%r for qa_id=%s", raw_utype, qa_id)
                 return None
         else:
             if not isinstance(raw_utype, str) or not raw_utype.strip():
+                self._last_llm_failure_kind = "deterministic"
                 logger.warning("topic_v2: Phase 1 JSON missing explicit update_type for qa_id=%s", qa_id)
                 return None
             update_type = raw_utype.strip().lower()
             if update_type not in ("add", "problem", "evolve", "correct", "historical_note"):
+                self._last_llm_failure_kind = "deterministic"
                 logger.warning("topic_v2: Phase 1 JSON invalid update_type=%r for qa_id=%s", raw_utype, qa_id)
                 return None
 
         valid_ids = {d.topic_id for _, d in candidates}
         target_id = str(data.get("target_topic_id") or "").strip()
         if action == "attach" and target_id not in valid_ids:
+            self._last_llm_failure_kind = "deterministic"
             logger.warning(
                 "topic_v2: Phase 1 attach JSON has invalid target_topic_id=%r (valid=%s) for qa_id=%s",
                 target_id,
@@ -915,6 +950,7 @@ class TopicConsolidatorV2:
         if action != "skip":
             if update_type == "historical_note":
                 if not (reason or claim_text):
+                    self._last_llm_failure_kind = "deterministic"
                     logger.warning(
                         "topic_v2: Phase 1 historical_note missing reason/claim_text for qa_id=%s",
                         qa_id,
@@ -922,6 +958,7 @@ class TopicConsolidatorV2:
                     return None
             else:
                 if not claim_text:
+                    self._last_llm_failure_kind = "deterministic"
                     logger.warning(
                         "topic_v2: Phase 1 JSON missing non-empty claim_text for qa_id=%s (action=%s update_type=%s)",
                         qa_id,
@@ -930,6 +967,7 @@ class TopicConsolidatorV2:
                     )
                     return None
                 if update_type in ("evolve", "correct") and not (rep_ids or replaces_text):
+                    self._last_llm_failure_kind = "deterministic"
                     logger.warning(
                         "topic_v2: Phase 1 %s JSON missing replaces_claim_ids/replaces_text for qa_id=%s",
                         update_type,
@@ -1160,6 +1198,7 @@ class TopicConsolidatorV2:
                             superseded_at=note.timestamp,
                             evidence_qa_ids=list(claim.evidence_qa_ids),
                             claim_id=claim.claim_id,
+                            kind=claim.kind or "decision",
                         )
                     )
                 else:
@@ -1254,6 +1293,7 @@ class TopicConsolidatorV2:
         skipped = 0
         processed = 0
         failed_qa_ids: list[int] = []
+        deterministic_failed_qa_ids: list[int] = []
         max_qa_id = max((d.last_evidence_qa_id for d in dossiers), default=0)
 
         for qa in ordered:
@@ -1264,6 +1304,8 @@ class TopicConsolidatorV2:
                 skipped += 1
                 if qid > 0:
                     failed_qa_ids.append(qid)
+                    if getattr(self, "_last_llm_failure_kind", "") == "deterministic":
+                        deterministic_failed_qa_ids.append(qid)
                 # Preserve exact chronological watermark: halt before advancing past failed QA.
                 break
             if note is None or note.action == "skip" or note.update_type == "skip":
@@ -1296,6 +1338,7 @@ class TopicConsolidatorV2:
             skipped_qas=skipped,
             max_qa_id=max_qa_id,
             failed_qa_ids=tuple(failed_qa_ids),
+            deterministic_failed_qa_ids=tuple(deterministic_failed_qa_ids),
         )
         return dossiers, report
 
@@ -1673,13 +1716,14 @@ def _stable_claim_id(
     existing_id: str,
     text: str,
     status: str,
-    qa_ids: Sequence[int],
+    qa_ids: Sequence[int] = (),
 ) -> str:
+    del qa_ids  # Identity must remain stable when additional supporting QA evidence arrives.
     cid = str(existing_id or "").strip()
     if cid:
         return cid
     digest = hashlib.sha1(
-        f"{topic_id}|{status}|{text}|{sorted(int(q) for q in qa_ids)}".encode("utf-8")
+        f"{topic_id}|{status}|{_clean_clause(text)}".encode("utf-8")
     ).hexdigest()[:12]
     prefix = "sc" if status == "superseded" else "c"
     return f"{prefix}_{topic_id}_{digest}"
@@ -1728,13 +1772,14 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
     upserted_claims = 0
     for dossier in dossiers:
         tid = dossier.topic_id
-        # Map active claim_id -> evidence_qa_ids for recording explicit 'supersedes' audit links.
-        active_ev_by_cid: dict[str, list[int]] = {}
+        # Map every claim_id (active and superseded) -> evidence_qa_ids so same-batch
+        # multi-hop A -> B -> C chains record explicit 'supersedes' audit links.
+        all_ev_by_cid: dict[str, list[int]] = {}
         for claim in dossier.current_claims:
             cid = _stable_claim_id(tid, claim.claim_id, claim.text, "active", claim.evidence_qa_ids)
             if not claim.claim_id:
                 claim.claim_id = cid
-            active_ev_by_cid[cid] = [int(q) for q in claim.evidence_qa_ids if int(q) > 0]
+            all_ev_by_cid[cid] = [int(q) for q in claim.evidence_qa_ids if int(q) > 0]
             updated_dt = _parse_iso_ts(claim.updated_at) or _parse_iso_ts(dossier.last_evidence_at)
             cur.execute(
                 "INSERT INTO public.topic_claims "
@@ -1748,7 +1793,7 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
                 (cid, tid, claim.text, claim.kind or "fact", updated_dt),
             )
             upserted_claims += 1
-            for qid in active_ev_by_cid[cid]:
+            for qid in all_ev_by_cid[cid]:
                 cur.execute(
                     "INSERT INTO public.topic_claim_evidence (claim_id, topic_id, qa_id, relation) "
                     "VALUES (%s, %s, %s, 'supports') "
@@ -1760,18 +1805,26 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
             scid = _stable_claim_id(tid, sup.claim_id, sup.text, "superseded", sup.evidence_qa_ids)
             if not sup.claim_id:
                 sup.claim_id = scid
+            all_ev_by_cid.setdefault(
+                scid, [int(q) for q in sup.evidence_qa_ids if int(q) > 0]
+            )
+
+        for sup in dossier.superseded_claims:
+            scid = sup.claim_id
+            sup_kind = str(getattr(sup, "kind", "") or "decision")
             sup_dt = _parse_iso_ts(sup.superseded_at) or _parse_iso_ts(dossier.last_evidence_at)
             cur.execute(
                 "INSERT INTO public.topic_claims "
                 "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
                 " supersede_reason, updated_at, superseded_at) "
-                "VALUES (%s, %s, %s, 'decision', 'superseded', %s, %s, COALESCE(%s, NOW()), COALESCE(%s, NOW())) "
+                "VALUES (%s, %s, %s, %s, 'superseded', %s, %s, COALESCE(%s, NOW()), COALESCE(%s, NOW())) "
                 "ON CONFLICT (claim_id) DO UPDATE SET "
                 "topic_id = EXCLUDED.topic_id, claim_text = EXCLUDED.claim_text, "
+                "kind = EXCLUDED.kind, "
                 "status = 'superseded', replaced_by_claim_id = EXCLUDED.replaced_by_claim_id, "
                 "supersede_reason = EXCLUDED.supersede_reason, "
                 "updated_at = EXCLUDED.updated_at, superseded_at = EXCLUDED.superseded_at",
-                (scid, tid, sup.text, sup.replaced_by_claim_id or "", sup.reason or "", sup_dt, sup_dt),
+                (scid, tid, sup.text, sup_kind, sup.replaced_by_claim_id or "", sup.reason or "", sup_dt, sup_dt),
             )
             upserted_claims += 1
             for qid in sup.evidence_qa_ids:
@@ -1783,7 +1836,7 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
                         "ON CONFLICT (claim_id, qa_id, relation) DO NOTHING",
                         (scid, tid, iq),
                     )
-            for rep_qid in active_ev_by_cid.get(sup.replaced_by_claim_id or "", []):
+            for rep_qid in all_ev_by_cid.get(sup.replaced_by_claim_id or "", []):
                 cur.execute(
                     "INSERT INTO public.topic_claim_evidence (claim_id, topic_id, qa_id, relation) "
                     "VALUES (%s, %s, %s, 'supersedes') "
@@ -1864,6 +1917,7 @@ def _load_dossiers_from_pg_claims(
                         superseded_at=sup_str,
                         evidence_qa_ids=qids,
                         claim_id=str(cid),
+                        kind=str(ckind or "decision"),
                     )
                 )
             else:
@@ -1899,24 +1953,64 @@ def _load_dossiers_from_pg_claims(
     return reconstructed, remaining_legacy
 
 
-def fetch_pg_superseded_qa_ids(pg: Any, qa_ids: Sequence[int]) -> set[int]:
+_LOCAL_SUP_CACHE_LOCK = threading.Lock()
+_LOCAL_SUP_CACHE: dict[str, tuple[int, int, set[int], set[int]]] = {}
+
+
+def load_local_superseded_qa_ids(state_dir: str | Path, qa_ids: Sequence[int]) -> set[int]:
+    """Return recalled QA IDs that ONLY support superseded claims in local ``topic_v2_dossiers.json``."""
+    clean_ids = {int(q) for q in (qa_ids or []) if int(q) > 0}
+    if not clean_ids or not state_dir:
+        return set()
+    dossiers_path = Path(state_dir) / "topic_v2_dossiers.json"
+    try:
+        st = dossiers_path.stat()
+    except OSError:
+        return set()
+    cache_key = str(dossiers_path)
+    sig = (int(getattr(st, "st_mtime_ns", 0)), int(st.st_size))
+    with _LOCAL_SUP_CACHE_LOCK:
+        cached = _LOCAL_SUP_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+            active_qas, superseded_qas = cached[2], cached[3]
+            return {q for q in clean_ids if q in superseded_qas and q not in active_qas}
+
+    dossiers = load_dossiers(dossiers_path)
+    active_qas_new: set[int] = set()
+    superseded_qas_new: set[int] = set()
+    for d in dossiers:
+        active_qas_new.update(d.active_qa_ids())
+        superseded_qas_new.update(d.superseded_qa_ids())
+    with _LOCAL_SUP_CACHE_LOCK:
+        _LOCAL_SUP_CACHE[cache_key] = (sig[0], sig[1], active_qas_new, superseded_qas_new)
+    return {q for q in clean_ids if q in superseded_qas_new and q not in active_qas_new}
+
+
+def fetch_pg_superseded_qa_ids(
+    pg: Any,
+    qa_ids: Sequence[int],
+    *,
+    state_dir: str | Path | None = None,
+) -> set[int]:
     """Query PG relational claim tables for recalled QA IDs that ONLY support superseded claims.
 
     Lifts the 32/12-item Topic V2 header budget cap so arbitrarily old superseded evidence
     stays accurately demoted even when its parent topic is not in the top-K topic hits.
-    Fail-open (returns empty set) when PG or relational tables are unavailable.
+    Falls back to local ``topic_v2_dossiers.json`` when PG or relational tables are unavailable.
     """
     clean_ids = sorted({int(q) for q in (qa_ids or []) if int(q) > 0})
-    if pg is None or not clean_ids:
+    if not clean_ids:
         return set()
+    if pg is None:
+        return load_local_superseded_qa_ids(state_dir, clean_ids) if state_dir is not None else set()
     try:
         with _pg_conn_ctx(pg) as conn:
             if conn is None:
-                return set()
+                return load_local_superseded_qa_ids(state_dir, clean_ids) if state_dir is not None else set()
             with conn.cursor() as cur:
                 if not _has_pg_claims_tables(cur):
                     _warn_missing_pg_claims_once("recall_hydration")
-                    return set()
+                    return load_local_superseded_qa_ids(state_dir, clean_ids) if state_dir is not None else set()
                 cur.execute(
                     "SELECT DISTINCT e.qa_id "
                     "FROM public.topic_claim_evidence e "
@@ -1936,7 +2030,7 @@ def fetch_pg_superseded_qa_ids(pg: Any, qa_ids: Sequence[int]) -> set[int]:
                 )
                 return {int(row[0]) for row in (cur.fetchall() or []) if row and row[0] is not None}
     except Exception:
-        return set()
+        return load_local_superseded_qa_ids(state_dir, clean_ids) if state_dir is not None else set()
 
 
 def _compute_safe_baseline_qa_id(
@@ -2069,6 +2163,31 @@ def _read_local_reprocess_qa_ids(state_path: Path) -> list[int]:
     return _parse_reprocess_qa_ids(raw.get("reprocess_qa_ids"))
 
 
+def _read_local_failure_state(state_path: Path) -> tuple[dict[int, int], list[int]]:
+    """Read persisted ``qa_failure_counts`` and ``dead_letter_qa_ids`` from local state."""
+    if not state_path.is_file():
+        return {}, []
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, []
+    counts: dict[int, int] = {}
+    raw_counts = raw.get("qa_failure_counts")
+    if isinstance(raw_counts, Mapping):
+        for k, v in raw_counts.items():
+            try:
+                qid = int(k)
+                cnt = int(v)
+                if qid > 0 and cnt > 0:
+                    counts[qid] = cnt
+            except Exception:
+                continue
+    dead_letters = _parse_reprocess_qa_ids(raw.get("dead_letter_qa_ids"))
+    return counts, dead_letters
+
+
 def ensure_topic_v2_baseline_watermark(
     pg: Any,
     *,
@@ -2163,6 +2282,7 @@ def consolidate_pg_incremental(
     embed_model: str = "",
     backfill_history: bool = False,
     pending_answer_grace_s: float = 900.0,
+    max_qa_failures: int = 3,
 ) -> dict[str, Any]:
     """Incrementally consolidate new PG ``qa_pairs`` into ``TopicDossier``s and PG tables.
 
@@ -2183,6 +2303,7 @@ def consolidate_pg_incremental(
 
     with dir_lock, _state_dir_file_lock(root):
         last_qa_id, has_local_state = _parse_local_topic_v2_state(state_path)
+        qa_failure_counts, local_dead_letters = _read_local_failure_state(state_path)
 
         eff_embed_model = str(embed_model or "").strip()
         consolidator = TopicConsolidatorV2(
@@ -2197,10 +2318,12 @@ def consolidate_pg_incremental(
         has_pg_state = False
         has_pg_reprocess_col = False
         has_pg_reprocess_versions_col = False
+        has_pg_dead_letter_col = False
         pg_state_present = False
         initialized_baseline = False
         reprocess_qa_ids: list[int] = []
         reprocess_qa_versions: dict[int, int] = {}
+        dead_letter_qa_ids: list[int] = list(local_dead_letters)
         reprocess_qas: list[dict[str, Any]] = []
         pre_consumed_reprocess_ids: list[int] = []
         now_utc = datetime.now(timezone.utc)
@@ -2219,20 +2342,24 @@ def consolidate_pg_incremental(
                     try:
                         cur.execute(
                             "SELECT last_qa_id, COALESCE(reprocess_qa_ids, '[]'::jsonb), "
-                            "COALESCE(reprocess_qa_versions, '{}'::jsonb) "
+                            "COALESCE(reprocess_qa_versions, '{}'::jsonb), "
+                            "COALESCE(dead_letter_qa_ids, '[]'::jsonb) "
                             "FROM public.topic_v2_state WHERE state_key = %s",
                             ("default",),
                         )
                         srow = cur.fetchone()
                         has_pg_reprocess_col = True
                         has_pg_reprocess_versions_col = True
+                        has_pg_dead_letter_col = True
                         if srow is not None and srow[0] is not None:
                             last_qa_id = int(srow[0])
                             reprocess_qa_ids = _parse_reprocess_qa_ids(srow[1] if len(srow) > 1 else [])
                             reprocess_qa_versions = _parse_reprocess_qa_versions(srow[2] if len(srow) > 2 else {})
+                            pg_dl = _parse_reprocess_qa_ids(srow[3] if len(srow) > 3 else [])
+                            dead_letter_qa_ids = sorted(set(dead_letter_qa_ids) | set(pg_dl))
                             pg_state_present = True
                     except Exception:
-                        has_pg_reprocess_versions_col = False
+                        has_pg_dead_letter_col = False
                         if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
                             try:
                                 conn.rollback()
@@ -2240,18 +2367,21 @@ def consolidate_pg_incremental(
                                 pass
                         try:
                             cur.execute(
-                                "SELECT last_qa_id, COALESCE(reprocess_qa_ids, '[]'::jsonb) "
+                                "SELECT last_qa_id, COALESCE(reprocess_qa_ids, '[]'::jsonb), "
+                                "COALESCE(reprocess_qa_versions, '{}'::jsonb) "
                                 "FROM public.topic_v2_state WHERE state_key = %s",
                                 ("default",),
                             )
                             srow = cur.fetchone()
                             has_pg_reprocess_col = True
+                            has_pg_reprocess_versions_col = True
                             if srow is not None and srow[0] is not None:
                                 last_qa_id = int(srow[0])
                                 reprocess_qa_ids = _parse_reprocess_qa_ids(srow[1] if len(srow) > 1 else [])
+                                reprocess_qa_versions = _parse_reprocess_qa_versions(srow[2] if len(srow) > 2 else {})
                                 pg_state_present = True
                         except Exception:
-                            has_pg_reprocess_col = False
+                            has_pg_reprocess_versions_col = False
                             if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
                                 try:
                                     conn.rollback()
@@ -2259,15 +2389,34 @@ def consolidate_pg_incremental(
                                     pass
                             try:
                                 cur.execute(
-                                    "SELECT last_qa_id FROM public.topic_v2_state WHERE state_key = %s",
+                                    "SELECT last_qa_id, COALESCE(reprocess_qa_ids, '[]'::jsonb) "
+                                    "FROM public.topic_v2_state WHERE state_key = %s",
                                     ("default",),
                                 )
                                 srow = cur.fetchone()
+                                has_pg_reprocess_col = True
                                 if srow is not None and srow[0] is not None:
                                     last_qa_id = int(srow[0])
+                                    reprocess_qa_ids = _parse_reprocess_qa_ids(srow[1] if len(srow) > 1 else [])
                                     pg_state_present = True
                             except Exception:
-                                pg_state_present = False
+                                has_pg_reprocess_col = False
+                                if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                                    try:
+                                        conn.rollback()
+                                    except Exception:
+                                        pass
+                                try:
+                                    cur.execute(
+                                        "SELECT last_qa_id FROM public.topic_v2_state WHERE state_key = %s",
+                                        ("default",),
+                                    )
+                                    srow = cur.fetchone()
+                                    if srow is not None and srow[0] is not None:
+                                        last_qa_id = int(srow[0])
+                                        pg_state_present = True
+                                except Exception:
+                                    pg_state_present = False
 
                 if not pg_state_present and has_local_state:
                     reprocess_qa_ids = sorted(set(reprocess_qa_ids) | set(_read_local_reprocess_qa_ids(state_path)))
@@ -2460,6 +2609,8 @@ def consolidate_pg_incremental(
                         "topic_count": len(dossiers),
                         "failed_qa_ids": [],
                         "reprocess_qa_ids": reprocess_qa_ids,
+                        "dead_letter_qa_ids": dead_letter_qa_ids,
+                        "qa_failure_counts": {str(k): int(v) for k, v in qa_failure_counts.items()},
                     },
                 )
             return {
@@ -2480,6 +2631,8 @@ def consolidate_pg_incremental(
                 "failed_qa_ids": [],
                 "reprocessed_qa_ids": [],
                 "remaining_reprocess_qa_ids": reprocess_qa_ids,
+                "dead_letter_qa_ids": dead_letter_qa_ids,
+                "newly_dead_lettered_qa_ids": [],
             }
 
         updated_dossiers = dossiers
@@ -2520,6 +2673,31 @@ def consolidate_pg_incremental(
         combined_failed = list(rep_report.failed_qa_ids if rep_report else ()) + list(
             new_report.failed_qa_ids if new_report else ()
         )
+        combined_det_failed = set(rep_report.deterministic_failed_qa_ids if rep_report else ()) | set(
+            new_report.deterministic_failed_qa_ids if new_report else ()
+        )
+        remaining_failed = list(combined_failed)
+        newly_dead_lettered: list[int] = []
+        dead_letter_advance_max = last_qa_id
+        for qid in sorted(combined_det_failed):
+            qa_failure_counts[qid] = qa_failure_counts.get(qid, 0) + 1
+            if max_qa_failures > 0 and qa_failure_counts[qid] >= max_qa_failures:
+                newly_dead_lettered.append(qid)
+                if qid not in dead_letter_qa_ids:
+                    dead_letter_qa_ids.append(qid)
+                qa_failure_counts.pop(qid, None)
+                remaining_failed = [x for x in remaining_failed if x != qid]
+                if qid in set(reprocess_qa_ids) and qid not in succeeded_reprocess_ids:
+                    succeeded_reprocess_ids.append(qid)
+                if qid > dead_letter_advance_max:
+                    dead_letter_advance_max = qid
+                logger.warning(
+                    "topic_v2: dead-lettering poison qa_id=%s after %d deterministic failures",
+                    qid,
+                    max_qa_failures,
+                )
+        dead_letter_qa_ids = sorted(set(dead_letter_qa_ids))
+
         report = ConsolidationReport(
             processed_qas=(rep_report.processed_qas if rep_report else 0) + (new_report.processed_qas if new_report else 0),
             created_topics=(rep_report.created_topics if rep_report else 0) + (new_report.created_topics if new_report else 0),
@@ -2531,7 +2709,8 @@ def consolidate_pg_incremental(
             superseded_claims=(rep_report.superseded_claims if rep_report else 0) + (new_report.superseded_claims if new_report else 0),
             skipped_qas=(rep_report.skipped_qas if rep_report else 0) + (new_report.skipped_qas if new_report else 0),
             max_qa_id=new_report.max_qa_id if new_report is not None else max(last_qa_id, skipped_empty_max_id),
-            failed_qa_ids=tuple(combined_failed),
+            failed_qa_ids=tuple(remaining_failed),
+            deterministic_failed_qa_ids=tuple(sorted(combined_det_failed - set(newly_dead_lettered))),
         )
         changed_dossiers = [
             d
@@ -2542,13 +2721,16 @@ def consolidate_pg_incremental(
         claims_sync_dossiers = [
             d for d in updated_dossiers if d.topic_id in changed_ids or d.topic_id in claims_backfill_ids
         ]
-        # Never advance watermark beyond last succeeded/explicitly-skipped QA (nor past any pending incomplete QA).
-        candidate_max_qa = max(last_qa_id, report.max_qa_id)
-        if not report.failed_qa_ids:
+        # Never advance watermark beyond last succeeded/explicitly-skipped/dead-lettered QA (nor past any pending incomplete QA).
+        candidate_max_qa = max(last_qa_id, report.max_qa_id, dead_letter_advance_max)
+        if not remaining_failed:
             candidate_max_qa = max(candidate_max_qa, skipped_empty_max_id)
         if pending_incomplete_qa_ids:
             candidate_max_qa = min(candidate_max_qa, min(pending_incomplete_qa_ids) - 1)
         new_max_qa = max(last_qa_id, candidate_max_qa)
+        for qid in list(qa_failure_counts.keys()):
+            if (qid <= new_max_qa or qid in set(succeeded_reprocess_ids)) and qid not in set(remaining_failed):
+                qa_failure_counts.pop(qid, None)
         consumed_reprocess_qa_ids = sorted(set(pre_consumed_reprocess_ids) | set(succeeded_reprocess_ids))
         remaining_reprocess_qa_ids = [rid for rid in reprocess_qa_ids if rid not in set(consumed_reprocess_qa_ids)]
         upserted_claims = 0
@@ -2562,8 +2744,9 @@ def consolidate_pg_incremental(
                     and (
                         not pg_state_present
                         or new_max_qa > last_qa_id
-                        or report.failed_qa_ids
+                        or remaining_failed
                         or consumed_reprocess_qa_ids
+                        or newly_dead_lettered
                     )
                 )
             )
@@ -2625,7 +2808,59 @@ def consolidate_pg_incremental(
                             if has_pg_claims and claims_sync_dossiers:
                                 upserted_claims = _sync_dossiers_to_pg_claims(cur, claims_sync_dossiers)
                             if has_pg_state:
-                                if has_pg_reprocess_versions_col:
+                                if has_pg_dead_letter_col:
+                                    consumed_versions_json = json.dumps(
+                                        {
+                                            str(int(rid)): int(reprocess_qa_versions.get(rid, 0))
+                                            for rid in consumed_reprocess_qa_ids
+                                        }
+                                    )
+                                    cur.execute(
+                                        "INSERT INTO public.topic_v2_state "
+                                        "(state_key, last_qa_id, topic_count, failed_qa_ids, reprocess_qa_ids, reprocess_qa_versions, dead_letter_qa_ids, updated_at) "
+                                        "VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, '{}'::jsonb, %s::jsonb, NOW()) "
+                                        "ON CONFLICT (state_key) DO UPDATE SET "
+                                        "last_qa_id = GREATEST(public.topic_v2_state.last_qa_id, EXCLUDED.last_qa_id), "
+                                        "topic_count = EXCLUDED.topic_count, "
+                                        "failed_qa_ids = EXCLUDED.failed_qa_ids, "
+                                        "dead_letter_qa_ids = EXCLUDED.dead_letter_qa_ids, "
+                                        "reprocess_qa_ids = COALESCE(("
+                                        "    SELECT jsonb_agg(elem) "
+                                        "    FROM jsonb_array_elements("
+                                        "        COALESCE(public.topic_v2_state.reprocess_qa_ids, '[]'::jsonb)"
+                                        "    ) AS elem "
+                                        "    WHERE NOT ("
+                                        "        (%s::jsonb ? elem::text) "
+                                        "        AND COALESCE((public.topic_v2_state.reprocess_qa_versions ->> elem::text)::bigint, 0) "
+                                        "            <= (%s::jsonb ->> elem::text)::bigint"
+                                        "    )"
+                                        "), '[]'::jsonb), "
+                                        "reprocess_qa_versions = COALESCE(("
+                                        "    SELECT jsonb_object_agg(kv.key, kv.value) "
+                                        "    FROM jsonb_each("
+                                        "        COALESCE(public.topic_v2_state.reprocess_qa_versions, '{}'::jsonb)"
+                                        "    ) AS kv(key, value) "
+                                        "    WHERE NOT ("
+                                        "        (%s::jsonb ? kv.key) "
+                                        "        AND COALESCE((public.topic_v2_state.reprocess_qa_versions ->> kv.key)::bigint, 0) "
+                                        "            <= (%s::jsonb ->> kv.key)::bigint"
+                                        "    )"
+                                        "), '{}'::jsonb), "
+                                        "updated_at = NOW()",
+                                        (
+                                            "default",
+                                            int(new_max_qa),
+                                            len(updated_dossiers),
+                                            json.dumps(list(report.failed_qa_ids)),
+                                            json.dumps(remaining_reprocess_qa_ids),
+                                            json.dumps(dead_letter_qa_ids),
+                                            consumed_versions_json,
+                                            consumed_versions_json,
+                                            consumed_versions_json,
+                                            consumed_versions_json,
+                                        ),
+                                    )
+                                elif has_pg_reprocess_versions_col:
                                     consumed_versions_json = json.dumps(
                                         {
                                             str(int(rid)): int(reprocess_qa_versions.get(rid, 0))
@@ -2739,6 +2974,8 @@ def consolidate_pg_incremental(
                     "topic_count": len(updated_dossiers),
                     "failed_qa_ids": list(report.failed_qa_ids),
                     "reprocess_qa_ids": remaining_reprocess_qa_ids,
+                    "dead_letter_qa_ids": dead_letter_qa_ids,
+                    "qa_failure_counts": {str(k): int(v) for k, v in qa_failure_counts.items()},
                 },
             )
 
@@ -2760,6 +2997,8 @@ def consolidate_pg_incremental(
             "failed_qa_ids": list(report.failed_qa_ids),
             "reprocessed_qa_ids": sorted(set(succeeded_reprocess_ids)),
             "remaining_reprocess_qa_ids": remaining_reprocess_qa_ids,
+            "dead_letter_qa_ids": dead_letter_qa_ids,
+            "newly_dead_lettered_qa_ids": newly_dead_lettered,
         }
 
 

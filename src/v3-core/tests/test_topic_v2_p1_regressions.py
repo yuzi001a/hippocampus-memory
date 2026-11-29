@@ -1834,7 +1834,10 @@ def test_pr70_pg_claims_transactional_sync_and_lossless_json_migration(tmp_path:
                         "replaced_by": "",
                     }
                 else:
-                    scid, tid, ctext, rep_by, sreason, _upd, _sup = params
+                    if len(params) == 8:
+                        scid, tid, ctext, _ckind, rep_by, sreason, _upd, _sup = params
+                    else:
+                        scid, tid, ctext, rep_by, sreason, _upd, _sup = params
                     claims_tbl[scid] = {
                         "topic_id": tid,
                         "text": ctext,
@@ -2724,3 +2727,260 @@ def test_pr71_r4_late_merge_zero_row_enqueue_rolls_back(tmp_path: Path):
     assert res is None
     assert rollback_called["n"] >= 1
     assert remember_called["n"] == 0
+
+
+def test_pr72_stable_claim_id_ignores_evidence_qa_growth_and_superseded_kind():
+    """B5 + SupersededClaim.kind:
+    1) _stable_claim_id must not change when additional supporting QA IDs are attached.
+    2) SupersededClaim preserves original TopicClaim.kind (e.g. 'rule') through apply_note & round-trip.
+    """
+    from v3core.topic_v2 import Phase1Note, _stable_claim_id
+
+    cid1 = _stable_claim_id("t1", "", "Use Redis-Cluster-V7。", "active", [10])
+    cid2 = _stable_claim_id("t1", "", "Use Redis-Cluster-V7", "active", [10, 15, 22])
+    assert cid1 == cid2
+
+    consolidator = TopicConsolidatorV2(embed_fn=_embed, llm_fn=None)
+    dossier = TopicDossier(
+        topic_id="t_rule",
+        title="缓存规则",
+        current_claims=[
+            TopicClaim(
+                claim_id="c_rule_1",
+                text="禁止使用 Memcached-V1",
+                kind="rule",
+                evidence_qa_ids=[1],
+                updated_at="2026-11-28T00:00:00Z",
+            )
+        ],
+        last_evidence_qa_id=1,
+    )
+    note = Phase1Note(
+        action="attach",
+        target_topic_id="t_rule",
+        topic_title="缓存规则",
+        update_type="correct",
+        claim_text="禁止使用 Redis-V6",
+        replaces_text="Memcached-V1",
+        reason="规则变更",
+        keywords=["Redis-V6"],
+        evidence_qa_id=2,
+        timestamp="2026-11-28T01:00:00Z",
+        replaces_claim_ids=("c_rule_1",),
+    )
+    consolidator.apply_note(note, [dossier])
+    assert len(dossier.superseded_claims) == 1
+    assert dossier.superseded_claims[0].kind == "rule"
+    reloaded = TopicDossier.from_dict(dossier.to_dict())
+    assert reloaded.superseded_claims[0].kind == "rule"
+
+
+def test_pr72_worker_stops_on_deterministic_error_and_bounds_recovery_cycles():
+    """B3 worker guard:
+    1) Deterministic error (401/ValueError) halts worker immediately without 3x burst or recovery.
+    2) Transient failed_qa_ids stops scheduling auto-recovery after max_recovery_cycles.
+    """
+    from v3core import V3Core
+
+    # 1. Deterministic exception
+    core1 = V3Core.__new__(V3Core)
+    core1._config = {"prefetch": {"topic_v2_mode": True}}
+    core1._topic_v2_retry_base_s = 0.01
+    core1._topic_v2_recovery_cooldown_s = 0.03
+    core1._topic_v2_recovery_max_s = 0.1
+    core1._topic_v2_max_recovery_cycles = 3
+    core1._topic_v2_stop_requested = False
+
+    calls1 = {"n": 0}
+
+    def _det_err(**kwargs):
+        calls1["n"] += 1
+        raise ValueError("401 invalid api key")
+
+    core1.consolidate_topics_v2 = _det_err  # type: ignore[method-assign]
+    try:
+        core1._on_live_flush([{"id": 1}])
+        assert core1.wait_topic_v2_idle(timeout=1.0)
+        time.sleep(0.08)
+        assert calls1["n"] == 1
+        assert core1._topic_v2_pending_recovery is False
+        assert core1._topic_v2_paused_reason.startswith("deterministic_error:")
+    finally:
+        core1._stop_topic_v2_worker(timeout=1.0)
+
+    # 2. Bounded recovery cycles on persistent failed_qa_ids
+    core2 = V3Core.__new__(V3Core)
+    core2._config = {"prefetch": {"topic_v2_mode": True}}
+    core2._topic_v2_retry_base_s = 0.005
+    core2._topic_v2_recovery_cooldown_s = 0.01
+    core2._topic_v2_recovery_max_s = 0.02
+    core2._topic_v2_max_recovery_cycles = 2
+    core2._topic_v2_stop_requested = False
+
+    calls2 = {"n": 0}
+
+    def _always_fail(**kwargs):
+        calls2["n"] += 1
+        return {"processed_qas": 1, "failed_qa_ids": [777]}
+
+    core2.consolidate_topics_v2 = _always_fail  # type: ignore[method-assign]
+    try:
+        core2._on_live_flush([{"id": 777}])
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if getattr(core2, "_topic_v2_paused_reason", "") == "recovery_budget_exhausted":
+                break
+            time.sleep(0.02)
+        assert core2._topic_v2_paused_reason == "recovery_budget_exhausted"
+        assert core2._topic_v2_pending_recovery is False
+        # 1 initial wake (3 attempts) + 2 recovery wakes (3 attempts each) = 9
+        assert calls2["n"] == 9
+    finally:
+        core2._stop_topic_v2_worker(timeout=1.0)
+
+
+def test_pr72_poison_qa_dead_letter_unblocks_queue_while_transient_never_dead_letters(
+    tmp_path: Path,
+):
+    """B3 poison QA quarantine:
+    - Deterministic invalid Phase 1 JSON on qa_10 across max_qa_failures=3 dead-letters qa_10
+      and unblocks qa_11.
+    - Transient 503 error on qa_20 across 4 calls never dead-letters qa_20.
+    """
+    now = datetime.now(timezone.utc)
+    rows = [
+        (10, now - timedelta(minutes=5), "毒丸问题 10", "毒丸回答 10"),
+        (11, now - timedelta(minutes=3), "正常问题 11", "正常采用 Kafka-V4。"),
+        (20, now - timedelta(minutes=1), "瞬态问题 20", "瞬态回答 20"),
+    ]
+
+    class _DlCur:
+        def __init__(self):
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            q = " ".join(str(sql).split()).lower()
+            if "to_regclass" in q:
+                self._rows = [(None,)]
+            elif "from qa_pairs" in q and "where id > %s" in q:
+                min_id = int(params[0])
+                self._rows = [r for r in rows if r[0] > min_id]
+            else:
+                self._rows = []
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _DlConn:
+        def cursor(self):
+            return _DlCur()
+
+        def close(self):
+            pass
+
+    class _DlPg:
+        def _connect(self):
+            return _DlConn()
+
+    state_dir = tmp_path / "dl_state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "topic_v2_state.json").write_text(
+        json.dumps({"last_qa_id": 9, "baseline_initialized": True}),
+        encoding="utf-8",
+    )
+
+    def _poison_then_ok(messages: list[dict[str, str]]) -> str:
+        content = messages[-1]["content"]
+        if '"qa_id": 10' in content:
+            return "not-valid-json"
+        if '"qa_id": 20' in content:
+            raise RuntimeError("503 service unavailable")
+        return json.dumps(
+            {
+                "action": "create",
+                "topic_id": "",
+                "title": "消息队列",
+                "summary": "正常采用 Kafka-V4。",
+                "keywords": ["Kafka-V4"],
+                "update_type": "add",
+                "claim_text": "正常采用 Kafka-V4。",
+                "claim_kind": "decision",
+                "replaces_claim_ids": [],
+                "supersede_reason": "",
+                "confidence": 0.9,
+                "reason": "ok",
+            },
+            ensure_ascii=False,
+        )
+
+    pg = _DlPg()
+    for _ in range(2):
+        r = consolidate_pg_incremental(
+            pg, embed_fn=_embed, llm_fn=_poison_then_ok, state_dir=state_dir, max_qa_failures=3
+        )
+        assert r["failed_qa_ids"] == [10]
+        assert r["dead_letter_qa_ids"] == []
+        assert r["new_last_qa_id"] == 9
+
+    r3 = consolidate_pg_incremental(
+        pg, embed_fn=_embed, llm_fn=_poison_then_ok, state_dir=state_dir, max_qa_failures=3
+    )
+    assert r3["newly_dead_lettered_qa_ids"] == [10]
+    assert r3["dead_letter_qa_ids"] == [10]
+    assert r3["new_last_qa_id"] == 10
+    assert r3["failed_qa_ids"] == []
+
+    # Call 4 processes qa_11 cleanly and halts on transient 503 for qa_20 (never dead-lettering 20)
+    for _ in range(4):
+        r4 = consolidate_pg_incremental(
+            pg, embed_fn=_embed, llm_fn=_poison_then_ok, state_dir=state_dir, max_qa_failures=3
+        )
+        assert r4["new_last_qa_id"] == 11
+        assert r4["failed_qa_ids"] == [20]
+        assert r4["dead_letter_qa_ids"] == [10]
+
+
+def test_pr72_degraded_recall_hydrates_superseded_qas_from_local_dossiers(tmp_path: Path):
+    """Degraded fallback: when PG is None or broken, fetch_pg_superseded_qa_ids reads local dossiers."""
+    from v3core.topic_v2 import SupersededClaim, fetch_pg_superseded_qa_ids, save_dossiers
+
+    d = TopicDossier(
+        topic_id="t_deg",
+        title="降级召回",
+        current_claims=[
+            TopicClaim(
+                claim_id="c_cur",
+                text="当前使用 PG-16。",
+                kind="decision",
+                evidence_qa_ids=[6, 7],
+            )
+        ],
+        superseded_claims=[
+            SupersededClaim(
+                text="旧方案 MySQL-5.7。",
+                replaced_by_claim_id="c_cur",
+                reason="升级",
+                evidence_qa_ids=[5, 7],
+                claim_id="sc_old",
+            )
+        ],
+        last_evidence_qa_id=7,
+    )
+    save_dossiers(tmp_path / "topic_v2_dossiers.json", [d])
+
+    assert fetch_pg_superseded_qa_ids(None, [5, 6, 7], state_dir=tmp_path) == {5}
+
+    class _BrokenPg:
+        def _connect(self):
+            raise RuntimeError("pg unreachable")
+
+    assert fetch_pg_superseded_qa_ids(_BrokenPg(), [5, 6, 7], state_dir=tmp_path) == {5}

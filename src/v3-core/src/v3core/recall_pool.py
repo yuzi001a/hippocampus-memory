@@ -4220,17 +4220,24 @@ def recall_pool(
             )
 
             _pg_sup_qas: set[int] = set()
-            if pg is not None:
-                _recalled_qids = [
-                    int(h.source_id[3:])
-                    for h in scored
-                    if getattr(h, "kind", "") == "qa"
-                    and isinstance(getattr(h, "source_id", ""), str)
-                    and h.source_id.startswith("qa_")
-                    and h.source_id[3:].isdigit()
-                ]
-                if _recalled_qids:
-                    _pg_sup_qas = fetch_pg_superseded_qa_ids(pg, _recalled_qids)
+            _recalled_qids = [
+                int(h.source_id[3:])
+                for h in scored
+                if getattr(h, "kind", "") == "qa"
+                and isinstance(getattr(h, "source_id", ""), str)
+                and h.source_id.startswith("qa_")
+                and h.source_id[3:].isdigit()
+            ]
+            if _recalled_qids:
+                _tv2_state_dir = None
+                try:
+                    from .config import _resolve_data_dir
+                    _tv2_state_dir = _resolve_data_dir(config)
+                except Exception:
+                    _tv2_state_dir = None
+                _pg_sup_qas = fetch_pg_superseded_qa_ids(
+                    pg, _recalled_qids, state_dir=_tv2_state_dir
+                )
 
             _tv2_guard_info = apply_topic_v2_ranking_guard(
                 scored,
