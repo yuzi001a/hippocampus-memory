@@ -3085,3 +3085,133 @@ def test_pr72_degraded_recall_hydrates_superseded_qas_from_local_dossiers(tmp_pa
             raise RuntimeError("pg unreachable")
 
     assert fetch_pg_superseded_qa_ids(_BrokenPg(), [5, 6, 7], state_dir=tmp_path) == {5}
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 output budget & failure diagnostics.
+#
+# The distill call used to run with a hardcoded 800-token completion budget while
+# the channel bills reasoning tokens against the same budget: long answers came
+# back empty or half-written, failed JSON parsing, and were then dead-lettered by
+# the per-QA failure counter without a single log line explaining why.
+# ---------------------------------------------------------------------------
+
+
+def test_phase1_budget_is_resolved_not_hardcoded_800():
+    from v3core.topic_v2 import (
+        _PHASE1_DEFAULT_MAX_TOKENS,
+        make_gateway_llm_fn,
+        resolve_phase1_max_tokens,
+    )
+
+    assert _PHASE1_DEFAULT_MAX_TOKENS > 800
+    assert resolve_phase1_max_tokens(None) == _PHASE1_DEFAULT_MAX_TOKENS
+    assert resolve_phase1_max_tokens({}) == _PHASE1_DEFAULT_MAX_TOKENS
+    assert resolve_phase1_max_tokens({"topic_v2": {"llm_max_tokens": 1500}}) == 1500
+    # A typo or a non-positive value must fall back, never switch the cap off.
+    assert resolve_phase1_max_tokens({"topic_v2": {"llm_max_tokens": "nope"}}) == _PHASE1_DEFAULT_MAX_TOKENS
+    assert resolve_phase1_max_tokens({"topic_v2": {"llm_max_tokens": 0}}) == _PHASE1_DEFAULT_MAX_TOKENS
+    assert resolve_phase1_max_tokens(SimpleNamespace(topic_v2={"llm_max_tokens": 1234})) == 1234
+
+    llm_cfg = {"model": "test-model", "api_key": "test-key"}
+    assert make_gateway_llm_fn({"topic_v2": {"llm_max_tokens": 1500}}, llm_cfg=llm_cfg).max_tokens == 1500
+    assert make_gateway_llm_fn(None, llm_cfg=llm_cfg).max_tokens == _PHASE1_DEFAULT_MAX_TOKENS
+    # An explicit value still wins over both the config knob and the default.
+    assert make_gateway_llm_fn({"topic_v2": {"llm_max_tokens": 1500}}, llm_cfg=llm_cfg, max_tokens=900).max_tokens == 900
+
+
+def test_phase1_truncated_reply_is_logged_and_stays_retryable(caplog):
+    class _BudgetExhaustedLLM:
+        """Reproduces the observed production failure: reasoning ate the whole budget."""
+
+        last_response_meta = {
+            "finish_reason": "length",
+            "text_chars": 0,
+            "completion_tokens": 800,
+            "reasoning_tokens": 800,
+            "max_tokens": 800,
+        }
+
+        def __call__(self, messages):
+            return ""
+
+    consolidator = TopicConsolidatorV2(embed_fn=_embed, llm_fn=_BudgetExhaustedLLM())
+    with caplog.at_level("WARNING", logger="v3core.topic_v2"):
+        note = consolidator._distill_with_llm(4242, "问题", "答案", _utc(0), [])
+
+    assert note is None
+    # Budget truncation must not consume the per-QA dead-letter budget.
+    assert consolidator._last_llm_failure_kind == "transient"
+    joined = " ".join(r.getMessage() for r in caplog.records)
+    assert "not parseable JSON" in joined
+    assert "qa_id=4242" in joined
+    assert "finish_reason=length" in joined
+    assert "reasoning_tokens=800" in joined
+
+
+def test_phase1_malformed_reply_without_truncation_stays_deterministic(caplog):
+    class _ProseLLM:
+        last_response_meta = {
+            "finish_reason": "stop",
+            "text_chars": 42,
+            "completion_tokens": 20,
+            "reasoning_tokens": 0,
+            "max_tokens": 2600,
+        }
+
+        def __call__(self, messages):
+            return "抱歉，这个请求我无法处理。"
+
+    consolidator = TopicConsolidatorV2(embed_fn=_embed, llm_fn=_ProseLLM())
+    with caplog.at_level("WARNING", logger="v3core.topic_v2"):
+        note = consolidator._distill_with_llm(4243, "问题", "答案", _utc(0), [])
+
+    assert note is None
+    assert consolidator._last_llm_failure_kind == "deterministic"
+    joined = " ".join(r.getMessage() for r in caplog.records)
+    assert "not parseable JSON" in joined and "qa_id=4243" in joined
+
+
+def test_gateway_adapter_records_finish_reason_metadata_without_body():
+    from v3core.topic_v2 import GatewayLLMAdapter
+
+    class _Res:
+        ok = True
+        text = '{"action":"skip"}'
+        finish_reason = "stop"
+        latency = 0.1
+        adaptive_fallback_used = False
+        usage = {
+            "prompt_tokens": 10,
+            "completion_tokens": 12,
+            "completion_tokens_details": {"reasoning_tokens": 7},
+        }
+
+    adapter = GatewayLLMAdapter({"model": "m", "api_key": "k"}, max_tokens=2600)
+    import v3core.llm_gateway as _gw
+
+    original = _gw.invoke_simple
+    try:
+        _gw.invoke_simple = lambda *a, **k: _Res()
+        assert adapter([{"role": "user", "content": "x"}]) == '{"action":"skip"}'
+    finally:
+        _gw.invoke_simple = original
+
+    meta = adapter.last_response_meta
+    assert meta["finish_reason"] == "stop"
+    assert meta["completion_tokens"] == 12
+    assert meta["reasoning_tokens"] == 7
+    assert meta["max_tokens"] == 2600
+    assert "text" not in meta  # diagnostics carry sizes, never the body
+
+
+def test_config_error_is_classified_deterministic():
+    """A missing/blank model name never self-heals; it must not burn the recovery budget."""
+    from v3core.topic_v2 import _is_deterministic_error, _is_deterministic_llm_error
+
+    exc = RuntimeError("config_error: 未配置模型 (observer.model / llm.model)")
+    assert _is_deterministic_llm_error(exc) is True
+    assert _is_deterministic_error(exc) is True
+    # Ordinary transport blips must stay transient.
+    assert _is_deterministic_llm_error(TimeoutError("read timeout")) is False
+    assert _is_deterministic_llm_error(ValueError("Expecting value: line 1 column 5401")) is False
