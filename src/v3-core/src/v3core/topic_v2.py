@@ -610,23 +610,43 @@ def _format_iso_ts(raw: Any) -> str:
 _DETERMINISTIC_ERROR_TOKENS = (
     "401",
     "403",
-    "400",
+    "http 400",
+    "status 400",
+    "400 bad request",
+    "bad request",
     "invalid api key",
     "invalid_api_key",
     "authentication failed",
     "unauthorized",
     "content_filter",
     "content filter",
-    "bad request",
+    "invalid_request_error",
+    "context_length_exceeded",
+    "model_not_found",
+    "unsupported_model",
 )
 
 
-def _is_deterministic_error(exc: BaseException) -> bool:
-    """Return True for non-transient errors (auth/config/validation) that will never self-heal."""
-    if isinstance(exc, (ValueError, TypeError, KeyError, AttributeError, ImportError, PermissionError)):
+def _is_deterministic_llm_error(exc: BaseException) -> bool:
+    """Return True only for explicit auth/config/HTTP-4xx upstream LLM errors.
+
+    Unknown SDK exceptions (including bare ValueError/JSONDecodeError from truncated
+    responses) default to transient so valid user memories are never permanently skipped.
+    """
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in (400, 401, 403, 404, 422):
         return True
     msg = str(exc).lower()
     return any(tok in msg for tok in _DETERMINISTIC_ERROR_TOKENS)
+
+
+def _is_deterministic_error(exc: BaseException) -> bool:
+    """Return True for non-transient worker errors (internal TypeError/ImportError or LLM 4xx)."""
+    if isinstance(exc, (TypeError, AttributeError, ImportError, PermissionError)):
+        return True
+    return _is_deterministic_llm_error(exc)
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
@@ -887,9 +907,11 @@ class TopicConsolidatorV2:
                 ]
             )
         except Exception as exc:
-            self._last_llm_failure_kind = "deterministic" if _is_deterministic_error(exc) else "transient"
+            self._last_llm_failure_kind = "deterministic" if _is_deterministic_llm_error(exc) else "transient"
             logger.warning("topic_v2: Phase 1 LLM call failed for qa_id=%s: %s", qa_id, str(exc)[:140])
             return None
+        # Consecutive invalid model JSON/schema outputs use the same per-QA isolation
+        # counter (max_qa_failures) so repeated malformed outputs cannot wedge the queue.
         data = _extract_json_object(raw)
         if not data:
             self._last_llm_failure_kind = "deterministic"

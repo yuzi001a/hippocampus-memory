@@ -2777,12 +2777,15 @@ def test_pr72_stable_claim_id_ignores_evidence_qa_growth_and_superseded_kind():
 
 def test_pr72_worker_stops_on_deterministic_error_and_bounds_recovery_cycles():
     """B3 worker guard:
-    1) Deterministic error (401/ValueError) halts worker immediately without 3x burst or recovery.
-    2) Transient failed_qa_ids stops scheduling auto-recovery after max_recovery_cycles.
+    1) Deterministic error (401) halts worker immediately without 3x burst or recovery,
+       while a transient ValueError (upstream decode error) retries normally.
+    2) Transient failed_qa_ids stops scheduling auto-recovery after max_recovery_cycles,
+       and repeated _on_live_flush() calls during/after backoff do NOT reset recovery budget.
+    3) Manual reset_topic_v2_worker_recovery(wake=True) restores processing once cleared.
     """
     from v3core import V3Core
 
-    # 1. Deterministic exception
+    # 1. Deterministic 401 exception halts immediately
     core1 = V3Core.__new__(V3Core)
     core1._config = {"prefetch": {"topic_v2_mode": True}}
     core1._topic_v2_retry_base_s = 0.01
@@ -2805,36 +2808,98 @@ def test_pr72_worker_stops_on_deterministic_error_and_bounds_recovery_cycles():
         assert calls1["n"] == 1
         assert core1._topic_v2_pending_recovery is False
         assert core1._topic_v2_paused_reason.startswith("deterministic_error:")
+        # New flush must not bypass deterministic pause
+        core1._on_live_flush([{"id": 2}])
+        time.sleep(0.05)
+        assert calls1["n"] == 1
     finally:
         core1._stop_topic_v2_worker(timeout=1.0)
 
-    # 2. Bounded recovery cycles on persistent failed_qa_ids
+    # 1b. Transient bare ValueError from upstream SDK must NOT trigger deterministic abort
+    core1b = V3Core.__new__(V3Core)
+    core1b._config = {"prefetch": {"topic_v2_mode": True}}
+    core1b._topic_v2_retry_base_s = 0.005
+    core1b._topic_v2_recovery_cooldown_s = 0.02
+    core1b._topic_v2_recovery_max_s = 0.05
+    core1b._topic_v2_max_recovery_cycles = 2
+    core1b._topic_v2_stop_requested = False
+
+    calls1b = {"n": 0}
+    ok_1b = threading.Event()
+
+    def _transient_val_err(**kwargs):
+        calls1b["n"] += 1
+        if calls1b["n"] == 1:
+            raise ValueError("upstream response truncated at char 400")
+        ok_1b.set()
+        return {"processed_qas": 1, "failed_qa_ids": []}
+
+    core1b.consolidate_topics_v2 = _transient_val_err  # type: ignore[method-assign]
+    try:
+        core1b._on_live_flush([{"id": 10}])
+        assert ok_1b.wait(timeout=1.0)
+        assert core1b.wait_topic_v2_idle(timeout=1.0)
+        assert calls1b["n"] == 2
+        assert core1b._topic_v2_paused_reason == ""
+    finally:
+        core1b._stop_topic_v2_worker(timeout=1.0)
+
+    # 2. Bounded recovery cycles on persistent failed_qa_ids + flush coalescing
     core2 = V3Core.__new__(V3Core)
     core2._config = {"prefetch": {"topic_v2_mode": True}}
     core2._topic_v2_retry_base_s = 0.005
-    core2._topic_v2_recovery_cooldown_s = 0.01
-    core2._topic_v2_recovery_max_s = 0.02
+    core2._topic_v2_recovery_cooldown_s = 0.03
+    core2._topic_v2_recovery_max_s = 0.06
     core2._topic_v2_max_recovery_cycles = 2
     core2._topic_v2_stop_requested = False
 
     calls2 = {"n": 0}
+    should_succeed = {"v": False}
+    recovered_ev = threading.Event()
 
     def _always_fail(**kwargs):
         calls2["n"] += 1
+        if should_succeed["v"]:
+            recovered_ev.set()
+            return {"processed_qas": 1, "failed_qa_ids": []}
         return {"processed_qas": 1, "failed_qa_ids": [777]}
 
     core2.consolidate_topics_v2 = _always_fail  # type: ignore[method-assign]
     try:
         core2._on_live_flush([{"id": 777}])
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
+        # Wait until initial 3-attempt burst finishes and worker enters backoff
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not getattr(core2, "_topic_v2_pending_recovery", False):
+            time.sleep(0.005)
+        assert core2._topic_v2_pending_recovery is True
+
+        # Fire multiple new flushes DURING backoff: must NOT reset recovery_cycles or trigger 3x bursts
+        for i in range(4):
+            core2._on_live_flush([{"id": 800 + i}])
+            time.sleep(0.004)
+
+        deadline2 = time.monotonic() + 2.0
+        while time.monotonic() < deadline2:
             if getattr(core2, "_topic_v2_paused_reason", "") == "recovery_budget_exhausted":
                 break
-            time.sleep(0.02)
+            time.sleep(0.01)
         assert core2._topic_v2_paused_reason == "recovery_budget_exhausted"
         assert core2._topic_v2_pending_recovery is False
-        # 1 initial wake (3 attempts) + 2 recovery wakes (3 attempts each) = 9
-        assert calls2["n"] == 9
+
+        # Additional flushes AFTER exhaustion must remain bounded
+        for i in range(3):
+            core2._on_live_flush([{"id": 900 + i}])
+            time.sleep(0.01)
+        # 3 initial immediate attempts + 2 coalesced single-probe recovery wakes = 5
+        assert calls2["n"] == 5
+
+        # 3. Manual reset restores worker once fault is resolved
+        should_succeed["v"] = True
+        core2.reset_topic_v2_worker_recovery(wake=True)
+        assert recovered_ev.wait(timeout=1.0)
+        assert core2.wait_topic_v2_idle(timeout=1.0)
+        assert calls2["n"] == 6
+        assert core2._topic_v2_paused_reason == ""
     finally:
         core2._stop_topic_v2_worker(timeout=1.0)
 
@@ -2851,7 +2916,8 @@ def test_pr72_poison_qa_dead_letter_unblocks_queue_while_transient_never_dead_le
     rows = [
         (10, now - timedelta(minutes=5), "毒丸问题 10", "毒丸回答 10"),
         (11, now - timedelta(minutes=3), "正常问题 11", "正常采用 Kafka-V4。"),
-        (20, now - timedelta(minutes=1), "瞬态问题 20", "瞬态回答 20"),
+        (20, now - timedelta(minutes=2), "瞬态问题 20", "瞬态回答 20"),
+        (21, now - timedelta(minutes=1), "解包异常 21", "解包回答 21"),
     ]
 
     class _DlCur:
@@ -2904,6 +2970,8 @@ def test_pr72_poison_qa_dead_letter_unblocks_queue_while_transient_never_dead_le
             return "not-valid-json"
         if '"qa_id": 20' in content:
             raise RuntimeError("503 service unavailable")
+        if '"qa_id": 21' in content:
+            raise ValueError("upstream response truncated at char 400")
         return json.dumps(
             {
                 "action": "create",
@@ -2947,6 +3015,21 @@ def test_pr72_poison_qa_dead_letter_unblocks_queue_while_transient_never_dead_le
         assert r4["new_last_qa_id"] == 11
         assert r4["failed_qa_ids"] == [20]
         assert r4["dead_letter_qa_ids"] == [10]
+
+    # Advance past qa_20 so qa_21 (bare ValueError from upstream) is tested across 4 calls: must NEVER dead-letter
+    rows.pop(2)
+    (state_dir / "topic_v2_state.json").write_text(
+        json.dumps({"last_qa_id": 20, "baseline_initialized": True, "dead_letter_qa_ids": [10]}),
+        encoding="utf-8",
+    )
+    for _ in range(4):
+        r5 = consolidate_pg_incremental(
+            pg, embed_fn=_embed, llm_fn=_poison_then_ok, state_dir=state_dir, max_qa_failures=3
+        )
+        assert r5["new_last_qa_id"] == 20
+        assert r5["failed_qa_ids"] == [21]
+        assert r5["dead_letter_qa_ids"] == [10]
+        assert r5["newly_dead_lettered_qa_ids"] == []
 
 
 def test_pr72_degraded_recall_hydrates_superseded_qas_from_local_dossiers(tmp_path: Path):
