@@ -104,8 +104,11 @@ def test_thinking_policy_mutual_exclusion_for_legacy_and_adaptive():
     t_oc, e_oc = resolve_thinking_policy(
         "deepseek-v4.1-flash", {}, oc_prof, thinking_intent="disabled", effort_source="table", default_adaptive_effort="low"
     )
-    assert t_oc is None
-    assert e_oc == "none"
+    # deepseek 在 Go 的 chat/completions 上真能收 thinking={"type":"disabled"}（直连实测
+    # reasoning_tokens 9 -> 0），所以能力授予后这里走 thinking 分支；互斥不变：发了
+    # thinking 就不再发 effort。
+    assert t_oc == {"type": "disabled"}
+    assert e_oc is None
 
 
 def test_gateway_invoke_retries_503_and_handles_adaptive_400():

@@ -118,11 +118,15 @@ def test_opencode_anthropic_mode_sends_top_level_system_and_strips_prefix(monkey
     assert "reasoning_effort" not in sent["body"]
 
 
-@pytest.mark.parametrize("api_mode,expected_field", [
-    ("responses", ("reasoning", {"effort": "none"})),
-    ("chat_completions", ("reasoning_effort", "none")),
+@pytest.mark.parametrize("api_mode,model,expected_field", [
+    # /responses 不收 thinking 字段（实测 400），只能靠 effort 收口
+    ("responses", "deepseek-v4.1-flash", ("reasoning", {"effort": "none"})),
+    # chat 传输 + deepseek: 能力已授予, 显式下发 thinking=disabled
+    ("chat_completions", "deepseek-v4.1-flash", ("thinking", {"type": "disabled"})),
+    # chat 传输 + 非 deepseek: 没有该能力, 仍然靠 reasoning_effort 收口
+    ("chat_completions", "plain-model-no-thinking", ("reasoning_effort", "none")),
 ])
-def test_opencode_thinking_off_explicitly_sends_none(monkeypatch, api_mode, expected_field):
+def test_opencode_thinking_off_explicitly_sends_none(monkeypatch, api_mode, model, expected_field):
     captured: list = []
     payload = (
         {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}], "usage": {}}
@@ -132,6 +136,8 @@ def test_opencode_thinking_off_explicitly_sends_none(monkeypatch, api_mode, expe
     _patch(monkeypatch, captured, payload)
     cfg = json.loads(json.dumps(CFG))
     cfg["llm"]["thinking"] = False
+    cfg["llm"]["model"] = model
+    cfg["models"][model] = {"provider": "opencode-go"}
     cfg["providers"]["opencode-go"]["api_mode"] = api_mode
     client = llm.LLMClient(cfg)
     assert client.chat("sys", [{"role": "user", "content": "hi"}]) == "ok"
