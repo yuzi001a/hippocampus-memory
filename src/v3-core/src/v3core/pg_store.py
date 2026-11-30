@@ -132,6 +132,31 @@ def _is_undefined_column_error(err: Exception) -> bool:
     return False
 
 
+#: Semantic-identity unique index on ``conversation_stream``:
+#: ``(host, session_id, role, timestamp, md5(content))``.  A violation means the
+#: very same message is already durable, which is a no-op success — not a failure.
+_CONVERSATION_SEMANTIC_UNIQ = "conversation_stream_semantic_uniq"
+
+
+def is_semantic_duplicate_error(exc: BaseException) -> bool:
+    """True when ``exc`` is the semantic-identity index rejecting an already-durable row.
+
+    The host redelivers the same turn (with a fresh ``event_id``), so the F2 identity
+    index does not absorb it and the insert lands on the semantic index instead.  Callers
+    must treat this as durable success: retrying it can never succeed, and ack-less
+    retries keep the pending marker alive forever (that is how 176 stale live-buffer
+    markers accumulated) while burning three PG round-trips per flush.
+
+    The constraint name is read from ``exc.diag`` when psycopg2 provides it, with a
+    message-text fallback for wrappers that drop the diagnostics object.
+    """
+    diag = getattr(exc, "diag", None)
+    if str(getattr(diag, "constraint_name", "") or "") == _CONVERSATION_SEMANTIC_UNIQ:
+        return True
+    msg = str(exc)
+    return "duplicate key value" in msg and _CONVERSATION_SEMANTIC_UNIQ in msg
+
+
 class PgEmbedStore:
     """pgvector 存储 — 消息/卡/事实 embedding + hnsw 索引"""
 
