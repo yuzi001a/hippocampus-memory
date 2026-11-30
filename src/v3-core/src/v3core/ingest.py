@@ -826,6 +826,7 @@ class LiveBuffer:
         if not items:
             items = []
         flushed = 0
+        deduped = 0
         acked_items = []
         for item in items:
             if len(item) < 2:
@@ -929,6 +930,17 @@ class LiveBuffer:
                     acked_items.append(item)
                     break
                 except Exception as _e:
+                    # A semantic-identity duplicate is durable success, not a failure: the
+                    # same (host, session, role, timestamp, content) row is already stored,
+                    # so retrying can never succeed.  Acking instead of retrying is what
+                    # lets the stale pending markers drain.
+                    from .pg_store import is_semantic_duplicate_error
+
+                    if is_semantic_duplicate_error(_e):
+                        deduped += 1
+                        _inserted = True
+                        acked_items.append(item)
+                        break
                     # if fenced during retry, stop
                     if getattr(self, '_fenced', False) or getattr(self, '_closed', False):
                         break
@@ -944,6 +956,11 @@ class LiveBuffer:
                 pass
         if flushed:
             logger.info("LiveBuffer flush: 写入 %d 条消息到 pg", flushed)
+        if deduped:
+            logger.info(
+                "LiveBuffer flush: %d 条语义重复(已在库) 视为成功并 ack", deduped
+            )
+        if flushed:
             # Phase 6.2: PG 写成功 → 触发轻量主题匹配 (only if not fenced)
             if not getattr(self, '_fenced', False) and not getattr(self, '_closed', False):
                 self._trigger_post_flush(items)
