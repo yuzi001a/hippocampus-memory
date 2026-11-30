@@ -100,7 +100,9 @@ def _legacy_profile(base_url: str) -> ProviderProfile:
     """按端点推断历史形状 —— 只覆盖我们真实用过的两类，其余 fail-loud。"""
     host = _host_of(base_url)
     if "opencode.ai" in host:
-        # OpenCode Zen/Go: 必须带会话头, 只认 max_tokens, 不发 thinking/reasoning_split
+        # OpenCode Zen/Go: 必须带会话头, 只认 max_tokens。thinking 不是这个通道的通病,
+        # 而是按模型给: 见 providers_opencode.THINKING_CAPABLE_PREFIXES（deepseek 家族在
+        # chat/completions 上实测可收 thinking={"type":"disabled"}）; reasoning_split 不发。
         return ProviderProfile(
             name="opencode(legacy-inferred)",
             api_mode=API_CHAT,

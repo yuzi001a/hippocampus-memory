@@ -180,6 +180,9 @@ def resolve(model: str, cfg: Any = None, warn: bool = True) -> ModelParams:
         spec = table[best_prefix]
         thinking = str(spec.get("thinking") or THINKING_CLASSIC).strip().lower()
         if thinking not in (THINKING_ADAPTIVE, THINKING_CLASSIC):
+            # 静默回落过一次真实事故: 配置写 thinking: none 以为关掉了思考, 实际按 classic
+            # 走 auto→disabled，字段又在通道侧被丢弃，结果一直是"开"。宁可吵一声。
+            _warn_bad_thinking(best_prefix, thinking)
             thinking = THINKING_CLASSIC
         declared_effort = "reasoning_effort" in spec
         effort = spec.get("reasoning_effort")
@@ -204,6 +207,19 @@ def resolve(model: str, cfg: Any = None, warn: bool = True) -> ModelParams:
         declared=False,
         matched="",
         provider="",
+    )
+
+
+def _warn_bad_thinking(key: str, value: str) -> None:
+    label = f"thinking:{key}"
+    with _WARN_LOCK:
+        if label in _WARNED:
+            return
+        _WARNED.add(label)
+    logger.warning(
+        "model_params: models: 段里 %r 的 thinking=%r 不是合法值 (只认 %s / %s) — "
+        "已按 %s 处理。想显式关掉思考请写 thinking: classic 并确保通道 supports 含 thinking。",
+        key, value, THINKING_ADAPTIVE, THINKING_CLASSIC, THINKING_CLASSIC,
     )
 
 

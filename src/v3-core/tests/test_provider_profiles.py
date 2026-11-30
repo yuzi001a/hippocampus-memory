@@ -227,3 +227,69 @@ def test_call_m3_minimax_path_unchanged(monkeypatch):
     assert "max_completion_tokens" in sent["body"]
     assert "response_format" not in sent["body"]       # 不支持 strict → 不发
     assert "x-opencode-session" not in sent["headers"]
+
+
+# ── thinking 能力按模型给, 不按 provider 一刀切 ─────────────────────────────
+#
+# 实测 (直连 Go 端点, deepseek-v4.1-flash, chat/completions):
+#   plain → reasoning_tokens=9; thinking={"type":"disabled"} → 0;
+#   同一端点 /responses 传 thinking → 400。
+# 所以 deepseek 家族在 chat 传输上放行 thinking, 其它模型不动。
+
+
+def test_opencode_chat_exposes_thinking_for_deepseek_family():
+    from v3core.providers_opencode import apply_defaults
+
+    spec = apply_defaults("opencode-go", {}, "deepseek-v4.1-flash")
+    assert spec["api_mode"] == "chat_completions"
+    assert spec["supports"].get("thinking") is True
+    assert spec["supports"].get("reasoning_effort") is True
+
+
+def test_opencode_thinking_stays_out_of_responses_and_anthropic_modes():
+    from v3core.providers_opencode import apply_defaults
+
+    gpt = apply_defaults("opencode-go", {}, "gpt-5")
+    assert gpt["api_mode"] == "responses"
+    assert "thinking" not in gpt["supports"]
+
+    claude = apply_defaults("opencode-go", {}, "claude-sonnet-4")
+    assert claude["api_mode"] == "anthropic_messages"
+    assert "thinking" not in claude["supports"]
+
+
+def test_opencode_thinking_not_granted_to_unverified_models():
+    from v3core.providers_opencode import apply_defaults
+
+    spec = apply_defaults("opencode-go", {}, "some-unknown-model")
+    assert spec["api_mode"] == "chat_completions"
+    assert "thinking" not in spec["supports"]
+
+
+def test_explicit_supports_can_still_disable_thinking():
+    from v3core.providers_opencode import apply_defaults
+
+    spec = apply_defaults(
+        "opencode-go",
+        {"api_mode": "chat_completions", "supports": {"thinking": False, "temperature": True}},
+        "deepseek-v4.1-flash",
+    )
+    assert spec["supports"]["thinking"] is False
+
+
+def test_illegal_thinking_value_warns_instead_of_silently_downgrading(caplog):
+    """`thinking: none` 曾被静默当成 classic —— 配置看起来关掉了思考，实际没有。"""
+    import logging
+
+    from v3core import model_params
+
+    model_params._WARNED.clear()
+    cfg = {"models": {"probe-model-x": {"thinking": "none"}}}
+
+    with caplog.at_level(logging.WARNING, logger="v3core.model_params"):
+        params = model_params.resolve("probe-model-x", cfg)
+
+    assert params.thinking == model_params.THINKING_CLASSIC
+    assert any("不是合法值" in rec.getMessage() for rec in caplog.records), [
+        r.getMessage() for r in caplog.records
+    ]
