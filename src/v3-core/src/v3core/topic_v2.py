@@ -531,10 +531,12 @@ class GatewayLLMStats:
 #: Reasoning tokens are billed against this same budget on channels that think by
 #: default, so an 800-token cap leaves too little room for the JSON body on long
 #: answers: the reply comes back empty (reasoning ate the whole budget) or ends
-#: mid-object, and the payload then fails JSON parsing.  2,600 leaves ~1,500+
-#: tokens of body after a typical reasoning phase while staying far below the
-#: provider ceiling.
-_PHASE1_DEFAULT_MAX_TOKENS = 2600
+#: mid-object, and the payload then fails JSON parsing.  Reasoning length is highly
+#: variable — the same QA has been observed at 297 and at 2,520+ tokens — and a cap
+#: that reasoning alone can exhaust is a truncation generator.  8,000 keeps a whole
+#: reasoning phase plus the JSON body well inside one call, and an unused budget is
+#: never billed.
+_PHASE1_DEFAULT_MAX_TOKENS = 8000
 
 
 def _cfg_value(cfg: Any, section: str, key: str) -> Any:
@@ -635,6 +637,68 @@ class GatewayLLMAdapter:
             "max_tokens": self.max_tokens,
         }
         return text
+
+
+def _routing_input_char_limit(embed_cfg: Mapping[str, Any] | None) -> int:
+    """Character budget for one routing embedding call.
+
+    The provider answers an over-long input with a hard 400 that no retry can fix, and
+    the topic worker turns that into a worker-level failure (five recovery cycles, then
+    a pause).  Routing only needs the head of a long QA — the tail is what produced the
+    failure — so oversized text is clamped to the model window instead of being sent
+    whole.  ``max_input_tokens`` is a token budget; for CJK text one token is roughly one
+    character, so the same number is a safe character ceiling.
+    """
+    cfg = embed_cfg or {}
+    try:
+        max_tokens = int(cfg.get("max_input_tokens") or 8192)
+    except (TypeError, ValueError):
+        max_tokens = 8192
+    try:
+        margin = int(cfg.get("chunk_safety_margin") or 512)
+    except (TypeError, ValueError):
+        margin = 512
+    return max(256, max_tokens - margin)
+
+
+def make_routing_embed_fn(
+    embed_cfg: Mapping[str, Any],
+    call_fn: Callable[..., list[float]] | None = None,
+) -> Callable[[str], list[float]]:
+    """Build the ``embed_fn`` used for topic routing / dossier vectors.
+
+    Clamps oversized text to the model window before calling the provider.  This embedding
+    is routing signal only — never the stored QA/topic vector — so truncating the tail is
+    safe, whereas a 400 here stops the whole consolidation worker.
+
+    ``call_fn`` lets a host module pass its own ``call_embedding`` symbol instead of the
+    one imported here, so hosts that expose it as a patchable module attribute keep
+    working (the v3core runtime and its tests monkey-patch ``v3core.call_embedding``).
+    """
+    limit = _routing_input_char_limit(embed_cfg)
+
+    def _embed(text: str) -> list[float]:
+        raw = str(text or "")
+        if len(raw) > limit:
+            logger.debug(
+                "topic_v2: routing embed clamped %d -> %d chars (model window)",
+                len(raw),
+                limit,
+            )
+            raw = raw[:limit]
+        if call_fn is not None:
+            return call_fn(raw, dict(embed_cfg), policy=_durable_write_policy()) or []
+        from .embedding import call_embedding
+
+        return call_embedding(raw, dict(embed_cfg), policy=_durable_write_policy()) or []
+
+    return _embed
+
+
+def _durable_write_policy():
+    from .embedding import DURABLE_WRITE_EMBED_POLICY
+
+    return DURABLE_WRITE_EMBED_POLICY
 
 
 def make_gateway_llm_fn(
@@ -3237,7 +3301,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cfg is None:
         cfg = resolve_config()
 
-    from .embedding import DURABLE_WRITE_EMBED_POLICY, call_embedding, safe_embed_cfg
+    from .embedding import safe_embed_cfg
     from .pg_store import PgEmbedStore
 
     embed_cfg = safe_embed_cfg(cfg)
@@ -3252,12 +3316,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     pg = PgEmbedStore(cfg)
     llm_fn = None if args.deterministic else make_gateway_llm_fn(cfg)
-    embed_fn = (
-        lambda text: call_embedding(
-            str(text or ""), embed_cfg, policy=DURABLE_WRITE_EMBED_POLICY
-        )
-        or []
-    )
+    embed_fn = make_routing_embed_fn(embed_cfg)
 
     result = consolidate_pg_incremental(
         pg,

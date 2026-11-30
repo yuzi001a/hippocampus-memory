@@ -3647,7 +3647,6 @@ class V3Core:
         """Incrementally consolidate new PG QA rows into Topic V2 dossiers."""
         import threading as _threading
         from .config import _resolve_data_dir
-        from .embedding import DURABLE_WRITE_EMBED_POLICY
         from .topic_v2 import consolidate_pg_incremental, make_gateway_llm_fn
 
         lock = getattr(self, "_topic_v2_lock", None)
@@ -3667,12 +3666,11 @@ class V3Core:
             if embed_cfg is None:
                 return {"skipped": True, "reason": "no_embedding"}
             eff_embed_model = str(embed_cfg.get("_fingerprint") or "")
-            eff_embed_fn = (
-                lambda text: call_embedding(
-                    str(text or ""), embed_cfg, policy=DURABLE_WRITE_EMBED_POLICY
-                )
-                or []
-            )
+            # Routing/dossier embeddings clamp oversized text: one 400 from the provider
+            # used to stop the whole consolidation worker for five recovery cycles.
+            from .topic_v2 import make_routing_embed_fn
+
+            eff_embed_fn = make_routing_embed_fn(embed_cfg, call_fn=call_embedding)
 
         eff_llm_fn = llm_fn
         if eff_llm_fn is None and use_llm:
