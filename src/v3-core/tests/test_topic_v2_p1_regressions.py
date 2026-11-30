@@ -3215,3 +3215,47 @@ def test_config_error_is_classified_deterministic():
     # Ordinary transport blips must stay transient.
     assert _is_deterministic_llm_error(TimeoutError("read timeout")) is False
     assert _is_deterministic_llm_error(ValueError("Expecting value: line 1 column 5401")) is False
+
+
+# ---------------------------------------------------------------------------
+# Routing embeddings must stay inside the model window.
+#
+# One over-long QA (18.8k chars) made the embedding provider answer 400, which the
+# topic worker reports as a worker-level failure: five recovery cycles, then a pause
+# of all topic consolidation.  Routing only needs the head of the text, so oversized
+# input is clamped instead of killing the worker.
+# ---------------------------------------------------------------------------
+
+
+def test_routing_input_char_limit_derives_from_the_model_window():
+    from v3core.topic_v2 import _routing_input_char_limit
+
+    assert _routing_input_char_limit(None) == 8192 - 512
+    assert _routing_input_char_limit({}) == 8192 - 512
+    assert _routing_input_char_limit({"max_input_tokens": 1000, "chunk_safety_margin": 200}) == 800
+    # A pathological config must not collapse the budget to zero.
+    assert _routing_input_char_limit({"max_input_tokens": 100, "chunk_safety_margin": 512}) == 256
+    assert _routing_input_char_limit({"max_input_tokens": "nope", "chunk_safety_margin": "nope"}) == 8192 - 512
+
+
+def test_routing_embed_fn_clamps_oversized_text(monkeypatch):
+    import v3core.embedding as emb_mod
+
+    from v3core.topic_v2 import make_routing_embed_fn
+
+    seen: dict[str, int] = {}
+
+    def _fake_call(text, embed_cfg, **kwargs):
+        seen["len"] = len(text)
+        return [0.25] * 8
+
+    monkeypatch.setattr(emb_mod, "call_embedding", _fake_call)
+    fn = make_routing_embed_fn(
+        {"endpoint": "http://x", "model": "m", "max_input_tokens": 1000, "chunk_safety_margin": 200}
+    )
+
+    assert fn("字" * 5000) == [0.25] * 8
+    assert seen["len"] == 800, "oversized text must be clamped to the model window"
+
+    assert fn("short") == [0.25] * 8
+    assert seen["len"] == 5, "short text must pass through untouched"

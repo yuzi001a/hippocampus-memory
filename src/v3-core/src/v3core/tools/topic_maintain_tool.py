@@ -40,9 +40,13 @@ def handle_v3_topic_maintain(args: dict, **kw) -> str:
     dry_run = bool((args or {}).get("dry_run", True))
     try:
         from ..config import _resolve_data_dir, resolve_config
-        from ..embedding import DURABLE_WRITE_EMBED_POLICY, call_embedding, safe_embed_cfg
+        from ..embedding import safe_embed_cfg
         from ..pg_store import PgEmbedStore
-        from ..topic_v2 import consolidate_pg_incremental, make_gateway_llm_fn
+        from ..topic_v2 import (
+            consolidate_pg_incremental,
+            make_gateway_llm_fn,
+            make_routing_embed_fn,
+        )
 
         pool = kw.get("pool") if kw.get("pool") is not None else kw.get("pg_pool")
         if kw.get("runtime_context") and pool is None:
@@ -71,12 +75,7 @@ def handle_v3_topic_maintain(args: dict, **kw) -> str:
                     "error": "Topic V2 maintenance requires embedding configuration",
                 }, ensure_ascii=False)
             eff_embed_model = str(embed_cfg.get("_fingerprint") or "")
-            eff_embed_fn = (
-                lambda text: call_embedding(
-                    str(text or ""), embed_cfg, policy=DURABLE_WRITE_EMBED_POLICY
-                )
-                or []
-            )
+            eff_embed_fn = make_routing_embed_fn(embed_cfg)
 
         eff_llm_fn = kw.get("llm_fn")
         if eff_llm_fn is None and "llm_fn" not in kw and cfg is not None:
