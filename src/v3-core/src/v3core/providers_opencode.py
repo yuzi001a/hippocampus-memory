@@ -123,6 +123,31 @@ def normalize_base_url(provider_name: str | None, api_mode: str, base_url: str |
     return urlunparse(parsed._replace(path=path))
 
 
+#: 模型前缀 → 该通道是否接受 ``thinking``（仅 ``chat/completions`` 传输）。
+#:
+#: 实测证据 (2026-11-30, 直连 Go 端点, deepseek-v4.1-flash):
+#:   plain                          → reasoning_tokens=9
+#:   thinking={"type": "disabled"}  → reasoning_tokens=0
+#:   reasoning_effort="none"        → reasoning_tokens=0
+#: 反证: 同一端点 ``/responses`` 传 thinking → 400
+#:   ("thinking: requires a native Responses target ...").
+#: 所以只按模型给小范围放行，绝不按 provider 一刀切 —— 未知模型收到未知字段会 400，
+#: 而 400 会打断整条 LLM 链路。新模型确认支持后再往表里加。
+THINKING_CAPABLE_PREFIXES: dict[str, tuple[str, ...]] = {
+    "opencode-go": ("deepseek",),
+    "opencode-zen": ("deepseek",),
+}
+
+
+def _thinking_capable(family: str | None, model: str | None, api_mode: str) -> bool:
+    """这个 (通道, 传输, 模型) 组合能不能收 ``thinking`` 字段。"""
+    if not family or api_mode != "chat_completions":
+        return False
+    prefixes = THINKING_CAPABLE_PREFIXES.get(family, ())
+    normalized = str(model or "").strip().lower()
+    return any(normalized.startswith(prefix) for prefix in prefixes)
+
+
 def apply_defaults(provider_name: str, spec: Mapping[str, Any], model: str | None) -> dict[str, Any]:
     """给 OpenCode family 的 provider 段补默认值；显式配置永远优先。"""
     family = family_of(provider_name, spec.get("base_url"))
@@ -136,6 +161,10 @@ def apply_defaults(provider_name: str, spec: Mapping[str, Any], model: str | Non
     out.setdefault("session_header", SESSION_HEADER)
     if not isinstance(out.get("supports"), Mapping):
         out["supports"] = {name: True for name in DEFAULT_SUPPORTS.get(api_mode, frozenset())}
+    if _thinking_capable(family, model, api_mode):
+        supports = dict(out["supports"])
+        supports.setdefault("thinking", True)  # 显式 supports 仍可关掉这个能力
+        out["supports"] = supports
     return out
 
 
