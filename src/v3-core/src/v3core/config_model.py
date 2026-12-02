@@ -16,8 +16,11 @@ The ``half_life`` field controls the time-decay weighting in ``recall_pool``.
 """
 from __future__ import annotations
 import copy
+import logging
 from dataclasses import dataclass, field, fields, asdict
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 # ── Component configs ────────────────────────────────────────────────
@@ -261,6 +264,13 @@ class V3Config:
     prompts: dict[str, str] = field(default_factory=dict)
     # 模型参数形状表 (config.yaml 的 models: 段) — 见 v3core.model_params
     models: dict[str, dict] = field(default_factory=dict)
+    # 通道画像 (config.yaml 的 providers: 段) — 见 v3core.providers
+    #
+    # 这个字段曾经缺位: V3Config 只解析 llm/embed/pg/models, providers: 整段被丢掉,
+    # 于是 providers.*.api_mode / base_url / supports 改了也不生效 (用户以为改配置能换
+    # 通道形状, 实际一直走内置默认)。profiles 又只能通过 _cfg_section(getattr) 读,
+    # 所以缺字段 = 静默回落到内置画像。
+    providers: dict[str, dict] = field(default_factory=dict)
     # 兼容老字段 cfg.get("prompts", {}).get("extract") — 仍可单值配置到 prompts_extract
     prompts_extract: str = ""
     half_life: int = 30  # P3 — 时间衰减半衰期 (recall_pool)
@@ -291,6 +301,9 @@ class V3Config:
             # models: 是用户可见的配置面; escape hatch 丢了它, 任何走 to_legacy_dict
             # 的下游 (迁移脚本 / LLMClient / init 重写 config.yaml) 都会退回内置表。
             "models": {k: dict(v) for k, v in (self.models or {}).items()},
+            # providers: 同理 —— 丢了它, 走 legacy dict 的下游会把用户配置的通道形状
+            # (api_mode / base_url / supports) 当成没配过, 静默回到内置画像。
+            "providers": {k: dict(v) for k, v in (self.providers or {}).items()},
             "storage": {
                 "pg": self.pg.to_legacy_dict() if self.pg else {},
                 "embed": self.embed.to_legacy_dict() if self.embed else {},
@@ -377,6 +390,13 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             "收到 %s — 已忽略, 全部按内置表解析", type(models_raw).__name__,
         )
         models_raw = {}
+    providers_raw = src.get("providers") or {}
+    if not isinstance(providers_raw, dict):
+        logger.warning(
+            "config: providers: 段应该是 mapping (通道名 → {api_mode, base_url, supports...}), "
+            "收到 %s — 已忽略, 全部按内置画像解析", type(providers_raw).__name__,
+        )
+        providers_raw = {}
 
     # -- LLM --
     _llm_max_tokens = llm_raw.get("max_tokens")
@@ -516,6 +536,9 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         prompts_extract=str(prompts.get("extract", "") or ""),
         half_life=half_life if half_life > 0 else 30,
         models={str(k): dict(v) for k, v in models_raw.items() if isinstance(v, dict)},
+        providers={
+            str(k): dict(v) for k, v in providers_raw.items() if isinstance(v, dict)
+        },
     )
 
 

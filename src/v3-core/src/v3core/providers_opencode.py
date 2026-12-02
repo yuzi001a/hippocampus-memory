@@ -25,9 +25,12 @@ OpenCode 的 Zen 与 Go 是两套中转，同一个 provider 底下混着三种�
 """
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Mapping
 from urllib.parse import urlparse, urlunparse
+
+logger = logging.getLogger(__name__)
 
 # family -> 官方中转路径段
 FAMILY_PATHS = {"opencode-zen": "/zen", "opencode-go": "/zen/go"}
@@ -86,15 +89,20 @@ def normalize_model_id(provider_name: str | None, model: str | None, base_url: s
     return current
 
 
-def model_api_mode(provider_name: str | None, model: str | None, base_url: str | None = None) -> str:
-    """按模型前缀决定传输；认不出来就 chat/completions（与官方表一致）。"""
+def known_api_mode(provider_name: str | None, model: str | None, base_url: str | None = None) -> str | None:
+    """模型前缀在官方路由表里的传输；认不出来返回 ``None``（没有已知事实）。"""
     family = family_of(provider_name, base_url)
     normalized = normalize_model_id(provider_name, model, base_url).lower()
     if family and normalized:
         for prefixes, mode in API_MODE_PREFIXES.get(family, ()):
             if normalized.startswith(prefixes):
                 return mode
-    return "chat_completions"
+    return None
+
+
+def model_api_mode(provider_name: str | None, model: str | None, base_url: str | None = None) -> str:
+    """按模型前缀决定传输；认不出来就 chat/completions（与官方表一致）。"""
+    return known_api_mode(provider_name, model, base_url) or "chat_completions"
 
 
 def normalize_base_url(provider_name: str | None, api_mode: str, base_url: str | None) -> str:
@@ -154,7 +162,17 @@ def apply_defaults(provider_name: str, spec: Mapping[str, Any], model: str | Non
     if family is None:
         return dict(spec)
     out = dict(spec)
-    api_mode = str(out.get("api_mode") or "").strip().lower() or model_api_mode(provider_name, model, out.get("base_url"))
+    configured_mode = str(out.get("api_mode") or "").strip().lower()
+    derived_mode = known_api_mode(provider_name, model, out.get("base_url"))
+    if configured_mode and derived_mode and configured_mode != derived_mode:
+        # 显式配置永远优先（换自建端点时确实可能要指定传输），但和官方路由表打架时必须吵一声：
+        # 带错路径/传输的报错往往是 401「Model 不支持」或 200 + 空正文，看起来像权限或模型问题。
+        logger.warning(
+            "providers: %s 的 api_mode=%r 与模型 %r 在官方路由表里的传输 %r 不一致 — "
+            "按显式配置执行; 若请求失败请先怀疑这个配对 (端点与传输必须成对)。",
+            provider_name, configured_mode, model, derived_mode,
+        )
+    api_mode = configured_mode or derived_mode or "chat_completions"
     out["api_mode"] = api_mode
     base_url = str(out.get("base_url") or "").strip() or f"https://opencode.ai{FAMILY_PATHS[family]}/v1"
     out["base_url"] = normalize_base_url(provider_name, api_mode, base_url)
