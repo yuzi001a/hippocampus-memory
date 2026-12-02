@@ -293,3 +293,78 @@ def test_illegal_thinking_value_warns_instead_of_silently_downgrading(caplog):
     assert any("不是合法值" in rec.getMessage() for rec in caplog.records), [
         r.getMessage() for r in caplog.records
     ]
+
+
+# ── providers: 段必须是活的配置面 ──────────────────────────────────────────
+#
+# 事故：config.yaml 里整段 providers: 从未被 V3Config 解析（连 to_legacy_dict 都没这个
+# 键），于是用户在 providers.<name> 下改 api_mode / base_url / supports 全都不生效，
+# 而代码里没有任何声音。这里把"解析、透传、冲突"三条都钉住。
+
+
+def _config_from(src: dict):
+    from v3core.config_model import from_legacy_dict
+
+    return from_legacy_dict(src)
+
+
+def test_v3config_parses_providers_section():
+    cfg = _config_from({
+        "providers": {
+            "my-proxy": {
+                "api_mode": "chat_completions",
+                "base_url": "https://proxy.example/v1",
+                "supports": {"thinking": True, "temperature": True},
+            }
+        },
+        "models": {"some-model": {"provider": "my-proxy"}},
+    })
+    assert cfg.providers["my-proxy"]["base_url"] == "https://proxy.example/v1"
+    assert cfg.providers["my-proxy"]["supports"]["thinking"] is True
+
+    legacy = cfg.to_legacy_dict()
+    assert legacy["providers"]["my-proxy"]["api_mode"] == "chat_completions"
+
+    profile = providers.resolve_profile("some-model", legacy, api_key="k")
+    assert profile.base_url == "https://proxy.example/v1"
+    assert profile.supports_cap("thinking") is True
+
+
+def test_bad_providers_section_is_ignored_loudly(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="v3core.config_model"):
+        cfg = _config_from({"providers": ["not", "a", "mapping"]})
+    assert cfg.providers == {}
+    assert any("providers" in rec.getMessage() for rec in caplog.records), [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+def test_configured_api_mode_conflict_with_routing_table_is_loud(caplog):
+    """显式配置优先，但和官方路由表打架时必须有声音（带错配对的报错极容易被误读）。"""
+    import logging
+
+    from v3core.providers_opencode import apply_defaults
+
+    with caplog.at_level(logging.WARNING, logger="v3core.providers_opencode"):
+        spec = apply_defaults(
+            "opencode-go",
+            {"api_mode": "responses", "base_url": "https://opencode.ai/zen/go/v1"},
+            "claude-sonnet-4",
+        )
+    assert spec["api_mode"] == "responses", "显式配置仍然优先"
+    assert any("不一致" in rec.getMessage() for rec in caplog.records), [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+def test_configured_api_mode_is_honoured_for_unknown_models():
+    from v3core.providers_opencode import apply_defaults
+
+    spec = apply_defaults(
+        "opencode-go",
+        {"api_mode": "responses", "base_url": "https://opencode.ai/zen/go/v1"},
+        "my-self-hosted-model",
+    )
+    assert spec["api_mode"] == "responses"
