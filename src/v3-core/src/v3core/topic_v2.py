@@ -113,7 +113,7 @@ _PHASE1_SYSTEM_PROMPT = (
     '  "action": "attach" | "create" | "skip",\n'
     '  "target_topic_id": "若 attach 填候选 topic_id，否则留空",\n'
     '  "topic_title": "简短主题名",\n'
-    '  "update_type": "add" | "problem" | "evolve" | "correct" | "historical_note",\n'
+    '  "update_type": "add" | "problem" | "evolve" | "correct" | "historical_note" | "skip",\n'
     '  "claim_text": "当前生效的简洁结论，仅写新状态，不要把已废弃旧方案写进来",\n'
     '  "replaces_claim_ids": ["若 evolve/correct，可选填被替代的旧 claim_id 列表"],\n'
     '  "replaces_text": "若 update_type 为 evolve/correct/historical_note，填写被替代或已下线的旧方案标识",\n'
@@ -124,6 +124,7 @@ _PHASE1_SYSTEM_PROMPT = (
     "2) 回溯历史下线原因时标为 historical_note，不得污染当前结论；\n"
     "3) claim_text 只陈述真实明确信息，不杜撰；\n"
     "4) 若当前 QA 只是零碎上下文或子模块代号、缺乏独立主题价值，优先 attach 到最相关的候选主题或 skip，避免拆出碎小主题。"
+    "action 为 skip 时，update_type 必须同样是 \"skip\"（其余字段留空或省略），不要填 add 等变更类型。\n"
 )
 
 
@@ -1127,9 +1128,15 @@ class TopicConsolidatorV2:
         if action == "skip":
             update_type = str(raw_utype or "skip").strip().lower() or "skip"
             if update_type != "skip":
-                self._last_llm_failure_kind = "deterministic"
-                logger.warning("topic_v2: Phase 1 skip JSON has non-skip update_type=%r for qa_id=%s", raw_utype, qa_id)
-                return None
+                # action 是权威字段。模型（或旧版 schema 的枚举）常给 action=skip 同时带上
+                # update_type=add 这类残留字段 —— 那是自相矛盾但不是"这次提炼失败"：按 skip
+                # 消费掉即可。曾经把它判成 deterministic，导致正常的 skip 三次后永久死信
+                # (qa 19756, 2026-12-03)。
+                logger.info(
+                    "topic_v2: action=skip with update_type=%r for qa_id=%s — 按 skip 消费",
+                    raw_utype, qa_id,
+                )
+                update_type = "skip"
         else:
             if not isinstance(raw_utype, str) or not raw_utype.strip():
                 self._last_llm_failure_kind = "deterministic"
