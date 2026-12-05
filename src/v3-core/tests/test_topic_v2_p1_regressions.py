@@ -3261,6 +3261,205 @@ def test_routing_embed_fn_clamps_oversized_text(monkeypatch):
     assert seen["len"] == 5, "short text must pass through untouched"
 
 
+def test_phase1_budget_resolved_from_v3config():
+    from v3core.config_model import from_legacy_dict
+    from v3core.topic_v2 import make_gateway_llm_fn, resolve_phase1_max_tokens
+
+    cfg = from_legacy_dict({"topic_v2": {"llm_max_tokens": 4200}})
+    assert resolve_phase1_max_tokens(cfg) == 4200
+    assert make_gateway_llm_fn(cfg, llm_cfg={"model": "m", "api_key": "k"}).max_tokens == 4200
+
+
+def test_phase1_truncation_covers_responses_and_anthropic_and_output_tokens_details():
+    from v3core.topic_v2 import GatewayLLMAdapter
+
+    for finish_reason in ("length", "incomplete", "max_tokens"):
+        class _TruncatedLLM:
+            last_response_meta = {
+                "finish_reason": finish_reason,
+                "text_chars": 32,
+                "completion_tokens": 8000,
+                "reasoning_tokens": 0,
+                "max_tokens": 8000,
+            }
+
+            def __call__(self, messages):
+                return '{"action":"create","claim_text":"半截'
+
+        consolidator = TopicConsolidatorV2(embed_fn=_embed, llm_fn=_TruncatedLLM())
+        assert consolidator._distill_with_llm(4244, "问题", "答案", _utc(0), []) is None
+        assert consolidator._last_llm_failure_kind == "transient", finish_reason
+        assert consolidator._last_llm_failure_reason == "truncation", finish_reason
+
+    class _ResponsesRes:
+        ok = True
+        text = '{"action":"skip"}'
+        finish_reason = "completed"
+        latency = 0.1
+        adaptive_fallback_used = False
+        usage = {
+            "input_tokens": 10,
+            "output_tokens": 20,
+            "output_tokens_details": {"reasoning_tokens": 11},
+        }
+
+    adapter = GatewayLLMAdapter({"model": "m", "api_key": "k"}, max_tokens=2600)
+    import v3core.llm_gateway as _gw
+
+    original = _gw.invoke_simple
+    try:
+        _gw.invoke_simple = lambda *a, **k: _ResponsesRes()
+        assert adapter([{"role": "user", "content": "x"}]) == '{"action":"skip"}'
+    finally:
+        _gw.invoke_simple = original
+    assert adapter.last_response_meta["reasoning_tokens"] == 11
+
+
+def test_phase1_persistent_truncation_dead_letters_after_bounded_retries(tmp_path: Path):
+    rows = [
+        (10, _utc(3), "问题10", "一直超预算的回答"),
+        (11, _utc(2), "问题11", "采用 Kafka-V4。"),
+        (20, _utc(1), "问题20", "临时 503 的问题"),
+    ]
+
+    class _TruncCur:
+        def __init__(self):
+            self._res = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            q = " ".join(str(sql).split()).lower()
+            p = list(params or ())
+            if "from information_schema.tables" in q or "to_regclass" in q:
+                self._res = [(0,)]
+            elif "from qa_pairs" in q and "where id >" in q:
+                wm, lim = int(p[0]), int(p[1])
+                self._res = [r for r in rows if r[0] > wm][:lim]
+            else:
+                self._res = []
+
+        def fetchall(self):
+            return list(self._res)
+
+        def fetchone(self):
+            return self._res[0] if self._res else None
+
+    class _TruncConn:
+        autocommit = False
+
+        def cursor(self):
+            return _TruncCur()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _TruncPg:
+        def _connect(self):
+            return _TruncConn()
+
+    class _AlwaysTruncOr503LLM:
+        def __init__(self):
+            self.last_response_meta: dict = {}
+
+        def __call__(self, messages: list[dict[str, str]]) -> str:
+            content = messages[-1]["content"]
+            if '"qa_id": 10' in content:
+                self.last_response_meta = {
+                    "finish_reason": "length",
+                    "text_chars": 0,
+                    "completion_tokens": 8000,
+                    "reasoning_tokens": 8000,
+                    "max_tokens": 8000,
+                }
+                return ""
+            if '"qa_id": 20' in content:
+                self.last_response_meta = {}
+                raise RuntimeError("503 service unavailable")
+            self.last_response_meta = {"finish_reason": "stop", "text_chars": 64}
+            return json.dumps(
+                {
+                    "action": "create",
+                    "topic_id": "",
+                    "title": "消息队列",
+                    "summary": "采用 Kafka-V4。",
+                    "keywords": ["Kafka-V4"],
+                    "update_type": "add",
+                    "claim_text": "采用 Kafka-V4。",
+                    "claim_kind": "decision",
+                    "replaces_claim_ids": [],
+                    "supersede_reason": "",
+                    "confidence": 0.9,
+                    "reason": "ok",
+                },
+                ensure_ascii=False,
+            )
+
+    state_dir = tmp_path / "trunc_dl_state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "topic_v2_state.json").write_text(
+        json.dumps({"last_qa_id": 9, "baseline_initialized": True}),
+        encoding="utf-8",
+    )
+
+    pg = _TruncPg()
+    llm = _AlwaysTruncOr503LLM()
+    for _ in range(3):
+        r = consolidate_pg_incremental(
+            pg,
+            embed_fn=_embed,
+            llm_fn=llm,
+            state_dir=state_dir,
+            max_qa_failures=2,
+            max_truncation_failures=4,
+        )
+        assert r["failed_qa_ids"] == [10]
+        assert r["dead_letter_qa_ids"] == []
+        assert r["new_last_qa_id"] == 9
+
+    r4 = consolidate_pg_incremental(
+        pg,
+        embed_fn=_embed,
+        llm_fn=llm,
+        state_dir=state_dir,
+        max_qa_failures=2,
+        max_truncation_failures=4,
+    )
+    assert r4["newly_dead_lettered_qa_ids"] == [10]
+    assert r4["dead_letter_qa_ids"] == [10]
+    assert r4["new_last_qa_id"] == 10
+    assert r4["failed_qa_ids"] == []
+
+    for _ in range(5):
+        r_after = consolidate_pg_incremental(
+            pg,
+            embed_fn=_embed,
+            llm_fn=llm,
+            state_dir=state_dir,
+            max_qa_failures=2,
+            max_truncation_failures=4,
+        )
+        assert r_after["new_last_qa_id"] == 11
+        assert r_after["failed_qa_ids"] == [20]
+        assert r_after["dead_letter_qa_ids"] == [10]
+        assert r_after["newly_dead_lettered_qa_ids"] == []
+
+
+def test_routing_input_char_limit_honors_explicit_zero_margin():
+    from v3core.topic_v2 import _routing_input_char_limit
+
+    assert _routing_input_char_limit({"max_input_tokens": 1000, "chunk_safety_margin": 0}) == 1000
+    assert _routing_input_char_limit({"max_input_tokens": 1000, "chunk_safety_margin": -10}) == 1000
 # ---------------------------------------------------------------------------
 # action=skip 是权威字段：残留的 update_type（旧版 schema 的枚举里根本没有 "skip"）不该把
 # 一条正常 QA 判成确定性失败。生产事故：qa 19756 在 2026-12-03 连着三次返回
