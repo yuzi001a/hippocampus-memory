@@ -31,6 +31,11 @@ V3_TOPIC_MAINTAIN_SCHEMA = {
                 "description": "True=仅预览不做改动，False=实际执行",
                 "default": True,
             },
+            "reset_worker": {
+                "type": "boolean",
+                "description": "True=在非 dry_run 下重置已暂停的 Topic V2 后台 worker 恢复预算",
+                "default": False,
+            },
         },
     },
 }
@@ -38,6 +43,7 @@ V3_TOPIC_MAINTAIN_SCHEMA = {
 
 def handle_v3_topic_maintain(args: dict, **kw) -> str:
     dry_run = bool((args or {}).get("dry_run", True))
+    reset_worker = bool((args or {}).get("reset_worker", False))
     try:
         from ..config import _resolve_data_dir, resolve_config
         from ..embedding import safe_embed_cfg
@@ -107,6 +113,13 @@ def handle_v3_topic_maintain(args: dict, **kw) -> str:
             backfill_history=backfill_history,
         )
         result["engine"] = "topic_v2"
+        if not dry_run:
+            reset_fn = getattr(core, "reset_topic_v2_worker_recovery", None) if core is not None else None
+            if callable(reset_fn) and (reset_worker or not (result.get("failed_qa_ids") or [])):
+                reset_fn(wake=False)
+                result["worker_recovery_reset"] = True
+        elif reset_worker:
+            result["worker_recovery_reset"] = False
         if not dry_run and int(result.get("upserted_topics") or 0) > 0:
             notify = getattr(core, "_notify_topic_recall_invalidation", None)
             if callable(notify):

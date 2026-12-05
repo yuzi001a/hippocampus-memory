@@ -294,7 +294,9 @@ jobs:
               tests/test_e1_output_budget.py \
               tests/test_e1_identity_length_retry.py \
               tests/test_e1_generated_context_contract.py \
-              tests/test_e1_identity_block_boundary.py
+              tests/test_e1_identity_block_boundary.py \
+              tests/test_livebuffer_semantic_dedupe.py \
+              tests/test_health_prefetch_selfcheck.py
 
       - name: focused-tests-g5b-evaluator
         working-directory: src/v3-core

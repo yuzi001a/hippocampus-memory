@@ -7,6 +7,22 @@
 
 ---
 
+## [4.3.8] - 2026-12-05
+
+### 新增：Topic V2 运维可观测性、死信检查/重试 CLI 与健康面接入
+
+- **Topic V2 健康快照与 `v3_health` 接入**：新增 `get_topic_v2_health_snapshot()` 与 `V3Core.get_topic_v2_status()`，并在 `v3_health` 中新增只读 `checks.topic_v2`（汇报 `status`、`claims_store`、水印 `last_qa_id`、`qa_head_id`、`backlog`、死信列表与计数、活跃 worker 状态及暂停原因，不改变既有 `healthy` 门禁语义）。
+- **死信运维 CLI 与恢复入口**：`inspect_dossiers_summary()` 支持联合读取 PG `topic_v2_state` 与本地状态；新增 `retry_dead_letter_qas()` 以及 `v3-core topics-v2 --inspect-dead-letters` / `--retry-dead-letter <id...|all>`（支持 `--dry-run` / `--json`）；`v3_topic_maintain` 支持 `reset_worker=True` 并在非 `dry_run` 成功巩固后自动重置后台 worker 恢复预算。
+- **CI 门禁补齐**：将 `test_livebuffer_semantic_dedupe.py` 与 `test_health_prefetch_selfcheck.py` 纳入 `product-ci.yml`。
+
+### 含于本版的近期修复（4.3.1 – 4.3.7 / PR #71 – #79）
+
+- **Topic V2 三层 PG 关系持久化与自动恢复**（PR #71–#72）：`topic_claims` / `topic_claim_evidence` / `topic_v2_state` 落库、全量召回水合、确定性毒丸死信隔离与有界 worker 恢复。
+- **Phase 1 输出预算、截断与路由加固**（PR #73, #75, #78, #79）：默认 Phase 1 预算 8000 并接入 `V3Config.topic_v2`、覆盖 `/chat/completions` / `/responses` / `/messages` 截断判定及 `output_tokens_details`、持续截断有界死信隔离（`max_truncation_failures=6`）、`action=skip` 按权威消费、路由 embedding 窗口截断保护。
+- **LiveBuffer 语义重复去重与多模型通道配置**（PR #74, #76, #77, #79）：`conversation_stream_semantic_uniq` 冲突直接 ack；`providers:` 配置面生效；Go chat 通道下 `deepseek` 家族（含带前缀模型名）正确下发 `thinking={"type":"disabled"}`；`model_params.resolve` 遵守 `warn=False` 并捕获 YAML 布尔误配。
+
+---
+
 ## [4.3.0] - 2026-11-26
 
 ### 修：模型「写一半就停」，以及三处让不合格产出溜过去的校验漏子
