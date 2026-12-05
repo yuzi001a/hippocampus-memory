@@ -3517,3 +3517,166 @@ def test_p1_attach_without_update_type_is_still_a_failure():
 
     assert report.max_qa_id == 10
     assert report.failed_qa_ids == (11,)
+
+
+def test_topic_v2_inspect_and_health_snapshot_surface_dead_letters_and_worker_state(tmp_path: Path):
+    import v3core
+    from v3core.config_model import from_legacy_dict
+    from v3core.topic_v2 import get_topic_v2_health_snapshot, inspect_dossiers_summary
+
+    state_dir = tmp_path / "tv2_obs"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "topic_v2_state.json").write_text(
+        json.dumps(
+            {
+                "last_qa_id": 42,
+                "updated_at": "2026-12-05T00:00:00Z",
+                "failed_qa_ids": [43],
+                "reprocess_qa_ids": [12],
+                "dead_letter_qa_ids": [7, 9],
+                "qa_failure_counts": {"43": 2},
+                "qa_truncation_counts": {"44": 3},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary = inspect_dossiers_summary(state_dir)
+    assert summary["last_qa_id"] == 42
+    assert summary["claims_store"] == "local_only"
+    assert summary["dead_letter_qa_ids"] == [7, 9]
+    assert summary["failed_qa_ids"] == [43]
+    assert summary["reprocess_qa_ids"] == [12]
+    assert summary["qa_failure_counts"] == {"43": 2}
+    assert summary["qa_truncation_counts"] == {"44": 3}
+
+    cfg_on = from_legacy_dict({"basePath": str(state_dir)})
+    snap_deg = get_topic_v2_health_snapshot(cfg_on, state_dir=state_dir)
+    assert snap_deg["enabled"] is True
+    assert snap_deg["status"] == "degraded"
+    assert snap_deg["dead_letter_count"] == 2
+    assert snap_deg["dead_letter_qa_ids"] == [7, 9]
+
+    core = v3core.V3Core.__new__(v3core.V3Core)
+    core._config = cfg_on
+    core._pg = None
+    core._topic_v2_paused_reason = "recovery_budget_exhausted"
+    core._topic_v2_pending_recovery = False
+    snap_paused = core.get_topic_v2_status()
+    assert snap_paused["status"] == "paused"
+    assert snap_paused["worker"]["paused"] is True
+    assert snap_paused["worker"]["paused_reason"] == "recovery_budget_exhausted"
+
+    cfg_off = from_legacy_dict({"basePath": str(state_dir), "prefetch": {"topic_v2_mode": False}})
+    snap_off = get_topic_v2_health_snapshot(cfg_off, state_dir=state_dir)
+    assert snap_off["enabled"] is False
+    assert snap_off["status"] == "disabled"
+
+    clean_dir = tmp_path / "tv2_clean"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    (clean_dir / "topic_v2_state.json").write_text(json.dumps({"last_qa_id": 10}), encoding="utf-8")
+    snap_ok = get_topic_v2_health_snapshot(from_legacy_dict({"basePath": str(clean_dir)}), state_dir=clean_dir)
+    assert snap_ok["status"] == "ok"
+
+
+def test_topic_v2_retry_dead_letter_qas_and_cli(tmp_path: Path, capsys):
+    from v3core.topic_v2 import main as tv2_main, retry_dead_letter_qas
+
+    state_dir = tmp_path / "tv2_retry"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "topic_v2_state.json").write_text(
+        json.dumps(
+            {
+                "last_qa_id": 50,
+                "baseline_initialized": True,
+                "failed_qa_ids": [10],
+                "reprocess_qa_ids": [5],
+                "dead_letter_qa_ids": [10, 20],
+                "qa_failure_counts": {"10": 3, "20": 1},
+                "qa_truncation_counts": {"20": 6},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dry = retry_dead_letter_qas(None, state_dir, [10, 999], dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["retried_qa_ids"] == [10]
+    assert dry["not_in_dead_letter"] == [999]
+    assert dry["remaining_dead_letter_qa_ids"] == [10, 20]
+
+    assert tv2_main(["--inspect-dead-letters", "--state-dir", str(state_dir), "--json"]) == 0
+    out_inspect = json.loads(capsys.readouterr().out)
+    assert out_inspect["dead_letter_qa_ids"] == [10, 20]
+
+    assert tv2_main(["--retry-dead-letter", "10", "--state-dir", str(state_dir), "--json"]) == 0
+    out_retry = json.loads(capsys.readouterr().out)
+    assert out_retry["retried_qa_ids"] == [10]
+    assert out_retry["remaining_dead_letter_qa_ids"] == [20]
+    assert out_retry["reprocess_qa_ids"] == [5, 10]
+
+    persisted = json.loads((state_dir / "topic_v2_state.json").read_text(encoding="utf-8"))
+    assert persisted["dead_letter_qa_ids"] == [20]
+    assert persisted["reprocess_qa_ids"] == [5, 10]
+    assert "10" not in persisted["qa_failure_counts"]
+
+    all_res = retry_dead_letter_qas(None, state_dir, all_dead_letters=True)
+    assert all_res["retried_qa_ids"] == [20]
+    assert all_res["remaining_dead_letter_qa_ids"] == []
+    assert all_res["reprocess_qa_ids"] == [5, 10, 20]
+
+
+def test_v3_topic_maintain_resets_paused_worker_on_success(tmp_path: Path):
+    import v3core
+    from v3core.config_model import from_legacy_dict
+    from v3core.tools.topic_maintain_tool import handle_v3_topic_maintain
+
+    class _MinCur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            self._rows = []
+
+        def fetchall(self):
+            return []
+
+        def fetchone(self):
+            return None
+
+    class _MinConn:
+        def cursor(self):
+            return _MinCur()
+
+        def commit(self):
+            pass
+
+    class _MinPool:
+        @contextlib.contextmanager
+        def lease(self, timeout=10.0):
+            yield SimpleNamespace(connection=_MinConn())
+
+    core = v3core.V3Core.__new__(v3core.V3Core)
+    core._config = from_legacy_dict(
+        {"basePath": str(tmp_path), "storage": {"embed": {"endpoint": "http://fake", "model": "m"}}}
+    )
+    core._topic_v2_paused_reason = "recovery_budget_exhausted"
+    core._topic_v2_pending_recovery = True
+    core._topic_v2_recovery_reset = False
+
+    raw = handle_v3_topic_maintain(
+        {"dry_run": False, "reset_worker": True},
+        core=core,
+        pool=_MinPool(),
+        embed_fn=_embed,
+        llm_fn=None,
+    )
+    res = json.loads(raw)
+    assert res["engine"] == "topic_v2"
+    assert res["worker_recovery_reset"] is True
+    assert core._topic_v2_paused_reason == ""
+    assert core._topic_v2_pending_recovery is False
+    assert core._topic_v2_recovery_reset is True

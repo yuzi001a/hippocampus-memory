@@ -2611,3 +2611,112 @@ def test_pg_pr72_multihop_supersedes_kind_and_dead_letter_and_degraded_recall(
             ("%ClickHouse-V24%",),
         )
         assert cur.fetchone() is not None
+
+
+def test_pg_dead_letter_inspect_retry_and_health_recovery(
+    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path
+):
+    """PG16 integration test for v4.3.8 operational recovery:
+    dead-lettered QA -> inspect & health snapshot show degraded -> retry_dead_letter_qas
+    moves it to PG reprocess_qa_ids + bumps version -> healthy LLM consolidates it ->
+    health snapshot returns status='ok' with dead_letter_count=0 and backlog=0.
+    """
+    from v3core.topic_v2 import (
+        get_topic_v2_health_snapshot,
+        inspect_dossiers_summary,
+        retry_dead_letter_qas,
+    )
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
+        cur.execute("DELETE FROM public.topic_claims")
+        cur.execute("DELETE FROM public.topic_claim_evidence")
+        cur.execute("DELETE FROM public.topics")
+        cur.execute("DELETE FROM public.topic_v2_state")
+        lease.connection.commit()
+
+    data_dir = tmp_path / "dl_ops_pg"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "topic_v2_state.json").write_text(
+        json.dumps({"last_qa_id": 0, "baseline_initialized": True}),
+        encoding="utf-8",
+    )
+
+    qa_poison = _insert_qa(
+        pg_pool,
+        source_id=f"{_QA_PREFIX}ops_dl",
+        session_id="sess_ops_dl",
+        turn_id=1,
+        question="可观测性协议用什么？",
+        answer="采用 OpenTelemetry-OTLP。",
+        ts=datetime.now(timezone.utc) - timedelta(minutes=2),
+    )
+
+    def _poison_llm(_messages: list[dict[str, str]]) -> str:
+        return "not-json"
+
+    for _ in range(2):
+        consolidate_pg_incremental(
+            pg_store,
+            embed_fn=_EMBED_FN,
+            llm_fn=_poison_llm,
+            state_dir=data_dir,
+            max_qa_failures=3,
+        )
+    r_dl = consolidate_pg_incremental(
+        pg_store,
+        embed_fn=_EMBED_FN,
+        llm_fn=_poison_llm,
+        state_dir=data_dir,
+        max_qa_failures=3,
+    )
+    assert r_dl["newly_dead_lettered_qa_ids"] == [qa_poison]
+
+    summary = inspect_dossiers_summary(data_dir, pg=pg_store)
+    assert summary["claims_store"] == "pg"
+    assert summary["dead_letter_qa_ids"] == [qa_poison]
+
+    snap_before = get_topic_v2_health_snapshot({"basePath": str(data_dir)}, pg=pg_store, state_dir=data_dir)
+    assert snap_before["status"] == "degraded"
+    assert snap_before["dead_letter_count"] == 1
+
+    retry_res = retry_dead_letter_qas(pg_store, data_dir, [qa_poison])
+    assert retry_res["pg_updated"] is True
+    assert retry_res["retried_qa_ids"] == [qa_poison]
+    assert retry_res["remaining_dead_letter_qa_ids"] == []
+    assert qa_poison in retry_res["reprocess_qa_ids"]
+
+    def _healthy_llm(_messages: list[dict[str, str]]) -> str:
+        return json.dumps(
+            {
+                "action": "create",
+                "topic_id": "",
+                "title": "可观测性协议",
+                "summary": "采用 OpenTelemetry-OTLP。",
+                "keywords": ["OpenTelemetry-OTLP"],
+                "update_type": "add",
+                "claim_text": "采用 OpenTelemetry-OTLP。",
+                "claim_kind": "decision",
+                "replaces_claim_ids": [],
+                "supersede_reason": "",
+                "confidence": 0.9,
+                "reason": "recovered",
+            },
+            ensure_ascii=False,
+        )
+
+    r_rec = consolidate_pg_incremental(
+        pg_store,
+        embed_fn=_EMBED_FN,
+        llm_fn=_healthy_llm,
+        state_dir=data_dir,
+        embed_model="ops-fp",
+    )
+    assert r_rec["reprocessed_qa_ids"] == [qa_poison]
+    assert r_rec["dead_letter_qa_ids"] == []
+
+    snap_after = get_topic_v2_health_snapshot({"basePath": str(data_dir)}, pg=pg_store, state_dir=data_dir)
+    assert snap_after["status"] == "ok"
+    assert snap_after["dead_letter_count"] == 0
+    assert snap_after["backlog"] == 0

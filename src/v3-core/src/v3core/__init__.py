@@ -3746,6 +3746,14 @@ class V3Core:
             if wake_ev is not None:
                 wake_ev.set()
 
+    def get_topic_v2_status(self) -> dict:
+        """Return a compact Topic V2 health & worker status snapshot."""
+        from .topic_v2 import get_topic_v2_health_snapshot
+
+        cfg = getattr(self, "_config", None) or getattr(self, "config", None)
+        pg = getattr(self, "_pg", None) or getattr(self, "pg", None)
+        return get_topic_v2_health_snapshot(cfg, pg=pg, core=self)
+
     def _topic_v2_worker_loop(self) -> None:
         from .topic_v2 import _is_deterministic_error
 

@@ -673,6 +673,23 @@ def handle_v3_health(args: dict, **kw) -> str:
         result["checks"]["llm"] = llm_check
     except Exception as e:
         result["checks"]["llm"] = {"degraded": True, "error": _safe_err(e)[:160]}
+    # 14. Topic V2 observability (additive: watermark, backlog, dead letters, live worker state)
+    try:
+        from ..config import _resolve_data_dir
+        from ..topic_v2 import get_topic_v2_health_snapshot
+
+        try:
+            tv2_dir = _resolve_data_dir(cfg) if cfg is not None else base
+        except Exception:
+            tv2_dir = base
+        result["checks"]["topic_v2"] = get_topic_v2_health_snapshot(
+            cfg,
+            pg=(pg if pg_ok else None),
+            core=kw.get("core"),
+            state_dir=tv2_dir,
+        )
+    except Exception as e:
+        result["checks"]["topic_v2"] = {"status": "error", "error": _safe_err(e)[:160]}
     observer_stalled = bool(result["checks"].get("observer", {}).get("stalled", True))
     result["healthy"] = bool(pg_ok and prefetch_ok and topic_ok
                              and fingerprint_ok and e1_ok and not observer_stalled and llm_ok)
