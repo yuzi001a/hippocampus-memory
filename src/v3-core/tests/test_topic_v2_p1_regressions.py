@@ -3317,9 +3317,9 @@ def test_phase1_truncation_covers_responses_and_anthropic_and_output_tokens_deta
 
 def test_phase1_persistent_truncation_dead_letters_after_bounded_retries(tmp_path: Path):
     rows = [
-        (10, _utc(1), "问题10", "一直超预算的回答"),
+        (10, _utc(3), "问题10", "一直超预算的回答"),
         (11, _utc(2), "问题11", "采用 Kafka-V4。"),
-        (20, _utc(3), "问题20", "临时 503 的问题"),
+        (20, _utc(1), "问题20", "临时 503 的问题"),
     ]
 
     class _TruncCur:
@@ -3460,3 +3460,60 @@ def test_routing_input_char_limit_honors_explicit_zero_margin():
 
     assert _routing_input_char_limit({"max_input_tokens": 1000, "chunk_safety_margin": 0}) == 1000
     assert _routing_input_char_limit({"max_input_tokens": 1000, "chunk_safety_margin": -10}) == 1000
+# ---------------------------------------------------------------------------
+# action=skip 是权威字段：残留的 update_type（旧版 schema 的枚举里根本没有 "skip"）不该把
+# 一条正常 QA 判成确定性失败。生产事故：qa 19756 在 2026-12-03 连着三次返回
+# {"action":"skip","update_type":"add"}，三次都被判 deterministic，第三次之后永久死信。
+# ---------------------------------------------------------------------------
+
+
+def test_p1_skip_with_leftover_update_type_is_consumed_not_failed():
+    def llm_skip_with_add(messages):
+        payload = json.loads(messages[-1]["content"])
+        if payload["qa_id"] == 10:
+            return json.dumps(
+                {
+                    "action": "create",
+                    "topic_title": "会话压缩窗口",
+                    "update_type": "add",
+                    "claim_text": "按 648 窗压缩",
+                    "keywords": ["压缩"],
+                }
+            )
+        # action 说 skip，却带了一个非 skip 的 update_type —— 自相矛盾但按 skip 消费
+        return json.dumps({"action": "skip", "update_type": "add", "claim_text": "无关闲聊"})
+
+    consolidator = TopicConsolidatorV2(embed_fn=_embed, llm_fn=llm_skip_with_add)
+    qas = [
+        {"id": 10, "timestamp": _utc(3), "question": "压缩窗口?", "answer": "按 648 窗压缩"},
+        {"id": 11, "timestamp": _utc(2), "question": "在吗", "answer": "在"},
+    ]
+    _, report = consolidator.consolidate_qa_stream(qas)
+
+    assert report.max_qa_id == 11, "skip 必须被消费掉，水位要推进"
+    assert report.failed_qa_ids == (), f"skip 不该算失败: {report.failed_qa_ids}"
+    assert report.deterministic_failed_qa_ids == ()
+
+
+def test_p1_attach_without_update_type_is_still_a_failure():
+    """放宽 skip 不等于放宽 attach：缺 update_type 的 attach 仍要重试，不能静默降级。"""
+
+    def llm_missing_utype(messages):
+        payload = json.loads(messages[-1]["content"])
+        if payload["qa_id"] == 10:
+            return json.dumps(
+                {"action": "create", "topic_title": "部署", "update_type": "add", "claim_text": "蓝绿部署"}
+            )
+        return json.dumps(
+            {"action": "attach", "target_topic_id": payload["candidate_topics"][0]["topic_id"], "claim_text": "回滚到 v1"}
+        )
+
+    consolidator = TopicConsolidatorV2(embed_fn=_embed, llm_fn=llm_missing_utype)
+    qas = [
+        {"id": 10, "timestamp": _utc(3), "question": "部署方式?", "answer": "蓝绿部署"},
+        {"id": 11, "timestamp": _utc(2), "question": "怎么回滚?", "answer": "回滚到 v1"},
+    ]
+    _, report = consolidator.consolidate_qa_stream(qas)
+
+    assert report.max_qa_id == 10
+    assert report.failed_qa_ids == (11,)
