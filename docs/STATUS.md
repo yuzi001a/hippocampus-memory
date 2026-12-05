@@ -1,6 +1,6 @@
 # Current status
 
-_Last updated: 2026-10-03_
+_Last updated: 2026-12-05_
 
 This page is the maintained public snapshot of what Hippocampus currently supports. It intentionally separates **current product capability** from older milestone/evidence documents retained in the repository.
 
@@ -108,19 +108,21 @@ See [KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md) for the longer engineering inve
 
 The host-adapter milestone is complete enough to stop making integrations the default priority.
 
-**One-click history import has landed**: `hippocampus import auto` automatically discovers supported local agent history, previews it safely (`--dry-run`), imports it idempotently, and makes imported history usable by recall — see [`docs/IMPORT.md`](IMPORT.md) and `evidence/i01-history-import-20261003/`.
+**Completed milestones through `v4.3.8` (PR #44 – #79+):**
 
-**P0-A is complete.** Late assistant completions can now finish the correct QA derivation after flush, after a newer user turn, across interleaved sessions, and after restart, without duplicating raw source rows or QA rows. The final isolated Y400 real-PostgreSQL acceptance passed **36/36**; exact-head CI was green; temporary test rows were cleaned and production mutation closed at NONE.
+- **I01 / P0-A / P0-C1 & C2 / B6**: one-click history import (`hippocampus import auto`), late-assistant QA derivation, autonomous/async delivery durability (`assistant_deliveries`) with lexical admission, and metadata-only async boundary persistence.
+- **M04-1 point-in-time read (`as_of`)**: `read_version(id, as_of=T)` across `recorded` and `effective` timelines.
+- **Observer & Unified `llm_gateway`**: strict observer output contract, anti-growth / degeneration retry, live `providers:` / `models:` / `topic_v2:` config surfaces, and per-model thinking capability routing.
+- **Topic V2 (default on) & Operational Hardening**: three-layer PostgreSQL `topic_claims` / `topic_claim_evidence` / `topic_v2_state` persistence, bounded worker recovery, dead-letter & truncation isolation, `v3_health` `topic_v2` observability, `topics-v2 --inspect-dead-letters` / `--retry-dead-letter` CLI, and an isolated `pgvector/pg16` CI gate.
 
-The immediate main-line task is now **P0-C**:
+**Next development phases:**
 
-1. preserve standalone assistant task/delivery summaries as their own derived record instead of making survival depend on a paired question;
-2. then **P0-B:** repair the delta-writer / cumulative-consumer mismatch in longer-lived derived state;
-3. then return to **M04 temporal reasoning**.
-
-P0-C must stay distinct from P0-A: a genuinely unpaired assistant message should not be fabricated into a QA pair merely to make it survive.
-
-M03 remains deliberately narrow: only deterministic lineage is automatically invalidated; unmapped historical derived content is not guessed by similarity or rewritten semantically.
+1. **Long-soak & operational stability** (current `v4.3.8` rollout): monitor 24h–7d live Hermes runs (Topic V2 watermark lag, dead-letter counts, token budgets, `pending_live_buffer` drain).
+2. **Cognitive evolution & recall quality**:
+   - paragraph-level provenance and supersession semantics for `observation_notes` / `yin`;
+   - M03 explicit-correction propagation into `public.topic_claims` and graduating `v3_topic_correct` to durable/idempotent;
+   - `assistant_deliveries` vector recall and resolving same-day observation dedupe suppression.
+3. **Temporal depth, CRL & evaluation**: M04-2 interval queries, Cognitive Recall Loop (CRL) production hooks, and re-running LoCoMo / three-layer eval baselines on Topic V2.
 
 ## Research signal
 

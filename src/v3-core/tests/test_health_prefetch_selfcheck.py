@@ -141,3 +141,93 @@ def test_self_check_reports_prefetch_exception(monkeypatch):
     with pytest.raises(RuntimeError):
         # 内层异常不在这里吞；handle_v3_health 的外层 try 负责兜成 working=False
         _prefetch_self_check(FakeStore(FakeConn()), object(), pg_connected=True)
+
+
+def test_v3_health_exposes_additive_topic_v2_observability(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    state_dir = tmp_path / "profile"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "topic_v2_state.json").write_text(
+        json.dumps(
+            {
+                "last_qa_id": 88,
+                "dead_letter_qa_ids": [12],
+                "qa_failure_counts": {},
+                "qa_truncation_counts": {"12": 6},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _HealthCur:
+        def __init__(self):
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            q = " ".join(str(sql).split()).lower()
+            if q.startswith("select count(*) from"):
+                self._rows = [(0,)]
+            elif "group by 1" in q:
+                self._rows = []
+            else:
+                self._rows = [(0,)]
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else (0,)
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def close(self):
+            pass
+
+    class _HealthConn:
+        autocommit = False
+
+        def cursor(self):
+            return _HealthCur()
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _FakePgStore:
+        def __init__(self, *a, **kw):
+            pass
+
+        def _connect(self):
+            return _HealthConn()
+
+    monkeypatch.setattr("v3core.pg_store.PgEmbedStore", _FakePgStore)
+    monkeypatch.setattr(health_mod, "_prefetch_self_check", lambda *a, **kw: {"working": True, "hit_count": 0})
+    monkeypatch.setattr("v3core.llmstatus.build_llm_check", lambda cfg: {"degraded": False})
+
+    core = SimpleNamespace(
+        _topic_v2_worker=None,
+        _topic_v2_busy=None,
+        _topic_v2_paused_reason="recovery_budget_exhausted",
+        _topic_v2_pending_recovery=False,
+    )
+    raw = health_mod.handle_v3_health(
+        {},
+        effective_config={"basePath": str(state_dir), "storage": {"pg": {"host": "localhost"}}},
+        core=core,
+    )
+    payload = json.loads(raw)
+    tv2 = payload["checks"]["topic_v2"]
+    assert tv2["enabled"] is True
+    assert tv2["status"] == "paused"
+    assert tv2["dead_letter_qa_ids"] == [12]
+    assert tv2["dead_letter_count"] == 1
+    assert tv2["worker"]["paused"] is True
+    assert tv2["worker"]["paused_reason"] == "recovery_budget_exhausted"

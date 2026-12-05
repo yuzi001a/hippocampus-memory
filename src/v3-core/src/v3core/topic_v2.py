@@ -3305,7 +3305,139 @@ def consolidate_pg_incremental(
         }
 
 
-def inspect_dossiers_summary(state_dir: str | Path) -> dict[str, Any]:
+def _read_pg_topic_v2_state_summary(
+    pg: Any,
+    *,
+    local_last_qa: int = 0,
+) -> dict[str, Any]:
+    """Read-only PG summary for Topic V2 state, claims-store status, and QA backlog."""
+    if pg is None:
+        return {}
+    try:
+        with _pg_conn_ctx(pg) as conn:
+            if conn is None:
+                return {"claims_store": "degraded", "pg_error": "no_conn"}
+            with conn.cursor() as cur:
+                has_claims = _has_pg_claims_tables(cur)
+                has_state = _has_pg_state_table(cur)
+                claims_store = "pg" if (has_claims and has_state) else "degraded"
+                pg_state_present = False
+                pg_last_qa = int(local_last_qa)
+                failed_qa_ids: list[int] = []
+                reprocess_qa_ids: list[int] = []
+                dead_letter_qa_ids: list[int] = []
+                updated_at = ""
+
+                if has_state:
+                    try:
+                        cur.execute(
+                            "SELECT last_qa_id, COALESCE(failed_qa_ids, '[]'::jsonb), "
+                            "COALESCE(reprocess_qa_ids, '[]'::jsonb), "
+                            "COALESCE(dead_letter_qa_ids, '[]'::jsonb), updated_at "
+                            "FROM public.topic_v2_state WHERE state_key = %s",
+                            ("default",),
+                        )
+                        srow = cur.fetchone()
+                        if srow is not None and srow[0] is not None:
+                            pg_last_qa = int(srow[0])
+                            failed_qa_ids = _parse_reprocess_qa_ids(srow[1] if len(srow) > 1 else [])
+                            reprocess_qa_ids = _parse_reprocess_qa_ids(srow[2] if len(srow) > 2 else [])
+                            dead_letter_qa_ids = _parse_reprocess_qa_ids(srow[3] if len(srow) > 3 else [])
+                            updated_at = _format_iso_ts(srow[4]) if len(srow) > 4 and srow[4] is not None else ""
+                            pg_state_present = True
+                    except Exception:
+                        if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
+                        try:
+                            cur.execute(
+                                "SELECT last_qa_id, COALESCE(failed_qa_ids, '[]'::jsonb), "
+                                "COALESCE(reprocess_qa_ids, '[]'::jsonb), updated_at "
+                                "FROM public.topic_v2_state WHERE state_key = %s",
+                                ("default",),
+                            )
+                            srow = cur.fetchone()
+                            if srow is not None and srow[0] is not None:
+                                pg_last_qa = int(srow[0])
+                                failed_qa_ids = _parse_reprocess_qa_ids(srow[1] if len(srow) > 1 else [])
+                                reprocess_qa_ids = _parse_reprocess_qa_ids(srow[2] if len(srow) > 2 else [])
+                                updated_at = _format_iso_ts(srow[3]) if len(srow) > 3 and srow[3] is not None else ""
+                                pg_state_present = True
+                        except Exception:
+                            if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                                try:
+                                    conn.rollback()
+                                except Exception:
+                                    pass
+                            try:
+                                cur.execute(
+                                    "SELECT last_qa_id, COALESCE(failed_qa_ids, '[]'::jsonb), updated_at "
+                                    "FROM public.topic_v2_state WHERE state_key = %s",
+                                    ("default",),
+                                )
+                                srow = cur.fetchone()
+                                if srow is not None and srow[0] is not None:
+                                    pg_last_qa = int(srow[0])
+                                    failed_qa_ids = _parse_reprocess_qa_ids(srow[1] if len(srow) > 1 else [])
+                                    updated_at = _format_iso_ts(srow[2]) if len(srow) > 2 and srow[2] is not None else ""
+                                    pg_state_present = True
+                            except Exception:
+                                if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                                    try:
+                                        conn.rollback()
+                                    except Exception:
+                                        pass
+                                pg_state_present = False
+
+                eff_last_qa = pg_last_qa if pg_state_present else int(local_last_qa)
+                qa_head_id: int | None = None
+                backlog: int | None = None
+                try:
+                    cur.execute(
+                        "SELECT COALESCE(MAX(id), 0) FROM qa_pairs "
+                        "WHERE COALESCE(BTRIM(answer), '') <> '' "
+                        "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'"
+                    )
+                    hrow = cur.fetchone()
+                    if hrow is not None and hrow[0] is not None:
+                        qa_head_id = int(hrow[0])
+                    cur.execute(
+                        "SELECT COUNT(*) FROM qa_pairs "
+                        "WHERE id > %s "
+                        "AND COALESCE(BTRIM(answer), '') <> '' "
+                        "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
+                        (eff_last_qa,),
+                    )
+                    brow = cur.fetchone()
+                    if brow is not None and brow[0] is not None:
+                        backlog = int(brow[0])
+                except Exception:
+                    if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    qa_head_id = None
+                    backlog = None
+
+                return {
+                    "claims_store": claims_store,
+                    "pg_state_present": pg_state_present,
+                    "last_qa_id": pg_last_qa,
+                    "failed_qa_ids": failed_qa_ids,
+                    "reprocess_qa_ids": reprocess_qa_ids,
+                    "dead_letter_qa_ids": dead_letter_qa_ids,
+                    "updated_at": updated_at,
+                    "qa_head_id": qa_head_id,
+                    "backlog": backlog,
+                }
+    except Exception as exc:
+        return {"claims_store": "degraded", "pg_error": str(exc)[:160]}
+
+
+def inspect_dossiers_summary(state_dir: str | Path, *, pg: Any = None) -> dict[str, Any]:
     """Return a concise JSON-serializable snapshot of persisted Topic V2 state."""
     root = Path(state_dir)
     state_path = root / "topic_v2_state.json"
@@ -3320,12 +3452,49 @@ def inspect_dossiers_summary(state_dir: str | Path) -> dict[str, Any]:
         except Exception:
             state = {}
 
+    local_last_qa = int(state.get("last_qa_id") or 0)
+    local_updated_at = str(state.get("updated_at") or "")
+    failed_qa_ids = _parse_reprocess_qa_ids(state.get("failed_qa_ids"))
+    reprocess_qa_ids = _parse_reprocess_qa_ids(state.get("reprocess_qa_ids"))
+    qa_failure_counts, local_dead_letters = _read_local_failure_state(state_path)
+    qa_truncation_counts = _read_local_truncation_counts(state_path)
+    dead_letter_qa_ids = list(local_dead_letters)
+
+    claims_store = "local_only"
+    qa_head_id: int | None = None
+    backlog: int | None = None
+    pg_error = ""
+    last_qa_id = local_last_qa
+    updated_at = local_updated_at
+
+    if pg is not None:
+        pg_info = _read_pg_topic_v2_state_summary(pg, local_last_qa=local_last_qa)
+        claims_store = str(pg_info.get("claims_store") or "degraded")
+        qa_head_id = pg_info.get("qa_head_id")
+        backlog = pg_info.get("backlog")
+        pg_error = str(pg_info.get("pg_error") or "")
+        if pg_info.get("pg_state_present"):
+            last_qa_id = int(pg_info.get("last_qa_id") or 0)
+            failed_qa_ids = list(pg_info.get("failed_qa_ids") or [])
+            reprocess_qa_ids = list(pg_info.get("reprocess_qa_ids") or [])
+            if pg_info.get("updated_at"):
+                updated_at = str(pg_info["updated_at"])
+        dead_letter_qa_ids = sorted(set(local_dead_letters) | set(pg_info.get("dead_letter_qa_ids") or []))
+
     dossiers = load_dossiers(dossiers_path)
-    return {
+    out: dict[str, Any] = {
         "state_dir": str(root),
-        "last_qa_id": int(state.get("last_qa_id") or 0),
-        "updated_at": str(state.get("updated_at") or ""),
+        "last_qa_id": last_qa_id,
+        "updated_at": updated_at,
         "topic_count": len(dossiers),
+        "claims_store": claims_store,
+        "qa_head_id": qa_head_id,
+        "backlog": backlog,
+        "failed_qa_ids": failed_qa_ids,
+        "reprocess_qa_ids": reprocess_qa_ids,
+        "dead_letter_qa_ids": dead_letter_qa_ids,
+        "qa_failure_counts": {str(k): int(v) for k, v in sorted(qa_failure_counts.items())},
+        "qa_truncation_counts": {str(k): int(v) for k, v in sorted(qa_truncation_counts.items())},
         "topics": [
             {
                 "topic_id": d.topic_id,
@@ -3338,6 +3507,255 @@ def inspect_dossiers_summary(state_dir: str | Path) -> dict[str, Any]:
             for d in dossiers
         ],
     }
+    if pg_error:
+        out["pg_error"] = pg_error
+    return out
+
+
+def get_topic_v2_health_snapshot(
+    cfg: Any = None,
+    *,
+    pg: Any = None,
+    core: Any = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return a compact Topic V2 health/observability snapshot (no full topic list)."""
+    if cfg is None:
+        enabled = True
+    elif isinstance(cfg, Mapping):
+        enabled = bool((cfg.get("prefetch") or {}).get("topic_v2_mode", True))
+    else:
+        pf = getattr(cfg, "prefetch", None)
+        enabled = bool(getattr(pf, "topic_v2_mode", True)) if pf is not None else True
+
+    if state_dir is not None:
+        eff_dir = Path(state_dir)
+    else:
+        from .config import _resolve_data_dir
+
+        eff_dir = Path(_resolve_data_dir(cfg))
+
+    summary = inspect_dossiers_summary(eff_dir, pg=pg)
+    worker_info: dict[str, Any] | None = None
+    if core is not None:
+        worker_thread = getattr(core, "_topic_v2_worker", None)
+        busy_ev = getattr(core, "_topic_v2_busy", None)
+        paused_reason = str(getattr(core, "_topic_v2_paused_reason", "") or "")
+        worker_info = {
+            "alive": bool(worker_thread is not None and worker_thread.is_alive()),
+            "busy": bool(busy_ev is not None and busy_ev.is_set()),
+            "paused": bool(paused_reason),
+            "paused_reason": paused_reason,
+            "pending_recovery": bool(getattr(core, "_topic_v2_pending_recovery", False)),
+        }
+
+    claims_store = str(summary.get("claims_store") or "local_only")
+    dead_letters = list(summary.get("dead_letter_qa_ids") or [])
+    failed_qas = list(summary.get("failed_qa_ids") or [])
+    pg_error = str(summary.get("pg_error") or "")
+
+    if not enabled:
+        status = "disabled"
+    elif worker_info is not None and worker_info["paused"]:
+        status = "paused"
+    elif claims_store == "degraded" or bool(dead_letters) or bool(failed_qas) or bool(pg_error):
+        status = "degraded"
+    else:
+        status = "ok"
+
+    out: dict[str, Any] = {
+        "enabled": enabled,
+        "status": status,
+        "claims_store": claims_store,
+        "last_qa_id": int(summary.get("last_qa_id") or 0),
+        "qa_head_id": summary.get("qa_head_id"),
+        "backlog": summary.get("backlog"),
+        "topic_count": int(summary.get("topic_count") or 0),
+        "failed_qa_ids": failed_qas,
+        "reprocess_qa_ids": list(summary.get("reprocess_qa_ids") or []),
+        "dead_letter_qa_ids": dead_letters,
+        "dead_letter_count": len(dead_letters),
+        "qa_failure_counts": dict(summary.get("qa_failure_counts") or {}),
+        "qa_truncation_counts": dict(summary.get("qa_truncation_counts") or {}),
+        "updated_at": str(summary.get("updated_at") or ""),
+    }
+    if worker_info is not None:
+        out["worker"] = worker_info
+    if pg_error:
+        out["pg_error"] = pg_error
+    return out
+
+
+def retry_dead_letter_qas(
+    pg: Any,
+    state_dir: str | Path,
+    qa_ids: Sequence[int] | None = None,
+    *,
+    all_dead_letters: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Move dead-lettered QA IDs back into the Topic V2 reprocess queue."""
+    root = Path(state_dir)
+    state_path = root / "topic_v2_state.json"
+    dir_lock = _get_state_dir_lock(root)
+
+    with dir_lock, _state_dir_file_lock(root):
+        local_raw: dict[str, Any] = {}
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    local_raw = loaded
+            except Exception:
+                local_raw = {}
+
+        local_last_qa, _ = _parse_local_topic_v2_state(state_path)
+        qa_failure_counts, local_dl = _read_local_failure_state(state_path)
+        qa_truncation_counts = _read_local_truncation_counts(state_path)
+        local_reprocess = _read_local_reprocess_qa_ids(state_path)
+
+        pg_info = _read_pg_topic_v2_state_summary(pg, local_last_qa=local_last_qa) if pg is not None else {}
+        pg_dl = list(pg_info.get("dead_letter_qa_ids") or [])
+        pg_reprocess = list(pg_info.get("reprocess_qa_ids") or [])
+        pg_state_present = bool(pg_info.get("pg_state_present"))
+
+        current_dl = sorted(set(local_dl) | set(pg_dl))
+        current_reprocess = sorted(set(pg_reprocess if pg_state_present else local_reprocess))
+
+        if all_dead_letters:
+            to_retry = list(current_dl)
+            not_in_dl: list[int] = []
+        else:
+            requested = sorted({int(q) for q in (qa_ids or []) if int(q) > 0})
+            dl_set = set(current_dl)
+            to_retry = [q for q in requested if q in dl_set]
+            not_in_dl = [q for q in requested if q not in dl_set]
+
+        retry_set = set(to_retry)
+        remaining_dl = [q for q in current_dl if q not in retry_set]
+        next_reprocess = sorted(set(current_reprocess) | retry_set)
+        pg_updated = False
+
+        if not dry_run and to_retry:
+            if pg is not None:
+                with _pg_conn_ctx(pg) as conn:
+                    if conn is not None:
+                        manual_tx = getattr(conn, "autocommit", None) is True
+                        with conn.cursor() as cur:
+                            if _has_pg_state_table(cur):
+                                if manual_tx:
+                                    cur.execute("BEGIN")
+                                try:
+                                    ver_inc = json.dumps({str(q): 1 for q in to_retry})
+                                    try:
+                                        cur.execute(
+                                            "INSERT INTO public.topic_v2_state "
+                                            "(state_key, last_qa_id, topic_count, failed_qa_ids, reprocess_qa_ids, reprocess_qa_versions, dead_letter_qa_ids, updated_at) "
+                                            "VALUES (%s, %s, 0, '[]'::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, NOW()) "
+                                            "ON CONFLICT (state_key) DO UPDATE SET "
+                                            "dead_letter_qa_ids = %s::jsonb, "
+                                            "reprocess_qa_ids = COALESCE(("
+                                            "    SELECT jsonb_agg(DISTINCT val ORDER BY val) "
+                                            "    FROM jsonb_array_elements("
+                                            "        COALESCE(public.topic_v2_state.reprocess_qa_ids, '[]'::jsonb) || %s::jsonb"
+                                            "    ) AS val"
+                                            "), '[]'::jsonb), "
+                                            "reprocess_qa_versions = COALESCE(public.topic_v2_state.reprocess_qa_versions, '{}'::jsonb) || ("
+                                            "    SELECT COALESCE(jsonb_object_agg(kv.key, to_jsonb("
+                                            "        COALESCE((public.topic_v2_state.reprocess_qa_versions ->> kv.key)::bigint, 0) + kv.value::bigint"
+                                            "    )), '{}'::jsonb) "
+                                            "    FROM jsonb_each_text(%s::jsonb) AS kv(key, value)"
+                                            "), "
+                                            "updated_at = NOW()",
+                                            (
+                                                "default",
+                                                int(local_last_qa),
+                                                json.dumps(next_reprocess),
+                                                ver_inc,
+                                                json.dumps(remaining_dl),
+                                                json.dumps(remaining_dl),
+                                                json.dumps(to_retry),
+                                                ver_inc,
+                                            ),
+                                        )
+                                    except Exception:
+                                        if manual_tx:
+                                            cur.execute("ROLLBACK")
+                                            cur.execute("BEGIN")
+                                        else:
+                                            conn.rollback()
+                                        try:
+                                            cur.execute(
+                                                "UPDATE public.topic_v2_state "
+                                                "SET reprocess_qa_ids = COALESCE(("
+                                                "    SELECT jsonb_agg(DISTINCT val ORDER BY val) "
+                                                "    FROM jsonb_array_elements("
+                                                "        COALESCE(public.topic_v2_state.reprocess_qa_ids, '[]'::jsonb) || %s::jsonb"
+                                                "    ) AS val"
+                                                "), '[]'::jsonb), "
+                                                "reprocess_qa_versions = COALESCE(public.topic_v2_state.reprocess_qa_versions, '{}'::jsonb) || ("
+                                                "    SELECT COALESCE(jsonb_object_agg(kv.key, to_jsonb("
+                                                "        COALESCE((public.topic_v2_state.reprocess_qa_versions ->> kv.key)::bigint, 0) + kv.value::bigint"
+                                                "    )), '{}'::jsonb) "
+                                                "    FROM jsonb_each_text(%s::jsonb) AS kv(key, value)"
+                                                "), "
+                                                "updated_at = NOW() "
+                                                "WHERE state_key = %s",
+                                                (json.dumps(to_retry), ver_inc, "default"),
+                                            )
+                                        except Exception:
+                                            if manual_tx:
+                                                cur.execute("ROLLBACK")
+                                                cur.execute("BEGIN")
+                                            else:
+                                                conn.rollback()
+                                            cur.execute(
+                                                "UPDATE public.topic_v2_state "
+                                                "SET reprocess_qa_ids = COALESCE(("
+                                                "    SELECT jsonb_agg(DISTINCT val ORDER BY val) "
+                                                "    FROM jsonb_array_elements("
+                                                "        COALESCE(public.topic_v2_state.reprocess_qa_ids, '[]'::jsonb) || %s::jsonb"
+                                                "    ) AS val"
+                                                "), '[]'::jsonb), "
+                                                "updated_at = NOW() "
+                                                "WHERE state_key = %s",
+                                                (json.dumps(to_retry), "default"),
+                                            )
+                                    if manual_tx:
+                                        cur.execute("COMMIT")
+                                    pg_updated = True
+                                except Exception:
+                                    if manual_tx:
+                                        try:
+                                            cur.execute("ROLLBACK")
+                                        except Exception:
+                                            pass
+                                    raise
+                        if not manual_tx and pg_updated and callable(getattr(conn, "commit", None)):
+                            conn.commit()
+
+            for qid in to_retry:
+                qa_failure_counts.pop(qid, None)
+                qa_truncation_counts.pop(qid, None)
+            local_failed = [q for q in _parse_reprocess_qa_ids(local_raw.get("failed_qa_ids")) if q not in retry_set]
+            updated_local = dict(local_raw)
+            updated_local["last_qa_id"] = int(pg_info.get("last_qa_id") if pg_state_present else local_last_qa)
+            updated_local["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            updated_local["failed_qa_ids"] = local_failed
+            updated_local["reprocess_qa_ids"] = next_reprocess
+            updated_local["dead_letter_qa_ids"] = remaining_dl
+            updated_local["qa_failure_counts"] = {str(k): int(v) for k, v in qa_failure_counts.items()}
+            updated_local["qa_truncation_counts"] = {str(k): int(v) for k, v in qa_truncation_counts.items()}
+            _atomic_write_json(state_path, updated_local)
+
+        return {
+            "dry_run": bool(dry_run),
+            "retried_qa_ids": to_retry,
+            "not_in_dead_letter": not_in_dl,
+            "remaining_dead_letter_qa_ids": remaining_dl if not dry_run else current_dl,
+            "reprocess_qa_ids": next_reprocess if not dry_run else current_reprocess,
+            "pg_updated": pg_updated,
+        }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3350,6 +3768,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Inspect or incrementally consolidate Topic V2 structured dossiers.",
     )
     parser.add_argument("--inspect", action="store_true", help="Inspect current Topic V2 watermark and dossiers.")
+    parser.add_argument(
+        "--inspect-dead-letters",
+        action="store_true",
+        help="Inspect Topic V2 dead-lettered QA IDs, failure counters, and backlog.",
+    )
+    parser.add_argument(
+        "--retry-dead-letter",
+        nargs="+",
+        metavar="QA_ID_OR_ALL",
+        help="Move dead-letter QA IDs (or 'all') back into the Topic V2 reprocess queue.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Preview incremental consolidation without writing PG or state files.")
     parser.add_argument("--limit", type=int, default=100, help="Max new QA rows to process per run (default: 100).")
     parser.add_argument("--deterministic", action="store_true", help="Force offline deterministic consolidation without calling LLM.")
@@ -3366,14 +3795,53 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = resolve_config()
         state_dir = _resolve_data_dir(cfg)
 
-    if args.inspect:
-        payload = inspect_dossiers_summary(state_dir)
+    def _best_effort_pg():
+        nonlocal cfg
+        if cfg is None and not args.state_dir:
+            try:
+                cfg = resolve_config()
+            except Exception:
+                cfg = None
+        if cfg is None or getattr(cfg, "pg", None) is None:
+            return None
+        from .pg_store import PgEmbedStore
+
+        return PgEmbedStore(cfg)
+
+    if args.inspect or args.inspect_dead_letters:
+        payload = inspect_dossiers_summary(state_dir, pg=_best_effort_pg())
+        if args.inspect_dead_letters and not args.inspect:
+            dl_payload = {
+                "state_dir": payload["state_dir"],
+                "claims_store": payload["claims_store"],
+                "last_qa_id": payload["last_qa_id"],
+                "qa_head_id": payload["qa_head_id"],
+                "backlog": payload["backlog"],
+                "failed_qa_ids": payload["failed_qa_ids"],
+                "reprocess_qa_ids": payload["reprocess_qa_ids"],
+                "dead_letter_qa_ids": payload["dead_letter_qa_ids"],
+                "qa_failure_counts": payload["qa_failure_counts"],
+                "qa_truncation_counts": payload["qa_truncation_counts"],
+            }
+            if "pg_error" in payload:
+                dl_payload["pg_error"] = payload["pg_error"]
+            if args.json:
+                print(json.dumps(dl_payload, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"topic_v2 dead-letters: state_dir={dl_payload['state_dir']} "
+                    f"claims_store={dl_payload['claims_store']} last_qa_id={dl_payload['last_qa_id']} "
+                    f"backlog={dl_payload['backlog']} dead_letters={dl_payload['dead_letter_qa_ids']} "
+                    f"failed={dl_payload['failed_qa_ids']} reprocess={dl_payload['reprocess_qa_ids']}"
+                )
+            return 0
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(
                 f"topic_v2 inspect: state_dir={payload['state_dir']} "
-                f"last_qa_id={payload['last_qa_id']} topics={payload['topic_count']}"
+                f"last_qa_id={payload['last_qa_id']} backlog={payload['backlog']} "
+                f"topics={payload['topic_count']} dead_letters={len(payload['dead_letter_qa_ids'])}"
             )
             for item in payload["topics"]:
                 print(
@@ -3382,6 +3850,41 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"current={item['current_claims_count']}, "
                     f"superseded={item['superseded_claims_count']}): {item['summary'][:80]}"
                 )
+        return 0
+
+    if args.retry_dead_letter:
+        raw_tokens = [str(tok).strip() for tok in args.retry_dead_letter if str(tok).strip()]
+        all_dl = any(tok.lower() == "all" for tok in raw_tokens)
+        req_ids: list[int] = []
+        if not all_dl:
+            for tok in raw_tokens:
+                try:
+                    qid = int(tok)
+                    if qid <= 0:
+                        raise ValueError("non-positive")
+                    req_ids.append(qid)
+                except ValueError:
+                    print(
+                        f"topic_v2 error: invalid QA ID {tok!r} for --retry-dead-letter (expected positive int or 'all').",
+                        file=sys.stderr,
+                    )
+                    return 2
+        receipt = retry_dead_letter_qas(
+            _best_effort_pg(),
+            state_dir,
+            qa_ids=req_ids,
+            all_dead_letters=all_dl,
+            dry_run=bool(args.dry_run),
+        )
+        if args.json:
+            print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"topic_v2 retry-dead-letter: dry_run={receipt['dry_run']} "
+                f"retried={receipt['retried_qa_ids']} not_in_dead_letter={receipt['not_in_dead_letter']} "
+                f"remaining_dead_letters={receipt['remaining_dead_letter_qa_ids']} "
+                f"reprocess={receipt['reprocess_qa_ids']} pg_updated={receipt['pg_updated']}"
+            )
         return 0
 
     if cfg is None:

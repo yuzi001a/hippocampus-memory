@@ -253,6 +253,8 @@ def main():
 
     tv2_p = sub.add_parser("topics-v2", help="查看或增量整理 Topic V2 结构化主题档案")
     tv2_p.add_argument("--inspect", action="store_true", help="查看当前 Topic V2 水位线与主题档案摘要")
+    tv2_p.add_argument("--inspect-dead-letters", action="store_true", help="查看 Topic V2 死信 QA、失败计数与积压状态")
+    tv2_p.add_argument("--retry-dead-letter", nargs="+", metavar="QA_ID_OR_ALL", help="将指定死信 QA ID（或 all）重新放回重处理队列")
     tv2_p.add_argument("--dry-run", action="store_true", help="仅预览增量整理结果，不写入数据库与状态文件")
     tv2_p.add_argument("--limit", type=int, default=100, help="单次最多处理的增量 QA 条数 (默认 100)")
     tv2_p.add_argument("--deterministic", action="store_true", help="强制使用离线规则整理，不调用 LLM")
@@ -309,6 +311,11 @@ def main():
         tv2_argv: list[str] = []
         if args.inspect:
             tv2_argv.append("--inspect")
+        if args.inspect_dead_letters:
+            tv2_argv.append("--inspect-dead-letters")
+        if args.retry_dead_letter:
+            tv2_argv.append("--retry-dead-letter")
+            tv2_argv.extend(str(x) for x in args.retry_dead_letter)
         if args.dry_run:
             tv2_argv.append("--dry-run")
         if args.limit != 100:
