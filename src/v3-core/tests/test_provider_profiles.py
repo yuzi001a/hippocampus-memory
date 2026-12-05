@@ -368,3 +368,86 @@ def test_configured_api_mode_is_honoured_for_unknown_models():
         "my-self-hosted-model",
     )
     assert spec["api_mode"] == "responses"
+
+
+def test_opencode_chat_exposes_thinking_for_prefixed_deepseek_models():
+    from v3core.providers_opencode import apply_defaults
+
+    for provider_name, model in (
+        ("opencode-go", "opencode-go/deepseek-v4.1-flash"),
+        ("opencode-go-bridge", "opencode-go-bridge/deepseek-v4.1-flash"),
+        ("opencode-zen", "opencode-zen/deepseek-r1"),
+    ):
+        spec = apply_defaults(provider_name, {}, model)
+        assert spec["api_mode"] == "chat_completions"
+        assert spec["supports"].get("thinking") is True, (provider_name, model)
+
+    resp_spec = apply_defaults(
+        "opencode-go",
+        {"api_mode": "responses", "base_url": "https://opencode.ai/zen/go/v1"},
+        "opencode-go/deepseek-v4.1-flash",
+    )
+    assert "thinking" not in resp_spec["supports"]
+
+
+def test_illegal_thinking_respects_warn_false_and_catches_yaml_bool_false(caplog):
+    import logging
+
+    from v3core import model_params
+
+    model_params._WARNED.clear()
+    cfg_none = {"models": {"probe-warn-false": {"thinking": "none"}}}
+    with caplog.at_level(logging.WARNING, logger="v3core.model_params"):
+        params = model_params.resolve("probe-warn-false", cfg_none, warn=False)
+    assert params.thinking == model_params.THINKING_CLASSIC
+    assert "thinking:probe-warn-false" not in model_params._WARNED
+    assert not any("probe-warn-false" in r.getMessage() for r in caplog.records)
+
+    with caplog.at_level(logging.WARNING, logger="v3core.model_params"):
+        model_params.resolve("probe-warn-false", cfg_none, warn=True)
+    assert any("probe-warn-false" in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+    cfg_bool = {"models": {"probe-bool-false": {"thinking": False}}}
+    with caplog.at_level(logging.WARNING, logger="v3core.model_params"):
+        assert model_params.resolve("probe-bool-false", cfg_bool, warn=False).thinking == model_params.THINKING_CLASSIC
+    assert not any("probe-bool-false" in r.getMessage() for r in caplog.records)
+
+    with caplog.at_level(logging.WARNING, logger="v3core.model_params"):
+        assert model_params.resolve("probe-bool-false", cfg_bool, warn=True).thinking == model_params.THINKING_CLASSIC
+    assert any("probe-bool-false" in r.getMessage() for r in caplog.records)
+
+
+def test_v3config_parses_topic_v2_and_deep_copies_nested_dicts(caplog):
+    import logging
+
+    src = {
+        "topic_v2": {"llm_max_tokens": 3200, "backfill_history": True},
+        "providers": {
+            "my-proxy": {
+                "api_mode": "chat_completions",
+                "base_url": "https://proxy.example/v1",
+                "supports": {"thinking": True},
+            }
+        },
+        "models": {"m": {"provider": "my-proxy", "extra": {"k": 1}}},
+    }
+    cfg = _config_from(src)
+    assert cfg.topic_v2["llm_max_tokens"] == 3200
+    assert cfg.prefetch.topic_v2_backfill_history is True
+
+    legacy = cfg.to_legacy_dict()
+    assert legacy["topic_v2"]["llm_max_tokens"] == 3200
+
+    # Mutating source or legacy nested dicts must not leak into cfg.
+    src["providers"]["my-proxy"]["supports"]["thinking"] = False
+    legacy["providers"]["my-proxy"]["supports"]["thinking"] = False
+    legacy["models"]["m"]["extra"]["k"] = 999
+    assert cfg.providers["my-proxy"]["supports"]["thinking"] is True
+    assert cfg.models["m"]["extra"]["k"] == 1
+
+    with caplog.at_level(logging.WARNING, logger="v3core.config_model"):
+        bad_cfg = _config_from({"topic_v2": ["not", "a", "mapping"]})
+    assert bad_cfg.topic_v2 == {}
+    assert bad_cfg.prefetch.topic_v2_backfill_history is False
+    assert any("topic_v2" in r.getMessage() for r in caplog.records)

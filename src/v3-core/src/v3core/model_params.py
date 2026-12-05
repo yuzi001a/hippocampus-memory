@@ -178,12 +178,25 @@ def resolve(model: str, cfg: Any = None, warn: bool = True) -> ModelParams:
             break
     if best_prefix:
         spec = table[best_prefix]
-        thinking = str(spec.get("thinking") or THINKING_CLASSIC).strip().lower()
-        if thinking not in (THINKING_ADAPTIVE, THINKING_CLASSIC):
-            # 静默回落过一次真实事故: 配置写 thinking: none 以为关掉了思考, 实际按 classic
-            # 走 auto→disabled，字段又在通道侧被丢弃，结果一直是"开"。宁可吵一声。
-            _warn_bad_thinking(best_prefix, thinking)
+        raw_thinking = spec.get("thinking")
+        if raw_thinking is None:
             thinking = THINKING_CLASSIC
+        elif isinstance(raw_thinking, bool):
+            # YAML 里写 thinking: false / true 会解析成 Python bool; 过去 False or "classic"
+            # 直接静默退回 classic 且不告警。
+            if warn:
+                _warn_bad_thinking(best_prefix, raw_thinking)
+            thinking = THINKING_CLASSIC
+        else:
+            thinking = str(raw_thinking).strip().lower()
+            if not thinking:
+                thinking = THINKING_CLASSIC
+            elif thinking not in (THINKING_ADAPTIVE, THINKING_CLASSIC):
+                # 静默回落过一次真实事故: 配置写 thinking: none 以为关掉了思考, 实际按 classic
+                # 走 auto→disabled，字段又在通道侧被丢弃，结果一直是"开"。宁可吵一声。
+                if warn:
+                    _warn_bad_thinking(best_prefix, thinking)
+                thinking = THINKING_CLASSIC
         declared_effort = "reasoning_effort" in spec
         effort = spec.get("reasoning_effort")
         effort_str = str(effort).strip().lower() if effort else None
@@ -210,7 +223,7 @@ def resolve(model: str, cfg: Any = None, warn: bool = True) -> ModelParams:
     )
 
 
-def _warn_bad_thinking(key: str, value: str) -> None:
+def _warn_bad_thinking(key: str, value: Any) -> None:
     label = f"thinking:{key}"
     with _WARN_LOCK:
         if label in _WARNED:

@@ -147,12 +147,19 @@ THINKING_CAPABLE_PREFIXES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _thinking_capable(family: str | None, model: str | None, api_mode: str) -> bool:
+def _thinking_capable(
+    family: str | None,
+    model: str | None,
+    api_mode: str,
+    *,
+    provider_name: str | None = None,
+    base_url: str | None = None,
+) -> bool:
     """这个 (通道, 传输, 模型) 组合能不能收 ``thinking`` 字段。"""
     if not family or api_mode != "chat_completions":
         return False
     prefixes = THINKING_CAPABLE_PREFIXES.get(family, ())
-    normalized = str(model or "").strip().lower()
+    normalized = normalize_model_id(provider_name or family, model, base_url).strip().lower()
     return any(normalized.startswith(prefix) for prefix in prefixes)
 
 
@@ -179,7 +186,13 @@ def apply_defaults(provider_name: str, spec: Mapping[str, Any], model: str | Non
     out.setdefault("session_header", SESSION_HEADER)
     if not isinstance(out.get("supports"), Mapping):
         out["supports"] = {name: True for name in DEFAULT_SUPPORTS.get(api_mode, frozenset())}
-    if _thinking_capable(family, model, api_mode):
+    if _thinking_capable(
+        family,
+        model,
+        api_mode,
+        provider_name=provider_name,
+        base_url=out.get("base_url"),
+    ):
         supports = dict(out["supports"])
         supports.setdefault("thinking", True)  # 显式 supports 仍可关掉这个能力
         out["supports"] = supports

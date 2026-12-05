@@ -380,6 +380,7 @@ class ConsolidationReport:
     max_qa_id: int
     failed_qa_ids: tuple[int, ...] = ()
     deterministic_failed_qa_ids: tuple[int, ...] = ()
+    truncation_failed_qa_ids: tuple[int, ...] = ()
 
 
 def encode_topic_v2_header(dossier: TopicDossier) -> str:
@@ -626,9 +627,13 @@ class GatewayLLMAdapter:
             completion_tokens = int(
                 usage.get("completion_tokens") or usage.get("output_tokens") or 0
             )
-            details = usage.get("completion_tokens_details")
-            if isinstance(details, Mapping):
-                reasoning_tokens = int(details.get("reasoning_tokens") or 0)
+            for details_key in ("completion_tokens_details", "output_tokens_details"):
+                details = usage.get(details_key)
+                if isinstance(details, Mapping):
+                    rt = int(details.get("reasoning_tokens") or 0)
+                    if rt:
+                        reasoning_tokens = rt
+                        break
         self.last_response_meta = {
             "finish_reason": str(getattr(res, "finish_reason", "") or ""),
             "text_chars": len(text),
@@ -640,7 +645,7 @@ class GatewayLLMAdapter:
 
 
 def _routing_input_char_limit(embed_cfg: Mapping[str, Any] | None) -> int:
-    """Character budget for one routing embedding call.
+    """Character budget for one routing/dossier embedding call.
 
     The provider answers an over-long input with a hard 400 that no retry can fix, and
     the topic worker turns that into a worker-level failure (five recovery cycles, then
@@ -650,12 +655,22 @@ def _routing_input_char_limit(embed_cfg: Mapping[str, Any] | None) -> int:
     character, so the same number is a safe character ceiling.
     """
     cfg = embed_cfg or {}
+    raw_max = cfg.get("max_input_tokens")
     try:
-        max_tokens = int(cfg.get("max_input_tokens") or 8192)
+        if raw_max is None or isinstance(raw_max, bool):
+            max_tokens = 8192
+        else:
+            max_tokens = int(raw_max)
+            if max_tokens <= 0:
+                max_tokens = 8192
     except (TypeError, ValueError):
         max_tokens = 8192
+    raw_margin = cfg.get("chunk_safety_margin")
     try:
-        margin = int(cfg.get("chunk_safety_margin") or 512)
+        if raw_margin is None or isinstance(raw_margin, bool):
+            margin = 512
+        else:
+            margin = max(0, int(raw_margin))
     except (TypeError, ValueError):
         margin = 512
     return max(256, max_tokens - margin)
@@ -665,11 +680,11 @@ def make_routing_embed_fn(
     embed_cfg: Mapping[str, Any],
     call_fn: Callable[..., list[float]] | None = None,
 ) -> Callable[[str], list[float]]:
-    """Build the ``embed_fn`` used for topic routing / dossier vectors.
+    """Build the ``embed_fn`` used for QA routing and topic dossier vectors.
 
     Clamps oversized text to the model window before calling the provider.  This embedding
-    is routing signal only — never the stored QA/topic vector — so truncating the tail is
-    safe, whereas a 400 here stops the whole consolidation worker.
+    is used for QA routing and topic dossier vectors — never the stored QA source vector —
+    so truncating the tail is safe, whereas a 400 here stops the whole consolidation worker.
 
     ``call_fn`` lets a host module pass its own ``call_embedding`` symbol instead of the
     one imported here, so hosts that expose it as a patchable module attribute keep
@@ -739,6 +754,8 @@ def _format_iso_ts(raw: Any) -> str:
         return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return str(raw or "")
 
+
+_TRUNCATION_FINISH_REASONS = frozenset({"length", "incomplete", "max_tokens"})
 
 _DETERMINISTIC_ERROR_CODES = frozenset({
     "invalid_api_key",
@@ -1067,6 +1084,7 @@ class TopicConsolidatorV2:
             ensure_ascii=False,
         )
         self._last_llm_failure_kind = ""
+        self._last_llm_failure_reason = ""
         try:
             raw = self.llm_fn(
                 [
@@ -1085,7 +1103,7 @@ class TopicConsolidatorV2:
             # A budget-truncated reply (reasoning consumed max_tokens, or nothing came
             # back at all) is a scale problem, not a content-deterministic one.  Classify
             # it transient so the QA is retried later instead of being dead-lettered
-            # forever, and always leave the diagnostics in the log — the silent form of
+            # immediately, and always leave the diagnostics in the log — the silent form of
             # this failure is indistinguishable from "the model had nothing to say".
             meta = dict(getattr(self.llm_fn, "last_response_meta", None) or {})
             finish_reason = str(meta.get("finish_reason") or "")
@@ -1093,10 +1111,11 @@ class TopicConsolidatorV2:
             # Only the gateway adapter can tell us *why* the reply was unusable.  Without
             # its metadata stay conservative (deterministic) rather than retrying an
             # unknown failure forever; with it, an exhausted budget is transient.
-            reported_truncation = finish_reason.lower() == "length" or (
+            reported_truncation = finish_reason.lower() in _TRUNCATION_FINISH_REASONS or (
                 "text_chars" in meta and text_chars <= 0
             )
             self._last_llm_failure_kind = "transient" if reported_truncation else "deterministic"
+            self._last_llm_failure_reason = "truncation" if reported_truncation else ""
             logger.warning(
                 "topic_v2: Phase 1 output is not parseable JSON for qa_id=%s "
                 "(raw_chars=%d finish_reason=%s completion_tokens=%s reasoning_tokens=%s "
@@ -1511,6 +1530,7 @@ class TopicConsolidatorV2:
         processed = 0
         failed_qa_ids: list[int] = []
         deterministic_failed_qa_ids: list[int] = []
+        truncation_failed_qa_ids: list[int] = []
         max_qa_id = max((d.last_evidence_qa_id for d in dossiers), default=0)
 
         for qa in ordered:
@@ -1523,6 +1543,8 @@ class TopicConsolidatorV2:
                     failed_qa_ids.append(qid)
                     if getattr(self, "_last_llm_failure_kind", "") == "deterministic":
                         deterministic_failed_qa_ids.append(qid)
+                    elif getattr(self, "_last_llm_failure_reason", "") == "truncation":
+                        truncation_failed_qa_ids.append(qid)
                 # Preserve exact chronological watermark: halt before advancing past failed QA.
                 break
             if note is None or note.action == "skip" or note.update_type == "skip":
@@ -1556,6 +1578,7 @@ class TopicConsolidatorV2:
             max_qa_id=max_qa_id,
             failed_qa_ids=tuple(failed_qa_ids),
             deterministic_failed_qa_ids=tuple(deterministic_failed_qa_ids),
+            truncation_failed_qa_ids=tuple(truncation_failed_qa_ids),
         )
         return dossiers, report
 
@@ -2405,6 +2428,30 @@ def _read_local_failure_state(state_path: Path) -> tuple[dict[int, int], list[in
     return counts, dead_letters
 
 
+def _read_local_truncation_counts(state_path: Path) -> dict[int, int]:
+    """Read persisted ``qa_truncation_counts`` from local ``topic_v2_state.json``."""
+    if not state_path.is_file():
+        return {}
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    counts: dict[int, int] = {}
+    raw_counts = raw.get("qa_truncation_counts")
+    if isinstance(raw_counts, Mapping):
+        for k, v in raw_counts.items():
+            try:
+                qid = int(k)
+                cnt = int(v)
+                if qid > 0 and cnt > 0:
+                    counts[qid] = cnt
+            except Exception:
+                continue
+    return counts
+
+
 def ensure_topic_v2_baseline_watermark(
     pg: Any,
     *,
@@ -2500,6 +2547,7 @@ def consolidate_pg_incremental(
     backfill_history: bool = False,
     pending_answer_grace_s: float = 900.0,
     max_qa_failures: int = 3,
+    max_truncation_failures: int = 6,
 ) -> dict[str, Any]:
     """Incrementally consolidate new PG ``qa_pairs`` into ``TopicDossier``s and PG tables.
 
@@ -2521,6 +2569,7 @@ def consolidate_pg_incremental(
     with dir_lock, _state_dir_file_lock(root):
         last_qa_id, has_local_state = _parse_local_topic_v2_state(state_path)
         qa_failure_counts, local_dead_letters = _read_local_failure_state(state_path)
+        qa_truncation_counts = _read_local_truncation_counts(state_path)
 
         eff_embed_model = str(embed_model or "").strip()
         consolidator = TopicConsolidatorV2(
@@ -2828,6 +2877,7 @@ def consolidate_pg_incremental(
                         "reprocess_qa_ids": reprocess_qa_ids,
                         "dead_letter_qa_ids": dead_letter_qa_ids,
                         "qa_failure_counts": {str(k): int(v) for k, v in qa_failure_counts.items()},
+                        "qa_truncation_counts": {str(k): int(v) for k, v in qa_truncation_counts.items()},
                     },
                 )
             return {
@@ -2893,6 +2943,9 @@ def consolidate_pg_incremental(
         combined_det_failed = set(rep_report.deterministic_failed_qa_ids if rep_report else ()) | set(
             new_report.deterministic_failed_qa_ids if new_report else ()
         )
+        combined_trunc_failed = set(rep_report.truncation_failed_qa_ids if rep_report else ()) | set(
+            new_report.truncation_failed_qa_ids if new_report else ()
+        )
         remaining_failed = list(combined_failed)
         newly_dead_lettered: list[int] = []
         dead_letter_advance_max = last_qa_id
@@ -2903,6 +2956,7 @@ def consolidate_pg_incremental(
                 if qid not in dead_letter_qa_ids:
                     dead_letter_qa_ids.append(qid)
                 qa_failure_counts.pop(qid, None)
+                qa_truncation_counts.pop(qid, None)
                 remaining_failed = [x for x in remaining_failed if x != qid]
                 if qid in set(reprocess_qa_ids) and qid not in succeeded_reprocess_ids:
                     succeeded_reprocess_ids.append(qid)
@@ -2912,6 +2966,26 @@ def consolidate_pg_incremental(
                     "topic_v2: dead-lettering poison qa_id=%s after %d deterministic failures",
                     qid,
                     max_qa_failures,
+                )
+        for qid in sorted(combined_trunc_failed):
+            if qid in set(newly_dead_lettered):
+                continue
+            qa_truncation_counts[qid] = qa_truncation_counts.get(qid, 0) + 1
+            if max_truncation_failures > 0 and qa_truncation_counts[qid] >= max_truncation_failures:
+                newly_dead_lettered.append(qid)
+                if qid not in dead_letter_qa_ids:
+                    dead_letter_qa_ids.append(qid)
+                qa_truncation_counts.pop(qid, None)
+                qa_failure_counts.pop(qid, None)
+                remaining_failed = [x for x in remaining_failed if x != qid]
+                if qid in set(reprocess_qa_ids) and qid not in succeeded_reprocess_ids:
+                    succeeded_reprocess_ids.append(qid)
+                if qid > dead_letter_advance_max:
+                    dead_letter_advance_max = qid
+                logger.warning(
+                    "topic_v2: dead-lettering repeatedly truncated qa_id=%s after %d budget-truncation failures",
+                    qid,
+                    max_truncation_failures,
                 )
         dead_letter_qa_ids = sorted(set(dead_letter_qa_ids))
 
@@ -2928,6 +3002,7 @@ def consolidate_pg_incremental(
             max_qa_id=new_report.max_qa_id if new_report is not None else max(last_qa_id, skipped_empty_max_id),
             failed_qa_ids=tuple(remaining_failed),
             deterministic_failed_qa_ids=tuple(sorted(combined_det_failed - set(newly_dead_lettered))),
+            truncation_failed_qa_ids=tuple(sorted(combined_trunc_failed - set(newly_dead_lettered))),
         )
         changed_dossiers = [
             d
@@ -2948,6 +3023,9 @@ def consolidate_pg_incremental(
         for qid in list(qa_failure_counts.keys()):
             if (qid <= new_max_qa or qid in set(succeeded_reprocess_ids)) and qid not in set(remaining_failed):
                 qa_failure_counts.pop(qid, None)
+        for qid in list(qa_truncation_counts.keys()):
+            if (qid <= new_max_qa or qid in set(succeeded_reprocess_ids)) and qid not in set(remaining_failed):
+                qa_truncation_counts.pop(qid, None)
         consumed_reprocess_qa_ids = sorted(set(pre_consumed_reprocess_ids) | set(succeeded_reprocess_ids))
         remaining_reprocess_qa_ids = [rid for rid in reprocess_qa_ids if rid not in set(consumed_reprocess_qa_ids)]
         upserted_claims = 0
@@ -3193,6 +3271,7 @@ def consolidate_pg_incremental(
                     "reprocess_qa_ids": remaining_reprocess_qa_ids,
                     "dead_letter_qa_ids": dead_letter_qa_ids,
                     "qa_failure_counts": {str(k): int(v) for k, v in qa_failure_counts.items()},
+                    "qa_truncation_counts": {str(k): int(v) for k, v in qa_truncation_counts.items()},
                 },
             )
 

@@ -271,6 +271,8 @@ class V3Config:
     # 通道形状, 实际一直走内置默认)。profiles 又只能通过 _cfg_section(getattr) 读,
     # 所以缺字段 = 静默回落到内置画像。
     providers: dict[str, dict] = field(default_factory=dict)
+    # Topic V2 整合参数 (config.yaml 的 topic_v2: 段) — 见 v3core.topic_v2
+    topic_v2: dict[str, Any] = field(default_factory=dict)
     # 兼容老字段 cfg.get("prompts", {}).get("extract") — 仍可单值配置到 prompts_extract
     prompts_extract: str = ""
     half_life: int = 30  # P3 — 时间衰减半衰期 (recall_pool)
@@ -300,10 +302,12 @@ class V3Config:
             "half_life": self.half_life,
             # models: 是用户可见的配置面; escape hatch 丢了它, 任何走 to_legacy_dict
             # 的下游 (迁移脚本 / LLMClient / init 重写 config.yaml) 都会退回内置表。
-            "models": {k: dict(v) for k, v in (self.models or {}).items()},
+            "models": {k: copy.deepcopy(v) for k, v in (self.models or {}).items()},
             # providers: 同理 —— 丢了它, 走 legacy dict 的下游会把用户配置的通道形状
             # (api_mode / base_url / supports) 当成没配过, 静默回到内置画像。
-            "providers": {k: dict(v) for k, v in (self.providers or {}).items()},
+            "providers": {k: copy.deepcopy(v) for k, v in (self.providers or {}).items()},
+            # topic_v2: 同理 —— 丢了它, llm_max_tokens 等字段会在 typed 配置路径被静默吞掉。
+            "topic_v2": copy.deepcopy(self.topic_v2 or {}),
             "storage": {
                 "pg": self.pg.to_legacy_dict() if self.pg else {},
                 "embed": self.embed.to_legacy_dict() if self.embed else {},
@@ -397,6 +401,13 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             "收到 %s — 已忽略, 全部按内置画像解析", type(providers_raw).__name__,
         )
         providers_raw = {}
+    topic_v2_raw = src.get("topic_v2") or {}
+    if not isinstance(topic_v2_raw, dict):
+        logger.warning(
+            "config: topic_v2: 段应该是 mapping (如 {llm_max_tokens, backfill_history...}), "
+            "收到 %s — 已忽略, 全部按默认值解析", type(topic_v2_raw).__name__,
+        )
+        topic_v2_raw = {}
 
     # -- LLM --
     _llm_max_tokens = llm_raw.get("max_tokens")
@@ -497,7 +508,7 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         topic_v2_backfill_history=_coerce_bool(
             prefetch_raw.get("topic_v2_backfill_history")
             if "topic_v2_backfill_history" in prefetch_raw
-            else (src.get("topic_v2") or {}).get("backfill_history"),
+            else topic_v2_raw.get("backfill_history"),
             False,
         ),
     )
@@ -535,10 +546,11 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         # 兼容老字段: extract 单值同时保留在 prompts_extract
         prompts_extract=str(prompts.get("extract", "") or ""),
         half_life=half_life if half_life > 0 else 30,
-        models={str(k): dict(v) for k, v in models_raw.items() if isinstance(v, dict)},
+        models={str(k): copy.deepcopy(v) for k, v in models_raw.items() if isinstance(v, dict)},
         providers={
-            str(k): dict(v) for k, v in providers_raw.items() if isinstance(v, dict)
+            str(k): copy.deepcopy(v) for k, v in providers_raw.items() if isinstance(v, dict)
         },
+        topic_v2={str(k): copy.deepcopy(v) for k, v in topic_v2_raw.items()},
     )
 
 
