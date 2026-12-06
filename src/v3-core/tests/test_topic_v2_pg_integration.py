@@ -3167,3 +3167,126 @@ def test_pg16_v441_delivery_backfill_and_health_visibility(
         cur = lease.connection.cursor()
         hits = vector_delivery_candidates(cur, _vec_literal(vec_1024), limit=5, min_cosine=0.5)
         assert any(h["source_id"] == dg.source_id for h in hits)
+
+
+def test_pg16_phase3a_m04_interval_and_topic_claims_effective_at(
+    pg_pool: PgPool, tmp_path: Path
+):
+    """PG16 integration test for Phase 3A (v4.5.0):
+    1) M04-2 interval query (from_ts/to_ts) across explicit memory A->B->C with effective_at;
+    2) Topic V2 public.topic_claims.effective_at persisted via v3_topic_correct and queried via
+       v3_get(target='topic_timeline', as_of/from_ts/to_ts, basis='effective').
+    """
+    from v3core.active_memory_store import ActiveMemoryReader, ActiveMemoryWriter, REQUIRED_CORRECTION_AUTHORITY
+    from v3core.tools.api_get import handle_v3_get
+    from v3core.tools.topic_correct import handle_v3_topic_correct
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("DELETE FROM public.topic_claim_evidence")
+        cur.execute("DELETE FROM public.topic_claims")
+        cur.execute("DELETE FROM public.topics")
+        cur.execute("DELETE FROM public.derived_memory_invalidations")
+        cur.execute("DELETE FROM public.memory_relations")
+        cur.execute("DELETE FROM public.explicit_memories")
+        lease.connection.commit()
+
+    # 1) M04-2 interval query on real PG16
+    writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+    m_a = writer.create(category="arch", title="队列v1", content="采用 RabbitMQ")
+    assert m_a.success is True
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute(
+            "UPDATE public.explicit_memories SET created_at = %s WHERE memory_id = %s",
+            ("2026-05-01T00:00:00+00:00", m_a.memory_id),
+        )
+        lease.connection.commit()
+    t_eff_ab = "2026-06-01T00:00:00+00:00"
+    t_eff_bc = "2026-07-01T00:00:00+00:00"
+    c_ab = writer.correct(
+        m_a.memory_id,
+        "改用 Kafka",
+        effective_at=t_eff_ab,
+        authority=REQUIRED_CORRECTION_AUTHORITY,
+    )
+    assert c_ab["success"] is True
+    c_bc = writer.correct(
+        c_ab["new_memory_id"],
+        "改用 NATS JetStream",
+        effective_at=t_eff_bc,
+        authority=REQUIRED_CORRECTION_AUTHORITY,
+    )
+    assert c_bc["success"] is True
+
+    cfg_dict = {"basePath": str(tmp_path)}
+    iv_res = json.loads(handle_v3_get(
+        {
+            "target": "memory",
+            "memory_id": m_a.memory_id,
+            "from_ts": "2026-05-15T00:00:00+00:00",
+            "to_ts": "2026-07-15T00:00:00+00:00",
+            "basis": "effective",
+        },
+        pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
+    ))
+    assert iv_res["success"] is True
+    assert iv_res["final_memory_id"] == c_bc["new_memory_id"]
+    assert len(iv_res["transitions"]) == 2
+    assert [s["memory_id"] for s in iv_res["segments"]] == [
+        m_a.memory_id, c_ab["new_memory_id"], c_bc["new_memory_id"]
+    ]
+
+    # 2) Topic V2 claim effective_at persistence + topic_timeline query on real PG16
+    r_cr = json.loads(handle_v3_topic_correct(
+        {
+            "action": "create",
+            "title": "相位3时序测试",
+            "summary": "初始使用 SQLite",
+            "body": "初始使用 SQLite 存储",
+            "effective_at": "2026-05-01T00:00:00+00:00",
+        },
+        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p3-fp", runtime_context=True,
+    ))
+    assert r_cr["success"] is True
+    tid = r_cr["topic_id"]
+
+    r_cc = json.loads(handle_v3_topic_correct(
+        {
+            "action": "correct_claim",
+            "topic_id": tid,
+            "old_claim_text": "SQLite",
+            "new_claim_text": "生产切换 PostgreSQL 16",
+            "reason": "并发扩展",
+            "effective_at": "2026-06-15T00:00:00+00:00",
+        },
+        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p3-fp", runtime_context=True,
+    ))
+    assert r_cc["success"] is True
+
+    tl_may = json.loads(handle_v3_get(
+        {
+            "target": "topic_timeline",
+            "topic_id": tid,
+            "as_of": "2026-05-20T00:00:00+00:00",
+            "basis": "effective",
+        },
+        pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
+    ))
+    assert tl_may["success"] is True
+    assert [c["claim_id"] for c in tl_may["active_at_as_of"]] == [r_cc["superseded_claim_id"]]
+    assert [c["claim_id"] for c in tl_may["future_claims"]] == [r_cc["new_claim_id"]]
+
+    tl_iv = json.loads(handle_v3_get(
+        {
+            "target": "topic_timeline",
+            "topic_id": tid,
+            "from_ts": "2026-05-01T00:00:00+00:00",
+            "to_ts": "2026-06-30T00:00:00+00:00",
+            "basis": "effective",
+        },
+        pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
+    ))
+    assert tl_iv["success"] is True
+    assert len(tl_iv["claims_in_interval"]) == 2
+    assert any(ev["event"] == "claim_superseded" for ev in tl_iv["events"])
