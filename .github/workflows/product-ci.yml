@@ -296,7 +296,12 @@ jobs:
               tests/test_e1_generated_context_contract.py \
               tests/test_e1_identity_block_boundary.py \
               tests/test_livebuffer_semantic_dedupe.py \
-              tests/test_health_prefetch_selfcheck.py
+              tests/test_health_prefetch_selfcheck.py \
+              tests/test_reliability_models.py \
+              tests/test_reliability_health.py \
+              tests/test_reliability_diagnose.py \
+              tests/test_reliability_perf.py \
+              tests/test_reliability_secret_scan.py
 
       - name: focused-tests-g5b-evaluator
         working-directory: src/v3-core

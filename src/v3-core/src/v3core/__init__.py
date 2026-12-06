@@ -779,6 +779,15 @@ class V3Core:
         # Runtime-backed Core uses the Runtime-owned cache/refresher.
         if getattr(self, "_runtime", None) is None:
             self._start_topic_recall_refresher()
+        # Ensure the Topic V2 worker is running on boot so pre-existing or
+        # cross-process backlog drains via the periodic fallback poll even
+        # during quiet periods with no LiveBuffer flushes.
+        try:
+            cfg_v2 = getattr(self, "_config", None) or getattr(self, "config", None)
+            if self._is_topic_v2_enabled(cfg_v2) and not getattr(self, "_topic_v2_stop_requested", False):
+                self._ensure_topic_v2_worker()
+        except Exception as e:
+            logger.warning("Topic V2 后台 worker 启动失败 (不阻塞): %s", _safe_err(e)[:100])
 
     def _run_e1(self) -> str:
         """调用 e1 合成印 + dreamer 置信度验证 — 外部 cron 也通过此路径"""
@@ -3736,15 +3745,61 @@ class V3Core:
                 worker.start()
             return wake_ev
 
-    def reset_topic_v2_worker_recovery(self, *, wake: bool = False) -> None:
+    def reset_topic_v2_worker_recovery(self, *, wake: bool = False) -> bool:
         """Reset Topic V2 background worker recovery budget after manual remediation."""
         self._topic_v2_recovery_reset = True
         self._topic_v2_paused_reason = ""
         self._topic_v2_pending_recovery = False
-        if wake:
-            wake_ev = getattr(self, "_topic_v2_wake", None)
-            if wake_ev is not None:
-                wake_ev.set()
+        if not wake:
+            return False
+        if getattr(self, "_topic_v2_stop_requested", False) or self._is_core_fenced():
+            return False
+        wake_ev = getattr(self, "_topic_v2_wake", None)
+        worker = getattr(self, "_topic_v2_worker", None)
+        has_runtime = (
+            wake_ev is not None
+            or worker is not None
+            or getattr(self, "_live_buffer", None) is not None
+            or getattr(self, "_initialized", False)
+        )
+        if not has_runtime:
+            return False
+        if worker is not None and worker.is_alive() and wake_ev is not None:
+            wake_ev.set()
+            return True
+        if wake_ev is not None and worker is None:
+            wake_ev.set()
+            return True
+        cfg_v2 = getattr(self, "_config", None) or getattr(self, "config", None)
+        if self._is_topic_v2_enabled(cfg_v2):
+            self._ensure_topic_v2_worker().set()
+            return True
+        return False
+
+    def wake_topic_v2_worker(self) -> bool:
+        """Wake (or lazily start) the Topic V2 worker when enabled and not paused."""
+        if getattr(self, "_topic_v2_stop_requested", False) or self._is_core_fenced():
+            return False
+        if getattr(self, "_topic_v2_paused_reason", ""):
+            return False
+        cfg_v2 = getattr(self, "_config", None) or getattr(self, "config", None)
+        if not self._is_topic_v2_enabled(cfg_v2):
+            return False
+        wake_ev = getattr(self, "_topic_v2_wake", None)
+        worker = getattr(self, "_topic_v2_worker", None)
+        has_runtime = (
+            wake_ev is not None
+            or worker is not None
+            or getattr(self, "_live_buffer", None) is not None
+            or getattr(self, "_initialized", False)
+        )
+        if not has_runtime:
+            return False
+        if wake_ev is not None and worker is None:
+            wake_ev.set()
+            return True
+        self._ensure_topic_v2_worker().set()
+        return True
 
     def get_topic_v2_status(self) -> dict:
         """Return a compact Topic V2 health & worker status snapshot."""
@@ -3754,8 +3809,49 @@ class V3Core:
         pg = getattr(self, "_pg", None) or getattr(self, "pg", None)
         return get_topic_v2_health_snapshot(cfg, pg=pg, core=self)
 
+    def retry_topic_v2_dead_letters(
+        self,
+        qa_ids=None,
+        *,
+        all_dead_letters: bool = False,
+        dry_run: bool = False,
+        wake: bool = True,
+    ) -> dict:
+        """Re-enqueue dead-lettered QAs and wake the live Topic V2 worker."""
+        from .config import _resolve_data_dir
+        from .topic_v2 import retry_dead_letter_qas
+
+        cfg = getattr(self, "_config", None) or getattr(self, "config", None)
+        pg = getattr(self, "_pg_pool", None) or getattr(self, "_pg", None)
+        if pg is None and getattr(self, "_initialized", False):
+            pg = getattr(self, "pg", None)
+        state_dir = _resolve_data_dir(cfg)
+        return retry_dead_letter_qas(
+            pg,
+            state_dir,
+            qa_ids=qa_ids,
+            all_dead_letters=all_dead_letters,
+            dry_run=dry_run,
+            core=self,
+            wake=wake,
+        )
+
+    def _has_topic_v2_pending_work(self) -> bool:
+        """Read-only check used by the worker fallback poll for missed/cross-process QAs."""
+        from .config import _resolve_data_dir
+        from .topic_v2 import has_topic_v2_pending_work
+
+        pg = getattr(self, "_pg_pool", None) or getattr(self, "_pg", None)
+        if pg is None and getattr(self, "_initialized", False):
+            pg = getattr(self, "pg", None)
+        if pg is None:
+            return False
+        cfg = getattr(self, "_config", None) or getattr(self, "config", None)
+        state_dir = _resolve_data_dir(cfg)
+        return has_topic_v2_pending_work(pg, state_dir)
+
     def _topic_v2_worker_loop(self) -> None:
-        from .topic_v2 import _is_deterministic_error
+        from .topic_v2 import _is_deterministic_error, _resolve_topic_v2_worker_poll_interval_s
 
         stop_ev = self._topic_v2_stop
         wake_ev = self._topic_v2_wake
@@ -3766,6 +3862,13 @@ class V3Core:
         recovery_base = float(getattr(self, "_topic_v2_recovery_cooldown_s", 30.0))
         recovery_max = float(getattr(self, "_topic_v2_recovery_max_s", 300.0))
         max_recovery_cycles = int(getattr(self, "_topic_v2_max_recovery_cycles", 5))
+        override_poll = getattr(self, "_topic_v2_poll_interval_s", None)
+        if override_poll is not None:
+            poll_interval = max(0.0, float(override_poll))
+        else:
+            cfg_v2 = getattr(self, "_config", None) or getattr(self, "config", None)
+            poll_interval = _resolve_topic_v2_worker_poll_interval_s(cfg_v2)
+        last_poll_at = time.monotonic()
         pending_retry_at: float | None = None
         cooldown_step = 0
         recovery_cycles = 0
@@ -3776,6 +3879,8 @@ class V3Core:
 
         while not stop_ev.is_set():
             wait_s = 0.5
+            if poll_interval > 0.0:
+                wait_s = min(wait_s, max(0.01, poll_interval))
             if pending_retry_at is not None:
                 remaining = pending_retry_at - time.monotonic()
                 if remaining <= 0.0:
@@ -3783,14 +3888,29 @@ class V3Core:
                     is_recovery_wake = True
                     wake_ev.set()
                 else:
-                    wait_s = min(0.5, remaining)
+                    wait_s = min(wait_s, remaining)
             if not wake_ev.is_set():
                 if not wake_ev.wait(timeout=wait_s):
                     if pending_retry_at is not None and time.monotonic() >= pending_retry_at:
                         pending_retry_at = None
                         is_recovery_wake = True
                         wake_ev.set()
-                    continue
+                    elif (
+                        poll_interval > 0.0
+                        and pending_retry_at is None
+                        and not getattr(self, "_topic_v2_paused_reason", "")
+                        and not getattr(self, "_topic_v2_stop_requested", False)
+                        and not self._is_core_fenced()
+                        and (time.monotonic() - last_poll_at) >= poll_interval
+                    ):
+                        last_poll_at = time.monotonic()
+                        try:
+                            if self._has_topic_v2_pending_work():
+                                wake_ev.set()
+                        except Exception as _poll_e:
+                            logger.debug("_topic_v2_worker fallback poll error: %s", _safe_err(_poll_e)[:100])
+                    if not wake_ev.is_set():
+                        continue
             while wake_ev.is_set() and not stop_ev.is_set():
                 if getattr(self, "_topic_v2_recovery_reset", False):
                     self._topic_v2_recovery_reset = False
@@ -3893,6 +4013,7 @@ class V3Core:
                                 delay,
                             )
                 finally:
+                    last_poll_at = time.monotonic()
                     busy_ev.clear()
 
     def wait_topic_v2_idle(self, timeout: float = 2.0) -> bool:
@@ -5617,6 +5738,11 @@ class V3Core:
                         maybe_compress(self._config)
                 except Exception as e:
                     logger.warning("maybe_compress 触发失败(非阻塞): %s", _safe_err(e))
+            if new_insert_committed and a and not self._is_core_fenced():
+                try:
+                    self.wake_topic_v2_worker()
+                except Exception:
+                    pass
 
         # keep original duplicate handling outside PG block (already acked)
 

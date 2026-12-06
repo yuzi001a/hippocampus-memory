@@ -3663,10 +3663,46 @@ def test_v3_topic_maintain_resets_paused_worker_on_success(tmp_path: Path):
     core._config = from_legacy_dict(
         {"basePath": str(tmp_path), "storage": {"embed": {"endpoint": "http://fake", "model": "m"}}}
     )
+    core._topic_v2_wake = threading.Event()
+
+    # 1) reset_worker=False must NOT clear paused state, and must not wake a paused worker.
     core._topic_v2_paused_reason = "recovery_budget_exhausted"
     core._topic_v2_pending_recovery = True
     core._topic_v2_recovery_reset = False
+    raw_no_reset = handle_v3_topic_maintain(
+        {"dry_run": False, "reset_worker": False},
+        core=core,
+        pool=_MinPool(),
+        embed_fn=_embed,
+        llm_fn=None,
+    )
+    res_no_reset = json.loads(raw_no_reset)
+    assert res_no_reset["engine"] == "topic_v2"
+    assert res_no_reset["worker_recovery_reset"] is False
+    assert res_no_reset["worker_woken"] is False
+    assert core._topic_v2_paused_reason == "recovery_budget_exhausted"
+    assert core._topic_v2_wake.is_set() is False
 
+    # 2) reset_worker=False on a non-paused worker wakes it without claiming recovery_reset.
+    core._topic_v2_paused_reason = ""
+    core._topic_v2_pending_recovery = False
+    raw_wake_only = handle_v3_topic_maintain(
+        {"dry_run": False, "reset_worker": False},
+        core=core,
+        pool=_MinPool(),
+        embed_fn=_embed,
+        llm_fn=None,
+    )
+    res_wake_only = json.loads(raw_wake_only)
+    assert res_wake_only["worker_recovery_reset"] is False
+    assert res_wake_only["worker_woken"] is True
+    assert core._topic_v2_wake.is_set() is True
+
+    # 3) reset_worker=True explicitly resets paused state AND wakes with wake=True.
+    core._topic_v2_wake.clear()
+    core._topic_v2_paused_reason = "recovery_budget_exhausted"
+    core._topic_v2_pending_recovery = True
+    core._topic_v2_recovery_reset = False
     raw = handle_v3_topic_maintain(
         {"dry_run": False, "reset_worker": True},
         core=core,
@@ -3677,6 +3713,246 @@ def test_v3_topic_maintain_resets_paused_worker_on_success(tmp_path: Path):
     res = json.loads(raw)
     assert res["engine"] == "topic_v2"
     assert res["worker_recovery_reset"] is True
+    assert res["worker_woken"] is True
     assert core._topic_v2_paused_reason == ""
     assert core._topic_v2_pending_recovery is False
     assert core._topic_v2_recovery_reset is True
+    assert core._topic_v2_wake.is_set() is True
+
+
+def test_topic_v2_health_snapshot_stale_backlog_degrades(tmp_path: Path):
+    from datetime import datetime, timezone
+    from v3core.topic_v2 import get_topic_v2_health_snapshot
+
+    state_dir = tmp_path / "tv2_stale"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    now_dt = datetime(2026, 12, 6, 8, 0, 0, tzinfo=timezone.utc)
+    oldest_dt = datetime(2026, 12, 6, 7, 40, 0, tzinfo=timezone.utc)  # 20 min ago
+
+    class _Cur:
+        def __init__(self, state_ref):
+            self._s = state_ref
+            self._row = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            q = " ".join(str(sql).split()).lower()
+            if "to_regclass('public.topic_claims')" in q:
+                self._row = ("topic_claims", "topic_claim_evidence")
+            elif "to_regclass('public.topic_v2_state')" in q:
+                self._row = ("topic_v2_state",)
+            elif "from public.topic_v2_state" in q:
+                self._row = (10, [], [], [], now_dt)
+            elif "max(id)" in q:
+                self._row = (11,)
+            elif "count(*)" in q and "min(" in q:
+                self._row = (1, self._s["oldest"])
+            else:
+                self._row = (0,)
+
+        def fetchone(self):
+            return self._row
+
+    class _Conn:
+        autocommit = True
+
+        def __init__(self, state_ref):
+            self._s = state_ref
+
+        def cursor(self):
+            return _Cur(self._s)
+
+    class _Pool:
+        def __init__(self, state_ref):
+            self._s = state_ref
+
+        @contextlib.contextmanager
+        def lease(self, timeout=10.0):
+            yield SimpleNamespace(connection=_Conn(self._s))
+
+    pg_state = {"oldest": oldest_dt}
+    pg = _Pool(pg_state)
+    snap_stale = get_topic_v2_health_snapshot(
+        {"basePath": str(state_dir)}, pg=pg, state_dir=state_dir, now=now_dt
+    )
+    assert snap_stale["status"] == "degraded"
+    assert snap_stale["stale_backlog"] is True
+    assert snap_stale["backlog"] == 1
+    assert snap_stale["backlog_age_s"] == 1200.0
+    assert "stale_backlog" in snap_stale["degraded_reasons"]
+
+    # Custom threshold > 20 min keeps it ok.
+    snap_custom = get_topic_v2_health_snapshot(
+        {"basePath": str(state_dir), "topic_v2": {"backlog_stale_minutes": 30}},
+        pg=pg,
+        state_dir=state_dir,
+        now=now_dt,
+    )
+    assert snap_custom["status"] == "ok"
+    assert snap_custom["stale_backlog"] is False
+
+    # Recent backlog (5 min ago) keeps default 15 min threshold ok.
+    pg_state["oldest"] = datetime(2026, 12, 6, 7, 55, 0, tzinfo=timezone.utc)
+    snap_fresh = get_topic_v2_health_snapshot(
+        {"basePath": str(state_dir)}, pg=pg, state_dir=state_dir, now=now_dt
+    )
+    assert snap_fresh["status"] == "ok"
+    assert snap_fresh["stale_backlog"] is False
+    assert snap_fresh["backlog_age_s"] == 300.0
+
+
+def test_topic_v2_worker_fallback_poll_wakes_without_event(tmp_path: Path):
+    import v3core
+    from v3core.config_model import from_legacy_dict
+
+    core = v3core.V3Core.__new__(v3core.V3Core)
+    core._config = from_legacy_dict(
+        {"basePath": str(tmp_path), "prefetch": {"topic_v2_mode": True}}
+    )
+    core._topic_v2_poll_interval_s = 0.03
+    core._topic_v2_retry_base_s = 0.01
+
+    pending_calls = {"n": 0}
+    consolidate_done = threading.Event()
+    consolidate_calls = {"n": 0}
+
+    def _fake_pending():
+        pending_calls["n"] += 1
+        return pending_calls["n"] == 1
+
+    def _fake_consolidate(**kwargs):
+        consolidate_calls["n"] += 1
+        consolidate_done.set()
+        return {"processed_qas": 1, "failed_qa_ids": []}
+
+    core._has_topic_v2_pending_work = _fake_pending
+    core.consolidate_topics_v2 = _fake_consolidate
+    core._ensure_topic_v2_worker()
+    try:
+        assert consolidate_done.wait(timeout=2.0), "fallback poll should wake worker without wake_ev.set()"
+        assert consolidate_calls["n"] == 1
+        assert core.wait_topic_v2_idle(timeout=1.0)
+    finally:
+        core._stop_topic_v2_worker(timeout=1.0)
+
+
+def test_flush_pending_qa_wakes_topic_v2_worker(tmp_path: Path):
+    import v3core
+    from v3core.config_model import from_legacy_dict
+
+    core = v3core.V3Core.__new__(v3core.V3Core)
+    core._config = from_legacy_dict(
+        {"basePath": str(tmp_path), "prefetch": {"topic_v2_mode": True}}
+    )
+    core._core_fenced = False
+    core._topic_v2_baseline_checked = True
+    core._qa_durability_lock = threading.RLock()
+    core._topic_v2_wake = threading.Event()
+
+    class _Cur:
+        def __init__(self):
+            self._row = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            self._row = None
+
+        def fetchone(self):
+            return self._row
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    class _Pg:
+        def is_connected(self):
+            return True
+
+        @contextlib.contextmanager
+        def lease(self, timeout=10.0):
+            yield SimpleNamespace(connection=_Conn())
+
+    core._pg_pool = _Pg()
+    core._pg = core._pg_pool
+    core.schema_status = lambda: None
+    core._ack_qa_pending = lambda *a, **kw: None
+    core._mark_qa_embedding_started = lambda *a, **kw: None
+    core._mark_qa_embedding_failure = lambda *a, **kw: None
+
+    # Empty answer should NOT wake worker.
+    core._flush_pending_qa("s1", {"q": "hello", "a": "", "q_turn": 1, "q_msg_id": "m1"})
+    assert core._topic_v2_wake.is_set() is False
+
+    # Completed QA insert should wake worker immediately.
+    core._flush_pending_qa("s1", {"q": "hello", "a": "world", "q_turn": 2, "q_msg_id": "m2"})
+    assert core._topic_v2_wake.is_set() is True
+
+
+def test_retry_dead_letter_qas_wakes_core_and_cli_run_now(tmp_path: Path, monkeypatch, capsys):
+    from v3core.topic_v2 import main as tv2_main, retry_dead_letter_qas
+
+    state_dir = tmp_path / "tv2_wake_retry"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "topic_v2_state.json").write_text(
+        json.dumps(
+            {
+                "last_qa_id": 50,
+                "baseline_initialized": True,
+                "failed_qa_ids": [],
+                "reprocess_qa_ids": [],
+                "dead_letter_qa_ids": [10, 20],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    core_stub = SimpleNamespace(
+        _topic_v2_paused_reason="recovery_budget_exhausted",
+        _reset_calls=[],
+    )
+
+    def _reset(*, wake=False):
+        core_stub._reset_calls.append(wake)
+        core_stub._topic_v2_paused_reason = ""
+        return True
+
+    core_stub.reset_topic_v2_worker_recovery = _reset
+    res = retry_dead_letter_qas(None, state_dir, [10], core=core_stub, wake=True)
+    assert res["retried_qa_ids"] == [10]
+    assert res["worker_woken"] is True
+    assert core_stub._reset_calls == [True]
+
+    called = {"consolidate": 0}
+    monkeypatch.setattr("v3core.config.resolve_config", lambda: SimpleNamespace(pg={"host": "h"}, embed={"endpoint": "http://e", "model": "m"}))
+    monkeypatch.setattr("v3core.embedding.safe_embed_cfg", lambda cfg: {"endpoint": "http://e", "model": "m", "_fingerprint": "fp"})
+    monkeypatch.setattr("v3core.pg_store.PgEmbedStore", lambda cfg: object())
+    monkeypatch.setattr("v3core.topic_v2.make_routing_embed_fn", lambda cfg: _embed)
+    monkeypatch.setattr("v3core.topic_v2.make_gateway_llm_fn", lambda cfg: None)
+
+    def _fake_consolidate(pg, **kw):
+        called["consolidate"] += 1
+        return {"processed_qas": 1, "reprocessed_qa_ids": [20], "new_last_qa_id": 50}
+
+    monkeypatch.setattr("v3core.topic_v2.consolidate_pg_incremental", _fake_consolidate)
+    rc = tv2_main(["--retry-dead-letter", "20", "--run-now", "--state-dir", str(state_dir), "--json"])
+    assert rc == 0
+    assert called["consolidate"] == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["retried_qa_ids"] == [20]
+    assert out["consolidation"]["reprocessed_qa_ids"] == [20]

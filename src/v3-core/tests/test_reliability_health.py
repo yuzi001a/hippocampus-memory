@@ -738,3 +738,79 @@ def test_fa_retry_due_is_active_failure(tmp_path):
     by_id = {c.check_id: c for c in checks}
     assert by_id["FA02_recent_failures"].status == STATUS_FAIL
     assert by_id["FA02_recent_failures"].evidence["current_active"] == 1
+
+
+def test_dm05_topic_v2_stale_backlog_and_healthy_cli_report(full_pg: FakePg, tmp_path, monkeypatch):
+    """DM05_topic_v2 surfaces in HealthReport.topic_v2 and degrades on stale backlog."""
+    import importlib.metadata as _md
+    import types as _types
+    from datetime import datetime, timezone
+    from v3core.reliability.diagnose import diagnose
+
+    monkeypatch.setattr(
+        _md, "version",
+        lambda name: "4.3.9" if name in ("v3-core", "v3-hermes-plugin") else "0.dev0",
+    )
+    monkeypatch.setattr(
+        _md, "entry_points",
+        lambda: [_types.SimpleNamespace(group="v3core.tools", name="v3_status", value="x")],
+    )
+
+    now0 = 1_700_000_000.0
+    full_pg.tables.update({"topic_claims", "topic_claim_evidence", "topic_v2_state"})
+    full_pg.recent_qa = 4
+    full_pg.recent_embedding_ok = 4
+    full_pg.last_qa_at = datetime.fromtimestamp(now0 - 60, tz=timezone.utc).isoformat()
+    full_pg.last_emb_at = datetime.fromtimestamp(now0 - 60, tz=timezone.utc).isoformat()
+    state_file = tmp_path / "topic_v2_state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "last_qa_id": 100,
+                "updated_at": datetime.fromtimestamp(now0 - 60, tz=timezone.utc).isoformat(),
+                "failed_qa_ids": [],
+                "reprocess_qa_ids": [],
+                "dead_letter_qa_ids": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    orig_qa_query = full_pg.qa_pairs_query
+    stale_ts = datetime.fromtimestamp(now0 - 1800, tz=timezone.utc).isoformat()  # 30m old
+
+    def _qa_with_tv2(sql: str, params: Any) -> tuple:
+        s = sql.lower()
+        if "coalesce(max(id), 0)" in s:
+            return (101,)
+        if "min(coalesce(created_at, timestamp))" in s:
+            return (1, stale_ts)
+        return orig_qa_query(sql, params)
+
+    full_pg.qa_pairs_query = _qa_with_tv2  # type: ignore[method-assign]
+    svc = HealthService(
+        base_path=tmp_path,
+        pg={"host": "localhost", "port": 55432, "database": "v3embeddings_alpha",
+            "user": "v3user", "password": "devpass"},
+        pg_connect=full_pg.connect,
+        now=now0,
+        config_loader=_stub_config_loader,
+        module_file="C:/python/Lib/site-packages/v3core/__init__.py",
+        runtime_integrity_enabled=False,
+    )
+    report = svc.collect()
+    by_id = {c.check_id: c for c in report.checks}
+    dm05 = by_id["DM05_topic_v2"]
+    assert dm05.status == STATUS_WARN
+    assert report.topic_v2["status"] == "degraded"
+    assert report.topic_v2["stale_backlog"] is True
+    assert report.topic_v2["backlog"] == 1
+    assert "stale_backlog" in report.topic_v2["degraded_reasons"]
+    assert report.derived_memory["topic_v2"]["status"] == "degraded"
+    assert report.overall == OVERALL_DEGRADED
+    issues = diagnose(report)
+    assert any(d.code == "TOPIC_V2_DEGRADED" for d in issues)
+
+    # All executed SQL stays SELECT-only.
+    for stmt in full_pg.executed:
+        assert stmt.strip().upper().startswith("SELECT"), stmt[:80]

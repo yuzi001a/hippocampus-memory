@@ -280,6 +280,13 @@ def _emit_section_row(name: str, value: Any) -> None:
                 f"derived_memory: topics_total={value.get('topics_total','?')} "
                 f"backlog={value.get('backlog','?')}\n"
             )
+            tv2 = value.get("topic_v2")
+            if isinstance(tv2, dict) and "status" in tv2:
+                sys.stdout.write(
+                    f"topic_v2: status={tv2.get('status','?')} "
+                    f"backlog={tv2.get('backlog','?')} "
+                    f"dead_letters={tv2.get('dead_letter_count','?')}\n"
+                )
             return
         if name == "providers":
             cfg = value.get("configured", {}) or {}

@@ -88,6 +88,7 @@ class HealthReport:
     memory_write: dict[str, Any] = field(default_factory=dict)
     failure_accounting: dict[str, Any] = field(default_factory=dict)
     derived_memory: dict[str, Any] = field(default_factory=dict)
+    topic_v2: dict[str, Any] = field(default_factory=dict)
     providers: dict[str, Any] = field(default_factory=dict)
     metrics: dict[str, Any] = field(default_factory=dict)
     checks: list[CheckResult] = field(default_factory=list)

@@ -450,6 +450,14 @@ def _classify_derived_memory(report) -> list[Diagnosis]:
         if chk is not None and (chk.status == STATUS_WARN or chk.status == STATUS_UNKNOWN):
             out.append(_diag(code, "warning", "derived_memory", summary,
                               _ev(chk), repairable=False))
+
+    dm05 = _find(report, "DM05_topic_v2")
+    if dm05 is not None and (dm05.status == STATUS_WARN or dm05.status == STATUS_UNKNOWN):
+        out.append(_diag(
+            "TOPIC_V2_DEGRADED", "warning", "derived_memory",
+            dm05.summary or "topic_v2 degraded",
+            _ev(dm05), repairable=False,
+        ))
     return out
 
 
