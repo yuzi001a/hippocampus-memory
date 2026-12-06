@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS public.topic_claims (
     supersede_reason      TEXT         NOT NULL DEFAULT '',
     created_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     updated_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-    superseded_at         TIMESTAMPTZ
+    superseded_at         TIMESTAMPTZ,
+    effective_at          TIMESTAMPTZ
 );
 
 CREATE INDEX IF NOT EXISTS topic_claims_topic_status_idx
@@ -68,3 +69,6 @@ ALTER TABLE public.topic_v2_state
 
 ALTER TABLE public.topic_v2_state
     ADD COLUMN IF NOT EXISTS dead_letter_qa_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+ALTER TABLE public.topic_claims
+    ADD COLUMN IF NOT EXISTS effective_at TIMESTAMPTZ;

@@ -75,6 +75,10 @@ V3_TOPIC_CORRECT_SCHEMA = {
                 "type": "string",
                 "description": "(correct_claim 可选) 新 claim 类型（如 fact/decision/preference）",
             },
+            "effective_at": {
+                "type": "string",
+                "description": "(create / correct_claim 可选) 带时区的 ISO-8601 声明生效时间（如 2026-10-03T12:00:00+08:00）",
+            },
             "source_topic_id": {
                 "type": "string",
                 "description": "(merge 必填) 要合并到目标主题的源主题 ID，合并后源主题被删除",
@@ -573,6 +577,18 @@ def _pg_edit(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_model
         }
 
 
+def _parse_optional_effective_at(args: dict) -> tuple[str, str | None]:
+    raw = (args or {}).get("effective_at")
+    if raw is None or raw == "":
+        return "", None
+    from ..active_memory_store import _parse_as_of
+
+    dt, err = _parse_as_of(raw)
+    if err is not None:
+        return "", err
+    return dt.isoformat(), None
+
+
 def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_model: str = "") -> dict:
     from datetime import timezone
     from ..topic_v2 import (
@@ -600,6 +616,9 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
         return {"success": False, "error": "缺少 topic_id"}
     if not claim_id and not old_claim_text:
         return {"success": False, "error": "correct_claim 需要提供 claim_id 或 old_claim_text"}
+    eff_iso, eff_err = _parse_optional_effective_at(args)
+    if eff_err is not None:
+        return {"success": False, "error": eff_err}
 
     with _get_state_dir_lock(state_dir), _state_dir_file_lock(state_dir):
         dossiers_path = state_dir / "topic_v2_dossiers.json"
@@ -690,6 +709,7 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
                 kind=claim_kind or target_claim.kind or "fact",
                 evidence_qa_ids=list(target_claim.evidence_qa_ids),
                 updated_at=now_iso,
+                effective_at=eff_iso,
             )
             dossier.current_claims.append(new_claim)
 
@@ -708,6 +728,7 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
             evidence_qa_ids=list(target_claim.evidence_qa_ids),
             claim_id=sup_cid,
             kind=target_claim.kind or "fact",
+            effective_at=target_claim.effective_at,
         )
         dossier.superseded_claims.append(sup_claim)
         dossier.summary = _summarize_dossier(dossier)
@@ -921,6 +942,9 @@ def _pg_create(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mod
     keywords = [str(k).strip() for k in (args.get("keywords") or []) if str(k).strip()]
     if not title or not summary:
         return {"success": False, "error": "缺少必填参数 title / summary"}
+    eff_iso, eff_err = _parse_optional_effective_at(args)
+    if eff_err is not None:
+        return {"success": False, "error": eff_err}
 
     topic_id = "t_" + hashlib.sha1(title.encode("utf-8")).hexdigest()[:8]
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -934,7 +958,7 @@ def _pg_create(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mod
             topic_id=topic_id,
             title=title,
             summary=summary,
-            current_claims=[TopicClaim(claim_id=cid, text=claim_txt, kind="fact", evidence_qa_ids=[], updated_at=now_iso)],
+            current_claims=[TopicClaim(claim_id=cid, text=claim_txt, kind="fact", evidence_qa_ids=[], updated_at=now_iso, effective_at=eff_iso)],
             keywords=keywords,
             last_evidence_at=now_iso,
             status="active",

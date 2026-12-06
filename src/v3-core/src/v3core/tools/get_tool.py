@@ -56,6 +56,8 @@ def _explicit_history_requested(args: dict) -> bool:
         return True
     if args.get("as_of") is not None:
         return True
+    if args.get("from_ts") is not None or args.get("to_ts") is not None:
+        return True
     return args.get("mode") is not None
 
 
@@ -105,6 +107,8 @@ def _canonical_explicit_read(source_id: str, args: dict, core, kw: dict) -> str:
         _as_of,
         _as_result,
         _basis,
+        _from_ts,
+        _to_ts,
         read_version,
         render_canonical_for_source,
         resolve_scope,
@@ -114,6 +118,8 @@ def _canonical_explicit_read(source_id: str, args: dict, core, kw: dict) -> str:
         mode, include_history = _read_parameters(args)
         as_of = _as_of(args)
         basis = _basis(args)
+        from_ts = _from_ts(args)
+        to_ts = _to_ts(args)
     except _Invalid as exc:
         return json.dumps(
             {
@@ -148,16 +154,19 @@ def _canonical_explicit_read(source_id: str, args: dict, core, kw: dict) -> str:
             ensure_ascii=False,
         )
     try:
-        raw = read_version(
-            source_id,
-            mode=mode,
-            include_history=include_history,
-            as_of=as_of,
-            basis=basis,
-            pool=pool,
-            pg=pg,
-            config=cfg,
-        )
+        rv_kwargs = {
+            "mode": mode,
+            "include_history": include_history,
+            "as_of": as_of,
+            "basis": basis,
+            "pool": pool,
+            "pg": pg,
+            "config": cfg,
+        }
+        if from_ts is not None or to_ts is not None:
+            rv_kwargs["from_ts"] = from_ts
+            rv_kwargs["to_ts"] = to_ts
+        raw = read_version(source_id, **rv_kwargs)
         result = _as_result(raw)
     except Exception as e:  # noqa: BLE001
         return json.dumps(
