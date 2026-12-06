@@ -2720,3 +2720,183 @@ def test_pg_dead_letter_inspect_retry_and_health_recovery(
     assert snap_after["status"] == "ok"
     assert snap_after["dead_letter_count"] == 0
     assert snap_after["backlog"] == 0
+
+
+def test_pg16_topic_v2_stale_backlog_fallback_poll_and_cli_health(
+    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path
+):
+    """Out-of-band PG QA triggers stale_backlog -> degraded, fallback poll wakes worker, and CLI HealthService sees it."""
+    import time as _time
+    import v3core
+    from v3core.config_model import from_legacy_dict
+    from v3core.reliability.health import HealthService
+    from v3core.reliability.models import STATUS_OK, STATUS_WARN
+    from v3core.topic_v2 import get_topic_v2_health_snapshot, retry_dead_letter_qas
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
+        cur.execute("DELETE FROM public.topic_claims")
+        cur.execute("DELETE FROM public.topic_claim_evidence")
+        cur.execute("DELETE FROM public.topics")
+        cur.execute("DELETE FROM public.topic_v2_state")
+        lease.connection.commit()
+
+    data_dir = tmp_path / "soak_wake_pg16"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cfg = from_legacy_dict(
+        {
+            "basePath": str(data_dir),
+            "prefetch": {"topic_v2_mode": True},
+            "storage": {"embed": {"endpoint": "http://unused", "model": "test"}},
+        }
+    )
+
+    # Initialize baseline watermark cleanly on PG.
+    qa_base = _insert_qa(
+        pg_pool,
+        source_id=f"{_QA_PREFIX}soak_base",
+        session_id="sess_soak",
+        turn_id=1,
+        question="基线问题？",
+        answer="基线答案。",
+        ts=datetime.now(timezone.utc) - timedelta(hours=1),
+    )
+    consolidate_pg_incremental(
+        pg_store,
+        embed_fn=_EMBED_FN,
+        llm_fn=None,
+        state_dir=data_dir,
+        dry_run=False,
+        embed_model="soak-fp",
+    )
+
+    # Insert an out-of-band QA row backdated 25 minutes ago without waking any worker.
+    qa_oob = _insert_qa(
+        pg_pool,
+        source_id=f"{_QA_PREFIX}soak_oob",
+        session_id="sess_soak",
+        turn_id=2,
+        question="缓存穿透怎么防护？",
+        answer="采用布隆过滤器 + 空值短 TTL。",
+        ts=datetime.now(timezone.utc) - timedelta(minutes=25),
+    )
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute(
+            "UPDATE public.qa_pairs SET created_at = NOW() - INTERVAL '25 minutes' WHERE id = %s",
+            (qa_oob,),
+        )
+        lease.connection.commit()
+
+    snap_stale = get_topic_v2_health_snapshot(cfg, pg=pg_store, state_dir=data_dir)
+    assert snap_stale["status"] == "degraded"
+    assert snap_stale["stale_backlog"] is True
+    assert snap_stale["backlog"] >= 1
+    assert "stale_backlog" in snap_stale["degraded_reasons"]
+
+    _real_connect = _resolve_real_connect()
+
+    def _pg_connect(**_kw):
+        return _real_connect(_TEST_DSN)
+
+    svc = HealthService(
+        base_path=data_dir,
+        pg={"host": "localhost", "port": 5432, "database": "test_ci"},
+        pg_connect=_pg_connect,
+        config_loader=lambda **kw: cfg.to_legacy_dict(),
+        allow_production_read=True,
+        runtime_integrity_enabled=False,
+    )
+    rep_before = svc.collect()
+    dm05_before = next(c for c in rep_before.checks if c.check_id == "DM05_topic_v2")
+    assert dm05_before.status == STATUS_WARN
+    assert rep_before.topic_v2["stale_backlog"] is True
+
+    # Start worker with fast fallback poll and NO wake_ev.set() / _on_live_flush.
+    core = v3core.V3Core.__new__(v3core.V3Core)
+    core._config = cfg
+    core._pg_pool = pg_pool
+    core._pg = pg_store
+    core._core_fenced = False
+    core._initialized = True
+    core._topic_v2_poll_interval_s = 0.05
+    core._topic_v2_retry_base_s = 0.01
+    core._notify_topic_recall_invalidation = lambda: None
+
+    def _oob_llm(_messages: list[dict[str, str]]) -> str:
+        return json.dumps(
+            {
+                "action": "create",
+                "topic_id": "",
+                "title": "缓存防护",
+                "summary": "采用布隆过滤器 + 空值短 TTL。",
+                "keywords": ["布隆过滤器", "缓存穿透"],
+                "update_type": "add",
+                "claim_text": "采用布隆过滤器 + 空值短 TTL 防护缓存穿透。",
+                "claim_kind": "decision",
+                "replaces_claim_ids": [],
+                "supersede_reason": "",
+                "confidence": 0.9,
+                "reason": "fallback poll drained oob qa",
+            },
+            ensure_ascii=False,
+        )
+
+    core.consolidate_topics_v2 = lambda **kw: consolidate_pg_incremental(
+        pg_store,
+        embed_fn=_EMBED_FN,
+        llm_fn=_oob_llm,
+        state_dir=data_dir,
+        dry_run=bool(kw.get("dry_run", False)),
+        batch_limit=int(kw.get("batch_limit", 20)),
+        embed_model="soak-fp",
+    )
+    core._ensure_topic_v2_worker()
+    try:
+        deadline = _time.monotonic() + 5.0
+        while _time.monotonic() < deadline:
+            snap_cur = get_topic_v2_health_snapshot(cfg, pg=pg_store, core=core, state_dir=data_dir)
+            if snap_cur["last_qa_id"] >= qa_oob and snap_cur["backlog"] == 0:
+                break
+            _time.sleep(0.05)
+        snap_after = get_topic_v2_health_snapshot(cfg, pg=pg_store, core=core, state_dir=data_dir)
+        assert snap_after["last_qa_id"] >= qa_oob
+        assert snap_after["backlog"] == 0
+        assert snap_after["stale_backlog"] is False
+        assert snap_after["status"] == "ok"
+
+        rep_after = svc.collect()
+        dm05_after = next(c for c in rep_after.checks if c.check_id == "DM05_topic_v2")
+        assert dm05_after.status == STATUS_OK
+        assert rep_after.topic_v2["status"] == "ok"
+        assert rep_after.topic_v2["backlog"] == 0
+
+        # External CLI dead-letter retry (core=None) is also picked up by the running worker's fallback poll.
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "UPDATE public.topic_v2_state SET dead_letter_qa_ids = %s::jsonb WHERE state_key = 'default'",
+                (json.dumps([qa_oob]),),
+            )
+            lease.connection.commit()
+        state_file = data_dir / "topic_v2_state.json"
+        st_raw = json.loads(state_file.read_text(encoding="utf-8"))
+        st_raw["dead_letter_qa_ids"] = [qa_oob]
+        state_file.write_text(json.dumps(st_raw), encoding="utf-8")
+
+        retry_ext = retry_dead_letter_qas(pg_store, data_dir, [qa_oob], core=None)
+        assert retry_ext["retried_qa_ids"] == [qa_oob]
+        assert retry_ext["worker_woken"] is False
+
+        deadline_dl = _time.monotonic() + 5.0
+        while _time.monotonic() < deadline_dl:
+            snap_dl = get_topic_v2_health_snapshot(cfg, pg=pg_store, core=core, state_dir=data_dir)
+            if not snap_dl["reprocess_qa_ids"] and not snap_dl["dead_letter_qa_ids"]:
+                break
+            _time.sleep(0.05)
+        snap_dl_after = get_topic_v2_health_snapshot(cfg, pg=pg_store, core=core, state_dir=data_dir)
+        assert snap_dl_after["reprocess_qa_ids"] == []
+        assert snap_dl_after["dead_letter_qa_ids"] == []
+    finally:
+        core._stop_topic_v2_worker(timeout=1.0)

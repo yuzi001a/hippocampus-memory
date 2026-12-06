@@ -569,6 +569,47 @@ def resolve_phase1_max_tokens(cfg: Any = None) -> int:
     return _PHASE1_DEFAULT_MAX_TOKENS
 
 
+_DEFAULT_BACKLOG_STALE_S = 900.0
+_DEFAULT_WORKER_POLL_INTERVAL_S = 60.0
+
+
+def _resolve_topic_v2_backlog_stale_s(cfg: Any = None) -> float:
+    """Resolve backlog staleness threshold (seconds; <=0 disables stale degradation)."""
+    raw_s = _cfg_value(cfg, "topic_v2", "backlog_stale_s")
+    if raw_s is not None and not isinstance(raw_s, bool):
+        try:
+            return max(0.0, float(raw_s))
+        except (TypeError, ValueError):
+            pass
+    raw_min = _cfg_value(cfg, "topic_v2", "backlog_stale_minutes")
+    if raw_min is not None and not isinstance(raw_min, bool):
+        try:
+            return max(0.0, float(raw_min) * 60.0)
+        except (TypeError, ValueError):
+            pass
+    return _DEFAULT_BACKLOG_STALE_S
+
+
+def _resolve_topic_v2_worker_poll_interval_s(cfg: Any = None) -> float:
+    """Resolve fallback worker poll interval (seconds; <=0 disables polling)."""
+    raw = _cfg_value(cfg, "topic_v2", "worker_poll_interval_s")
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            pass
+    return _DEFAULT_WORKER_POLL_INTERVAL_S
+
+
+def _coerce_utc_now(now: datetime | float | int | None = None) -> datetime:
+    if isinstance(now, datetime):
+        dt = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    if isinstance(now, (int, float)) and not isinstance(now, bool):
+        return datetime.fromtimestamp(float(now), tz=timezone.utc)
+    return datetime.now(timezone.utc)
+
+
 class GatewayLLMAdapter:
     """Callable wrapper around ``v3core.llm_gateway.invoke_simple`` with telemetry."""
 
@@ -3309,6 +3350,7 @@ def _read_pg_topic_v2_state_summary(
     pg: Any,
     *,
     local_last_qa: int = 0,
+    now: datetime | float | int | None = None,
 ) -> dict[str, Any]:
     """Read-only PG summary for Topic V2 state, claims-store status, and QA backlog."""
     if pg is None:
@@ -3394,6 +3436,8 @@ def _read_pg_topic_v2_state_summary(
                 eff_last_qa = pg_last_qa if pg_state_present else int(local_last_qa)
                 qa_head_id: int | None = None
                 backlog: int | None = None
+                oldest_backlog_at = ""
+                backlog_age_s: float | None = None
                 try:
                     cur.execute(
                         "SELECT COALESCE(MAX(id), 0) FROM qa_pairs "
@@ -3403,16 +3447,57 @@ def _read_pg_topic_v2_state_summary(
                     hrow = cur.fetchone()
                     if hrow is not None and hrow[0] is not None:
                         qa_head_id = int(hrow[0])
-                    cur.execute(
-                        "SELECT COUNT(*) FROM qa_pairs "
-                        "WHERE id > %s "
-                        "AND COALESCE(BTRIM(answer), '') <> '' "
-                        "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
-                        (eff_last_qa,),
-                    )
-                    brow = cur.fetchone()
+                    brow = None
+                    try:
+                        cur.execute(
+                            "SELECT COUNT(*), MIN(COALESCE(created_at, timestamp)) FROM qa_pairs "
+                            "WHERE id > %s "
+                            "AND COALESCE(BTRIM(answer), '') <> '' "
+                            "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
+                            (eff_last_qa,),
+                        )
+                        brow = cur.fetchone()
+                    except Exception:
+                        if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
+                        try:
+                            cur.execute(
+                                "SELECT COUNT(*), MIN(created_at) FROM qa_pairs "
+                                "WHERE id > %s "
+                                "AND COALESCE(BTRIM(answer), '') <> '' "
+                                "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
+                                (eff_last_qa,),
+                            )
+                            brow = cur.fetchone()
+                        except Exception:
+                            if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                                try:
+                                    conn.rollback()
+                                except Exception:
+                                    pass
+                            cur.execute(
+                                "SELECT COUNT(*) FROM qa_pairs "
+                                "WHERE id > %s "
+                                "AND COALESCE(BTRIM(answer), '') <> '' "
+                                "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
+                                (eff_last_qa,),
+                            )
+                            brow = cur.fetchone()
                     if brow is not None and brow[0] is not None:
                         backlog = int(brow[0])
+                        if backlog == 0:
+                            backlog_age_s = 0.0
+                        elif len(brow) > 1 and brow[1] is not None:
+                            oldest_backlog_at = _format_iso_ts(brow[1])
+                            oldest_dt = _parse_iso_ts(oldest_backlog_at)
+                            if oldest_dt is not None:
+                                backlog_age_s = round(
+                                    max(0.0, (_coerce_utc_now(now) - oldest_dt).total_seconds()),
+                                    1,
+                                )
                 except Exception:
                     if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
                         try:
@@ -3421,6 +3506,8 @@ def _read_pg_topic_v2_state_summary(
                             pass
                     qa_head_id = None
                     backlog = None
+                    oldest_backlog_at = ""
+                    backlog_age_s = None
 
                 return {
                     "claims_store": claims_store,
@@ -3432,12 +3519,140 @@ def _read_pg_topic_v2_state_summary(
                     "updated_at": updated_at,
                     "qa_head_id": qa_head_id,
                     "backlog": backlog,
+                    "oldest_backlog_at": oldest_backlog_at,
+                    "backlog_age_s": backlog_age_s,
                 }
     except Exception as exc:
         return {"claims_store": "degraded", "pg_error": str(exc)[:160]}
 
 
-def inspect_dossiers_summary(state_dir: str | Path, *, pg: Any = None) -> dict[str, Any]:
+def has_topic_v2_pending_work(pg: Any, state_dir: str | Path) -> bool:
+    """Lightweight read-only PG probe for pending new or due-reprocess Topic V2 QAs."""
+    if pg is None:
+        return False
+    root = Path(state_dir)
+    state_path = root / "topic_v2_state.json"
+    local_last_qa, _ = _parse_local_topic_v2_state(state_path)
+    _, local_dl = _read_local_failure_state(state_path)
+    local_reprocess = _read_local_reprocess_qa_ids(state_path)
+
+    try:
+        with _pg_conn_ctx(pg) as conn:
+            if conn is None:
+                return False
+            with conn.cursor() as cur:
+                pg_state_present = False
+                pg_last_qa = int(local_last_qa)
+                pg_reprocess: list[int] = []
+                pg_dl: list[int] = []
+
+                if _has_pg_state_table(cur):
+                    try:
+                        cur.execute(
+                            "SELECT last_qa_id, COALESCE(reprocess_qa_ids, '[]'::jsonb), "
+                            "COALESCE(dead_letter_qa_ids, '[]'::jsonb) "
+                            "FROM public.topic_v2_state WHERE state_key = %s",
+                            ("default",),
+                        )
+                        srow = cur.fetchone()
+                        if srow is not None and srow[0] is not None:
+                            pg_last_qa = int(srow[0])
+                            pg_reprocess = _parse_reprocess_qa_ids(srow[1] if len(srow) > 1 else [])
+                            pg_dl = _parse_reprocess_qa_ids(srow[2] if len(srow) > 2 else [])
+                            pg_state_present = True
+                    except Exception:
+                        if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
+                        try:
+                            cur.execute(
+                                "SELECT last_qa_id, COALESCE(reprocess_qa_ids, '[]'::jsonb) "
+                                "FROM public.topic_v2_state WHERE state_key = %s",
+                                ("default",),
+                            )
+                            srow = cur.fetchone()
+                            if srow is not None and srow[0] is not None:
+                                pg_last_qa = int(srow[0])
+                                pg_reprocess = _parse_reprocess_qa_ids(srow[1] if len(srow) > 1 else [])
+                                pg_state_present = True
+                        except Exception:
+                            if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                                try:
+                                    conn.rollback()
+                                except Exception:
+                                    pass
+                            try:
+                                cur.execute(
+                                    "SELECT last_qa_id FROM public.topic_v2_state WHERE state_key = %s",
+                                    ("default",),
+                                )
+                                srow = cur.fetchone()
+                                if srow is not None and srow[0] is not None:
+                                    pg_last_qa = int(srow[0])
+                                    pg_state_present = True
+                            except Exception:
+                                if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                                    try:
+                                        conn.rollback()
+                                    except Exception:
+                                        pass
+                                pg_state_present = False
+
+                eff_last_qa = pg_last_qa if pg_state_present else int(local_last_qa)
+                eff_reprocess = pg_reprocess if pg_state_present else local_reprocess
+                dead_letters = sorted(set(local_dl) | set(pg_dl))
+                dead_letter_set = set(dead_letters)
+
+                if dead_letters:
+                    cur.execute(
+                        "SELECT 1 FROM qa_pairs "
+                        "WHERE id > %s "
+                        "AND COALESCE(BTRIM(answer), '') <> '' "
+                        "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%' "
+                        "AND NOT (id = ANY(%s::bigint[])) "
+                        "LIMIT 1",
+                        (eff_last_qa, dead_letters),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT 1 FROM qa_pairs "
+                        "WHERE id > %s "
+                        "AND COALESCE(BTRIM(answer), '') <> '' "
+                        "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%' "
+                        "LIMIT 1",
+                        (eff_last_qa,),
+                    )
+                if cur.fetchone() is not None:
+                    return True
+
+                due_reprocess = [
+                    q for q in eff_reprocess
+                    if q <= eff_last_qa and q not in dead_letter_set
+                ]
+                if due_reprocess:
+                    cur.execute(
+                        "SELECT 1 FROM qa_pairs "
+                        "WHERE id = ANY(%s::bigint[]) "
+                        "AND COALESCE(BTRIM(answer), '') <> '' "
+                        "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%' "
+                        "LIMIT 1",
+                        (due_reprocess,),
+                    )
+                    if cur.fetchone() is not None:
+                        return True
+                return False
+    except Exception:
+        return False
+
+
+def inspect_dossiers_summary(
+    state_dir: str | Path,
+    *,
+    pg: Any = None,
+    now: datetime | float | int | None = None,
+) -> dict[str, Any]:
     """Return a concise JSON-serializable snapshot of persisted Topic V2 state."""
     root = Path(state_dir)
     state_path = root / "topic_v2_state.json"
@@ -3463,15 +3678,19 @@ def inspect_dossiers_summary(state_dir: str | Path, *, pg: Any = None) -> dict[s
     claims_store = "local_only"
     qa_head_id: int | None = None
     backlog: int | None = None
+    oldest_backlog_at = ""
+    backlog_age_s: float | None = None
     pg_error = ""
     last_qa_id = local_last_qa
     updated_at = local_updated_at
 
     if pg is not None:
-        pg_info = _read_pg_topic_v2_state_summary(pg, local_last_qa=local_last_qa)
+        pg_info = _read_pg_topic_v2_state_summary(pg, local_last_qa=local_last_qa, now=now)
         claims_store = str(pg_info.get("claims_store") or "degraded")
         qa_head_id = pg_info.get("qa_head_id")
         backlog = pg_info.get("backlog")
+        oldest_backlog_at = str(pg_info.get("oldest_backlog_at") or "")
+        backlog_age_s = pg_info.get("backlog_age_s")
         pg_error = str(pg_info.get("pg_error") or "")
         if pg_info.get("pg_state_present"):
             last_qa_id = int(pg_info.get("last_qa_id") or 0)
@@ -3490,6 +3709,8 @@ def inspect_dossiers_summary(state_dir: str | Path, *, pg: Any = None) -> dict[s
         "claims_store": claims_store,
         "qa_head_id": qa_head_id,
         "backlog": backlog,
+        "oldest_backlog_at": oldest_backlog_at,
+        "backlog_age_s": backlog_age_s,
         "failed_qa_ids": failed_qa_ids,
         "reprocess_qa_ids": reprocess_qa_ids,
         "dead_letter_qa_ids": dead_letter_qa_ids,
@@ -3518,6 +3739,8 @@ def get_topic_v2_health_snapshot(
     pg: Any = None,
     core: Any = None,
     state_dir: str | Path | None = None,
+    now: datetime | float | int | None = None,
+    backlog_stale_s: float | None = None,
 ) -> dict[str, Any]:
     """Return a compact Topic V2 health/observability snapshot (no full topic list)."""
     if cfg is None:
@@ -3535,7 +3758,7 @@ def get_topic_v2_health_snapshot(
 
         eff_dir = Path(_resolve_data_dir(cfg))
 
-    summary = inspect_dossiers_summary(eff_dir, pg=pg)
+    summary = inspect_dossiers_summary(eff_dir, pg=pg, now=now)
     worker_info: dict[str, Any] | None = None
     if core is not None:
         worker_thread = getattr(core, "_topic_v2_worker", None)
@@ -3553,12 +3776,40 @@ def get_topic_v2_health_snapshot(
     dead_letters = list(summary.get("dead_letter_qa_ids") or [])
     failed_qas = list(summary.get("failed_qa_ids") or [])
     pg_error = str(summary.get("pg_error") or "")
+    backlog = summary.get("backlog")
+    oldest_backlog_at = str(summary.get("oldest_backlog_at") or "")
+    backlog_age_s = summary.get("backlog_age_s")
+    eff_stale_s = (
+        max(0.0, float(backlog_stale_s))
+        if backlog_stale_s is not None
+        else _resolve_topic_v2_backlog_stale_s(cfg)
+    )
+    stale_backlog = bool(
+        eff_stale_s > 0.0
+        and isinstance(backlog, int)
+        and not isinstance(backlog, bool)
+        and backlog > 0
+        and backlog_age_s is not None
+        and float(backlog_age_s) >= eff_stale_s
+    )
+
+    degraded_reasons: list[str] = []
+    if claims_store == "degraded":
+        degraded_reasons.append("claims_store_degraded")
+    if dead_letters:
+        degraded_reasons.append("dead_letters")
+    if failed_qas:
+        degraded_reasons.append("failed_qas")
+    if pg_error:
+        degraded_reasons.append("pg_error")
+    if stale_backlog:
+        degraded_reasons.append("stale_backlog")
 
     if not enabled:
         status = "disabled"
     elif worker_info is not None and worker_info["paused"]:
         status = "paused"
-    elif claims_store == "degraded" or bool(dead_letters) or bool(failed_qas) or bool(pg_error):
+    elif degraded_reasons:
         status = "degraded"
     else:
         status = "ok"
@@ -3569,7 +3820,12 @@ def get_topic_v2_health_snapshot(
         "claims_store": claims_store,
         "last_qa_id": int(summary.get("last_qa_id") or 0),
         "qa_head_id": summary.get("qa_head_id"),
-        "backlog": summary.get("backlog"),
+        "backlog": backlog,
+        "oldest_backlog_at": oldest_backlog_at,
+        "backlog_age_s": backlog_age_s,
+        "backlog_stale_threshold_s": eff_stale_s,
+        "stale_backlog": stale_backlog,
+        "degraded_reasons": degraded_reasons,
         "topic_count": int(summary.get("topic_count") or 0),
         "failed_qa_ids": failed_qas,
         "reprocess_qa_ids": list(summary.get("reprocess_qa_ids") or []),
@@ -3593,6 +3849,8 @@ def retry_dead_letter_qas(
     *,
     all_dead_letters: bool = False,
     dry_run: bool = False,
+    core: Any = None,
+    wake: bool = True,
 ) -> dict[str, Any]:
     """Move dead-lettered QA IDs back into the Topic V2 reprocess queue."""
     root = Path(state_dir)
@@ -3748,6 +4006,25 @@ def retry_dead_letter_qas(
             updated_local["qa_truncation_counts"] = {str(k): int(v) for k, v in qa_truncation_counts.items()}
             _atomic_write_json(state_path, updated_local)
 
+        worker_woken = False
+        if not dry_run and to_retry and wake and core is not None:
+            paused_reason = str(getattr(core, "_topic_v2_paused_reason", "") or "")
+            reset_fn = getattr(core, "reset_topic_v2_worker_recovery", None)
+            wake_fn = getattr(core, "wake_topic_v2_worker", None)
+            if paused_reason and callable(reset_fn):
+                res_w = reset_fn(wake=True)
+                worker_woken = True if res_w is None else bool(res_w)
+            elif callable(wake_fn):
+                worker_woken = bool(wake_fn())
+            elif callable(reset_fn):
+                res_w = reset_fn(wake=True)
+                worker_woken = True if res_w is None else bool(res_w)
+            else:
+                wake_ev = getattr(core, "_topic_v2_wake", None)
+                if wake_ev is not None:
+                    wake_ev.set()
+                    worker_woken = True
+
         return {
             "dry_run": bool(dry_run),
             "retried_qa_ids": to_retry,
@@ -3755,6 +4032,7 @@ def retry_dead_letter_qas(
             "remaining_dead_letter_qa_ids": remaining_dl if not dry_run else current_dl,
             "reprocess_qa_ids": next_reprocess if not dry_run else current_reprocess,
             "pg_updated": pg_updated,
+            "worker_woken": worker_woken,
         }
 
 
@@ -3778,6 +4056,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         nargs="+",
         metavar="QA_ID_OR_ALL",
         help="Move dead-letter QA IDs (or 'all') back into the Topic V2 reprocess queue.",
+    )
+    parser.add_argument(
+        "--run-now",
+        action="store_true",
+        help="With --retry-dead-letter, immediately run incremental consolidation after re-enqueueing.",
     )
     parser.add_argument("--dry-run", action="store_true", help="Preview incremental consolidation without writing PG or state files.")
     parser.add_argument("--limit", type=int, default=100, help="Max new QA rows to process per run (default: 100).")
@@ -3817,6 +4100,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "last_qa_id": payload["last_qa_id"],
                 "qa_head_id": payload["qa_head_id"],
                 "backlog": payload["backlog"],
+                "oldest_backlog_at": payload.get("oldest_backlog_at", ""),
+                "backlog_age_s": payload.get("backlog_age_s"),
                 "failed_qa_ids": payload["failed_qa_ids"],
                 "reprocess_qa_ids": payload["reprocess_qa_ids"],
                 "dead_letter_qa_ids": payload["dead_letter_qa_ids"],
@@ -3876,6 +4161,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             all_dead_letters=all_dl,
             dry_run=bool(args.dry_run),
         )
+        if args.run_now and not args.dry_run and receipt.get("retried_qa_ids"):
+            if cfg is None:
+                cfg = resolve_config()
+            from .embedding import safe_embed_cfg
+            from .pg_store import PgEmbedStore
+
+            embed_cfg = safe_embed_cfg(cfg)
+            if embed_cfg is None or getattr(cfg, "pg", None) is None:
+                print(
+                    "topic_v2 error: --run-now requires both embedding and PostgreSQL configuration.",
+                    file=sys.stderr,
+                )
+                return 1
+            pg_run = PgEmbedStore(cfg)
+            llm_fn_run = None if args.deterministic else make_gateway_llm_fn(cfg)
+            embed_fn_run = make_routing_embed_fn(embed_cfg)
+            receipt["consolidation"] = consolidate_pg_incremental(
+                pg_run,
+                embed_fn=embed_fn_run,
+                llm_fn=llm_fn_run,
+                state_dir=state_dir,
+                dry_run=False,
+                batch_limit=max(int(args.limit or 100), 1),
+                embed_model=str(embed_cfg.get("_fingerprint") or ""),
+            )
         if args.json:
             print(json.dumps(receipt, ensure_ascii=False, indent=2))
         else:

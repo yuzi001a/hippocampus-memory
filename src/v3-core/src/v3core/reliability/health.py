@@ -277,7 +277,7 @@ class HealthService:
             sections: dict[str, dict[str, Any]] = {
                 "runtime": {}, "runtime_integrity": {}, "storage": {},
                 "memory_write": {}, "failure_accounting": {}, "derived_memory": {},
-                "providers": {},
+                "topic_v2": {}, "providers": {},
             }
 
             self._collect_runtime(checks, sections)
@@ -323,6 +323,7 @@ class HealthService:
                 memory_write=sections["memory_write"],
                 failure_accounting=sections["failure_accounting"],
                 derived_memory=sections["derived_memory"],
+                topic_v2=sections["topic_v2"],
                 providers=sections["providers"],
                 metrics=metrics,
                 checks=checks,
@@ -1233,18 +1234,26 @@ class HealthService:
 
         # Production-boundary + no opt-in: every DM check is skip.
         if not allow_pg or conn is None:
+            skip_reason = "production_boundary_no_opt_in" if not allow_pg else "no_connection"
+            skip_summary = (
+                "production read not authorized; pass --allow-production-read"
+                if not allow_pg
+                else "postgres connection unavailable"
+            )
             for check_id in (
                 "DM01_topics", "DM02_observer_cursor",
                 "DM03_observation_notes", "DM04_derived_last",
+                "DM05_topic_v2",
             ):
                 checks.append(CheckResult(
                     check_id=check_id, section="derived_memory",
                     status=STATUS_SKIP,
-                    summary="production read not authorized; pass --allow-production-read",
-                    evidence={"skipped_reason": "production_boundary_no_opt_in"},
+                    summary=skip_summary,
+                    evidence={"skipped_reason": skip_reason},
                     duration_ms=0,
                 ))
-            sections["derived_memory"] = {"skipped_reason": "production_boundary_no_opt_in"}
+            sections["derived_memory"] = {"skipped_reason": skip_reason}
+            sections["topic_v2"] = {"skipped_reason": skip_reason}
             return
 
         # DM01 topics.
@@ -1387,6 +1396,261 @@ class HealthService:
             "observer_cursor_present": last_qa_id is not None,
             "backlog": backlog,
         }
+        self._collect_topic_v2(checks, sections, conn=conn)
+
+    def _collect_topic_v2(
+        self,
+        checks: list[CheckResult],
+        sections: dict[str, dict[str, Any]],
+        *,
+        conn: Any,
+    ) -> None:
+        """DM05_topic_v2 — SELECT-only Topic V2 watermark, stale-backlog, and dead-letter check."""
+        cfg: dict[str, Any] = {}
+        try:
+            loaded = self.config_loader() or {}
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except Exception:
+            cfg = {}
+
+        prefetch_cfg = cfg.get("prefetch") if isinstance(cfg.get("prefetch"), Mapping) else {}
+        enabled = bool(prefetch_cfg.get("topic_v2_mode", True))
+        tv2_cfg = cfg.get("topic_v2") if isinstance(cfg.get("topic_v2"), Mapping) else {}
+        stale_threshold_s = 900.0
+        raw_stale_s = tv2_cfg.get("backlog_stale_s")
+        raw_stale_m = tv2_cfg.get("backlog_stale_minutes")
+        if raw_stale_s is not None and not isinstance(raw_stale_s, bool):
+            try:
+                stale_threshold_s = max(0.0, float(raw_stale_s))
+            except (TypeError, ValueError):
+                pass
+        elif raw_stale_m is not None and not isinstance(raw_stale_m, bool):
+            try:
+                stale_threshold_s = max(0.0, float(raw_stale_m) * 60.0)
+            except (TypeError, ValueError):
+                pass
+
+        if not enabled:
+            tv2_disabled: dict[str, Any] = {"enabled": False, "status": "disabled"}
+            checks.append(CheckResult(
+                check_id="DM05_topic_v2",
+                section="derived_memory",
+                status=STATUS_SKIP,
+                summary="topic_v2 disabled",
+                evidence=tv2_disabled,
+                duration_ms=0,
+            ))
+            sections["derived_memory"]["topic_v2"] = tv2_disabled
+            sections["topic_v2"] = tv2_disabled
+            return
+
+        missing_tv2 = _missing_tables(conn, ("topic_claims", "topic_claim_evidence", "topic_v2_state"))
+        has_claims_tables = (
+            "topic_claims" not in missing_tv2 and "topic_claim_evidence" not in missing_tv2
+        )
+        has_state_table = "topic_v2_state" not in missing_tv2
+        claims_store = "pg" if (has_claims_tables and has_state_table) else "degraded"
+
+        local_state_path = (self.base_path / "topic_v2_state.json") if self.base_path else None
+        local_state_exists = bool(local_state_path is not None and local_state_path.is_file())
+        local_raw: dict[str, Any] = {}
+        if local_state_exists and local_state_path is not None:
+            try:
+                parsed = json.loads(local_state_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    local_raw = parsed
+            except Exception:
+                local_raw = {}
+
+        if not has_state_table and not local_state_exists:
+            tv2_uninit: dict[str, Any] = {
+                "enabled": True,
+                "status": "uninitialized",
+                "initialized": False,
+                "claims_store": claims_store,
+            }
+            checks.append(CheckResult(
+                check_id="DM05_topic_v2",
+                section="derived_memory",
+                status=STATUS_SKIP,
+                summary="topic_v2 not initialized yet",
+                evidence=tv2_uninit,
+                duration_ms=0,
+            ))
+            sections["derived_memory"]["topic_v2"] = tv2_uninit
+            sections["topic_v2"] = tv2_uninit
+            return
+
+        def _int_list(val: Any) -> list[int]:
+            if isinstance(val, str):
+                try:
+                    val = json.loads(val)
+                except Exception:
+                    return []
+            if not isinstance(val, list):
+                return []
+            out: list[int] = []
+            for item in val:
+                if isinstance(item, bool):
+                    continue
+                try:
+                    iv = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if iv > 0:
+                    out.append(iv)
+            return sorted(set(out))
+
+        def _int_map(val: Any) -> dict[str, int]:
+            if not isinstance(val, Mapping):
+                return {}
+            out: dict[str, int] = {}
+            for k, v in val.items():
+                if isinstance(v, bool):
+                    continue
+                try:
+                    iv = int(v)
+                    if int(k) > 0 and iv > 0:
+                        out[str(int(k))] = iv
+                except (TypeError, ValueError):
+                    continue
+            return dict(sorted(out.items()))
+
+        local_last_qa = int(local_raw.get("last_qa_id") or 0)
+        local_updated_at = str(local_raw.get("updated_at") or "")
+        failed_qa_ids = _int_list(local_raw.get("failed_qa_ids"))
+        reprocess_qa_ids = _int_list(local_raw.get("reprocess_qa_ids"))
+        local_dl = _int_list(local_raw.get("dead_letter_qa_ids"))
+        qa_failure_counts = _int_map(local_raw.get("qa_failure_counts"))
+        qa_truncation_counts = _int_map(local_raw.get("qa_truncation_counts"))
+
+        last_qa_id = local_last_qa
+        updated_at = local_updated_at
+        pg_dl: list[int] = []
+        pg_state_present = False
+        pg_error = ""
+
+        if has_state_table:
+            state_queries = (
+                (
+                    "SELECT last_qa_id, COALESCE(failed_qa_ids, '[]'::jsonb), "
+                    "COALESCE(reprocess_qa_ids, '[]'::jsonb), "
+                    "COALESCE(dead_letter_qa_ids, '[]'::jsonb), updated_at "
+                    "FROM public.topic_v2_state WHERE state_key = %s",
+                    True, True,
+                ),
+                (
+                    "SELECT last_qa_id, COALESCE(failed_qa_ids, '[]'::jsonb), "
+                    "COALESCE(reprocess_qa_ids, '[]'::jsonb), updated_at "
+                    "FROM public.topic_v2_state WHERE state_key = %s",
+                    True, False,
+                ),
+                (
+                    "SELECT last_qa_id, COALESCE(failed_qa_ids, '[]'::jsonb), updated_at "
+                    "FROM public.topic_v2_state WHERE state_key = %s",
+                    False, False,
+                ),
+            )
+            for sql_q, has_rep, has_dl in state_queries:
+                try:
+                    cur = conn.cursor()
+                    try:
+                        cur.execute(sql_q, ("default",))
+                        srow = cur.fetchone()
+                    finally:
+                        close = getattr(cur, "close", None)
+                        if callable(close):
+                            try:
+                                close()
+                            except Exception:
+                                pass
+                    if srow is not None and srow[0] is not None:
+                        last_qa_id = int(srow[0])
+                        failed_qa_ids = _int_list(srow[1] if len(srow) > 1 else [])
+                        idx = 2
+                        if has_rep:
+                            reprocess_qa_ids = _int_list(srow[idx] if len(srow) > idx else [])
+                            idx += 1
+                        if has_dl:
+                            pg_dl = _int_list(srow[idx] if len(srow) > idx else [])
+                            idx += 1
+                        ts_val = srow[idx] if len(srow) > idx else None
+                        if ts_val is not None:
+                            updated_at = _iso_str_or_none(ts_val) or updated_at
+                        pg_state_present = True
+                    pg_error = ""
+                    break
+                except Exception as exc:
+                    pg_error = sanitize_text(str(exc))[:160]
+
+        dead_letter_qa_ids = sorted(set(local_dl) | set(pg_dl))
+
+        qa_head_id, tv2_backlog, oldest_backlog_at, backlog_age_s, qa_err = _topic_v2_backlog_stats(
+            conn, last_qa_id=last_qa_id, now=self.now
+        )
+        if qa_err and not pg_error:
+            pg_error = qa_err
+
+        stale_backlog = bool(
+            stale_threshold_s > 0.0
+            and isinstance(tv2_backlog, int)
+            and not isinstance(tv2_backlog, bool)
+            and tv2_backlog > 0
+            and backlog_age_s is not None
+            and float(backlog_age_s) >= stale_threshold_s
+        )
+
+        degraded_reasons: list[str] = []
+        if claims_store == "degraded":
+            degraded_reasons.append("claims_store_degraded")
+        if dead_letter_qa_ids:
+            degraded_reasons.append("dead_letters")
+        if failed_qa_ids:
+            degraded_reasons.append("failed_qas")
+        if pg_error:
+            degraded_reasons.append("pg_error")
+        if stale_backlog:
+            degraded_reasons.append("stale_backlog")
+
+        tv2_status = "degraded" if degraded_reasons else "ok"
+        tv2_payload: dict[str, Any] = {
+            "enabled": True,
+            "status": tv2_status,
+            "claims_store": claims_store,
+            "last_qa_id": last_qa_id,
+            "qa_head_id": qa_head_id,
+            "backlog": tv2_backlog,
+            "oldest_backlog_at": oldest_backlog_at,
+            "backlog_age_s": backlog_age_s,
+            "backlog_stale_threshold_s": stale_threshold_s,
+            "stale_backlog": stale_backlog,
+            "degraded_reasons": degraded_reasons,
+            "failed_qa_ids": failed_qa_ids,
+            "reprocess_qa_ids": reprocess_qa_ids,
+            "dead_letter_qa_ids": dead_letter_qa_ids,
+            "dead_letter_count": len(dead_letter_qa_ids),
+            "qa_failure_counts": qa_failure_counts,
+            "qa_truncation_counts": qa_truncation_counts,
+            "updated_at": updated_at,
+        }
+        if pg_error:
+            tv2_payload["pg_error"] = pg_error
+
+        checks.append(CheckResult(
+            check_id="DM05_topic_v2",
+            section="derived_memory",
+            status=STATUS_OK if tv2_status == "ok" else STATUS_WARN,
+            summary=(
+                "topic_v2 healthy"
+                if tv2_status == "ok"
+                else f"topic_v2 degraded ({', '.join(degraded_reasons)})"
+            ),
+            evidence=tv2_payload,
+            duration_ms=0,
+        ))
+        sections["derived_memory"]["topic_v2"] = tv2_payload
+        sections["topic_v2"] = tv2_payload
 
     def _collect_providers(
         self,
@@ -2026,6 +2290,83 @@ def _max_qa_id(conn: Any) -> int | None:
         return None
     val = row[0]
     return int(val) if val is not None else None
+
+
+def _topic_v2_backlog_stats(
+    conn: Any,
+    *,
+    last_qa_id: int,
+    now: float,
+) -> tuple[int | None, int | None, str, float | None, str]:
+    """Return ``(qa_head_id, backlog, oldest_backlog_at, backlog_age_s, err)`` via SELECT-only SQL."""
+    qa_head_id: int | None = None
+    backlog: int | None = None
+    oldest_backlog_at = ""
+    backlog_age_s: float | None = None
+    err = ""
+
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM public.qa_pairs "
+                "WHERE COALESCE(BTRIM(answer), '') <> '' "
+                "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'"
+            )
+            hrow = cur.fetchone()
+            if hrow is not None and hrow[0] is not None:
+                qa_head_id = int(hrow[0])
+        finally:
+            close = getattr(cur, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    except Exception as exc:
+        err = sanitize_text(str(exc))[:160]
+
+    brow = None
+    for sql_b in (
+        "SELECT COUNT(*), MIN(COALESCE(created_at, timestamp)) FROM public.qa_pairs "
+        "WHERE id > %s AND COALESCE(BTRIM(answer), '') <> '' "
+        "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
+        "SELECT COUNT(*), MIN(created_at) FROM public.qa_pairs "
+        "WHERE id > %s AND COALESCE(BTRIM(answer), '') <> '' "
+        "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
+        "SELECT COUNT(*) FROM public.qa_pairs "
+        "WHERE id > %s AND COALESCE(BTRIM(answer), '') <> '' "
+        "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
+    ):
+        try:
+            cur = conn.cursor()
+            try:
+                cur.execute(sql_b, (int(last_qa_id),))
+                brow = cur.fetchone()
+            finally:
+                close = getattr(cur, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+            break
+        except Exception as exc:
+            if not err:
+                err = sanitize_text(str(exc))[:160]
+            brow = None
+
+    if brow is not None and brow[0] is not None:
+        backlog = int(brow[0])
+        if backlog == 0:
+            backlog_age_s = 0.0
+        elif len(brow) > 1 and brow[1] is not None:
+            oldest_backlog_at = _iso_str_or_none(brow[1]) or ""
+            oldest_ep = _iso_to_epoch(oldest_backlog_at)
+            if oldest_ep is not None:
+                backlog_age_s = round(max(0.0, float(now) - float(oldest_ep)), 1)
+
+    return (qa_head_id, backlog, oldest_backlog_at, backlog_age_s, err)
 
 
 def _max_observation_note(conn: Any) -> str | None:

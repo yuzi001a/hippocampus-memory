@@ -229,5 +229,7 @@ def test_v3_health_exposes_additive_topic_v2_observability(tmp_path, monkeypatch
     assert tv2["status"] == "paused"
     assert tv2["dead_letter_qa_ids"] == [12]
     assert tv2["dead_letter_count"] == 1
+    assert "stale_backlog" in tv2
+    assert "degraded_reasons" in tv2
     assert tv2["worker"]["paused"] is True
     assert tv2["worker"]["paused_reason"] == "recovery_budget_exhausted"

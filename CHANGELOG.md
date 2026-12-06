@@ -7,6 +7,15 @@
 
 ---
 
+## [4.3.9] - 2026-12-06
+
+### 修复：Topic V2 后台唤醒缺口、积压时长降级与 CLI `health --json` 接入
+
+- **Worker 兜底轮询与写路径即时唤醒**：`_topic_v2_worker_loop` 新增周期性只读兜底轮询（默认 `60s`，可通过 `topic_v2.worker_poll_interval_s` 调整），在静默时段或跨进程写入时自动探测未处理 QA 与到期 `reprocess_qa_ids`；`V3Core.initialize()` 启动后台 worker；`_flush_pending_qa` 提交完整 QA 后立即唤醒 worker，消除安静时段卡顿。
+- **积压时长（stale backlog）健康降级**：`_read_pg_topic_v2_state_summary()`、`inspect_dossiers_summary()` 与 `get_topic_v2_health_snapshot()` 新增 `oldest_backlog_at`、`backlog_age_s`、`backlog_stale_threshold_s`、`stale_backlog` 与 `degraded_reasons`；当 `backlog > 0` 持续超过阈值（默认 15 分钟 / `topic_v2.backlog_stale_minutes`）时自动将 `status` 降级为 `degraded`。
+- **诚实的 `reset_worker` 与 `wake=True` 语义**：`v3_topic_maintain(dry_run=False)` 在 `reset_worker=False` 时不再擅自重置恢复预算（`worker_recovery_reset: false`），仅在无失败项且未暂停时唤醒 worker；`reset_worker=True` 时显式重置并传 `wake=True`；`retry_dead_letter_qas()` 与 `v3-core topics-v2 --retry-dead-letter` 新增 `wake=True` 与可选 `--run-now`。
+- **`hippocampus health --json`（CLI）接入 `topic_v2`**：在 `HealthService.collect()` 中新增只读 `DM05_topic_v2` 检查项及 `HealthReport.topic_v2` / `derived_memory.topic_v2` 字段（严格遵循 `ADR-004` 与 SELECT-only 契约），并在 `diagnose()` 中映射 `TOPIC_V2_DEGRADED`。
+
 ## [4.3.8] - 2026-12-05
 
 ### 新增：Topic V2 运维可观测性、死信检查/重试 CLI 与健康面接入

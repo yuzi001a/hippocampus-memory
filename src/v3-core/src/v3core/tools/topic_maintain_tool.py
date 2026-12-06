@@ -115,9 +115,21 @@ def handle_v3_topic_maintain(args: dict, **kw) -> str:
         result["engine"] = "topic_v2"
         if not dry_run:
             reset_fn = getattr(core, "reset_topic_v2_worker_recovery", None) if core is not None else None
-            if callable(reset_fn) and (reset_worker or not (result.get("failed_qa_ids") or [])):
-                reset_fn(wake=False)
-                result["worker_recovery_reset"] = True
+            wake_fn = getattr(core, "wake_topic_v2_worker", None) if core is not None else None
+            if reset_worker:
+                if callable(reset_fn):
+                    woken = reset_fn(wake=True)
+                    result["worker_recovery_reset"] = True
+                    result["worker_woken"] = True if woken is None else bool(woken)
+                else:
+                    result["worker_recovery_reset"] = False
+                    result["worker_woken"] = False
+            else:
+                result["worker_recovery_reset"] = False
+                if not (result.get("failed_qa_ids") or []) and callable(wake_fn):
+                    result["worker_woken"] = bool(wake_fn())
+                else:
+                    result["worker_woken"] = False
         elif reset_worker:
             result["worker_recovery_reset"] = False
         if not dry_run and int(result.get("upserted_topics") or 0) > 0:
