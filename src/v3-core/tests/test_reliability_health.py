@@ -129,6 +129,10 @@ class FakeCursor:
         if "from public.topics" in s:
             self._result = self.pg.topics_row
             return
+        # assistant_deliveries — DM06.
+        if "from public.assistant_deliveries" in s and "filter" in s:
+            self._result = self.pg.assistant_deliveries_row
+            return
         # observation_notes — DM03.
         if "from public.observation_notes" in s:
             self._result = self.pg.observation_notes_row
@@ -191,6 +195,7 @@ class FakePg:
         # Default per-table row responses — tests override these.
         self.explicit_memories_row: tuple | None = (0, 0, 0)
         self.topics_row: tuple | None = (0, None)
+        self.assistant_deliveries_row: tuple | None = (0, 0, 0)
         self.observation_notes_row: tuple | None = (None,)
         self.yin_row: tuple | None = (None,)
         self.max_qa_id: int | None = 0
@@ -812,5 +817,66 @@ def test_dm05_topic_v2_stale_backlog_and_healthy_cli_report(full_pg: FakePg, tmp
     assert any(d.code == "TOPIC_V2_DEGRADED" for d in issues)
 
     # All executed SQL stays SELECT-only.
+    for stmt in full_pg.executed:
+        assert stmt.strip().upper().startswith("SELECT"), stmt[:80]
+
+
+def test_dm06_assistant_deliveries_missing_embeddings_warns_and_diagnoses(
+    full_pg: FakePg, tmp_path, monkeypatch
+):
+    """DM06_assistant_deliveries warns & emits DELIVERY_EMBEDDING_MISSING when vectors are NULL."""
+    import importlib.metadata as _md
+    import types as _types
+    from datetime import datetime, timezone
+    from v3core.reliability.diagnose import diagnose
+
+    monkeypatch.setattr(
+        _md, "version",
+        lambda name: "4.4.1" if name in ("v3-core", "v3-hermes-plugin") else "0.dev0",
+    )
+    monkeypatch.setattr(
+        _md, "entry_points",
+        lambda: [_types.SimpleNamespace(group="v3core.tools", name="v3_status", value="x")],
+    )
+
+    now0 = 1_700_000_000.0
+    full_pg.tables.add("assistant_deliveries")
+    full_pg.assistant_deliveries_row = (185, 0, 185)
+    full_pg.recent_qa = 4
+    full_pg.recent_embedding_ok = 4
+    full_pg.last_qa_at = datetime.fromtimestamp(now0 - 60, tz=timezone.utc).isoformat()
+    full_pg.last_emb_at = datetime.fromtimestamp(now0 - 60, tz=timezone.utc).isoformat()
+
+    svc = HealthService(
+        base_path=tmp_path,
+        pg={"host": "localhost", "port": 55432, "database": "v3embeddings_alpha",
+            "user": "v3user", "password": "devpass"},
+        pg_connect=full_pg.connect,
+        now=now0,
+        config_loader=_stub_config_loader,
+        module_file="C:/python/Lib/site-packages/v3core/__init__.py",
+        runtime_integrity_enabled=False,
+    )
+    report = svc.collect()
+    by_id = {c.check_id: c for c in report.checks}
+    dm06 = by_id["DM06_assistant_deliveries"]
+    assert dm06.status == STATUS_WARN
+    assert dm06.evidence["missing_embedding"] == 185
+    assert report.derived_memory["assistant_deliveries"]["status"] == "degraded"
+    assert report.overall == OVERALL_DEGRADED
+
+    issues = diagnose(report)
+    dm06_issues = [d for d in issues if d.code == "DELIVERY_EMBEDDING_MISSING"]
+    assert len(dm06_issues) == 1
+    assert dm06_issues[0].repairable is True
+
+    # Once backfilled, DM06_assistant_deliveries flips to OK and emits no issue.
+    full_pg.assistant_deliveries_row = (185, 185, 0)
+    report2 = svc.collect()
+    by_id2 = {c.check_id: c for c in report2.checks}
+    assert by_id2["DM06_assistant_deliveries"].status == STATUS_OK
+    assert report2.derived_memory["assistant_deliveries"]["status"] == "ok"
+    assert not any(d.code == "DELIVERY_EMBEDDING_MISSING" for d in diagnose(report2))
+
     for stmt in full_pg.executed:
         assert stmt.strip().upper().startswith("SELECT"), stmt[:80]

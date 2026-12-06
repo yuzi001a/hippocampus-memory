@@ -495,6 +495,35 @@ def rebuild_deliveries(pg, session_id: str, host: str = "", *,
     )
 
 
+def backfill_delivery_embeddings(
+    pg,
+    embed_cfg: Any,
+    *,
+    apply: bool = False,
+    limit: int | None = None,
+    reembed_mismatched: bool = False,
+    include_nonretryable: bool = False,
+) -> dict:
+    """Idempotently backfill NULL or model-mismatched ``assistant_deliveries`` embeddings."""
+    if not isinstance(embed_cfg, dict) or not embed_cfg.get("_fingerprint"):
+        raise ValueError("embed_cfg with _fingerprint is required")
+    with _connect(pg) as conn:
+        if not conn:
+            raise RuntimeError("delivery database lease is unavailable")
+        from .tools.embedding_backfill import backfill_table
+
+        st = backfill_table(
+            conn,
+            "assistant_deliveries",
+            embed_cfg=embed_cfg,
+            apply=apply,
+            limit=limit,
+            include_nonretryable=include_nonretryable,
+            reembed_mismatched=reembed_mismatched,
+        )
+        return st.as_dict()
+
+
 def delivery_recall_hits(pg, *, session_id: str | None = None,
                          limit: int = 50) -> list[dict]:
     """Read derived deliveries as recall candidates (kind=assistant_delivery).
@@ -827,6 +856,7 @@ __all__ = [
     "load_source_rows",
     "derive_deliveries",
     "rebuild_deliveries",
+    "backfill_delivery_embeddings",
     "delivery_recall_hits",
     "keyword_delivery_candidates",
     "vector_delivery_candidates",

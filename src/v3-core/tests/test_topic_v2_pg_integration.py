@@ -3076,3 +3076,94 @@ def test_pg16_phase2_m03_topic_v2_correct_and_delivery_vector(
         emb_str = "[" + ",".join(str(x) for x in vec_1024) + "]"
         hits = vector_delivery_candidates(cur, emb_str, limit=5, min_cosine=0.5)
         assert any(h["source_id"] == dg.source_id for h in hits)
+
+
+def test_pg16_v441_delivery_backfill_and_health_visibility(
+    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path, monkeypatch
+):
+    """PG16 integration test for v4.4.1:
+    1) HealthService (DM06_assistant_deliveries) & v3_health detect missing delivery embeddings;
+    2) backfill_delivery_embeddings(apply=False) is read-only; apply=True backfills NULL vectors;
+    3) Both health checks flip to ok and vector_delivery_candidates recalls the backfilled row.
+    """
+    from v3core.assistant_delivery import (
+        DeliveryGroup,
+        backfill_delivery_embeddings,
+        vector_delivery_candidates,
+        write_delivery,
+    )
+    from v3core.embed_failures import EmbedOutcome, EmbedOutcomeStatus
+    from v3core.reliability.health import HealthService
+    from v3core.reliability.models import STATUS_OK, STATUS_WARN
+    from v3core.tools.health import handle_v3_health
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("DELETE FROM public.assistant_deliveries")
+        lease.connection.commit()
+
+    dg = DeliveryGroup(
+        trigger_event_id="ev_441_1",
+        trigger_kind="ASYNC_BOUNDARY",
+        host="p441_host",
+        session_id="sess_441",
+        event_ids=["msg_441_1"],
+        segments=[("msg_441_1", "历史备份文件 gzip 完整性校验通过")],
+        content="历史备份文件 gzip 完整性校验通过",
+    )
+    # Persist WITHOUT embedding (simulating pre-4.4.0 historical NULL delivery row)
+    assert write_delivery(pg_store, dg, strict=True, embed_cfg=None) is True
+
+    from v3core.embedding import safe_embed_cfg
+    cfg_dict = _default_pg_dict_config(tmp_path)
+    ecfg = safe_embed_cfg(cfg_dict)
+    fp_expected = ecfg["_fingerprint"]
+    hs = HealthService(
+        base_path=tmp_path,
+        pg=cfg_dict["storage"]["pg"],
+        pg_connect=_REAL_CONNECT,
+        allow_production_read=True,
+        config_loader=lambda **kw: cfg_dict,
+        runtime_integrity_enabled=False,
+    )
+    rep1 = hs.collect()
+    dm06_1 = next(c for c in rep1.checks if c.check_id == "DM06_assistant_deliveries")
+    assert dm06_1.status == STATUS_WARN
+    assert dm06_1.evidence["missing_embedding"] >= 1
+
+    vh1 = json.loads(handle_v3_health({}, pool=pg_pool, pg=pg_store, effective_config=cfg_dict))
+    assert vh1["checks"]["assistant_deliveries"]["status"] == "degraded"
+    assert vh1["checks"]["assistant_deliveries"]["missing_embedding"] >= 1
+
+    vec_1024 = _EMBED_FN("gzip 完整性校验")
+    monkeypatch.setattr(
+        "v3core.embed_failures.embed_for_write",
+        lambda *a, **kw: EmbedOutcome(
+            status=EmbedOutcomeStatus.OK,
+            vector=vec_1024,
+            error_class="",
+            retryable=False,
+            marker_recorded=False,
+            model_fingerprint=fp_expected,
+        ),
+    )
+
+    dry = backfill_delivery_embeddings(pg_store, ecfg, apply=False)
+    assert dry["selected"] >= 1 and dry["repaired"] == 0
+
+    applied = backfill_delivery_embeddings(pg_store, ecfg, apply=True)
+    assert applied["repaired"] >= 1
+
+    rep2 = hs.collect()
+    dm06_2 = next(c for c in rep2.checks if c.check_id == "DM06_assistant_deliveries")
+    assert dm06_2.status == STATUS_OK
+    assert dm06_2.evidence["missing_embedding"] == 0
+
+    vh2 = json.loads(handle_v3_health({}, pool=pg_pool, pg=pg_store, effective_config=cfg_dict))
+    assert vh2["checks"]["assistant_deliveries"]["status"] == "ok"
+    assert vh2["checks"]["assistant_deliveries"]["missing_embedding"] == 0
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        hits = vector_delivery_candidates(cur, _vec_literal(vec_1024), limit=5, min_cosine=0.5)
+        assert any(h["source_id"] == dg.source_id for h in hits)

@@ -1243,7 +1243,7 @@ class HealthService:
             for check_id in (
                 "DM01_topics", "DM02_observer_cursor",
                 "DM03_observation_notes", "DM04_derived_last",
-                "DM05_topic_v2",
+                "DM05_topic_v2", "DM06_assistant_deliveries",
             ):
                 checks.append(CheckResult(
                     check_id=check_id, section="derived_memory",
@@ -1397,6 +1397,7 @@ class HealthService:
             "backlog": backlog,
         }
         self._collect_topic_v2(checks, sections, conn=conn)
+        self._collect_assistant_deliveries(checks, sections, conn=conn)
 
     def _collect_topic_v2(
         self,
@@ -1651,6 +1652,79 @@ class HealthService:
         ))
         sections["derived_memory"]["topic_v2"] = tv2_payload
         sections["topic_v2"] = tv2_payload
+
+    def _collect_assistant_deliveries(
+        self,
+        checks: list[CheckResult],
+        sections: dict[str, dict[str, Any]],
+        *,
+        conn: Any,
+    ) -> None:
+        """DM06_assistant_deliveries — SELECT-only embedding coverage for delivery vector recall."""
+        missing_tbl = _missing_tables(conn, ("assistant_deliveries",))
+        if missing_tbl:
+            ev_skip = {"table_present": False, "status": "skipped"}
+            checks.append(CheckResult(
+                check_id="DM06_assistant_deliveries",
+                section="derived_memory",
+                status=STATUS_SKIP,
+                summary="assistant_deliveries table absent",
+                evidence=ev_skip,
+                duration_ms=0,
+            ))
+            sections["derived_memory"]["assistant_deliveries"] = ev_skip
+            return
+
+        total = 0
+        embedded = 0
+        missing = 0
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                "SELECT COUNT(*), "
+                "COUNT(*) FILTER (WHERE embedding IS NOT NULL), "
+                "COUNT(*) FILTER (WHERE embedding IS NULL AND btrim(COALESCE(content, '')) <> '') "
+                "FROM public.assistant_deliveries"
+            )
+            row = cur.fetchone()
+        finally:
+            close = getattr(cur, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        if row is not None and len(row) >= 3:
+            total = int(row[0] or 0)
+            embedded = int(row[1] or 0)
+            missing = int(row[2] or 0)
+
+        ad_status = "degraded" if missing > 0 else "ok"
+        ev: dict[str, Any] = {
+            "table_present": True,
+            "status": ad_status,
+            "total": total,
+            "embedded": embedded,
+            "missing_embedding": missing,
+        }
+        if missing > 0:
+            ev["backfill_command"] = (
+                "python -m v3core.tools.embedding_backfill "
+                "--table assistant_deliveries --apply"
+            )
+        checks.append(CheckResult(
+            check_id="DM06_assistant_deliveries",
+            section="derived_memory",
+            status=STATUS_WARN if missing > 0 else STATUS_OK,
+            summary=(
+                f"assistant_deliveries missing embeddings ({missing}/{total})"
+                if missing > 0
+                else f"assistant_deliveries healthy ({embedded}/{total} embedded)"
+            ),
+            evidence=ev,
+            duration_ms=0,
+        ))
+        sections["derived_memory"]["assistant_deliveries"] = ev
 
     def _collect_providers(
         self,

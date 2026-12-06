@@ -690,6 +690,70 @@ def handle_v3_health(args: dict, **kw) -> str:
         )
     except Exception as e:
         result["checks"]["topic_v2"] = {"status": "error", "error": _safe_err(e)[:160]}
+    # 15. assistant_deliveries embedding coverage (additive visibility for vector lane)
+    if pg_ok:
+        try:
+            with _stage_conn() as conn_d:
+                with conn_d.cursor() as cur_d:
+                    cur_d.execute("SELECT to_regclass('public.assistant_deliveries')")
+                    tbl_row = cur_d.fetchone()
+                    if not (tbl_row and tbl_row[0]):
+                        result["checks"]["assistant_deliveries"] = {
+                            "status": "skipped",
+                            "reason": "table_missing",
+                        }
+                    else:
+                        cur_d.execute(
+                            "SELECT COUNT(*), "
+                            "COUNT(*) FILTER (WHERE embedding IS NOT NULL), "
+                            "COUNT(*) FILTER (WHERE embedding IS NULL AND btrim(COALESCE(content, '')) <> '') "
+                            "FROM public.assistant_deliveries"
+                        )
+                        arow = cur_d.fetchone() or (0, 0, 0)
+                        ad_total = int(arow[0] or 0)
+                        ad_embedded = int(arow[1] or 0)
+                        ad_missing = int(arow[2] or 0)
+                        cur_d.execute(
+                            "SELECT COALESCE(embed_model, ''), COUNT(*) "
+                            "FROM public.assistant_deliveries "
+                            "WHERE embedding IS NOT NULL GROUP BY 1"
+                        )
+                        ad_models = {str(k): int(v) for k, v in (cur_d.fetchall() or [])}
+                        expected_fp = ""
+                        try:
+                            from ..embedding import safe_embed_cfg
+                            ecfg = safe_embed_cfg(cfg) if cfg is not None else None
+                            expected_fp = str((ecfg or {}).get("_fingerprint") or "")
+                        except Exception:
+                            expected_fp = ""
+                        ad_mismatched = sum(
+                            v for k, v in ad_models.items() if expected_fp and k != expected_fp
+                        )
+                        ad_degraded = (ad_missing > 0) or (ad_mismatched > 0)
+                        ad_info: dict[str, Any] = {
+                            "status": "degraded" if ad_degraded else "ok",
+                            "total": ad_total,
+                            "embedded": ad_embedded,
+                            "missing_embedding": ad_missing,
+                            "models": ad_models,
+                            "mismatched_model": ad_mismatched,
+                        }
+                        if ad_degraded:
+                            ad_info["hint"] = (
+                                "python -m v3core.tools.embedding_backfill "
+                                "--table assistant_deliveries --apply"
+                            )
+                        result["checks"]["assistant_deliveries"] = ad_info
+        except Exception as e:
+            result["checks"]["assistant_deliveries"] = {
+                "status": "error",
+                "error": _safe_err(e)[:160],
+            }
+    else:
+        result["checks"]["assistant_deliveries"] = {
+            "status": "skipped",
+            "reason": "pg_not_connected",
+        }
     observer_stalled = bool(result["checks"].get("observer", {}).get("stalled", True))
     result["healthy"] = bool(pg_ok and prefetch_ok and topic_ok
                              and fingerprint_ok and e1_ok and not observer_stalled and llm_ok)

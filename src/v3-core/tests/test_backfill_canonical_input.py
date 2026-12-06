@@ -313,3 +313,22 @@ def test_topics_none_fields_do_not_raise():
 
     assert got == "."
     assert got == _live_topic_text(None, None, None, None)
+
+
+def test_assistant_deliveries_canonical_input_and_reembed_sql():
+    from v3core.tools.embedding_backfill import CANONICAL_TABLES, _select_sql
+
+    spec = CANONICAL_TABLES["assistant_deliveries"]
+    assert spec["marker_key_sql"] == "t.source_id"
+    assert spec["model_col"] == "embed_model"
+
+    got = _row_text("assistant_deliveries", {"content": "  " + ("A" * 2500) + "  "})
+    assert got == "A" * 2000
+    assert len(got) == 2000
+
+    sql_default = _select_sql(spec, False, "assistant_deliveries")
+    assert "t.embedding IS NULL" in sql_default
+    assert "(t.source_id)::text" in sql_default
+
+    sql_reembed = _select_sql(spec, False, "assistant_deliveries", reembed_mismatched=True)
+    assert "COALESCE(t.embed_model, '') <> %(expected_model)s" in sql_reembed

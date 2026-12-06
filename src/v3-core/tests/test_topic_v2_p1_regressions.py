@@ -4279,3 +4279,182 @@ def test_assistant_delivery_write_embeds_and_vector_candidates_recall(monkeypatc
     assert len(hits) == 1
     assert hits[0]["source_id"] == grp.source_id
     assert hits[0]["cosine"] == 0.88
+
+
+def test_v441_delivery_backfill_and_v3_health_visibility(tmp_path, monkeypatch):
+    from v3core.assistant_delivery import backfill_delivery_embeddings
+    from v3core.embed_failures import EmbedOutcome, EmbedOutcomeStatus
+    from v3core.tools.health import handle_v3_health
+
+    rows = [
+        {"id": 1, "source_id": "delivery/h1/s1/e1", "content": "  第一条交付结果  ", "embedding": None, "embed_model": ""},
+        {"id": 2, "source_id": "delivery/h1/s1/e2", "content": "第二条交付结果", "embedding": "[0.1,0.2]", "embed_model": "old-fp"},
+    ]
+    resolved_markers: list[tuple[str, str]] = []
+
+    class _Cur:
+        def __init__(self):
+            self._one = None
+            self._many = []
+            self.description = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            sl = " ".join(str(sql).split()).lower()
+            p = params or ()
+            self._one = None
+            self._many = []
+            self.description = []
+            if "from public.assistant_deliveries t" in sl and "select t.*" in sl:
+                cols = ("id", "source_id", "content", "embedding", "embed_model")
+                self.description = [(c,) for c in cols]
+                exp = p.get("expected_model", "") if isinstance(p, dict) else ""
+                if "embed_model" in sl and "<>" in sl:
+                    matched = [r for r in rows if r["embedding"] is None or (r["embed_model"] or "") != exp]
+                else:
+                    matched = [r for r in rows if r["embedding"] is None]
+                self._many = [tuple(r[c] for c in cols) for r in matched]
+            elif "select t.source_id from public.assistant_deliveries t where t.id = %s" in sl:
+                pk = p[0] if isinstance(p, tuple) else p
+                hit = next((r["source_id"] for r in rows if r["id"] == pk), None)
+                if hit is not None:
+                    self._one = (hit,)
+            elif sl.startswith("update public.assistant_deliveries set embedding="):
+                vec_str, fp, pk = p
+                for r in rows:
+                    if r["id"] == pk:
+                        r["embedding"] = vec_str
+                        r["embed_model"] = fp
+            elif "select to_regclass('public.assistant_deliveries')" in sl:
+                self._one = ("assistant_deliveries",)
+            elif "from public.assistant_deliveries" in sl and "filter" in sl:
+                tot = len(rows)
+                emb = sum(1 for r in rows if r["embedding"] is not None)
+                miss = sum(1 for r in rows if r["embedding"] is None and r["content"].strip())
+                self._one = (tot, emb, miss)
+            elif "from public.assistant_deliveries" in sl and "group by 1" in sl:
+                dist: dict[str, int] = {}
+                for r in rows:
+                    if r["embedding"] is not None:
+                        k = r["embed_model"] or ""
+                        dist[k] = dist.get(k, 0) + 1
+                self._many = list(dist.items())
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return list(self._many)
+
+        def close(self):
+            pass
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _Pg:
+        def is_connected(self):
+            return True
+
+        def _connect(self):
+            return _Conn()
+
+        @contextlib.contextmanager
+        def lease(self, timeout=10.0):
+            yield SimpleNamespace(connection=_Conn())
+
+    monkeypatch.setattr(
+        "v3core.embed_failures.embed_for_write",
+        lambda txt, cfg, **kw: EmbedOutcome(
+            status=EmbedOutcomeStatus.OK,
+            vector=[0.6, 0.8],
+            error_class="",
+            retryable=False,
+            marker_recorded=False,
+            model_fingerprint=cfg.get("_fingerprint", ""),
+        ),
+    )
+    monkeypatch.setattr(
+        "v3core.embed_failures.resolve_embedding_failures_for_entity",
+        lambda conn, *, entity_table, entity_id: resolved_markers.append((entity_table, entity_id)),
+    )
+
+    from v3core.embedding import safe_embed_cfg
+    cfg = {"basePath": str(tmp_path), "storage": {"embed": {"endpoint": "http://fake", "model": "bge-m3", "dim": 1024}}}
+    fp_new = safe_embed_cfg(cfg)["_fingerprint"]
+    ecfg = {"endpoint": "http://fake", "model": "bge-m3", "_fingerprint": fp_new}
+    # Dry-run selects NULL row without mutating
+    dry = backfill_delivery_embeddings(_Pg(), ecfg, apply=False)
+    assert dry["selected"] == 1 and dry["repaired"] == 0
+    assert rows[0]["embedding"] is None
+
+    # Apply repairs NULL row and resolves failure marker keyed by source_id
+    res1 = backfill_delivery_embeddings(_Pg(), ecfg, apply=True)
+    assert res1["selected"] == 1 and res1["repaired"] == 1
+    assert rows[0]["embed_model"] == fp_new
+    assert ("assistant_deliveries", "delivery/h1/s1/e1") in resolved_markers
+
+    # Re-embed mismatched repairs old-fp row
+    res2 = backfill_delivery_embeddings(_Pg(), ecfg, apply=True, reembed_mismatched=True)
+    assert res2["selected"] == 1 and res2["repaired"] == 1
+    assert rows[1]["embed_model"] == fp_new
+
+    # v3_health check #15 reports ok once all rows embedded with matching fingerprint
+    from v3core.tools import health as health_mod
+    monkeypatch.setattr(health_mod, "_prefetch_self_check", lambda *a, **k: {"working": True, "hit_count": 0})
+    monkeypatch.setattr(health_mod, "_read_observer_state", lambda cfg: {"last_qa_id": 0})
+    monkeypatch.setattr("v3core.llmstatus.build_llm_check", lambda cfg: {"degraded": False})
+    monkeypatch.setattr("v3core.topic_v2.get_topic_v2_health_snapshot", lambda *a, **k: {"status": "ok"})
+    # Ensure check #15 runs cleanly via a minimal cursor wrapper for earlier health queries
+    class _HealthCur(_Cur):
+        def execute(self, sql, params=None):
+            sl = " ".join(str(sql).split()).lower()
+            super().execute(sql, params)
+            if self._one is None and not self._many:
+                if "count(*)" in sl and "from topics" in sl:
+                    self._one = (0,)
+                elif "count(*)" in sl:
+                    self._one = (0,)
+                elif "group by 1" in sl and "from topics" in sl:
+                    self._many = []
+    class _HealthConn(_Conn):
+        def cursor(self):
+            return _HealthCur()
+    class _HealthLease:
+        def __init__(self):
+            self.connection = _HealthConn()
+        def __enter__(self):
+            return self.connection
+        def __exit__(self, *a):
+            return False
+        def close(self):
+            pass
+        def cursor(self):
+            return self.connection.cursor()
+        def rollback(self):
+            pass
+    class _HealthPg(_Pg):
+        def _connect(self):
+            return _HealthConn()
+        def lease(self, timeout=10.0):
+            return _HealthLease()
+
+    h_out = json.loads(handle_v3_health({}, pool=_HealthPg(), effective_config=cfg))
+    assert h_out["checks"]["assistant_deliveries"]["status"] == "ok"
+    assert h_out["checks"]["assistant_deliveries"]["missing_embedding"] == 0
+    assert h_out["checks"]["assistant_deliveries"]["mismatched_model"] == 0
