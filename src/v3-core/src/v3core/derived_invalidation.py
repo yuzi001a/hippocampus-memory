@@ -774,7 +774,7 @@ def propagate_correction(
 
     # 2) the source memory's provenance, through the canonical read path
     try:
-        reader = _canonical.ActiveMemoryReader(pool=None, pg=pg)
+        reader = _canonical.ActiveMemoryReader(*_canonical._lease_slots(pg))
         record = reader.get_by_memory_id(source_memory_id)
     except Exception as exc:
         return _receipt(
