@@ -3456,6 +3456,53 @@ def recall_pool(
                                                 kind='qa',
                                                 created_at=str(_qts or ''),
                                             )
+                                    try:
+                                        from .assistant_delivery import vector_delivery_candidates
+
+                                        _dvec_rows = vector_delivery_candidates(
+                                            _qa_cur, _emb_str,
+                                            limit=min(_qa_limit, 20),
+                                            min_cosine=0.35,
+                                        )
+                                        for _drow in _dvec_rows:
+                                            _dsid = str(_drow.get("source_id") or "")
+                                            _dcontent = str(_drow.get("content") or "")
+                                            _dsim = float(_drow.get("cosine") or 0.0)
+                                            if not _dsid or not _dcontent or _dsim < 0.35:
+                                                continue
+                                            _dkind = str(_drow.get("trigger_kind") or "")
+                                            _dts = _drow.get("created_at")
+                                            if hasattr(_dts, "isoformat"):
+                                                _dts = _dts.isoformat()
+                                            vec_ids.add(_dsid)
+                                            if _dsid in hits:
+                                                if _dsim > hits[_dsid].cosine:
+                                                    hits[_dsid].cosine = _dsim
+                                            else:
+                                                hits[_dsid] = RecallHit(
+                                                    source_id=_dsid,
+                                                    title=(f"assistant delivery ({_dkind})"
+                                                           if _dkind else "assistant delivery"),
+                                                    content_preview=_dcontent[:500],
+                                                    content=_dcontent,
+                                                    category="assistant_delivery",
+                                                    tags=[],
+                                                    cosine=_dsim,
+                                                    rrf_score=0.0,
+                                                    kind="assistant_delivery",
+                                                    created_at=str(_dts or ""),
+                                                )
+                                    except PrefetchDeadlineExceeded:
+                                        raise
+                                    except Exception as _dvec_err:
+                                        try:
+                                            _qa_conn.rollback()
+                                        except Exception:
+                                            pass
+                                        logger.debug(
+                                            "assistant-delivery vector lookup failed: %s",
+                                            _safe_err(_dvec_err)[:100],
+                                        )
                             except PrefetchDeadlineExceeded:
                                 # A8 (G6B Slice B): record the lane
                                 # timeout BEFORE the raise.  Inside the

@@ -176,6 +176,10 @@ class V3HermesProvider(MemoryProvider):
         self._runtime = None
         self._runtime_identity: RuntimeIdentity | None = None
         self._runtime_held = False
+        self._init_lock = threading.RLock()
+        self._init_attempted: bool = False
+        self._init_skip_reason: str = ""
+        self._last_init_error: str = ""
         self._name = "deep_memory_v3"
         self._initialized = False
         # Captured from initialize() kwargs
@@ -311,85 +315,137 @@ class V3HermesProvider(MemoryProvider):
 
     def initialize(self, session_id: str, **kwargs) -> None:
         """Hermes ABC: initialize with session context."""
-        try:
-            self._hermes_home = str(kwargs.get("hermes_home", "") or "")
-            self._profile = str(kwargs.get("profile", "default") or "default")
-            self._platform = kwargs.get("platform", "cli")
-            self._agent_context = kwargs.get("agent_context", "primary")
+        with self._init_lock:
+            self._init_attempted = True
+            try:
+                self._hermes_home = str(kwargs.get("hermes_home", "") or "")
+                self._profile = str(kwargs.get("profile", "default") or "default")
+                self._platform = kwargs.get("platform", "cli")
+                self._agent_context = kwargs.get("agent_context", "primary")
 
-            if self._agent_context not in ("primary", "cli"):
-                if not self._release_runtime_binding():
-                    logger.warning("V3HermesProvider skip init: previous Runtime binding is still held")
+                if self._agent_context not in ("primary", "cli"):
+                    if not self._release_runtime_binding():
+                        self._init_skip_reason = "release_binding_failed"
+                        logger.warning("V3HermesProvider skip init: previous Runtime binding is still held")
+                        return
+                    self._init_skip_reason = f"non_primary_context:{self._agent_context}"
+                    self._last_init_error = ""
+                    logger.info(
+                        "V3HermesProvider skip full init (context=%s, platform=%s)",
+                        self._agent_context,
+                        self._platform,
+                    )
                     return
+
+                # Never replace a live Core/Runtime binding.  A failed cleanup is
+                # retryable; it must block a second acquire for this provider.
+                old_worker = self._summary_worker
+                if old_worker is not None and old_worker.is_alive():
+                    self._init_skip_reason = "summary_worker_running"
+                    logger.warning("V3HermesProvider initialize aborted: summary worker still running")
+                    return
+                with self._summary_lock:
+                    self._summary_accepting = True
+                    self._summary_stop.clear()
+                if not self._release_runtime_binding():
+                    self._init_skip_reason = "release_binding_failed"
+                    logger.warning("V3HermesProvider initialize aborted: previous binding is not released")
+                    return
+                # Resolve config once inside _acquire_runtime.  RuntimeRegistry
+                # freezes that effective snapshot and returns the singleton pool.
+                runtime_identity, runtime = _acquire_runtime(self._profile, self._hermes_home)
+
+                # Lease ownership starts here, before any Core constructor or
+                # initialize hook can fail.  Cleanup can therefore always retry.
+                self._runtime_identity = runtime_identity
+                self._runtime = runtime
+                self._runtime_held = True
+
+                try:
+                    core_kwargs = {
+                        "profile": self._profile,
+                        "hermes_home": self._hermes_home or None,
+                        "pg_pool": runtime.pg_pool,
+                    }
+                    # Legacy/unit doubles may expose only pg_pool; only a real
+                    # Runtime-owned cache needs the owner handoff.
+                    if hasattr(runtime, "topic_recall_cache"):
+                        core_kwargs["runtime"] = runtime
+                    effective_config = getattr(runtime, "effective_config", None)
+                    if effective_config is not None:
+                        core_kwargs["effective_config"] = effective_config
+                    core = V3Core(**core_kwargs)
+                    self._core = core
+                    core.initialize()
+                except Exception:
+                    # _release_runtime_binding retains ownership if either Core
+                    # shutdown or Runtime drain fails; do not clear fields here.
+                    self._release_runtime_binding()
+                    raise
+
+                self._initialized = True
+                self._init_skip_reason = ""
+                self._last_init_error = ""
+                self._restore_pending_summaries()
+                if session_id:
+                    self._current_session_id = session_id
+                    context = self.get_session_context(session_id)
+                    if context is not None:
+                        context.summary_lifecycle["state"] = "active"
                 logger.info(
-                    "V3HermesProvider skip full init (context=%s, platform=%s)",
-                    self._agent_context,
+                    "V3HermesProvider initialize (session=%s, platform=%s)",
+                    session_id,
                     self._platform,
                 )
-                return
-
-            # Never replace a live Core/Runtime binding.  A failed cleanup is
-            # retryable; it must block a second acquire for this provider.
-            old_worker = self._summary_worker
-            if old_worker is not None and old_worker.is_alive():
-                logger.warning("V3HermesProvider initialize aborted: summary worker still running")
-                return
-            with self._summary_lock:
-                self._summary_accepting = True
-                self._summary_stop.clear()
-            if not self._release_runtime_binding():
-                logger.warning("V3HermesProvider initialize aborted: previous binding is not released")
-                return
-            # Resolve config once inside _acquire_runtime.  RuntimeRegistry
-            # freezes that effective snapshot and returns the singleton pool.
-            runtime_identity, runtime = _acquire_runtime(self._profile, self._hermes_home)
-
-            # Lease ownership starts here, before any Core constructor or
-            # initialize hook can fail.  Cleanup can therefore always retry.
-            self._runtime_identity = runtime_identity
-            self._runtime = runtime
-            self._runtime_held = True
-
-            try:
-                core_kwargs = {
-                    "profile": self._profile,
-                    "hermes_home": self._hermes_home or None,
-                    "pg_pool": runtime.pg_pool,
-                }
-                # Legacy/unit doubles may expose only pg_pool; only a real
-                # Runtime-owned cache needs the owner handoff.
-                if hasattr(runtime, "topic_recall_cache"):
-                    core_kwargs["runtime"] = runtime
-                effective_config = getattr(runtime, "effective_config", None)
-                if effective_config is not None:
-                    core_kwargs["effective_config"] = effective_config
-                core = V3Core(**core_kwargs)
-                self._core = core
-                core.initialize()
-            except Exception:
-                # _release_runtime_binding retains ownership if either Core
-                # shutdown or Runtime drain fails; do not clear fields here.
-                self._release_runtime_binding()
+            except StaleRuntimeError:
+                # Config generation conflicts must be visible to the caller; a
+                # stale request must never look like a successful initialization.
                 raise
+            except Exception as e:
+                self._last_init_error = _safe_err(e)
+                logger.warning("V3HermesProvider initialize 失败: %s", self._last_init_error)
 
-            self._initialized = True
-            self._restore_pending_summaries()
-            if session_id:
-                self._current_session_id = session_id
-                context = self.get_session_context(session_id)
-                if context is not None:
-                    context.summary_lifecycle["state"] = "active"
-            logger.info(
-                "V3HermesProvider initialize (session=%s, platform=%s)",
-                session_id,
-                self._platform,
-            )
-        except StaleRuntimeError:
-            # Config generation conflicts must be visible to the caller; a
-            # stale request must never look like a successful initialization.
-            raise
-        except Exception as e:
-            logger.warning("V3HermesProvider initialize 失败: %s", _safe_err(e))
+    def _ensure_core_for_read(
+        self,
+        *,
+        session_id: str = "",
+        wait_timeout: float = 0.0,
+        allow_lazy_init: bool = False,
+    ) -> V3Core | None:
+        """Return live V3Core, waiting briefly for in-flight initialize() or lazy-initing on cold primary start."""
+        core = self._core
+        if core is not None:
+            return core
+        init_lock = getattr(self, "_init_lock", None)
+        if init_lock is None:
+            return self._core
+        if wait_timeout > 0.0:
+            acquired = init_lock.acquire(timeout=wait_timeout)
+        else:
+            acquired = init_lock.acquire(blocking=False)
+        if not acquired:
+            return self._core
+        try:
+            core = self._core
+            if core is not None:
+                return core
+            if (
+                allow_lazy_init
+                and not getattr(self, "_init_attempted", False)
+                and getattr(self, "_agent_context", "primary") in ("primary", "cli")
+                and self.is_available()
+            ):
+                self.initialize(
+                    session_id or getattr(self, "_current_session_id", "") or "",
+                    profile=getattr(self, "_profile", "default") or "default",
+                    hermes_home=getattr(self, "_hermes_home", "") or "",
+                    platform=getattr(self, "_platform", "cli") or "cli",
+                    agent_context=getattr(self, "_agent_context", "primary") or "primary",
+                )
+                return self._core
+            return None
+        finally:
+            init_lock.release()
 
     def get_tool_schemas(self) -> list:
         """返回 13 工具 schema (与 plugin.yaml provides_tools 对齐)
@@ -414,13 +470,14 @@ class V3HermesProvider(MemoryProvider):
 
     def handle_tool_call(self, name: str, args: dict, **kw) -> str:
         """工具调用 dispatch — 优先走 V3Core 实例"""
-        if not self._core:
+        core = self._ensure_core_for_read(wait_timeout=1.0, allow_lazy_init=False)
+        if not core:
             return '{"success": false, "error": "V3Core 未初始化"}'
         # v3_prefetch / v3_get_message_context 需要 V3Core 实例
         if name == 'v3_prefetch':
             import json
             try:
-                results = self._core.prefetch(args.get('query', ''), args.get('limit', 5))
+                results = core.prefetch(args.get('query', ''), args.get('limit', 5))
                 from v3core.prefetch import format_prefetch
                 fmt = args.get('format', 'json')
                 return format_prefetch(results, fmt)
@@ -429,7 +486,7 @@ class V3HermesProvider(MemoryProvider):
         if name == 'v3_get_message_context':
             import json
             try:
-                result = self._core.get_message_context(args.get('source_id', ''))
+                result = core.get_message_context(args.get('source_id', ''))
                 return result
             except Exception as e:
                 from v3core import _safe_err; return json.dumps({"success": False, "error": _safe_err(e)})
@@ -438,10 +495,10 @@ class V3HermesProvider(MemoryProvider):
         return _handle_tool(
             name,
             args,
-            core=self._core,
-            effective_config=self._core.config,
-            pool=self._core.pg_pool,
-            pg_pool=self._core.pg_pool,
+            core=core,
+            effective_config=core.config,
+            pool=core.pg_pool,
+            pg_pool=core.pg_pool,
             runtime_context=True,
         )
 
@@ -456,19 +513,39 @@ class V3HermesProvider(MemoryProvider):
         if not query:
             logger.debug("prefetch 跳过: query 为空")
             return ""
-        if not self._core:
-            logger.warning("prefetch 跳过: V3Core 未初始化")
-            return ""
         requested_budget = (
             PREFETCH_EXTERNAL_TIMEOUT_SECONDS
             if timeout is None
             else float(timeout)
         )
         budget = min(requested_budget, INTERNAL_PREFETCH_BUDGET_SECONDS)
+        core = self._ensure_core_for_read(
+            session_id=session_id,
+            wait_timeout=min(2.0, max(0.1, budget * 0.5)),
+            allow_lazy_init=True,
+        )
+        if not core:
+            skip_reason = str(getattr(self, "_init_skip_reason", "") or "")
+            if skip_reason.startswith("non_primary_context:"):
+                logger.debug(
+                    "prefetch 跳过: 非主上下文 (%s, session=%s)",
+                    getattr(self, "_agent_context", ""),
+                    session_id,
+                )
+            else:
+                reason = skip_reason or str(getattr(self, "_last_init_error", "") or "") or "not_initialized"
+                logger.warning(
+                    "prefetch 跳过: V3Core 未初始化 (session=%s, context=%s, init_attempted=%s, reason=%s)",
+                    session_id,
+                    getattr(self, "_agent_context", ""),
+                    bool(getattr(self, "_init_attempted", False)),
+                    reason,
+                )
+            return ""
         deadline = PrefetchDeadline(budget_s=budget)
         started = time.monotonic()
         try:
-            block = self._core.build_memory_context(
+            block = core.build_memory_context(
                 query,
                 session_id=session_id,
                 deadline=deadline,
@@ -490,17 +567,18 @@ class V3HermesProvider(MemoryProvider):
 
     def system_prompt_block(self) -> str:
         """身份核心注入 — 从 MemoryInjector 获取 (含去重)"""
-        if not self._core:
+        core = self._ensure_core_for_read(wait_timeout=1.0, allow_lazy_init=False)
+        if not core:
             return ""
         try:
             session_id = getattr(self, "_current_session_id", "") or ""
             if session_id:
                 try:
-                    block = self._core.build_memory_context("", session_id=session_id)
+                    block = core.build_memory_context("", session_id=session_id)
                 except TypeError:
-                    block = self._core.build_memory_context("")
+                    block = core.build_memory_context("")
             else:
-                block = self._core.build_memory_context("")
+                block = core.build_memory_context("")
             if block:
                 return block
         except Exception as e:
@@ -792,9 +870,11 @@ class V3HermesProvider(MemoryProvider):
                 self._summary_queue.task_done()
         with self._summary_lock:
             self._summary_enqueued_jobs.clear()
-        if not self._release_runtime_binding():
-            logger.warning("V3HermesProvider shutdown retained Runtime binding for retry")
-            return
+        with self._init_lock:
+            if not self._release_runtime_binding():
+                logger.warning("V3HermesProvider shutdown retained Runtime binding for retry")
+                return
+            self._init_skip_reason = "shutdown"
         if worker is None or not worker.is_alive():
             self._summary_worker = None
         logger.info("V3HermesProvider shutdown")

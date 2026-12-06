@@ -178,6 +178,7 @@ _RELATION_TABLE = "public.memory_relations"
 _STREAM_TABLE = "public.conversation_stream"
 _QA_TABLE = "public.qa_pairs"
 _TOPIC_ENTRIES_TABLE = "public.topic_entries"
+_TOPIC_CLAIM_EVIDENCE_TABLE = "public.topic_claim_evidence"
 
 #: Bound on the rebuild-replacement chain walk in :func:`_discover`.
 _REPLACEMENT_CHAIN_MAX_HOPS = 16
@@ -502,19 +503,44 @@ def _discover(pg: Any, qa_ids: Any, correction_id: Any = None) -> tuple[dict, se
             f"WHERE source_qa_id = ANY(%s)",
             (ids,),
         )
-        affected[DERIVED_KIND_TOPIC] = sorted(
-            _replacement_chain_tail(
-                cur,
-                {str(r[0]) for r in cur.fetchall() if r and r[0] is not None},
-                correction_id,
-            )
-        )
+        topic_ids_raw = {str(r[0]) for r in cur.fetchall() if r and r[0] is not None}
         cur.execute(
             f"SELECT DISTINCT source_qa_id FROM {_TOPIC_ENTRIES_TABLE} "
             f"WHERE source_qa_id = ANY(%s)",
             (ids,),
         )
         covered |= {int(r[0]) for r in cur.fetchall() if r and r[0] is not None}
+
+        try:
+            cur.execute(
+                f"SELECT DISTINCT topic_id, qa_id FROM {_TOPIC_CLAIM_EVIDENCE_TABLE} "
+                f"WHERE qa_id = ANY(%s::bigint[]) AND relation = %s",
+                (ids, "supports"),
+            )
+            for row in cur.fetchall():
+                if not row:
+                    continue
+                if row[0] is not None:
+                    topic_ids_raw.add(str(row[0]))
+                if len(row) > 1 and row[1] is not None:
+                    covered.add(int(row[1]))
+        except Exception as exc:
+            if _is_missing_table(exc) or getattr(exc, "pgcode", None) == "42P01":
+                if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+            else:
+                raise
+
+        affected[DERIVED_KIND_TOPIC] = sorted(
+            _replacement_chain_tail(
+                cur,
+                topic_ids_raw,
+                correction_id,
+            )
+        )
 
         notes: set[str] = set()
         for qa in ids:

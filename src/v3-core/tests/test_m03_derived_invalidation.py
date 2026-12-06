@@ -128,6 +128,8 @@ class _FakeCursor:
             return "read_qa"
         if "FROM PUBLIC.TOPIC_ENTRIES" in s:
             return "read_topic_entries"
+        if "FROM PUBLIC.TOPIC_CLAIM_EVIDENCE" in s:
+            return "read_topic_claim_evidence"
         if "FROM PUBLIC.OBSERVATION_NOTES" in s:
             return "read_observation"
         if "FROM PUBLIC.YIN_PARAGRAPHS" in s:
@@ -229,6 +231,17 @@ class _FakeCursor:
                 found = sorted({e["source_qa_id"] for e in conn.topic_entries
                                 if e["source_qa_id"] in qa_ids})
                 self._many = [(q,) for q in found]
+        elif op == "read_topic_claim_evidence":
+            qa_ids = set(p[0]) if p and isinstance(p[0], (list, tuple, set)) else set()
+            rel = str(p[1]) if len(p) > 1 else "supports"
+            if conn.missing_topic_claim_evidence:
+                raise RuntimeError('relation "public.topic_claim_evidence" does not exist')
+            rows = sorted({
+                (e["topic_id"], e["qa_id"])
+                for e in conn.topic_claim_evidence
+                if e["qa_id"] in qa_ids and e.get("relation", "supports") == rel
+            })
+            self._many = rows
         elif op == "read_observation":
             if "SOURCE_QA_RANGE @>" in s:
                 qa = int(p[0])
@@ -418,6 +431,14 @@ class _FakeConn:
         return self._db.topic_entries
 
     @property
+    def topic_claim_evidence(self) -> list:
+        return self._db.topic_claim_evidence
+
+    @property
+    def missing_topic_claim_evidence(self) -> bool:
+        return self._db.missing_topic_claim_evidence
+
+    @property
     def observation_notes(self) -> dict:
         return self._db.observation_notes
 
@@ -467,6 +488,8 @@ class _FakeDb:
         self.qa: dict = {}
         self.qa_by_source: dict = {}
         self.topic_entries: list = []
+        self.topic_claim_evidence: list = []
+        self.missing_topic_claim_evidence: bool = False
         self.observation_notes: dict = {}
         self.topics: dict = {}
         self.yin: dict = {}
@@ -1330,3 +1353,37 @@ def test_M03_module_never_opens_its_own_db_connection():
         assert forbidden not in text, (
             f"derived_invalidation must never own connections/schema ({forbidden!r})"
         )
+
+
+def test_M03_discovers_topic_v2_via_topic_claim_evidence():
+    db = _FakeDb()
+    seed = _Seed(db)
+    seed.qa(42, _live_source_id("h1", "s1", "ev1"))
+    seed.memory("mem_a", "old fact", status="archived", provenance={"source_qa_id": "42"})
+    seed.memory("mem_b", "new fact", status="active")
+    seed.edge("mem_a", "mem_b", correction_id="cor_tv2", relation_id="rel_tv2", relation_type="supersedes")
+    # Zero topic_entries rows; only Topic V2 topic_claim_evidence links qa_id=42 -> t_v2_only.
+    db.topic_claim_evidence.append({"topic_id": "t_v2_only", "qa_id": 42, "relation": "supports"})
+    db.topic_claim_evidence.append({"topic_id": "t_v2_sup", "qa_id": 42, "relation": "supersedes"})
+
+    receipt = _propagate(db, correction_id="cor_tv2")
+    assert receipt["success"] is True
+    assert receipt["derived"]["topic"] == ["t_v2_only"]
+    assert receipt["counts"]["invalidated"] == 1
+    assert receipt["counts"]["unmapped"] == 0
+
+
+def test_M03_missing_topic_claim_evidence_table_degrades_gracefully():
+    db = _FakeDb()
+    db.missing_topic_claim_evidence = True
+    seed = _Seed(db)
+    seed.qa(42, _live_source_id("h1", "s1", "ev1"))
+    seed.memory("mem_a", "old fact", status="archived", provenance={"source_qa_id": "42"})
+    seed.memory("mem_b", "new fact", status="active")
+    seed.edge("mem_a", "mem_b", correction_id="cor_tv2_missing", relation_id="rel_tv2_m", relation_type="supersedes")
+    seed.topic_entry("t_legacy", 42)
+
+    receipt = _propagate(db, correction_id="cor_tv2_missing")
+    assert receipt["success"] is True
+    assert receipt["derived"]["topic"] == ["t_legacy"]
+    assert receipt["counts"]["invalidated"] == 1

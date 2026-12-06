@@ -109,6 +109,8 @@ class _FakeCursor:
             return "read_qa"
         if "FROM PUBLIC.TOPIC_ENTRIES" in s:
             return "read_topic_entries"
+        if "FROM PUBLIC.TOPIC_CLAIM_EVIDENCE" in s:
+            return "read_topic_claim_evidence"
         if "FROM PUBLIC.OBSERVATION_NOTES" in s:
             return "read_observation"
         if "FROM PUBLIC.YIN_PARAGRAPHS" in s:
@@ -220,6 +222,14 @@ class _FakeCursor:
                 found = sorted({e["source_qa_id"] for e in conn.topic_entries
                                 if e["source_qa_id"] in qa_ids})
                 self._many = [(q,) for q in found]
+        elif op == "read_topic_claim_evidence":
+            qa_ids = set(p[0]) if p and isinstance(p[0], (list, tuple, set)) else set()
+            rel = str(p[1]) if len(p) > 1 else "supports"
+            self._many = sorted({
+                (e["topic_id"], e["qa_id"])
+                for e in getattr(conn._db, "topic_claim_evidence", [])
+                if e["qa_id"] in qa_ids and e.get("relation", "supports") == rel
+            })
         elif op == "read_observation":
             if "SOURCE_QA_RANGE @>" in s:
                 qa = int(p[0])
