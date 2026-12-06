@@ -179,15 +179,19 @@ class TopicClaim:
     kind: str = "fact"  # fact | decision | rule | problem | legacy_seed
     evidence_qa_ids: list[int] = field(default_factory=list)
     updated_at: str = ""
+    effective_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "claim_id": self.claim_id,
             "text": self.text,
             "kind": self.kind,
             "evidence_qa_ids": list(self.evidence_qa_ids),
             "updated_at": self.updated_at,
         }
+        if self.effective_at:
+            out["effective_at"] = self.effective_at
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "TopicClaim":
@@ -197,6 +201,7 @@ class TopicClaim:
             kind=str(data.get("kind") or "fact"),
             evidence_qa_ids=[int(x) for x in (data.get("evidence_qa_ids") or [])],
             updated_at=str(data.get("updated_at") or ""),
+            effective_at=str(data.get("effective_at") or ""),
         )
 
 
@@ -209,6 +214,7 @@ class SupersededClaim:
     evidence_qa_ids: list[int] = field(default_factory=list)
     claim_id: str = ""
     kind: str = "decision"
+    effective_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -221,6 +227,8 @@ class SupersededClaim:
         }
         if self.claim_id:
             out["claim_id"] = self.claim_id
+        if self.effective_at:
+            out["effective_at"] = self.effective_at
         return out
 
     @classmethod
@@ -233,6 +241,7 @@ class SupersededClaim:
             evidence_qa_ids=[int(x) for x in (data.get("evidence_qa_ids") or [])],
             claim_id=str(data.get("claim_id") or ""),
             kind=str(data.get("kind") or "decision"),
+            effective_at=str(data.get("effective_at") or ""),
         )
 
 
@@ -2055,8 +2064,22 @@ def _has_pg_state_table(cur: Any) -> bool:
         return False
 
 
+def _topic_claims_has_effective_at(cur: Any) -> bool:
+    try:
+        cur.execute(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'topic_claims' "
+            "AND column_name = 'effective_at'"
+        )
+        row = cur.fetchone()
+        return bool(row and row[0])
+    except Exception:
+        return False
+
+
 def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> int:
     """Transactionally upsert ``topic_claims`` and ``topic_claim_evidence`` for ``dossiers``."""
+    has_eff = _topic_claims_has_effective_at(cur)
     upserted_claims = 0
     for dossier in dossiers:
         tid = dossier.topic_id
@@ -2069,17 +2092,32 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
                 claim.claim_id = cid
             all_ev_by_cid[cid] = [int(q) for q in claim.evidence_qa_ids if int(q) > 0]
             updated_dt = _parse_iso_ts(claim.updated_at) or _parse_iso_ts(dossier.last_evidence_at)
-            cur.execute(
-                "INSERT INTO public.topic_claims "
-                "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
-                " supersede_reason, updated_at, superseded_at) "
-                "VALUES (%s, %s, %s, %s, 'active', '', '', COALESCE(%s, NOW()), NULL) "
-                "ON CONFLICT (claim_id) DO UPDATE SET "
-                "topic_id = EXCLUDED.topic_id, claim_text = EXCLUDED.claim_text, "
-                "kind = EXCLUDED.kind, status = 'active', replaced_by_claim_id = '', "
-                "supersede_reason = '', updated_at = EXCLUDED.updated_at, superseded_at = NULL",
-                (cid, tid, claim.text, claim.kind or "fact", updated_dt),
-            )
+            if has_eff:
+                eff_dt = _parse_iso_ts(claim.effective_at)
+                cur.execute(
+                    "INSERT INTO public.topic_claims "
+                    "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
+                    " supersede_reason, updated_at, superseded_at, effective_at) "
+                    "VALUES (%s, %s, %s, %s, 'active', '', '', COALESCE(%s, NOW()), NULL, %s) "
+                    "ON CONFLICT (claim_id) DO UPDATE SET "
+                    "topic_id = EXCLUDED.topic_id, claim_text = EXCLUDED.claim_text, "
+                    "kind = EXCLUDED.kind, status = 'active', replaced_by_claim_id = '', "
+                    "supersede_reason = '', updated_at = EXCLUDED.updated_at, superseded_at = NULL, "
+                    "effective_at = COALESCE(EXCLUDED.effective_at, public.topic_claims.effective_at)",
+                    (cid, tid, claim.text, claim.kind or "fact", updated_dt, eff_dt),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO public.topic_claims "
+                    "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
+                    " supersede_reason, updated_at, superseded_at) "
+                    "VALUES (%s, %s, %s, %s, 'active', '', '', COALESCE(%s, NOW()), NULL) "
+                    "ON CONFLICT (claim_id) DO UPDATE SET "
+                    "topic_id = EXCLUDED.topic_id, claim_text = EXCLUDED.claim_text, "
+                    "kind = EXCLUDED.kind, status = 'active', replaced_by_claim_id = '', "
+                    "supersede_reason = '', updated_at = EXCLUDED.updated_at, superseded_at = NULL",
+                    (cid, tid, claim.text, claim.kind or "fact", updated_dt),
+                )
             upserted_claims += 1
             for qid in all_ev_by_cid[cid]:
                 cur.execute(
@@ -2101,19 +2139,36 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
             scid = sup.claim_id
             sup_kind = str(getattr(sup, "kind", "") or "decision")
             sup_dt = _parse_iso_ts(sup.superseded_at) or _parse_iso_ts(dossier.last_evidence_at)
-            cur.execute(
-                "INSERT INTO public.topic_claims "
-                "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
-                " supersede_reason, updated_at, superseded_at) "
-                "VALUES (%s, %s, %s, %s, 'superseded', %s, %s, COALESCE(%s, NOW()), COALESCE(%s, NOW())) "
-                "ON CONFLICT (claim_id) DO UPDATE SET "
-                "topic_id = EXCLUDED.topic_id, claim_text = EXCLUDED.claim_text, "
-                "kind = EXCLUDED.kind, "
-                "status = 'superseded', replaced_by_claim_id = EXCLUDED.replaced_by_claim_id, "
-                "supersede_reason = EXCLUDED.supersede_reason, "
-                "updated_at = EXCLUDED.updated_at, superseded_at = EXCLUDED.superseded_at",
-                (scid, tid, sup.text, sup_kind, sup.replaced_by_claim_id or "", sup.reason or "", sup_dt, sup_dt),
-            )
+            if has_eff:
+                sup_eff_dt = _parse_iso_ts(sup.effective_at)
+                cur.execute(
+                    "INSERT INTO public.topic_claims "
+                    "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
+                    " supersede_reason, updated_at, superseded_at, effective_at) "
+                    "VALUES (%s, %s, %s, %s, 'superseded', %s, %s, COALESCE(%s, NOW()), COALESCE(%s, NOW()), %s) "
+                    "ON CONFLICT (claim_id) DO UPDATE SET "
+                    "topic_id = EXCLUDED.topic_id, claim_text = EXCLUDED.claim_text, "
+                    "kind = EXCLUDED.kind, "
+                    "status = 'superseded', replaced_by_claim_id = EXCLUDED.replaced_by_claim_id, "
+                    "supersede_reason = EXCLUDED.supersede_reason, "
+                    "updated_at = EXCLUDED.updated_at, superseded_at = EXCLUDED.superseded_at, "
+                    "effective_at = COALESCE(EXCLUDED.effective_at, public.topic_claims.effective_at)",
+                    (scid, tid, sup.text, sup_kind, sup.replaced_by_claim_id or "", sup.reason or "", sup_dt, sup_dt, sup_eff_dt),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO public.topic_claims "
+                    "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
+                    " supersede_reason, updated_at, superseded_at) "
+                    "VALUES (%s, %s, %s, %s, 'superseded', %s, %s, COALESCE(%s, NOW()), COALESCE(%s, NOW())) "
+                    "ON CONFLICT (claim_id) DO UPDATE SET "
+                    "topic_id = EXCLUDED.topic_id, claim_text = EXCLUDED.claim_text, "
+                    "kind = EXCLUDED.kind, "
+                    "status = 'superseded', replaced_by_claim_id = EXCLUDED.replaced_by_claim_id, "
+                    "supersede_reason = EXCLUDED.supersede_reason, "
+                    "updated_at = EXCLUDED.updated_at, superseded_at = EXCLUDED.superseded_at",
+                    (scid, tid, sup.text, sup_kind, sup.replaced_by_claim_id or "", sup.reason or "", sup_dt, sup_dt),
+                )
             upserted_claims += 1
             for qid in sup.evidence_qa_ids:
                 iq = int(qid)
@@ -2148,14 +2203,25 @@ def _load_dossiers_from_pg_claims(
     tids = [str(r.get("topic_id") or "") for r in topic_rows if r.get("topic_id")]
     if not tids:
         return [], list(topic_rows)
-    cur.execute(
-        "SELECT claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
-        " supersede_reason, updated_at, superseded_at "
-        "FROM public.topic_claims "
-        "WHERE topic_id = ANY(%s) "
-        "ORDER BY created_at ASC, claim_id ASC",
-        (tids,),
-    )
+    has_eff = _topic_claims_has_effective_at(cur)
+    if has_eff:
+        cur.execute(
+            "SELECT claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
+            " supersede_reason, updated_at, superseded_at, effective_at "
+            "FROM public.topic_claims "
+            "WHERE topic_id = ANY(%s) "
+            "ORDER BY created_at ASC, claim_id ASC",
+            (tids,),
+        )
+    else:
+        cur.execute(
+            "SELECT claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
+            " supersede_reason, updated_at, superseded_at "
+            "FROM public.topic_claims "
+            "WHERE topic_id = ANY(%s) "
+            "ORDER BY created_at ASC, claim_id ASC",
+            (tids,),
+        )
     claim_rows = list(cur.fetchall() or [])
     if not claim_rows:
         return [], list(topic_rows)
@@ -2186,12 +2252,15 @@ def _load_dossiers_from_pg_claims(
         sup_claims: list[SupersededClaim] = []
         max_qid = 0
         latest_ts = ""
-        for cid, _tid, ctext, ckind, cstatus, rep_by, sreason, upd_at, sup_at in t_claims:
+        for raw_row in t_claims:
+            cid, _tid, ctext, ckind, cstatus, rep_by, sreason, upd_at, sup_at = raw_row[:9]
+            eff_at = raw_row[9] if len(raw_row) > 9 else None
             qids = sorted(set(ev_by_claim.get(str(cid), [])))
             if qids:
                 max_qid = max(max_qid, max(qids))
             upd_str = _format_iso_ts(upd_at)
             sup_str = _format_iso_ts(sup_at)
+            eff_str = _format_iso_ts(eff_at)
             if upd_str and upd_str > latest_ts:
                 latest_ts = upd_str
             if sup_str and sup_str > latest_ts:
@@ -2206,6 +2275,7 @@ def _load_dossiers_from_pg_claims(
                         evidence_qa_ids=qids,
                         claim_id=str(cid),
                         kind=str(ckind or "decision"),
+                        effective_at=eff_str,
                     )
                 )
             else:
@@ -2216,6 +2286,7 @@ def _load_dossiers_from_pg_claims(
                         kind=str(ckind or "fact"),
                         evidence_qa_ids=qids,
                         updated_at=upd_str,
+                        effective_at=eff_str,
                     )
                 )
         header = parse_topic_v2_header(str(trow.get("body") or "")) or {}
@@ -4036,6 +4107,206 @@ def retry_dead_letter_qas(
         }
 
 
+def query_topic_claims_timeline(
+    pg: Any,
+    topic_id: str,
+    *,
+    as_of: str | None = None,
+    from_ts: str | None = None,
+    to_ts: str | None = None,
+    basis: str = "recorded",
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Query Topic V2 claims temporally by ``as_of`` or ``[from_ts, to_ts]``."""
+    from .active_memory_store import AS_OF_BASES, ERR_INVALID_REQUEST, _parse_as_of
+
+    tid = str(topic_id or "").replace("topic_", "").strip()
+    if not tid:
+        return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": "topic_id 不能为空"}
+    if basis not in AS_OF_BASES:
+        return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": f"basis 必须为 {list(AS_OF_BASES)} 之一"}
+    has_interval = (from_ts is not None) or (to_ts is not None)
+    if as_of is not None and has_interval:
+        return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": "as_of 不能与 from_ts/to_ts 同时使用"}
+    if (from_ts is None) != (to_ts is None):
+        return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": "from_ts 和 to_ts 必须成对提供"}
+
+    as_of_dt = None
+    from_dt = None
+    to_dt = None
+    if as_of is not None:
+        as_of_dt, err = _parse_as_of(as_of)
+        if err is not None:
+            return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": err}
+    elif has_interval:
+        from_dt, err_f = _parse_as_of(from_ts)
+        if err_f is not None:
+            return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": f"from_ts 无效: {err_f}"}
+        to_dt, err_t = _parse_as_of(to_ts)
+        if err_t is not None:
+            return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": f"to_ts 无效: {err_t}"}
+        if from_dt > to_dt:
+            return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": "from_ts 不能晚于 to_ts"}
+
+    dossier: TopicDossier | None = None
+    if pg is not None:
+        try:
+            with _pg_conn_ctx(pg) as conn:
+                if conn is not None:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT topic_id, title, summary, body, keywords, status "
+                            "FROM public.topics WHERE topic_id = %s",
+                            (tid,),
+                        )
+                        trow = cur.fetchone()
+                        if trow is not None and _has_pg_claims_tables(cur):
+                            rec, _ = _load_dossiers_from_pg_claims(
+                                cur,
+                                [{
+                                    "topic_id": trow[0],
+                                    "title": trow[1],
+                                    "summary": trow[2],
+                                    "body": trow[3],
+                                    "keywords": trow[4] or [],
+                                    "status": trow[5] or "active",
+                                }],
+                            )
+                            if rec:
+                                dossier = rec[0]
+        except Exception:
+            dossier = None
+
+    if dossier is None and state_dir is not None:
+        dpath = Path(state_dir) / "topic_v2_dossiers.json"
+        if dpath.is_file():
+            for item in load_dossiers(dpath):
+                if item.topic_id == tid:
+                    dossier = item
+                    break
+
+    if dossier is None:
+        return {"success": False, "error_code": "NOT_FOUND", "error": f"主题 {tid} 不存在"}
+
+    entries: list[dict[str, Any]] = []
+    by_cid: dict[str, dict[str, Any]] = {}
+    for c in dossier.current_claims:
+        entry = {
+            "claim_id": c.claim_id,
+            "text": c.text,
+            "kind": c.kind or "fact",
+            "status": "active",
+            "evidence_qa_ids": list(c.evidence_qa_ids),
+            "updated_at": c.updated_at or dossier.last_evidence_at,
+            "superseded_at": "",
+            "effective_at": c.effective_at,
+            "replaced_by_claim_id": "",
+            "supersede_reason": "",
+        }
+        entries.append(entry)
+        if c.claim_id:
+            by_cid[c.claim_id] = entry
+
+    for s in dossier.superseded_claims:
+        entry = {
+            "claim_id": s.claim_id,
+            "text": s.text,
+            "kind": s.kind or "decision",
+            "status": "superseded",
+            "evidence_qa_ids": list(s.evidence_qa_ids),
+            "updated_at": s.superseded_at or dossier.last_evidence_at,
+            "superseded_at": s.superseded_at,
+            "effective_at": s.effective_at,
+            "replaced_by_claim_id": s.replaced_by_claim_id,
+            "supersede_reason": s.reason,
+        }
+        entries.append(entry)
+        if s.claim_id:
+            by_cid[s.claim_id] = entry
+
+    def _window_for(e: dict[str, Any]) -> tuple[datetime | None, datetime | None, bool]:
+        if basis == "recorded":
+            start = _parse_iso_ts(e["updated_at"])
+            end = _parse_iso_ts(e["superseded_at"]) if e["status"] == "superseded" else None
+            return start, end, (start is None)
+        start = _parse_iso_ts(e["effective_at"])
+        if start is None:
+            return None, None, True
+        end = None
+        if e["status"] == "superseded":
+            rep = by_cid.get(e["replaced_by_claim_id"])
+            end = _parse_iso_ts(rep["effective_at"]) if rep is not None else None
+            if end is None:
+                return start, None, True
+        return start, end, False
+
+    out: dict[str, Any] = {
+        "success": True,
+        "topic_id": dossier.topic_id,
+        "title": dossier.title,
+        "basis": basis,
+        "claims": entries,
+    }
+
+    if as_of_dt is not None:
+        active_at: list[dict[str, Any]] = []
+        sup_before: list[dict[str, Any]] = []
+        future: list[dict[str, Any]] = []
+        indet: list[dict[str, Any]] = []
+        for e in entries:
+            start, end, is_indet = _window_for(e)
+            if is_indet or start is None:
+                indet.append(e)
+            elif start > as_of_dt:
+                future.append(e)
+            elif end is not None and end <= as_of_dt:
+                sup_before.append(e)
+            else:
+                active_at.append(e)
+        out.update({
+            "as_of": as_of_dt.isoformat(),
+            "active_at_as_of": active_at,
+            "superseded_before_as_of": sup_before,
+            "future_claims": future,
+            "indeterminate_claims": indet,
+        })
+    elif from_dt is not None and to_dt is not None:
+        in_iv: list[dict[str, Any]] = []
+        events: list[dict[str, Any]] = []
+        indet_iv: list[dict[str, Any]] = []
+        for e in entries:
+            start, end, is_indet = _window_for(e)
+            if is_indet or start is None:
+                indet_iv.append(e)
+                continue
+            if start <= to_dt and (end is None or end > from_dt):
+                in_iv.append(e)
+            if from_dt <= start <= to_dt:
+                events.append({
+                    "event": "claim_started",
+                    "at": start.isoformat(),
+                    "claim_id": e["claim_id"],
+                    "text": e["text"],
+                })
+            if end is not None and from_dt <= end <= to_dt:
+                events.append({
+                    "event": "claim_superseded",
+                    "at": end.isoformat(),
+                    "claim_id": e["claim_id"],
+                    "replaced_by_claim_id": e["replaced_by_claim_id"],
+                    "reason": e["supersede_reason"],
+                })
+        events.sort(key=lambda ev: (ev["at"], ev["event"], ev["claim_id"]))
+        out.update({
+            "from_ts": from_dt.isoformat(),
+            "to_ts": to_dt.isoformat(),
+            "claims_in_interval": in_iv,
+            "events": events,
+            "indeterminate_claims": indet_iv,
+        })
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for inspecting or incrementally running Topic V2 consolidation."""
     import argparse
@@ -4066,6 +4337,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=100, help="Max new QA rows to process per run (default: 100).")
     parser.add_argument("--deterministic", action="store_true", help="Force offline deterministic consolidation without calling LLM.")
     parser.add_argument("--state-dir", default="", help="Override state/dossier directory (defaults to configured profile data dir).")
+    parser.add_argument("--timeline", default="", metavar="TOPIC_ID", help="Query temporal claim timeline for a Topic V2 topic_id.")
+    parser.add_argument("--as-of", default=None, help="Temporal point ISO-8601 timestamp with timezone.")
+    parser.add_argument("--from-ts", default=None, help="Temporal interval start ISO-8601 timestamp with timezone.")
+    parser.add_argument("--to-ts", default=None, help="Temporal interval end ISO-8601 timestamp with timezone.")
+    parser.add_argument("--basis", choices=("recorded", "effective"), default="recorded", help="Temporal basis (recorded or effective).")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -4090,6 +4366,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .pg_store import PgEmbedStore
 
         return PgEmbedStore(cfg)
+
+    if args.timeline:
+        res_tl = query_topic_claims_timeline(
+            _best_effort_pg(),
+            args.timeline,
+            as_of=args.as_of,
+            from_ts=args.from_ts,
+            to_ts=args.to_ts,
+            basis=args.basis,
+            state_dir=state_dir,
+        )
+        print(json.dumps(res_tl, ensure_ascii=False, indent=2))
+        return 0 if res_tl.get("success") else 1
 
     if args.inspect or args.inspect_dead_letters:
         payload = inspect_dossiers_summary(state_dir, pg=_best_effort_pg())

@@ -7,6 +7,13 @@
 
 ---
 
+## [4.5.0] - 2026-12-07
+
+### 新增：阶段三 A — M04-2 时间区间查询与 Topic V2 轻量时序语义（`effective_at`）
+
+- **M04-2 区间轨迹查询（`from_ts` / `to_ts`）**：`ActiveMemoryReader.read_version()` 与 `v3_get(target="memory" | "hm")` 支持成对传入带时区的 `from_ts` / `to_ts`（与 `basis="recorded" | "effective"`），在单次 `REPEATABLE READ` 快照内返回 `[from_ts, to_ts]` 区间上的有序状态片段 `segments` 与转换列表 `transitions`；区间早于链首返回 `NO_VERSION_IN_INTERVAL`，缺失相关 `effective_at` 仍严格返回 `EFFECTIVE_TIME_INDETERMINATE`。
+- **Topic V2 `topic_claims.effective_at` 与时间线查询**：`public.topic_claims` 增量新增可空列 `effective_at`（`TopicClaim` / `SupersededClaim` 同步持久化），`v3_topic_correct` 支持声明 `effective_at`；新增 `query_topic_claims_timeline()`、`v3_get(target="topic_timeline")` 及 `v3-core topics-v2 --timeline`，支持按 `as_of` 或 `[from_ts, to_ts]`（`recorded` / `effective`）回溯主题 claim 演进。
+
 ## [4.4.1] - 2026-12-06
 
 ### 新增：阶段二收口 — `assistant_deliveries` 官方向量回填与健康巡检可见性

@@ -1,6 +1,6 @@
 # Current status
 
-_Last updated: 2026-12-06_
+_Last updated: 2026-12-07_
 
 This page is the maintained public snapshot of what Hippocampus currently supports. It intentionally separates **current product capability** from older milestone/evidence documents retained in the repository.
 
@@ -120,9 +120,13 @@ The host-adapter milestone is complete enough to stop making integrations the de
   - `assistant_deliveries` non-blocking embedding write, `vector_delivery_candidates()` recall, `embedding_backfill --table assistant_deliveries [--reembed-mismatched]`, and `DM06_assistant_deliveries` / `v3_health` coverage checks;
   - `v3hermes` cold-start & rebind `prefetch` lock safety (`_ensure_core_for_read`).
 
+- **Phase 3A — Temporal Depth (`v4.5.0`)**:
+  - **M04-2 interval queries**: `ActiveMemoryReader.read_version(..., from_ts=..., to_ts=..., basis='recorded'|'effective')` + `v3_get(target='memory'|'hm')` return single-snapshot ordered `segments` and `transitions` over `[from_ts, to_ts]`, preserving fail-closed `EFFECTIVE_TIME_INDETERMINATE` and `NO_VERSION_IN_INTERVAL`.
+  - **Topic V2 `effective_at` & claim timeline**: additive `public.topic_claims.effective_at`, `v3_topic_correct(..., effective_at=...)`, `query_topic_claims_timeline()` / `v3_get(target='topic_timeline')`, and `topics-v2 --timeline`.
+
 **Next development phases:**
 
-1. **Temporal depth & CRL (`v4.5.x`, Phase 3)**: M04-2 interval queries, lightweight `effective_at` temporal semantics in `topic_claims`, Cognitive Recall Loop (CRL) production hooks + session checkpoints, and re-running LoCoMo / three-layer eval baselines on Topic V2.
+1. **CRL & Long-Task Continuity (`v4.6.x`, Phase 3B)**: Cognitive Recall Loop (CRL) production hooks + session checkpoints + re-running LoCoMo / three-layer eval baselines on Topic V2.
 2. **Shared Brain + Local Bodies (Phase 4)**: multi-writer `agent`/`project`/`scope` boundaries, configurable embedding dimensions, and cross-platform packaging toward Beta / v1.0.
 
 ## Research signal

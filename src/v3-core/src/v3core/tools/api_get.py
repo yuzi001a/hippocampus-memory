@@ -33,14 +33,15 @@ V3_GET_SCHEMA = {
                 "type": "string",
                 "enum": [
                     "status", "search", "overview", "hand帐", "prefetch",
-                    "message", "handbook", "hm", "memory",
+                    "message", "handbook", "hm", "memory", "topic_timeline",
                 ],
                 "description": (
                     "查询目标: status=系统状态, search=搜索卡库, overview=手帐总览, "
                     "hand帐=手帐条目, prefetch=召回, message=消息原文, "
                     "handbook=handbook单条(key必填), hm=hm统一读(source_id必填), "
                     "memory=按 memory_id 读显式记忆 (mode=current 默认跟随更正到当前版本; "
-                    "mode=history 返回原始版本+完整版本/关系历史)"
+                    "mode=history 返回原始版本+完整版本/关系历史), "
+                    "topic_timeline=按 topic_id 查询 Topic V2 claim 时序轨迹 (支持 as_of/from_ts/to_ts/basis)"
                 ),
             },
             "query": {"type": "string", "description": "搜索关键词 (search/prefetch mode)"},
@@ -84,11 +85,29 @@ V3_GET_SCHEMA = {
                 "type": "string",
                 "enum": ["recorded", "effective"],
                 "description": (
-                    "配合 as_of 使用的时间依据 (默认 recorded): recorded=按记录时间 "
+                    "配合 as_of / from_ts+to_ts 使用的时间依据 (默认 recorded): recorded=按记录时间 "
                     "(何时写进库)；effective=按用户声明的生效时间。effective 缺该次判定"
                     "必需的 effective_at 时返回 EFFECTIVE_TIME_INDETERMINATE，"
-                    "不回落 recorded。不给 as_of 却给 basis 会被拒绝。"
+                    "不回落 recorded。不给时间参数却给 basis 会被拒绝。"
                 ),
+            },
+            "from_ts": {
+                "type": "string",
+                "description": (
+                    "memory / topic_timeline mode 限定: 时间区间起点（与 to_ts 成对提供），"
+                    "必须是带时区的 ISO-8601 时间戳；返回区间内版本轨迹 segments 与 transitions。"
+                ),
+            },
+            "to_ts": {
+                "type": "string",
+                "description": (
+                    "memory / topic_timeline mode 限定: 时间区间终点（与 from_ts 成对提供），"
+                    "必须是带时区的 ISO-8601 时间戳，且不得早于 from_ts。"
+                ),
+            },
+            "topic_id": {
+                "type": "string",
+                "description": "topic_timeline mode 必填: 要查询时序轨迹的 Topic V2 topic_id",
             },
         },
         "required": ["target"],
@@ -144,10 +163,54 @@ def handle_v3_get(args: dict, **kw) -> str:
         elif target == "memory":
             from .memory_correction import handle_memory_target
             return handle_memory_target(args, **kw)
+        elif target == "topic_timeline":
+            return _handle_topic_timeline(args, **kw)
         else:
             return json.dumps({"success": False, "error": f"unknown target: {target}"}, ensure_ascii=False)
     except Exception as e:
         return json.dumps({"success": False, "error": _safe_err(e)}, ensure_ascii=False)
+
+
+def _handle_topic_timeline(args: dict, **kw) -> str:
+    """Handle ``v3_get(target='topic_timeline')`` via ``topic_v2.query_topic_claims_timeline``."""
+    from ..config import _resolve_data_dir
+    from ..topic_v2 import query_topic_claims_timeline
+    from .memory_correction import resolve_scope
+
+    topic_id = str(args.get("topic_id") or "").strip()
+    if not topic_id:
+        return json.dumps(
+            {"success": False, "error_code": "INVALID_REQUEST", "error": "topic_id is required for topic_timeline"},
+            ensure_ascii=False,
+        )
+    try:
+        pool, pg, cfg = resolve_scope(kw)
+    except Exception as exc:
+        return json.dumps(
+            {"success": False, "error_code": "SCOPE_UNAVAILABLE", "error": _safe_err(exc)},
+            ensure_ascii=False,
+        )
+    pg_target = pool if pool is not None else pg
+    if pg_target is None and cfg is not None:
+        has_pg = bool(
+            (isinstance(cfg, dict) and (cfg.get("pg") or (cfg.get("storage") or {}).get("pg")))
+            or getattr(cfg, "pg", None) is not None
+        )
+        if has_pg:
+            from ..pg_store import PgEmbedStore
+
+            pg_target = PgEmbedStore(cfg)
+    state_dir = _resolve_data_dir(cfg) if cfg is not None else None
+    res = query_topic_claims_timeline(
+        pg_target,
+        topic_id,
+        as_of=args.get("as_of"),
+        from_ts=args.get("from_ts"),
+        to_ts=args.get("to_ts"),
+        basis=str(args.get("basis") or "recorded"),
+        state_dir=state_dir,
+    )
+    return json.dumps(res, ensure_ascii=False)
 
 
 def _hm_forward(args: dict, source_id: str) -> dict:
@@ -158,7 +221,7 @@ def _hm_forward(args: dict, source_id: str) -> dict:
     behaviour instead of silently switching to the canonical reader.
     """
     out: dict = {"source_id": source_id}
-    for key in ("mode", "include_history", "as_of", "basis"):
+    for key in ("mode", "include_history", "as_of", "basis", "from_ts", "to_ts"):
         if key in args:
             out[key] = args[key]
     return out

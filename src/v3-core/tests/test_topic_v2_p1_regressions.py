@@ -4458,3 +4458,133 @@ def test_v441_delivery_backfill_and_v3_health_visibility(tmp_path, monkeypatch):
     assert h_out["checks"]["assistant_deliveries"]["status"] == "ok"
     assert h_out["checks"]["assistant_deliveries"]["missing_embedding"] == 0
     assert h_out["checks"]["assistant_deliveries"]["mismatched_model"] == 0
+
+
+def test_v450_topic_claims_effective_at_and_timeline_query(tmp_path):
+    from v3core.tools.api_get import handle_v3_get
+    from v3core.tools.topic_correct import handle_v3_topic_correct
+    from v3core.topic_v2 import (
+        SupersededClaim,
+        TopicClaim,
+        TopicDossier,
+        _load_dossiers_from_pg_claims,
+        _sync_dossiers_to_pg_claims,
+        query_topic_claims_timeline,
+    )
+
+    # 1. Dataclass round-trip + PG sync/load when effective_at column exists
+    d = TopicDossier(
+        topic_id="t_eff_1",
+        title="部署演进",
+        summary="v2",
+        current_claims=[
+            TopicClaim(
+                claim_id="c2", text="生产改用 K8s", kind="decision",
+                evidence_qa_ids=[2], updated_at="2026-02-01T00:00:00+00:00",
+                effective_at="2026-02-10T00:00:00+00:00",
+            )
+        ],
+        superseded_claims=[
+            SupersededClaim(
+                text="使用 Docker Compose", replaced_by_claim_id="c2", reason="扩容",
+                superseded_at="2026-02-01T00:00:00+00:00", evidence_qa_ids=[1],
+                claim_id="c1", kind="decision", effective_at="2026-01-01T00:00:00+00:00",
+            )
+        ],
+    )
+    rt = TopicDossier.from_dict(d.to_dict())
+    assert rt.current_claims[0].effective_at == "2026-02-10T00:00:00+00:00"
+    assert rt.superseded_claims[0].effective_at == "2026-01-01T00:00:00+00:00"
+
+    stored_claims: dict[str, tuple] = {}
+
+    class _EffCur:
+        def __init__(self):
+            self._one = None
+            self._many = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            sl = " ".join(str(sql).split()).lower()
+            p = tuple(params or ())
+            self._one = None
+            self._many = []
+            if "information_schema.columns" in sl and "effective_at" in sl:
+                self._one = (1,)
+            elif "to_regclass('public.topic_claims')" in sl:
+                self._one = ("public.topic_claims", "public.topic_claim_evidence")
+            elif "to_regclass(" in sl:
+                self._one = ("public.topic_v2_state",)
+            elif sl.startswith("insert into public.topic_claims"):
+                if "'active'" in sl:
+                    cid, tid, ctext, ckind, upd_dt, eff_dt = p
+                    stored_claims[cid] = (cid, tid, ctext, ckind, "active", "", "", upd_dt, None, eff_dt)
+                else:
+                    scid, tid, ctext, ckind, rep_by, reason, upd_dt, sup_dt, eff_dt = p
+                    stored_claims[scid] = (scid, tid, ctext, ckind, "superseded", rep_by, reason, upd_dt, sup_dt, eff_dt)
+            elif "from public.topic_claims" in sl and "where topic_id = any(%s)" in sl:
+                tids = set(p[0])
+                self._many = [row for row in stored_claims.values() if row[1] in tids]
+            elif "from public.topic_claim_evidence" in sl:
+                self._many = []
+            elif "from public.topics where topic_id = %s" in sl:
+                self._one = ("t_eff_1", "部署演进", "v2", "", [], "active")
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return list(self._many)
+
+    class _EffConn:
+        autocommit = True
+
+        def cursor(self):
+            return _EffCur()
+
+    class _EffPool:
+        @contextlib.contextmanager
+        def lease(self, timeout=10.0):
+            yield SimpleNamespace(connection=_EffConn())
+
+    cur = _EffCur()
+    assert _sync_dossiers_to_pg_claims(cur, [d]) == 2
+    rec, _ = _load_dossiers_from_pg_claims(cur, [{"topic_id": "t_eff_1", "title": "部署演进", "summary": "v2", "body": "", "keywords": [], "status": "active"}])
+    assert len(rec) == 1
+    assert rec[0].current_claims[0].effective_at == "2026-02-10T00:00:00Z"
+    assert rec[0].superseded_claims[0].effective_at == "2026-01-01T00:00:00Z"
+
+    # 2. Timeline query under basis='effective' vs basis='recorded' + handle_v3_get(target='topic_timeline')
+    pool = _EffPool()
+    tl_jan = query_topic_claims_timeline(
+        pool, "t_eff_1", as_of="2026-01-15T00:00:00+00:00", basis="effective",
+    )
+    assert tl_jan["success"] is True
+    assert [c["claim_id"] for c in tl_jan["active_at_as_of"]] == ["c1"]
+    assert [c["claim_id"] for c in tl_jan["future_claims"]] == ["c2"]
+
+    tl_iv = json.loads(handle_v3_get(
+        {
+            "target": "topic_timeline",
+            "topic_id": "t_eff_1",
+            "from_ts": "2026-01-01T00:00:00+00:00",
+            "to_ts": "2026-02-20T00:00:00+00:00",
+            "basis": "effective",
+        },
+        pool=pool, effective_config={"basePath": str(tmp_path)}, runtime_context=True,
+    ))
+    assert tl_iv["success"] is True
+    assert len(tl_iv["claims_in_interval"]) == 2
+    assert any(ev["event"] == "claim_superseded" for ev in tl_iv["events"])
+
+    # 3. v3_topic_correct rejects naive effective_at
+    bad_cc = json.loads(handle_v3_topic_correct(
+        {"action": "create", "title": "测试", "summary": "测试摘要", "effective_at": "2026-02-01T00:00:00"},
+        pool=pool, effective_config={"basePath": str(tmp_path)}, runtime_context=True,
+    ))
+    assert bad_cc["success"] is False

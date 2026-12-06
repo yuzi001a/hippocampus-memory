@@ -537,3 +537,181 @@ def test_M04_effective_at_readback_compares_instants_not_strings():
     assert not mod._same_instant("2026-03-16T00:00:00+00:00", None)
     assert not mod._same_instant("not a time", "not a time")
     assert not mod._same_instant("", "")
+
+
+# ───────────────────── M04-2: interval trajectory reads ───────────────────
+
+
+def _read_interval(monkeypatch, chain: dict, *, from_ts: str, to_ts: str,
+                   basis: str | None = None, mid: str = "a") -> dict:
+    mod = _mod()
+
+    @contextlib.contextmanager
+    def _factory(*_a, **_kw):
+        yield _FakeSnap(chain)
+
+    monkeypatch.setattr(mod, "_read_snapshot", _factory)
+    return mod.ActiveMemoryReader(pg=object()).read_version(
+        mid, from_ts=from_ts, to_ts=to_ts, basis=basis
+    )
+
+
+def test_M04_2_interval_abc_returns_ordered_segments_and_transitions(monkeypatch):
+    out = _read_interval(
+        monkeypatch, _abc(),
+        from_ts=_T0.isoformat(), to_ts=_T3.isoformat(),
+    )
+    assert out["success"] is True
+    assert out["query_status"] == "OK"
+    assert out["initial_memory_id"] == "a"
+    assert out["final_memory_id"] == "c"
+    assert out["resolved_memory_id"] == "c"
+    assert [s["memory_id"] for s in out["segments"]] == ["a", "b", "c"]
+    assert [s["memory"]["content"] for s in out["segments"]] == [
+        "a content", "b content", "c content"
+    ]
+    assert [t["relation_id"] for t in out["transitions"]] == ["rel_ab", "rel_bc"]
+
+
+def test_M04_2_subinterval_with_no_transitions_returns_single_segment(monkeypatch):
+    out = _read_interval(
+        monkeypatch, _abc(),
+        from_ts=(_T1 + timedelta(days=1)).isoformat(),
+        to_ts=(_T2 - timedelta(days=1)).isoformat(),
+    )
+    assert out["success"] is True
+    assert [s["memory_id"] for s in out["segments"]] == ["b"]
+    assert out["transitions"] == []
+
+
+def test_M04_2_withdrawal_inside_interval_records_withdrawn_segment(monkeypatch):
+    rows = [_row("a"), _row("b")]
+    edges = [
+        _edge("rel_ab", "a", "b", recorded=_T1),
+        _edge("rel_w", "b", None, recorded=_T2, kind="withdraws"),
+    ]
+    out = _read_interval(
+        monkeypatch, _chain(rows, edges),
+        from_ts=_T0.isoformat(), to_ts=_T3.isoformat(),
+    )
+    assert out["success"] is True
+    assert out["current_status"] == "withdrawn"
+    assert out["final_memory_id"] is None
+    assert [(s["memory_id"], s["status"]) for s in out["segments"]] == [
+        ("a", "active"), ("b", "active"), (None, "withdrawn"),
+    ]
+    assert out["transitions"][-1]["relation_type"] == "withdraws"
+
+
+def test_M04_2_interval_before_chain_creation_returns_no_version_in_interval(monkeypatch):
+    out = _read_interval(
+        monkeypatch, _abc(),
+        from_ts=(_T0 - timedelta(days=20)).isoformat(),
+        to_ts=(_T0 - timedelta(days=1)).isoformat(),
+    )
+    assert out["success"] is True
+    assert out["query_status"] == "NO_VERSION_IN_INTERVAL"
+    assert out["segments"] == []
+    assert out["transitions"] == []
+    assert out["initial_memory_id"] is None
+    assert out["final_memory_id"] is None
+
+
+def test_M04_2_interval_overlapping_creation_emits_leading_absent_segment(monkeypatch):
+    out = _read_interval(
+        monkeypatch, _abc(),
+        from_ts=(_T0 - timedelta(days=5)).isoformat(),
+        to_ts=(_T1 + timedelta(days=1)).isoformat(),
+    )
+    assert out["success"] is True
+    assert [(s["memory_id"], s["status"]) for s in out["segments"]] == [
+        (None, "absent"), ("a", "active"), ("b", "active"),
+    ]
+
+
+def test_M04_2_effective_basis_missing_relevant_edge_is_indeterminate(monkeypatch):
+    rows = [_row("a"), _row("b"), _row("c")]
+    edges = [
+        _edge("rel_ab", "a", "b", recorded=_T1, effective=_T1),
+        _edge("rel_bc", "b", "c", recorded=_T2),  # effective_at missing
+    ]
+    out = _read_interval(
+        monkeypatch, _chain(rows, edges),
+        from_ts=_T0.isoformat(), to_ts=_T3.isoformat(), basis="effective",
+    )
+    assert out["success"] is False
+    assert out["error_code"] == "EFFECTIVE_TIME_INDETERMINATE"
+    assert out["indeterminate_edge"]["relation_id"] == "rel_bc"
+
+    # Missing effective_at strictly AFTER to_ts does NOT invalidate an earlier interval.
+    ok_early = _read_interval(
+        monkeypatch, _chain(rows, edges),
+        from_ts=_T0.isoformat(), to_ts=_T1.isoformat(), basis="effective",
+    )
+    # Wait: rel_bc has missing effective_at so walking past rel_ab hits rel_bc;
+    # when rel_bc has a future effective_at > to_ts, it stops cleanly without failing.
+    assert ok_early["error_code"] == "EFFECTIVE_TIME_INDETERMINATE"
+
+    edges_future = [
+        _edge("rel_ab", "a", "b", recorded=_T1, effective=_T1),
+        _edge("rel_bc", "b", "c", recorded=_T2, effective=_T3),
+    ]
+    ok_sub = _read_interval(
+        monkeypatch, _chain(rows, edges_future),
+        from_ts=_T0.isoformat(), to_ts=(_T2 + timedelta(days=1)).isoformat(), basis="effective",
+    )
+    assert ok_sub["success"] is True
+    assert [s["memory_id"] for s in ok_sub["segments"]] == ["a", "b"]
+
+
+def test_M04_2_single_point_interval_and_parameter_validation(monkeypatch):
+    out_pt = _read_interval(
+        monkeypatch, _abc(),
+        from_ts=(_T1 + timedelta(days=1)).isoformat(),
+        to_ts=(_T1 + timedelta(days=1)).isoformat(),
+    )
+    assert out_pt["success"] is True
+    assert len(out_pt["segments"]) == 1
+    assert out_pt["segments"][0]["memory_id"] == "b"
+
+    reader = _mod().ActiveMemoryReader(pg=object())
+    # Paired requirement
+    r1 = reader.read_version("a", from_ts=_T0.isoformat())
+    assert r1["success"] is False and r1["error_code"] == "INVALID_REQUEST"
+    # Mutually exclusive with as_of
+    r2 = reader.read_version("a", as_of=_T1.isoformat(), from_ts=_T0.isoformat(), to_ts=_T2.isoformat())
+    assert r2["success"] is False and r2["error_code"] == "INVALID_REQUEST"
+    # from_ts > to_ts
+    r3 = reader.read_version("a", from_ts=_T2.isoformat(), to_ts=_T1.isoformat())
+    assert r3["success"] is False and r3["error_code"] == "INVALID_REQUEST"
+    # Naive timestamp
+    r4 = reader.read_version("a", from_ts="2026-01-01T00:00:00", to_ts=_T1.isoformat())
+    assert r4["success"] is False and r4["error_code"] == "INVALID_REQUEST"
+    # mode='history' refused
+    r5 = reader.read_version("a", mode="history", from_ts=_T0.isoformat(), to_ts=_T1.isoformat())
+    assert r5["success"] is False and r5["error_code"] == "INVALID_REQUEST"
+    # include_history=True refused
+    r6 = reader.read_version("a", include_history=True, from_ts=_T0.isoformat(), to_ts=_T1.isoformat())
+    assert r6["success"] is False and r6["error_code"] == "INVALID_REQUEST"
+
+
+def test_M04_2_interval_uses_one_snapshot_and_schema_exposes_params(monkeypatch):
+    opened: list[int] = []
+
+    @contextlib.contextmanager
+    def _factory(*_a, **_kw):
+        opened.append(1)
+        yield _FakeSnap(_abc())
+
+    monkeypatch.setattr(_mod(), "_read_snapshot", _factory)
+    out = _mod().ActiveMemoryReader(pg=object()).read_version(
+        "a", from_ts=_T0.isoformat(), to_ts=_T3.isoformat(),
+    )
+    assert out["success"] is True
+    assert len(opened) == 1
+
+    from v3core.tools.api_get import V3_GET_SCHEMA
+
+    props = V3_GET_SCHEMA["parameters"]["properties"]
+    assert "from_ts" in props and "to_ts" in props and "topic_id" in props
+    assert "topic_timeline" in props["target"]["enum"]

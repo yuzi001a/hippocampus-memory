@@ -229,6 +229,7 @@ _AS_OF_DECISION_INDETERMINATE = "indeterminate"
 QUERY_STATUS_OK = "OK"
 QUERY_STATUS_INDETERMINATE = "EFFECTIVE_TIME_INDETERMINATE"
 QUERY_STATUS_NO_VERSION = "NO_VERSION_AT_AS_OF"
+QUERY_STATUS_NO_VERSION_IN_INTERVAL = "NO_VERSION_IN_INTERVAL"
 _PREVIEW_LEN = 240
 _OK_STATUSES = (DURABLE_COMMITTED, DEDUPLICATED, DERIVED_WARNING)
 
@@ -2783,6 +2784,8 @@ class ActiveMemoryReader:
         include_history: bool = False,
         as_of: Any = None,
         basis: Optional[str] = None,
+        from_ts: Any = None,
+        to_ts: Any = None,
     ) -> dict[str, Any]:
         """Read one memory through its correction chain (M01 public API).
 
@@ -2844,16 +2847,59 @@ class ActiveMemoryReader:
             )
 
         # ── M04 parameter contract ────────────────────────────────────────
-        # `as_of` is only defined with mode='current' + include_history=False.
-        # A combination this version cannot answer truthfully is REFUSED, not
-        # silently reinterpreted into something that looks like an answer.
+        # `as_of` / `(from_ts, to_ts)` are only defined with mode='current' +
+        # include_history=False. Invalid combinations are REFUSED, never guessed.
         as_of_dt: Optional[datetime] = None
-        if as_of is None:
+        from_dt: Optional[datetime] = None
+        to_dt: Optional[datetime] = None
+        has_interval = (from_ts is not None) or (to_ts is not None)
+        if as_of is not None and has_interval:
+            return _read_version_error(
+                ERR_INVALID_REQUEST, mid,
+                "as_of 不能与 from_ts/to_ts 同时使用；请二选一",
+            )
+        if (from_ts is None) != (to_ts is None):
+            return _read_version_error(
+                ERR_INVALID_REQUEST, mid,
+                "from_ts 和 to_ts 必须成对提供",
+            )
+
+        if as_of is None and not has_interval:
             if basis is not None:
                 return _read_version_error(
                     ERR_INVALID_REQUEST, mid,
-                    "basis 必须与 as_of 一起使用；没有时间点就没有时间基准，"
+                    "basis 必须与 as_of 或 from_ts/to_ts 一起使用；没有时间参数就没有时间基准，"
                     "拒绝静默忽略该参数",
+                )
+        elif has_interval:
+            from_dt, from_err = _parse_as_of(from_ts)
+            if from_err is not None:
+                return _read_version_error(ERR_INVALID_REQUEST, mid, f"from_ts 无效: {from_err}")
+            to_dt, to_err = _parse_as_of(to_ts)
+            if to_err is not None:
+                return _read_version_error(ERR_INVALID_REQUEST, mid, f"to_ts 无效: {to_err}")
+            if from_dt > to_dt:
+                return _read_version_error(
+                    ERR_INVALID_REQUEST, mid,
+                    "from_ts 不能晚于 to_ts",
+                )
+            if mode != "current":
+                return _read_version_error(
+                    ERR_INVALID_REQUEST, mid,
+                    "M04-2 区间查询只支持 mode='current'；"
+                    "mode='history' 语义保持不变，不与区间参数组合",
+                )
+            if include_history:
+                return _read_version_error(
+                    ERR_INVALID_REQUEST, mid,
+                    "M04-2 区间查询不支持 include_history=True；该组合未定义，故显式拒绝",
+                )
+            if basis is None:
+                basis = AS_OF_DEFAULT_BASIS
+            elif not isinstance(basis, str) or basis not in AS_OF_BASES:
+                return _read_version_error(
+                    ERR_INVALID_REQUEST, mid,
+                    f"basis 必须为 {list(AS_OF_BASES)} 之一（收到 {basis!r}）",
                 )
         else:
             as_of_dt, as_of_err = _parse_as_of(as_of)
@@ -2879,6 +2925,8 @@ class ActiveMemoryReader:
                     f"basis 必须为 {list(AS_OF_BASES)} 之一（收到 {basis!r}）",
                 )
 
+        if from_dt is not None and to_dt is not None:
+            return self._read_version_interval(mid, from_dt, to_dt, str(basis))
         if as_of_dt is not None:
             return self._read_version_as_of(mid, as_of_dt, str(basis))
 
@@ -3208,6 +3256,339 @@ class ActiveMemoryReader:
             "message": None,
             "requested_edge": requested_edge,
             "versions": timeline_versions,
+            "edges": consulted,
+        }
+
+    # ── M04-2: interval trajectory read ──────────────────────────────
+
+    def _read_version_interval(
+        self, mid: str, from_dt: datetime, to_dt: datetime, basis: str,
+    ) -> dict[str, Any]:
+        """Answer how the chain evolved across ``[from_dt, to_dt]`` in ONE snapshot."""
+        now = datetime.now(timezone.utc)
+        try:
+            with _read_snapshot(self._pool, self._pg,
+                                deadline=self._deadline) as snap:
+                requested = snap.read_one(mid)
+                if requested is None:
+                    raise _ReadNotFound(mid)
+                chain = snap.read_chain(mid)
+                if chain is None:  # pragma: no cover - read_chain raises
+                    raise _ChainCorrupt(f"{mid} 的版本链为空")
+                built = self._walk_interval(mid, chain, from_dt, to_dt, basis)
+                row_cache: dict[str, Optional[dict[str, Any]]] = {}
+                for seg in built["segments"]:
+                    sid = seg.get("memory_id")
+                    if sid is None:
+                        seg["memory"] = None
+                    else:
+                        if sid not in row_cache:
+                            row_cache[sid] = snap.read_one(sid)
+                        seg["memory"] = row_cache[sid]
+                final_id = built["final_memory_id"]
+                final_row = (
+                    row_cache.get(final_id)
+                    if final_id is not None and final_id in row_cache
+                    else (snap.read_one(final_id) if final_id is not None else None)
+                )
+        except _ReadNotFound:
+            return _read_version_error(
+                ERR_NOT_FOUND, mid, f"{mid} 不在 public.explicit_memories 中")
+        except _ChainCorrupt as exc:
+            return _read_version_error(ERR_DURABLE_FAILED, mid, str(exc))
+        except Exception as exc:
+            if _is_missing_relation_table(exc):
+                return _read_version_error(
+                    ERR_MIGRATION_REQUIRED, mid,
+                    f"{_RELATION_TABLE} 不存在；请先应用 "
+                    f"schema/memory_relations.sql 迁移（{exc}）",
+                )
+            return _read_version_error(
+                ERR_DURABLE_FAILED, mid,
+                f"读取 {mid} 的区间轨迹失败: {exc!r}",
+            )
+
+        base = {
+            "mode": "current",
+            "memory_id": mid,
+            "requested": requested,
+            "from_ts": from_dt.isoformat(),
+            "to_ts": to_dt.isoformat(),
+            "basis": basis,
+            "interval_future": to_dt > now,
+            "is_current": built["final_memory_id"] == mid,
+            "relation": built["requested_edge"],
+            "segments": built["segments"],
+            "transitions": built["transitions"],
+            "initial_memory_id": built["initial_memory_id"],
+            "final_memory_id": built["final_memory_id"],
+            "timeline": {
+                "versions": built["versions"],
+                "edges": built["edges"],
+            },
+            "indeterminate_edge": built["indeterminate_edge"],
+        }
+
+        if built["query_status"] == QUERY_STATUS_INDETERMINATE:
+            return {
+                **base,
+                "success": False,
+                "status": QUERY_STATUS_INDETERMINATE,
+                "error_code": ERR_EFFECTIVE_TIME_INDETERMINATE,
+                "error": built["message"],
+                "query_status": QUERY_STATUS_INDETERMINATE,
+                "memory": None,
+                "resolved_memory_id": None,
+                "current_status": "indeterminate",
+            }
+
+        return {
+            **base,
+            "success": True,
+            "status": "OK",
+            "error_code": None,
+            "error": None,
+            "query_status": built["query_status"],
+            "memory": final_row,
+            "resolved_memory_id": built["final_memory_id"],
+            "current_status": built["current_status"],
+        }
+
+    @staticmethod
+    def _walk_interval(
+        mid: str,
+        chain: dict[str, Any],
+        from_dt: datetime,
+        to_dt: datetime,
+        basis: str,
+    ) -> dict[str, Any]:
+        """Reconstruct ordered segments & transitions over ``[from_dt, to_dt]``."""
+        versions = chain.get("versions") or []
+        edges = chain.get("edges") or []
+        if not versions:
+            raise _ChainCorrupt(f"{mid} 的版本链为空")
+        ids = [v.get("memory_id") for v in versions]
+        by_id = {v.get("memory_id"): v for v in versions}
+        edge_by_from = {
+            e.get("from_memory_id"): e for e in edges if e.get("from_memory_id")
+        }
+        requested_edge = edge_by_from.get(mid)
+
+        def _time_of(edge: dict[str, Any]) -> Optional[datetime]:
+            if basis == "effective":
+                return _as_utc_dt(edge.get("effective_at"))
+            return _as_utc_dt(edge.get("recorded_at"))
+
+        def _edge_view(edge: dict[str, Any], decision: str) -> dict[str, Any]:
+            return {
+                "relation_id": edge.get("relation_id"),
+                "relation_type": edge.get("relation_type"),
+                "from_memory_id": edge.get("from_memory_id"),
+                "to_memory_id": edge.get("to_memory_id"),
+                "effective_at": edge.get("effective_at"),
+                "recorded_at": edge.get("recorded_at"),
+                "decision": decision,
+            }
+
+        def _labels(label_for) -> list[dict[str, Any]]:
+            return [
+                {
+                    "memory_id": vid,
+                    "label": label_for(idx),
+                    "created_at": by_id[vid].get("created_at"),
+                }
+                for idx, vid in enumerate(ids)
+            ]
+
+        head_created = _as_utc_dt(by_id[ids[0]].get("created_at"))
+        if head_created is not None and to_dt < head_created:
+            return {
+                "query_status": QUERY_STATUS_NO_VERSION_IN_INTERVAL,
+                "current_status": "absent",
+                "initial_memory_id": None,
+                "final_memory_id": None,
+                "segments": [],
+                "transitions": [],
+                "indeterminate_edge": None,
+                "message": None,
+                "requested_edge": requested_edge,
+                "versions": _labels(lambda _i: _AS_OF_LABEL_FUTURE),
+                "edges": [],
+            }
+
+        consulted: list[dict[str, Any]] = []
+        window_transitions: list[dict[str, Any]] = []
+        # Chronological (in chain order) state-change points (moment, memory_id, status)
+        points: list[tuple[Optional[datetime], Optional[str], str]] = [
+            (head_created, ids[0], "active")
+        ]
+        indeterminate_edge: Optional[dict[str, Any]] = None
+        last_applied_idx = 0
+        withdrawn_at_end = False
+
+        for idx in range(len(ids)):
+            edge = edge_by_from.get(ids[idx])
+            if edge is None:
+                break
+            moment = _time_of(edge)
+            if moment is None:
+                indeterminate_edge = edge
+                consulted.append(_edge_view(edge, _AS_OF_DECISION_INDETERMINATE))
+                break
+            if moment <= to_dt:
+                consulted.append(_edge_view(edge, _AS_OF_DECISION_APPLIED))
+                if from_dt <= moment <= to_dt:
+                    window_transitions.append({
+                        "relation_id": edge.get("relation_id"),
+                        "relation_type": edge.get("relation_type"),
+                        "from_memory_id": edge.get("from_memory_id"),
+                        "to_memory_id": edge.get("to_memory_id"),
+                        "effective_at": edge.get("effective_at"),
+                        "recorded_at": edge.get("recorded_at"),
+                        "at": moment.isoformat(),
+                    })
+                if edge.get("relation_type") == RELATION_TYPE_WITHDRAWS:
+                    points.append((moment, None, "withdrawn"))
+                    last_applied_idx = idx
+                    withdrawn_at_end = True
+                    break
+                next_id = edge.get("to_memory_id")
+                points.append((moment, next_id, "active"))
+                last_applied_idx = idx + 1
+                continue
+            consulted.append(_edge_view(edge, _AS_OF_DECISION_NOT_YET))
+            break
+
+        if indeterminate_edge is not None:
+            missing = "effective_at" if basis == "effective" else "recorded_at"
+            return {
+                "query_status": QUERY_STATUS_INDETERMINATE,
+                "current_status": "indeterminate",
+                "initial_memory_id": None,
+                "final_memory_id": None,
+                "segments": [],
+                "transitions": [],
+                "indeterminate_edge": _edge_view(
+                    indeterminate_edge, _AS_OF_DECISION_INDETERMINATE
+                ),
+                "message": (
+                    f"basis={basis!r} 判定区间 [{from_dt.isoformat()}, {to_dt.isoformat()}] "
+                    f"需要转换 {indeterminate_edge.get('relation_id')!r} 的 {missing}，"
+                    f"但该证据不存在（NULL）；M04 不会用其他时间字段替代。"
+                ),
+                "requested_edge": requested_edge,
+                "versions": _labels(lambda _i: _AS_OF_LABEL_INDETERMINATE),
+                "edges": consulted,
+            }
+
+        segments: list[dict[str, Any]] = []
+        if from_dt == to_dt:
+            cur_id: Optional[str] = ids[0]
+            cur_status = "active"
+            for pt_t, pt_id, pt_status in points:
+                if pt_t is None or pt_t <= from_dt:
+                    cur_id, cur_status = pt_id, pt_status
+            segments.append({
+                "memory_id": cur_id,
+                "status": cur_status,
+                "start": from_dt.isoformat(),
+                "end": to_dt.isoformat(),
+            })
+        else:
+            if head_created is not None and from_dt < head_created <= to_dt:
+                segments.append({
+                    "memory_id": None,
+                    "status": "absent",
+                    "start": from_dt.isoformat(),
+                    "end": head_created.isoformat(),
+                })
+                cursor = head_created
+            else:
+                cursor = from_dt
+
+            seg_id: Optional[str] = ids[0]
+            seg_status = "active"
+            for pt_t, pt_id, pt_status in points:
+                if pt_t is None or pt_t <= cursor:
+                    seg_id, seg_status = pt_id, pt_status
+            seg_start = cursor
+
+            at_end_state: Optional[tuple[Optional[str], str]] = None
+            for pt_t, pt_id, pt_status in points:
+                if pt_t is None or pt_t <= cursor:
+                    continue
+                if pt_t < to_dt:
+                    if pt_t > seg_start:
+                        segments.append({
+                            "memory_id": seg_id,
+                            "status": seg_status,
+                            "start": seg_start.isoformat(),
+                            "end": pt_t.isoformat(),
+                        })
+                    seg_start = pt_t
+                    seg_id, seg_status = pt_id, pt_status
+                elif pt_t == to_dt:
+                    at_end_state = (pt_id, pt_status)
+
+            if at_end_state is not None:
+                if to_dt > seg_start:
+                    segments.append({
+                        "memory_id": seg_id,
+                        "status": seg_status,
+                        "start": seg_start.isoformat(),
+                        "end": to_dt.isoformat(),
+                    })
+                end_id, end_status = at_end_state
+                segments.append({
+                    "memory_id": end_id,
+                    "status": end_status,
+                    "start": to_dt.isoformat(),
+                    "end": to_dt.isoformat(),
+                })
+            elif (
+                to_dt > seg_start
+                or not segments
+                or segments[-1]["memory_id"] != seg_id
+                or segments[-1]["status"] != seg_status
+            ):
+                segments.append({
+                    "memory_id": seg_id,
+                    "status": seg_status,
+                    "start": seg_start.isoformat(),
+                    "end": to_dt.isoformat(),
+                })
+
+        initial_id = next(
+            (s["memory_id"] for s in segments if s.get("memory_id") is not None),
+            None,
+        )
+        final_id = segments[-1]["memory_id"] if segments else None
+        final_status = segments[-1]["status"] if segments else "absent"
+
+        def _iv_label(idx: int) -> str:
+            if withdrawn_at_end:
+                if idx < last_applied_idx:
+                    return _AS_OF_LABEL_SUPERSEDED
+                if idx == last_applied_idx:
+                    return _AS_OF_LABEL_WITHDRAWN
+                return _AS_OF_LABEL_FUTURE
+            if idx < last_applied_idx:
+                return _AS_OF_LABEL_SUPERSEDED
+            if idx == last_applied_idx:
+                return _AS_OF_LABEL_CURRENT
+            return _AS_OF_LABEL_FUTURE
+
+        return {
+            "query_status": QUERY_STATUS_OK,
+            "current_status": final_status,
+            "initial_memory_id": initial_id,
+            "final_memory_id": final_id,
+            "segments": segments,
+            "transitions": window_transitions,
+            "indeterminate_edge": None,
+            "message": None,
+            "requested_edge": requested_edge,
+            "versions": _labels(_iv_label),
             "edges": consulted,
         }
 

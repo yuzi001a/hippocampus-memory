@@ -401,6 +401,32 @@ def _basis(args: dict) -> Any:
     return value
 
 
+def _from_ts(args: dict) -> Any:
+    """Validate ``from_ts``. OMITTED means unset."""
+    if "from_ts" not in args:
+        return None
+    value = args["from_ts"]
+    if value is None:
+        raise _Invalid(
+            "from_ts must be an ISO-8601 timestamp with a timezone offset; "
+            "null is not the same as omitting it"
+        )
+    return value
+
+
+def _to_ts(args: dict) -> Any:
+    """Validate ``to_ts``. OMITTED means unset."""
+    if "to_ts" not in args:
+        return None
+    value = args["to_ts"]
+    if value is None:
+        raise _Invalid(
+            "to_ts must be an ISO-8601 timestamp with a timezone offset; "
+            "null is not the same as omitting it"
+        )
+    return value
+
+
 # ── canonical calls ────────────────────────────────────────────────────────
 
 
@@ -704,6 +730,8 @@ def handle_memory_target(args: dict, **kw) -> str:
         include_history = _include_history(args)
         as_of = _as_of(args)
         basis = _basis(args)
+        from_ts = _from_ts(args)
+        to_ts = _to_ts(args)
         pool, pg, cfg = resolve_scope(kw)
     except _Invalid as exc:
         return json.dumps(
@@ -737,16 +765,19 @@ def handle_memory_target(args: dict, **kw) -> str:
         )
 
     try:
-        raw = read_version(
-            memory_id,
-            mode=mode,
-            include_history=include_history,
-            as_of=as_of,
-            basis=basis,
-            pool=pool,
-            pg=pg,
-            config=cfg,
-        )
+        rv_kwargs: dict[str, Any] = {
+            "mode": mode,
+            "include_history": include_history,
+            "as_of": as_of,
+            "basis": basis,
+            "pool": pool,
+            "pg": pg,
+            "config": cfg,
+        }
+        if from_ts is not None or to_ts is not None:
+            rv_kwargs["from_ts"] = from_ts
+            rv_kwargs["to_ts"] = to_ts
+        raw = read_version(memory_id, **rv_kwargs)
         result = _as_result(raw)
     except Exception as exc:  # noqa: BLE001
         # A missing relation table is a truthful migration-required
@@ -849,7 +880,11 @@ def render_canonical_for_source(result: dict[str, Any], source_id: str) -> dict[
     # The nested canonical blocks are carried through unchanged so a caller
     # always has the exact requested payload and the full chain.
     for key in ("memory", "requested", "history", "status", "error_code",
-                "current_memory_id", "relations", "relation", "correction_source", "effective_at", "recorded_at"):
+                "current_memory_id", "relations", "relation", "correction_source",
+                "effective_at", "recorded_at",
+                "from_ts", "to_ts", "basis", "query_status", "segments",
+                "transitions", "initial_memory_id", "final_memory_id",
+                "interval_future", "timeline", "indeterminate_edge"):
         if key in result:
             payload[key] = result[key]
     return payload

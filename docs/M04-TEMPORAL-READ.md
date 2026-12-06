@@ -206,7 +206,7 @@ read_version(
 7. 缺 `effective_at` 时不推断（不回落 `recorded_at`、`created_at`、正文日期、相邻记录）。
 8. 不做双时间数据库（bi-temporal）通用化，不加 `valid_time` / `transaction_time` 体系。
 9. 不改 QA 召回、RRF、主题卡、Observer、M03 边界（修订 8）。
-10. **不做 M04-2 区间检索**（修订 3，延后）。
+10. **M04-2 区间检索（已于 `v4.5.0` 补齐）**：见 §10。
 11. 不重跑已完成的全量历史测评。
 
 ---
@@ -263,3 +263,12 @@ M04 的隔离真 PG 验收在做 A→B→C 时撞到一个**先于 M04 存在**�
 
 **边界声明**：这是 M01 纠正校验路径的缺陷，不是 M04 引入的，也不扩大 M04 语义；改动的等价条件是
 "同一瞬间"而非"任意宽松"。回归见 `test_M04_effective_at_readback_compares_instants_not_strings`。
+
+---
+
+## 10. M04-2 区间轨迹读取（`v4.5.0` 新增）
+
+- **参数**：`read_version(memory_id, from_ts=..., to_ts=..., basis='recorded'|'effective')` 及 `v3_get(target='memory'|'hm', from_ts=..., to_ts=..., basis=...)`。
+  - `from_ts` / `to_ts` 必须成对提供且均带时区偏移，`from_ts <= to_ts`，不得与 `as_of`、`mode='history'` 或 `include_history=True` 组合。
+- **行为**：在同一个 `READ ONLY REPEATABLE READ` 快照内沿关系链重建 `[from_ts, to_ts]` 区间上的有序状态片段 `segments[]`（含 `memory_id`、`status`、`start`、`end`、`memory`）与区间内转换边列表 `transitions[]`；区间早于链首返回 `NO_VERSION_IN_INTERVAL`，`basis='effective'` 缺相关边 `effective_at` 仍严格返回 `EFFECTIVE_TIME_INDETERMINATE`（不回落 `recorded_at`）。
+- **Topic V2 轻量时序**：`public.topic_claims` 新增可空 `effective_at`，支持通过 `v3_topic_correct(..., effective_at=...)` 声明及 `v3_get(target='topic_timeline', topic_id=..., as_of/from_ts/to_ts, basis=...)`、`v3-core topics-v2 --timeline` 查询主题 claim 时序轨迹。
