@@ -2911,7 +2911,7 @@ def test_pg16_phase2_m03_topic_v2_correct_and_delivery_vector(
     3) assistant_deliveries persists embeddings and vector_delivery_candidates recalls them.
     """
     from v3core import derived_invalidation as di, derived_suppression as ds
-    from v3core.active_memory_store import ActiveMemoryWriter
+    from v3core.active_memory_store import ActiveMemoryWriter, REQUIRED_CORRECTION_AUTHORITY
     from v3core.assistant_delivery import DeliveryGroup, vector_delivery_candidates, write_delivery
     from v3core.embed_failures import EmbedOutcome, EmbedOutcomeStatus
     from v3core.tools.topic_correct import handle_v3_topic_correct
@@ -2988,6 +2988,7 @@ def test_pg16_phase2_m03_topic_v2_correct_and_delivery_vector(
         old_m.memory_id,
         "改用 Redis Cluster",
         correction_reason="需要持久化与分片",
+        authority=REQUIRED_CORRECTION_AUTHORITY,
     )
     assert corr["success"] is True
     assert corr["derived_propagation"] == di.DERIVED_PROPAGATION_APPLIED
@@ -3017,6 +3018,21 @@ def test_pg16_phase2_m03_topic_v2_correct_and_delivery_vector(
         assert cur.fetchone()[0] == "superseded"
         cur.execute("SELECT status FROM public.topic_claims WHERE claim_id = %s", (r_cc["new_claim_id"],))
         assert cur.fetchone()[0] == "active"
+
+    r_ed = json.loads(handle_v3_topic_correct(
+        {"action": "edit", "topic_id": tv2_tid, "field": "summary", "new_content": "旁路缓存已切换 Redis Cluster"},
+        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+    ))
+    assert r_ed["success"] is True
+    r_ae = json.loads(handle_v3_topic_correct(
+        {
+            "action": "add_entry",
+            "topic_id": tv2_tid,
+            "entry": {"question": "分片数量？", "answer": "3 主 3 从", "source": "sess_p2"},
+        },
+        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+    ))
+    assert r_ae["success"] is True
 
     r_cr2 = json.loads(handle_v3_topic_correct(
         {"action": "create", "title": "旧方案归档", "summary": "旧缓存笔记", "body": "早期评估记录"},

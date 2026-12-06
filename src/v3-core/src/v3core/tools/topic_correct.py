@@ -1013,8 +1013,8 @@ def _pg_add_entry(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_
                 cur.execute("SELECT COALESCE(MAX(seq), 0) FROM public.topic_entries WHERE topic_id = %s", (topic_id,))
                 next_seq = int((cur.fetchone() or (0,))[0] or 0) + 1
                 cur.execute(
-                    "INSERT INTO public.topic_entries (topic_id, seq, timestamp, source, question, answer, is_qa) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, TRUE)",
+                    "INSERT INTO public.topic_entries (topic_id, seq, timestamp, source, question, answer) "
+                    "VALUES (%s, %s, %s, %s, %s, %s)",
                     (topic_id, next_seq, ts, source, q, a),
                 )
             if dossier is not None:
