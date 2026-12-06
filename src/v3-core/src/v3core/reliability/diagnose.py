@@ -458,6 +458,17 @@ def _classify_derived_memory(report) -> list[Diagnosis]:
             dm05.summary or "topic_v2 degraded",
             _ev(dm05), repairable=False,
         ))
+
+    dm06 = _find(report, "DM06_assistant_deliveries")
+    if dm06 is not None and dm06.status == STATUS_WARN:
+        dm06_ev = _ev(dm06)
+        missing = _evidence_int(dm06_ev, "missing_embedding")
+        if missing > 0:
+            out.append(_diag(
+                "DELIVERY_EMBEDDING_MISSING", "warning", "derived_memory",
+                dm06.summary or f"{missing} assistant_deliveries missing embeddings",
+                dm06_ev, repairable=True,
+            ))
     return out
 
 

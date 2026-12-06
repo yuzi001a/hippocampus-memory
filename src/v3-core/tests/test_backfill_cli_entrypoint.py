@@ -173,6 +173,7 @@ def test_unreachable_postgres_does_not_leak_a_traceback(tmp_path):
 
 @pytest.mark.parametrize("table", [
     "conversation_stream", "observation_notes", "yin_paragraphs", "qa_pairs", "topics",
+    "assistant_deliveries",
 ])
 def test_every_canonical_table_reaches_the_connection_stage(tmp_path, table):
     """五张表都要能走到连接阶段（rc=3），证明表分派与配置解析对每张表都通。"""

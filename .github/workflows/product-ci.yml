@@ -305,7 +305,9 @@ jobs:
               tests/test_m03_derived_invalidation.py \
               tests/test_m03_source_provenance.py \
               tests/test_m03_sql_arity_and_lease_routing.py \
-              tests/test_b02_tool_scope_completion.py
+              tests/test_b02_tool_scope_completion.py \
+              tests/test_backfill_canonical_input.py \
+              tests/test_backfill_cli_entrypoint.py
 
       - name: focused-tests-g5b-evaluator
         working-directory: src/v3-core

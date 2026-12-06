@@ -1,6 +1,6 @@
 # Current status
 
-_Last updated: 2026-12-05_
+_Last updated: 2026-12-06_
 
 This page is the maintained public snapshot of what Hippocampus currently supports. It intentionally separates **current product capability** from older milestone/evidence documents retained in the repository.
 
@@ -108,21 +108,22 @@ See [KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md) for the longer engineering inve
 
 The host-adapter milestone is complete enough to stop making integrations the default priority.
 
-**Completed milestones through `v4.3.8` (PR #44 – #79+):**
+**Completed milestones through `v4.4.1` (PR #44 – #82+):**
 
-- **I01 / P0-A / P0-C1 & C2 / B6**: one-click history import (`hippocampus import auto`), late-assistant QA derivation, autonomous/async delivery durability (`assistant_deliveries`) with lexical admission, and metadata-only async boundary persistence.
+- **I01 / P0-A / P0-C1 & C2 / B6**: one-click history import (`hippocampus import auto`), late-assistant QA derivation, autonomous/async delivery durability (`assistant_deliveries`) with lexical + vector recall (`vector_delivery_candidates`), and metadata-only async boundary persistence.
 - **M04-1 point-in-time read (`as_of`)**: `read_version(id, as_of=T)` across `recorded` and `effective` timelines.
 - **Observer & Unified `llm_gateway`**: strict observer output contract, anti-growth / degeneration retry, live `providers:` / `models:` / `topic_v2:` config surfaces, and per-model thinking capability routing.
-- **Topic V2 (default on) & Operational Hardening**: three-layer PostgreSQL `topic_claims` / `topic_claim_evidence` / `topic_v2_state` persistence, bounded worker recovery, dead-letter & truncation isolation, `v3_health` `topic_v2` observability, `topics-v2 --inspect-dead-letters` / `--retry-dead-letter` CLI, and an isolated `pgvector/pg16` CI gate.
+- **Topic V2 (default on) & Operational Hardening (`v4.3.8`–`v4.3.9`)**: three-layer PostgreSQL `topic_claims` / `topic_claim_evidence` / `topic_v2_state` persistence, bounded worker recovery, fallback polling (`60s` default) + stale-backlog degradation, dead-letter & truncation isolation, `v3_health` + `hippocampus health --json` `DM05_topic_v2` observability, `topics-v2 --inspect-dead-letters` / `--retry-dead-letter` CLI, and an isolated `pgvector/pg16` CI gate (verified by 5.9h production soak).
+- **Phase 2 Closeout (`v4.4.0`–`v4.4.1`)**:
+  - M03 `derived_invalidation` connected to Topic V2 `public.topic_claim_evidence` (+ `PgPool` `_lease_slots` fix in `ActiveMemoryReader`);
+  - `v3_topic_correct` graduated to PostgreSQL + Topic V2 (`edit` / `merge` / `add_entry` / `delete` / `create` / `correct_claim`) with recall-cache invalidation;
+  - `assistant_deliveries` non-blocking embedding write, `vector_delivery_candidates()` recall, `embedding_backfill --table assistant_deliveries [--reembed-mismatched]`, and `DM06_assistant_deliveries` / `v3_health` coverage checks;
+  - `v3hermes` cold-start & rebind `prefetch` lock safety (`_ensure_core_for_read`).
 
 **Next development phases:**
 
-1. **Long-soak & operational stability** (current `v4.3.8` rollout): monitor 24h–7d live Hermes runs (Topic V2 watermark lag, dead-letter counts, token budgets, `pending_live_buffer` drain).
-2. **Cognitive evolution & recall quality**:
-   - paragraph-level provenance and supersession semantics for `observation_notes` / `yin`;
-   - M03 explicit-correction propagation into `public.topic_claims` and graduating `v3_topic_correct` to durable/idempotent;
-   - `assistant_deliveries` vector recall and resolving same-day observation dedupe suppression.
-3. **Temporal depth, CRL & evaluation**: M04-2 interval queries, Cognitive Recall Loop (CRL) production hooks, and re-running LoCoMo / three-layer eval baselines on Topic V2.
+1. **Temporal depth & CRL (`v4.5.x`, Phase 3)**: M04-2 interval queries, lightweight `effective_at` temporal semantics in `topic_claims`, Cognitive Recall Loop (CRL) production hooks + session checkpoints, and re-running LoCoMo / three-layer eval baselines on Topic V2.
+2. **Shared Brain + Local Bodies (Phase 4)**: multi-writer `agent`/`project`/`scope` boundaries, configurable embedding dimensions, and cross-platform packaging toward Beta / v1.0.
 
 ## Research signal
 

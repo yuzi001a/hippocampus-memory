@@ -7,6 +7,14 @@
 
 ---
 
+## [4.4.1] - 2026-12-06
+
+### 新增：阶段二收口 — `assistant_deliveries` 官方向量回填与健康巡检可见性
+
+- **`assistant_deliveries` 幂等回填与模型指纹对齐**：`v3core.tools.embedding_backfill` 接入 `assistant_deliveries`（`str(content).strip()[:2000]` 与写入路径严格一致，失败账本按 `source_id` 闭环），新增 `--reembed-mismatched` 参数与 `assistant_delivery.backfill_delivery_embeddings()` 编程入口。
+- **健康巡检可见性**：`v3_health` 新增 `checks.assistant_deliveries`（统计 `missing_embedding` 与 `mismatched_model`），`hippocampus health --json` 新增只读 `DM06_assistant_deliveries` 门禁并在 `diagnose()` 中映射 `DELIVERY_EMBEDDING_MISSING (repairable=True)`，消除历史空向量静默盲区。
+- **文档与测试同步**：更新 `docs/STATUS.md`、`src/v3-core/docs/embedding-backfill-operator.md`，并将 backfill 契约门禁纳入 `product-ci`。
+
 ## [4.4.0] - 2026-12-06
 
 ### 新增：阶段二功能闭环与 `v3hermes` 冷启动召回加固

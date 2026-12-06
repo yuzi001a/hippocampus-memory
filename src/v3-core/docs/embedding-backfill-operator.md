@@ -6,8 +6,11 @@
 入口只有一个：
 
 ```bash
-python -m v3core.tools.embedding_backfill --table <table> [--apply] [--limit N]
+python -m v3core.tools.embedding_backfill --table <table> [--apply] [--limit N] [--reembed-mismatched]
 ```
+
+支持的表：`qa_pairs`、`topics`、`conversation_stream`、`observation_notes`、`yin_paragraphs`、`assistant_deliveries`。
+传 `--reembed-mismatched` 时，除 `embedding IS NULL` 外，也会重算 `embed_model` 与当前配置指纹不一致的行（适用于升级模型或补齐 `v4.4.0` 之前的 `assistant_deliveries` 历史空向量）。
 
 不带 `--apply` 就是 dry-run（只统计与打印，不写库）。
 
