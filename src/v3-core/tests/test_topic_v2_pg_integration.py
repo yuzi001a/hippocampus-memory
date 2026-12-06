@@ -2722,14 +2722,25 @@ def test_pg_dead_letter_inspect_retry_and_health_recovery(
     assert snap_after["backlog"] == 0
 
 
-def test_pg16_topic_v2_stale_backlog_fallback_poll_and_cli_health(pg_pool, tmp_path):
+def test_pg16_topic_v2_stale_backlog_fallback_poll_and_cli_health(
+    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path
+):
     """Out-of-band PG QA triggers stale_backlog -> degraded, fallback poll wakes worker, and CLI HealthService sees it."""
     import time as _time
     import v3core
     from v3core.config_model import from_legacy_dict
     from v3core.reliability.health import HealthService
     from v3core.reliability.models import STATUS_OK, STATUS_WARN
-    from v3core.topic_v2 import get_topic_v2_health_snapshot
+    from v3core.topic_v2 import get_topic_v2_health_snapshot, retry_dead_letter_qas
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
+        cur.execute("DELETE FROM public.topic_claims")
+        cur.execute("DELETE FROM public.topic_claim_evidence")
+        cur.execute("DELETE FROM public.topics")
+        cur.execute("DELETE FROM public.topic_v2_state")
+        lease.connection.commit()
 
     data_dir = tmp_path / "soak_wake_pg16"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -2740,7 +2751,6 @@ def test_pg16_topic_v2_stale_backlog_fallback_poll_and_cli_health(pg_pool, tmp_p
             "storage": {"embed": {"endpoint": "http://unused", "model": "test"}},
         }
     )
-    pg_store = _PoolPgStore(pg_pool)
 
     # Initialize baseline watermark cleanly on PG.
     qa_base = _insert_qa(

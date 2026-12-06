@@ -3884,6 +3884,9 @@ def test_flush_pending_qa_wakes_topic_v2_worker(tmp_path: Path):
         def is_connected(self):
             return True
 
+        def _connect(self):
+            return _Conn()
+
         @contextlib.contextmanager
         def lease(self, timeout=10.0):
             yield SimpleNamespace(connection=_Conn())
@@ -3891,6 +3894,7 @@ def test_flush_pending_qa_wakes_topic_v2_worker(tmp_path: Path):
     core._pg_pool = _Pg()
     core._pg = core._pg_pool
     core.schema_status = lambda: None
+    core._schema_readiness = lambda conn: None
     core._ack_qa_pending = lambda *a, **kw: None
     core._mark_qa_embedding_started = lambda *a, **kw: None
     core._mark_qa_embedding_failure = lambda *a, **kw: None
