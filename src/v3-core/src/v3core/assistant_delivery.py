@@ -207,6 +207,11 @@ _DELIVERY_REBUILD_SQL = (
     "event_ids=%s::jsonb, started_at=%s WHERE source_id=%s"
 )
 
+_DELIVERY_UPDATE_EMBED_SQL = (
+    "UPDATE assistant_deliveries SET embedding=%s::vector, embed_model=%s "
+    "WHERE source_id=%s"
+)
+
 _SOURCE_ROWS_SQL = (
     "SELECT event_id, role, content, timestamp, host FROM conversation_stream "
     "WHERE session_id=%s ORDER BY host, id ASC"
@@ -220,12 +225,52 @@ def _connect(pg):
     return _lease_pg_store(pg)
 
 
+def _best_effort_embed_delivery(
+    pg,
+    source_id: str,
+    content: str,
+    embed_cfg: Any,
+    *,
+    policy: Any,
+) -> bool:
+    """Compute and persist delivery embedding non-blockingly after raw delivery commits."""
+    txt = str(content or "").strip()
+    if pg is None or embed_cfg is None or not txt:
+        return False
+    try:
+        from .embed_failures import embed_for_write
+
+        out = embed_for_write(
+            txt[:2000],
+            embed_cfg,
+            entity_table="assistant_deliveries",
+            entity_id=source_id,
+            phase="assistant_delivery",
+            policy=policy,
+        )
+        if not out.ok or not out.vector:
+            return False
+        emb_str = "[" + ",".join(str(float(x)) for x in out.vector) + "]"
+        fp = str(embed_cfg.get("_fingerprint") or "")
+        with _connect(pg) as conn:
+            if not conn:
+                return False
+            with conn.cursor() as cur:
+                cur.execute(_DELIVERY_UPDATE_EMBED_SQL, (emb_str, fp, source_id))
+            conn.commit()
+        return True
+    except Exception:
+        return False
+
+
 def write_delivery(
     pg,
     group: DeliveryGroup,
     *,
     strict: bool = False,
     authoritative: bool = False,
+    embed_cfg: Any = None,
+    embed_policy: Any = None,
 ) -> bool:
     """Persist one delivery without allowing a replay to rewrite old source text.
 
@@ -252,6 +297,8 @@ def write_delivery(
         if strict:
             raise ValueError("delivery persistence requires complete F2 identity and aligned source segments")
         return False
+    final_content = group.content
+    did_mutate = False
     try:
         with _connect(pg) as conn:
             if not conn:
@@ -275,75 +322,94 @@ def write_delivery(
                 inserted = bool(cur.rowcount)
                 if inserted:
                     conn.commit()
-                    return True
-
-                cur.execute(_DELIVERY_LOCK_SQL, (group.source_id,))
-                old = cur.fetchone()
-                if old is None:
-                    raise RuntimeError("delivery conflict row disappeared before locked read")
-                old_host, old_session, old_trigger, _old_kind, old_content, old_json_ids, old_started = old
-                if (str(old_host or "") != group.host
-                        or str(old_session or "") != group.session_id
-                        or str(old_trigger or "") != group.trigger_event_id):
-                    raise RuntimeError("delivery source_id conflicts with a different F2 identity")
-                old_ids = _json_list(old_json_ids)
-                new_ids = list(group.event_ids)
-
-                if authoritative:
-                    cur.execute(
-                        _DELIVERY_REBUILD_SQL,
-                        (
-                            group.trigger_kind,
-                            group.content,
-                            json.dumps(new_ids, ensure_ascii=False),
-                            group.started_at,
-                            group.source_id,
-                        ),
-                    )
-                    changed = bool(cur.rowcount)
-                elif new_ids == old_ids:
-                    # The same stable event ID may reappear with shortened or
-                    # rewritten display text in a later Hermes snapshot. The
-                    # raw source enqueue is idempotent, so preserve its first
-                    # durable body instead of overwriting it from the snapshot.
-                    conn.commit()
-                    return True
-                elif len(new_ids) > len(old_ids) and new_ids[:len(old_ids)] == old_ids:
-                    suffix_segments = group.segments[len(old_ids):]
-                    suffix_ids = [str(segment[0]) for segment in suffix_segments]
-                    if suffix_ids != new_ids[len(old_ids):]:
-                        raise RuntimeError("delivery append suffix is not aligned with event_ids")
-                    suffix_content = "\n".join(str(segment[1]) for segment in suffix_segments)
-                    previous_content = str(old_content or "")
-                    content = (
-                        f"{previous_content}\n{suffix_content}"
-                        if previous_content and suffix_content else previous_content or suffix_content
-                    )
-                    cur.execute(
-                        _DELIVERY_APPEND_SQL,
-                        (content, json.dumps(new_ids, ensure_ascii=False), group.source_id),
-                    )
-                    changed = bool(cur.rowcount)
+                    did_mutate = True
                 else:
-                    # A stale or reordered snapshot cannot shrink/reorder the
-                    # already durable delivery. Canonical rebuild can repair it.
+                    cur.execute(_DELIVERY_LOCK_SQL, (group.source_id,))
+                    old = cur.fetchone()
+                    if old is None:
+                        raise RuntimeError("delivery conflict row disappeared before locked read")
+                    old_host, old_session, old_trigger, _old_kind, old_content, old_json_ids, old_started = old
+                    if (str(old_host or "") != group.host
+                            or str(old_session or "") != group.session_id
+                            or str(old_trigger or "") != group.trigger_event_id):
+                        raise RuntimeError("delivery source_id conflicts with a different F2 identity")
+                    old_ids = _json_list(old_json_ids)
+                    new_ids = list(group.event_ids)
+
+                    if authoritative:
+                        cur.execute(
+                            _DELIVERY_REBUILD_SQL,
+                            (
+                                group.trigger_kind,
+                                group.content,
+                                json.dumps(new_ids, ensure_ascii=False),
+                                group.started_at,
+                                group.source_id,
+                            ),
+                        )
+                        changed = bool(cur.rowcount)
+                        did_mutate = changed
+                    elif new_ids == old_ids:
+                        # The same stable event ID may reappear with shortened or
+                        # rewritten display text in a later Hermes snapshot. The
+                        # raw source enqueue is idempotent, so preserve its first
+                        # durable body instead of overwriting it from the snapshot.
+                        conn.commit()
+                        return True
+                    elif len(new_ids) > len(old_ids) and new_ids[:len(old_ids)] == old_ids:
+                        suffix_segments = group.segments[len(old_ids):]
+                        suffix_ids = [str(segment[0]) for segment in suffix_segments]
+                        if suffix_ids != new_ids[len(old_ids):]:
+                            raise RuntimeError("delivery append suffix is not aligned with event_ids")
+                        suffix_content = "\n".join(str(segment[1]) for segment in suffix_segments)
+                        previous_content = str(old_content or "")
+                        content = (
+                            f"{previous_content}\n{suffix_content}"
+                            if previous_content and suffix_content else previous_content or suffix_content
+                        )
+                        cur.execute(
+                            _DELIVERY_APPEND_SQL,
+                            (content, json.dumps(new_ids, ensure_ascii=False), group.source_id),
+                        )
+                        changed = bool(cur.rowcount)
+                        final_content = content
+                        did_mutate = changed
+                    else:
+                        # A stale or reordered snapshot cannot shrink/reorder the
+                        # already durable delivery. Canonical rebuild can repair it.
+                        conn.commit()
+                        return False
                     conn.commit()
-                    return False
-            conn.commit()
-        return changed
     except Exception:
         if strict:
             raise
         return False
 
+    if did_mutate and embed_cfg is not None:
+        from .embedding import DURABLE_WRITE_EMBED_POLICY, STREAM_PRIMARY_EMBED_POLICY
+
+        eff_policy = embed_policy or (
+            DURABLE_WRITE_EMBED_POLICY if authoritative else STREAM_PRIMARY_EMBED_POLICY
+        )
+        _best_effort_embed_delivery(
+            pg,
+            group.source_id,
+            final_content,
+            embed_cfg,
+            policy=eff_policy,
+        )
+    return True if inserted else changed
+
 
 def write_deliveries(pg, groups: Sequence[DeliveryGroup], *,
-                     strict: bool = False, authoritative: bool = False) -> int:
+                     strict: bool = False, authoritative: bool = False,
+                     embed_cfg: Any = None, embed_policy: Any = None) -> int:
     """Persist groups idempotently; count inserts, updates, and no-op matches."""
     written = 0
     for group in groups:
         if write_delivery(
-            pg, group, strict=strict, authoritative=authoritative
+            pg, group, strict=strict, authoritative=authoritative,
+            embed_cfg=embed_cfg, embed_policy=embed_policy,
         ):
             written += 1
     return written
@@ -421,11 +487,11 @@ def derive_deliveries(pg, session_id: str, host: str = "", *,
 
 
 def rebuild_deliveries(pg, session_id: str, host: str = "", *,
-                       strict: bool = True) -> int:
+                       strict: bool = True, embed_cfg: Any = None) -> int:
     """Rebuild groups from canonical source; return handled group count."""
     return write_deliveries(
         pg, derive_deliveries(pg, session_id, host, strict=strict),
-        strict=strict, authoritative=True,
+        strict=strict, authoritative=True, embed_cfg=embed_cfg,
     )
 
 
@@ -532,6 +598,44 @@ def keyword_delivery_candidates(cursor, terms: Sequence[str], *,
             "matched_term_list": [t for t in normalized if t.casefold() in folded],
         })
     return candidates
+
+
+def vector_delivery_candidates(
+    cursor,
+    emb_str: str,
+    *,
+    limit: int = 20,
+    min_cosine: float = 0.35,
+) -> list[dict]:
+    """Fetch bounded vector-similarity candidates from embedded ``assistant_deliveries``."""
+    if cursor is None or not emb_str:
+        return []
+    try:
+        cap = min(max(int(limit), 1), 100)
+    except (TypeError, ValueError, OverflowError):
+        cap = 20
+    sql = (
+        "SELECT source_id, trigger_kind, content, created_at, "
+        "       1 - (embedding <=> %s::vector) AS cosine "
+        "FROM public.assistant_deliveries "
+        "WHERE embedding IS NOT NULL AND content <> '' "
+        "ORDER BY embedding <=> %s::vector "
+        "LIMIT %s"
+    )
+    cursor.execute(sql, (emb_str, emb_str, cap))
+    out: list[dict] = []
+    for row in cursor.fetchall() or []:
+        cos = float(row[4] or 0.0) if len(row) > 4 else 0.0
+        if cos < float(min_cosine):
+            continue
+        out.append({
+            "source_id": str(row[0] or ""),
+            "trigger_kind": str(row[1] or ""),
+            "content": str(row[2] or ""),
+            "created_at": row[3],
+            "cosine": cos,
+        })
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -725,5 +829,6 @@ __all__ = [
     "rebuild_deliveries",
     "delivery_recall_hits",
     "keyword_delivery_candidates",
+    "vector_delivery_candidates",
     "plan_delivery_repair",
 ]

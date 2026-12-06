@@ -4723,10 +4723,11 @@ class V3Core:
                 _delivery_groups.append(_open_delivery)
             if _delivery_groups and not source_ingest_failed:
                 _delivery_pg = self._pg or self.pg
+                _delivery_embed_cfg = safe_embed_cfg(self._config) if self._config else None
                 for _dg in _delivery_groups:
                     try:
                         _assistant_delivery.write_delivery(
-                            _delivery_pg, _dg, strict=True
+                            _delivery_pg, _dg, strict=True, embed_cfg=_delivery_embed_cfg
                         )
                     except Exception as _e_del:
                         logger.warning(

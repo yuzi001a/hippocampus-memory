@@ -380,3 +380,77 @@ def test_shutdown_stops_accepting_and_bumps_the_generation():
     assert provider._summary_accepting is False
     assert provider._summary_generation > before
     assert provider._summary_worker is None or not provider._summary_worker.is_alive()
+
+
+def test_prefetch_waits_for_inflight_initialize_and_recalls():
+    provider = v3hermes.V3HermesProvider()
+    entered_init = threading.Event()
+    release_init = threading.Event()
+    fake_core = SimpleNamespace(
+        build_memory_context=lambda q, session_id="", deadline=None: f"recalled:{q}:{session_id}"
+    )
+
+    def _slow_init():
+        with provider._init_lock:
+            provider._init_attempted = True
+            entered_init.set()
+            release_init.wait(timeout=2.0)
+            provider._core = fake_core
+            provider._initialized = True
+
+    t = threading.Thread(target=_slow_init, daemon=True)
+    t.start()
+    assert entered_init.wait(timeout=2.0)
+
+    out_box: list[str] = []
+
+    def _call_prefetch():
+        out_box.append(provider.prefetch("hello", session_id="s-wait", timeout=4.0))
+
+    pt = threading.Thread(target=_call_prefetch, daemon=True)
+    pt.start()
+    time.sleep(0.05)
+    release_init.set()
+    t.join(timeout=2.0)
+    pt.join(timeout=2.0)
+    assert out_box == ["recalled:hello:s-wait"]
+
+
+def test_prefetch_non_primary_context_skips_quietly_at_debug(caplog):
+    provider = v3hermes.V3HermesProvider()
+    provider.initialize("s-sub", agent_context="subagent", platform="cli")
+    caplog.set_level(logging.DEBUG, logger="v3hermes")
+    res = provider.prefetch("hello", session_id="s-sub")
+    assert res == ""
+    assert not any(
+        r.levelno >= logging.WARNING and "V3Core 未初始化" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_prefetch_cold_start_lazy_initializes_when_available(monkeypatch, caplog):
+    provider = v3hermes.V3HermesProvider()
+    fake_core = SimpleNamespace(
+        build_memory_context=lambda q, session_id="", deadline=None: f"lazy:{q}"
+    )
+    init_calls = []
+    monkeypatch.setattr(provider, "is_available", lambda: True)
+
+    def _fake_initialize(session_id, **kwargs):
+        init_calls.append((session_id, kwargs))
+        provider._init_attempted = True
+        provider._core = fake_core
+        provider._initialized = True
+
+    monkeypatch.setattr(provider, "initialize", _fake_initialize)
+    res = provider.prefetch("cold query", session_id="s-cold")
+    assert res == "lazy:cold query"
+    assert len(init_calls) == 1
+    assert init_calls[0][0] == "s-cold"
+
+    # When not available, logs diagnostic reason at WARNING without raising.
+    provider2 = v3hermes.V3HermesProvider()
+    monkeypatch.setattr(provider2, "is_available", lambda: False)
+    caplog.set_level(logging.WARNING, logger="v3hermes")
+    assert provider2.prefetch("cold query", session_id="s-miss") == ""
+    assert any("V3Core 未初始化" in r.getMessage() and "not_initialized" in r.getMessage() for r in caplog.records)

@@ -94,7 +94,8 @@ def test_durable_writes_do_not_use_the_realtime_policy():
     """
     durable_files = {
         "ingest.py", "card_store.py", "yin_pool.py", "session_summary.py",
-        "topic_store.py", "topic_create.py", "topic_edit.py", "topic_v2.py",
+        "topic_store.py", "topic_create.py", "topic_edit.py", "topic_correct.py",
+        "topic_v2.py", "assistant_delivery.py",
         "embed_topics.py", "import_.py", "active_memory_store.py",
     }
     offenders = []

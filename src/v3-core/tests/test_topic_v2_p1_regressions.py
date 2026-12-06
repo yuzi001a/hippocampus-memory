@@ -3960,3 +3960,322 @@ def test_retry_dead_letter_qas_wakes_core_and_cli_run_now(tmp_path: Path, monkey
     out = json.loads(capsys.readouterr().out)
     assert out["retried_qa_ids"] == [20]
     assert out["consolidation"]["reprocessed_qa_ids"] == [20]
+
+
+def test_v3_topic_correct_pg_edit_correct_claim_merge_create_delete(tmp_path: Path):
+    from v3core.tools.topic_correct import handle_v3_topic_correct
+
+    topics_db: dict[str, dict] = {}
+    claims_db: dict[str, dict] = {}
+    ev_db: list[tuple[str, str, int, str]] = []
+    entries_db: list[dict] = []
+    invalidations = {"n": 0}
+
+    class _Cur:
+        def __init__(self):
+            self._one = None
+            self._many = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            s = " ".join(str(sql).split())
+            sl = s.lower()
+            p = tuple(params or ())
+            self._one = None
+            self._many = []
+            self.rowcount = 0
+            if s in ("BEGIN", "COMMIT", "ROLLBACK"):
+                return
+            if "select to_regclass('public.topic_claims')" in sl:
+                self._one = ("topic_claims", "topic_claim_evidence")
+                return
+            if "select to_regclass(%s)" in sl:
+                self._one = (p[0],)
+                return
+            if sl.startswith("select ") and "from public.topics where topic_id = %s" in sl:
+                row = topics_db.get(p[0])
+                if row:
+                    if "select title from public.topics" in sl:
+                        self._one = (row["title"],)
+                    elif "select title, summary, body, keywords, status from public.topics" in sl:
+                        self._one = (row["title"], row["summary"], row["body"], row["keywords"], row["status"])
+                    elif "select title, summary, body, keywords from public.topics" in sl:
+                        self._one = (row["title"], row["summary"], row["body"], row["keywords"])
+                    elif "select topic_id, title, summary, body, keywords, status from public.topics" in sl:
+                        self._one = (row["topic_id"], row["title"], row["summary"], row["body"], row["keywords"], row["status"])
+                    else:
+                        self._one = (row["topic_id"], row["title"], row["summary"], row["body"], row["keywords"])
+                return
+            if "from public.topic_claims" in sl and "where topic_id = any(%s)" in sl:
+                tids = set(p[0])
+                self._many = [
+                    (c["claim_id"], c["topic_id"], c["claim_text"], c["kind"], c["status"],
+                     c["replaced_by_claim_id"], c["supersede_reason"], c["updated_at"], c["superseded_at"])
+                    for c in claims_db.values()
+                    if c["topic_id"] in tids
+                ]
+                return
+            if "from public.topic_claim_evidence" in sl and "where topic_id = any(%s)" in sl:
+                tids = set(p[0])
+                self._many = [(cid, qid, rel) for (cid, tid, qid, rel) in ev_db if tid in tids and rel == "supports"]
+                return
+            if sl.startswith("insert into public.topics"):
+                tid, title, summary, body, kw, status, fp, emb_str = p
+                prev = topics_db.get(tid, {})
+                topics_db[tid] = {
+                    "topic_id": tid, "title": title, "summary": summary, "body": body,
+                    "keywords": list(kw), "status": status,
+                    "embed_model": fp or prev.get("embed_model", ""),
+                    "embedding": emb_str if emb_str is not None else prev.get("embedding"),
+                }
+                self.rowcount = 1
+                return
+            if sl.startswith("insert into public.topic_claims"):
+                if "values (%s, %s, %s, %s, 'active'" in sl:
+                    cid, tid, ctext, ckind, _upd = p
+                    claims_db[cid] = {
+                        "claim_id": cid, "topic_id": tid, "claim_text": ctext, "kind": ckind,
+                        "status": "active", "replaced_by_claim_id": "", "supersede_reason": "",
+                        "updated_at": "2026-12-06T00:00:00Z", "superseded_at": None,
+                    }
+                else:
+                    cid, tid, ctext, ckind, rep_by, reason, _u, _s = p
+                    claims_db[cid] = {
+                        "claim_id": cid, "topic_id": tid, "claim_text": ctext, "kind": ckind,
+                        "status": "superseded", "replaced_by_claim_id": rep_by, "supersede_reason": reason,
+                        "updated_at": "2026-12-06T00:00:00Z", "superseded_at": "2026-12-06T00:00:00Z",
+                    }
+                self.rowcount = 1
+                return
+            if sl.startswith("insert into public.topic_claim_evidence"):
+                cid, tid, qid = p
+                rel = "supersedes" if "'supersedes'" in sl else "supports"
+                tup = (cid, tid, qid, rel)
+                if tup not in ev_db:
+                    ev_db.append(tup)
+                return
+            if "select coalesce(max(seq), 0) from public.topic_entries" in sl:
+                seqs = [e["seq"] for e in entries_db if e["topic_id"] == p[0]]
+                self._one = (max(seqs) if seqs else 0,)
+                return
+            if sl.startswith("insert into public.topic_entries"):
+                entries_db.append({"topic_id": p[0], "seq": p[1], "question": p[4], "answer": p[5]})
+                return
+            if "select count(*) from public.topic_entries" in sl:
+                self._one = (sum(1 for e in entries_db if e["topic_id"] == p[0]),)
+                return
+            if sl.startswith("update public.topic_entries set topic_id"):
+                for e in entries_db:
+                    if e["topic_id"] == p[1]:
+                        e["topic_id"] = p[0]
+                return
+            if sl.startswith("update public.topic_claims set topic_id"):
+                for c in claims_db.values():
+                    if c["topic_id"] == p[1]:
+                        c["topic_id"] = p[0]
+                return
+            if sl.startswith("delete from public.topic_claim_evidence e"):
+                return
+            if sl.startswith("update public.topic_claim_evidence set topic_id"):
+                ev_db[:] = [(cid, p[0] if tid == p[1] else tid, qid, rel) for (cid, tid, qid, rel) in ev_db]
+                return
+            if sl.startswith("delete from public.topic_entries"):
+                entries_db[:] = [e for e in entries_db if e["topic_id"] != p[0]]
+                return
+            if sl.startswith("delete from public.topic_claim_evidence"):
+                ev_db[:] = [e for e in ev_db if e[1] != p[0]]
+                return
+            if sl.startswith("delete from public.topic_claims"):
+                for k in [k for k, v in claims_db.items() if v["topic_id"] == p[0]]:
+                    del claims_db[k]
+                return
+            if sl.startswith("delete from public.topics"):
+                topics_db.pop(p[0], None)
+                return
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return list(self._many)
+
+    class _Conn:
+        autocommit = True
+
+        def cursor(self):
+            return _Cur()
+
+    class _Pool:
+        @contextlib.contextmanager
+        def lease(self, timeout=10.0):
+            yield SimpleNamespace(connection=_Conn())
+
+    cfg = {"basePath": str(tmp_path)}
+    core = SimpleNamespace(_notify_topic_recall_invalidation=lambda: invalidations.__setitem__("n", invalidations["n"] + 1))
+    pool = _Pool()
+
+    # 1. Create
+    r_create = json.loads(handle_v3_topic_correct(
+        {"action": "create", "title": "部署策略", "summary": "使用 Docker Compose", "body": "默认使用 Docker Compose 部署"},
+        pool=pool, core=core, effective_config=cfg, embed_fn=_embed, embed_model="fp1", runtime_context=True,
+    ))
+    assert r_create["success"] is True and r_create["engine"] == "pg_topic_v2"
+    tid = r_create["topic_id"]
+    assert tid in topics_db and invalidations["n"] == 1
+
+    # 2. Edit body preserving <!-- topic_v2:... --> header
+    r_edit = json.loads(handle_v3_topic_correct(
+        {"action": "edit", "topic_id": tid, "field": "body", "new_content": "改用 Compose V2"},
+        pool=pool, core=core, effective_config=cfg, embed_fn=_embed, embed_model="fp1", runtime_context=True,
+    ))
+    assert r_edit["success"] is True
+    assert "<!-- topic_v2:" in topics_db[tid]["body"]
+    assert "改用 Compose V2" in topics_db[tid]["body"]
+
+    # 3. correct_claim supersedes active claim and writes replacement
+    r_corr = json.loads(handle_v3_topic_correct(
+        {"action": "correct_claim", "topic_id": tid, "old_claim_text": "Docker Compose",
+         "new_claim_text": "生产环境改用 Kubernetes", "reason": "架构升级"},
+        pool=pool, core=core, effective_config=cfg, embed_fn=_embed, embed_model="fp1", runtime_context=True,
+    ))
+    assert r_corr["success"] is True
+    assert claims_db[r_corr["superseded_claim_id"]]["status"] == "superseded"
+    assert claims_db[r_corr["new_claim_id"]]["status"] == "active"
+    assert "Kubernetes" in topics_db[tid]["body"]
+
+    # 4. Create second topic, merge into first, then delete
+    r_src = json.loads(handle_v3_topic_correct(
+        {"action": "create", "title": "旧容器", "summary": "Swarm", "body": "旧 Swarm 方案"},
+        pool=pool, core=core, effective_config=cfg, embed_fn=_embed, embed_model="fp1", runtime_context=True,
+    ))
+    src_tid = r_src["topic_id"]
+    r_merge = json.loads(handle_v3_topic_correct(
+        {"action": "merge", "topic_id": tid, "source_topic_id": src_tid},
+        pool=pool, core=core, effective_config=cfg, embed_fn=_embed, embed_model="fp1", runtime_context=True,
+    ))
+    assert r_merge["success"] is True and src_tid not in topics_db
+    r_del = json.loads(handle_v3_topic_correct(
+        {"action": "delete", "topic_id": tid},
+        pool=pool, core=core, effective_config=cfg, runtime_context=True,
+    ))
+    assert r_del["success"] is True and tid not in topics_db
+
+
+def test_assistant_delivery_write_embeds_and_vector_candidates_recall(monkeypatch):
+    from v3core.assistant_delivery import DeliveryGroup, vector_delivery_candidates, write_delivery
+    from v3core.embed_failures import EmbedOutcome, EmbedOutcomeStatus
+
+    store_rows: dict[str, dict] = {}
+    embed_calls: list[str] = []
+
+    class _Cur:
+        def __init__(self):
+            self._one = None
+            self._many = []
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            sl = " ".join(str(sql).split()).lower()
+            p = tuple(params or ())
+            self._one = None
+            self._many = []
+            self.rowcount = 0
+            if sl.startswith("insert into assistant_deliveries"):
+                sid = p[0]
+                if sid in store_rows:
+                    self.rowcount = 0
+                else:
+                    store_rows[sid] = {
+                        "source_id": sid, "host": p[1], "session_id": p[2],
+                        "trigger_event_id": p[3], "trigger_kind": p[4],
+                        "content": p[5], "event_ids": p[6], "started_at": p[7],
+                        "embedding": None, "embed_model": "",
+                    }
+                    self.rowcount = 1
+            elif "from assistant_deliveries where source_id=%s for update" in sl:
+                r = store_rows.get(p[0])
+                if r:
+                    self._one = (r["host"], r["session_id"], r["trigger_event_id"],
+                                 r["trigger_kind"], r["content"], r["event_ids"], r["started_at"])
+            elif sl.startswith("update assistant_deliveries set embedding="):
+                r = store_rows.get(p[2])
+                if r:
+                    r["embedding"] = p[0]
+                    r["embed_model"] = p[1]
+                    self.rowcount = 1
+            elif "from public.assistant_deliveries" in sl and "embedding <=>" in sl:
+                self._many = [
+                    (r["source_id"], r["trigger_kind"], r["content"], "2026-12-06T00:00:00Z", 0.88)
+                    for r in store_rows.values() if r["embedding"] is not None
+                ]
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return list(self._many)
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _Pg:
+        def _connect(self):
+            return _Conn()
+
+    def _fake_embed_for_write(text, embed_cfg, **kw):
+        embed_calls.append(text)
+        return EmbedOutcome(
+            status=EmbedOutcomeStatus.OK,
+            vector=[0.6, 0.8],
+            error_class="",
+            retryable=False,
+            marker_recorded=False,
+        )
+
+    monkeypatch.setattr("v3core.embed_failures.embed_for_write", _fake_embed_for_write)
+    grp = DeliveryGroup(
+        trigger_event_id="ev1",
+        trigger_kind="ASYNC_BOUNDARY",
+        host="h1",
+        session_id="s1",
+        event_ids=["a1"],
+        segments=[("a1", "定时任务已完成每日巡检")],
+        content="定时任务已完成每日巡检",
+    )
+    ecfg = {"endpoint": "http://fake", "model": "bge", "_fingerprint": "fp-bge"}
+    assert write_delivery(_Pg(), grp, strict=True, embed_cfg=ecfg) is True
+    assert len(embed_calls) == 1
+    assert store_rows[grp.source_id]["embedding"] is not None
+    assert store_rows[grp.source_id]["embed_model"] == "fp-bge"
+
+    # Idempotent replay must NOT re-embed.
+    assert write_delivery(_Pg(), grp, strict=True, embed_cfg=ecfg) is True
+    assert len(embed_calls) == 1
+
+    cur = _Cur()
+    hits = vector_delivery_candidates(cur, "[0.6,0.8]", limit=5, min_cosine=0.35)
+    assert len(hits) == 1
+    assert hits[0]["source_id"] == grp.source_id
+    assert hits[0]["cosine"] == 0.88

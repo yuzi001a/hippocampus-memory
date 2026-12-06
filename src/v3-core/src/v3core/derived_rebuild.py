@@ -403,7 +403,7 @@ def _read_canonical_state(pg: Any, source_memory_id: str) -> dict:
     chain walk (``read_version`` → ``read_chain``), never from a second
     traversal and never from text/embedding guessing.
     """
-    reader = _canonical.ActiveMemoryReader(pool=None, pg=pg)
+    reader = _canonical.ActiveMemoryReader(*_canonical._lease_slots(pg))
     version = reader.read_version(source_memory_id, mode="history")
     if not isinstance(version, dict) or not version.get("success"):
         raise _RebuildStateError(
@@ -440,7 +440,7 @@ def _read_canonical_state(pg: Any, source_memory_id: str) -> dict:
 
 def _read_memory_row(pg: Any, memory_id: str) -> Optional[dict]:
     """Exact single-row read through the canonical reader (read only)."""
-    reader = _canonical.ActiveMemoryReader(pool=None, pg=pg)
+    reader = _canonical.ActiveMemoryReader(*_canonical._lease_slots(pg))
     return reader.get_by_memory_id(memory_id)
 
 

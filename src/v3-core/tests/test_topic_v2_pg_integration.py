@@ -2900,3 +2900,179 @@ def test_pg16_topic_v2_stale_backlog_fallback_poll_and_cli_health(
         assert snap_dl_after["dead_letter_qa_ids"] == []
     finally:
         core._stop_topic_v2_worker(timeout=1.0)
+
+
+def test_pg16_phase2_m03_topic_v2_correct_and_delivery_vector(
+    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path, monkeypatch
+):
+    """PG16 integration test for Phase 2:
+    1) M03 derived_invalidation discovers & suppresses Topic V2 topics via topic_claim_evidence;
+    2) v3_topic_correct executes create/edit/correct_claim/merge/delete against real PG16;
+    3) assistant_deliveries persists embeddings and vector_delivery_candidates recalls them.
+    """
+    from v3core import derived_invalidation as di, derived_suppression as ds
+    from v3core.active_memory_store import ActiveMemoryWriter, REQUIRED_CORRECTION_AUTHORITY
+    from v3core.assistant_delivery import DeliveryGroup, vector_delivery_candidates, write_delivery
+    from v3core.embed_failures import EmbedOutcome, EmbedOutcomeStatus
+    from v3core.tools.topic_correct import handle_v3_topic_correct
+    from v3core.topic_v2 import ensure_topic_v2_baseline_watermark
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
+        cur.execute("DELETE FROM public.topic_claim_evidence")
+        cur.execute("DELETE FROM public.topic_claims")
+        cur.execute("DELETE FROM public.topics")
+        cur.execute("DELETE FROM public.topic_entries")
+        cur.execute("DELETE FROM public.topic_v2_state")
+        cur.execute("DELETE FROM public.derived_memory_invalidations")
+        cur.execute("DELETE FROM public.memory_relations")
+        cur.execute("DELETE FROM public.explicit_memories")
+        cur.execute("DELETE FROM public.assistant_deliveries WHERE host = %s", ("p2_host",))
+        lease.connection.commit()
+
+    data_dir = tmp_path / "phase2_pg16"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    ensure_topic_v2_baseline_watermark(pg_store, state_dir=data_dir)
+
+    qa_src = _insert_qa(
+        pg_pool,
+        source_id=f"{_QA_PREFIX}p2_m03",
+        session_id="sess_p2",
+        turn_id=1,
+        question="缓存后端用什么？",
+        answer="主库旁路缓存采用 Memcached。",
+        ts=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+
+    def _p2_llm(_messages: list[dict[str, str]]) -> str:
+        return json.dumps(
+            {
+                "action": "create",
+                "topic_id": "",
+                "topic_title": "缓存后端选型",
+                "title": "缓存后端选型",
+                "summary": "旁路缓存采用 Memcached。",
+                "keywords": ["Memcached", "缓存"],
+                "update_type": "add",
+                "claim_text": "主库旁路缓存采用 Memcached。",
+                "claim_kind": "decision",
+                "replaces_claim_ids": [],
+                "supersede_reason": "",
+                "confidence": 0.95,
+                "reason": "phase2 seed",
+            },
+            ensure_ascii=False,
+        )
+
+    res_tv2 = consolidate_pg_incremental(
+        pg_store, embed_fn=_EMBED_FN, llm_fn=_p2_llm, state_dir=data_dir, embed_model="p2-fp"
+    )
+    assert res_tv2["created_topics"] == 1
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("SELECT DISTINCT topic_id FROM public.topic_claim_evidence WHERE qa_id = %s", (qa_src,))
+        tv2_tid = cur.fetchone()[0]
+
+    # 1) M03 correction referencing source_qa_id invalidates tv2_tid via topic_claim_evidence.
+    writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+    old_m = writer.create(
+        category="tech",
+        title="旧缓存",
+        content="使用 Memcached",
+        provenance={"source_qa_id": str(qa_src)},
+    )
+    assert old_m.success is True
+    corr = writer.correct(
+        old_m.memory_id,
+        "改用 Redis Cluster",
+        correction_reason="需要持久化与分片",
+        authority=REQUIRED_CORRECTION_AUTHORITY,
+    )
+    assert corr["success"] is True
+    assert corr["derived_propagation"] == di.DERIVED_PROPAGATION_APPLIED
+    assert tv2_tid in corr["derived_receipt"]["derived"]["topic"]
+    prop = di.propagate_correction(pg_pool, correction_id=corr["relation"]["correction_id"])
+    assert prop["success"] is True
+    assert prop["status"] == di.PROPAGATION_DEDUPLICATED
+    assert tv2_tid in prop["derived"]["topic"]
+    assert ds.read_suppression(pg_pool, "topic").suppresses(tv2_tid) is True
+
+    # 2) v3_topic_correct on PG16: correct_claim, edit, create, merge, delete.
+    cfg_dict = {"basePath": str(data_dir)}
+    r_cc = json.loads(handle_v3_topic_correct(
+        {
+            "action": "correct_claim",
+            "topic_id": tv2_tid,
+            "old_claim_text": "Memcached",
+            "new_claim_text": "主库旁路缓存已改用 Redis Cluster。",
+            "reason": "M02 人工纠偏",
+        },
+        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+    ))
+    assert r_cc["success"] is True and r_cc["engine"] == "pg_topic_v2"
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("SELECT status FROM public.topic_claims WHERE claim_id = %s", (r_cc["superseded_claim_id"],))
+        assert cur.fetchone()[0] == "superseded"
+        cur.execute("SELECT status FROM public.topic_claims WHERE claim_id = %s", (r_cc["new_claim_id"],))
+        assert cur.fetchone()[0] == "active"
+
+    r_ed = json.loads(handle_v3_topic_correct(
+        {"action": "edit", "topic_id": tv2_tid, "field": "summary", "new_content": "旁路缓存已切换 Redis Cluster"},
+        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+    ))
+    assert r_ed["success"] is True
+    r_ae = json.loads(handle_v3_topic_correct(
+        {
+            "action": "add_entry",
+            "topic_id": tv2_tid,
+            "entry": {"question": "分片数量？", "answer": "3 主 3 从", "source": "sess_p2"},
+        },
+        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+    ))
+    assert r_ae["success"] is True
+
+    r_cr2 = json.loads(handle_v3_topic_correct(
+        {"action": "create", "title": "旧方案归档", "summary": "旧缓存笔记", "body": "早期评估记录"},
+        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+    ))
+    assert r_cr2["success"] is True
+    tid2 = r_cr2["topic_id"]
+    r_mg = json.loads(handle_v3_topic_correct(
+        {"action": "merge", "topic_id": tv2_tid, "source_topic_id": tid2},
+        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+    ))
+    assert r_mg["success"] is True
+    r_dl = json.loads(handle_v3_topic_correct(
+        {"action": "delete", "topic_id": tv2_tid},
+        pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
+    ))
+    assert r_dl["success"] is True
+
+    # 3) assistant_deliveries vector write & vector_delivery_candidates recall on PG16.
+    vec_1024 = _EMBED_FN("cron check")
+    monkeypatch.setattr(
+        "v3core.embed_failures.embed_for_write",
+        lambda *a, **kw: EmbedOutcome(
+            status=EmbedOutcomeStatus.OK, vector=vec_1024, error_class="", retryable=False, marker_recorded=False
+        ),
+    )
+    dg = DeliveryGroup(
+        trigger_event_id="ev_p2_1",
+        trigger_kind="ASYNC_BOUNDARY",
+        host="p2_host",
+        session_id="sess_p2",
+        event_ids=["msg_p2_1"],
+        segments=[("msg_p2_1", "夜间巡检确认 Redis 集群健康")],
+        content="夜间巡检确认 Redis 集群健康",
+    )
+    assert write_delivery(
+        pg_store, dg, strict=True, embed_cfg={"endpoint": "http://u", "model": "m", "_fingerprint": "p2-fp"}
+    ) is True
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        emb_str = "[" + ",".join(str(x) for x in vec_1024) + "]"
+        hits = vector_delivery_candidates(cur, emb_str, limit=5, min_cosine=0.5)
+        assert any(h["source_id"] == dg.source_id for h in hits)

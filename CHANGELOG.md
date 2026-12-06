@@ -7,6 +7,15 @@
 
 ---
 
+## [4.4.0] - 2026-12-06
+
+### 新增：阶段二功能闭环与 `v3hermes` 冷启动召回加固
+
+- **M03 失效传播打通 Topic V2 关系表**：`derived_invalidation._discover()` 在原有 `public.topic_entries` 之外，同步结构化检索 `public.topic_claim_evidence (WHERE qa_id = ANY(%s::bigint[]) AND relation = 'supports')`（缺表时按 `42P01` 优雅回落），使 M01/M02 纠偏自动压制受影响的 Topic V2 主题。
+- **`v3_topic_correct` 毕业至 PG + Topic V2**：当 PG 可用时直写 `public.topics`、`public.topic_claims`、`public.topic_claim_evidence` 与 `topic_v2_dossiers.json` 并触发 `topic_recall` 缓存失效；新增 `action="correct_claim"` 支持显式替代或撤回单条 claim 并同步重算主题正文与向量（无 PG 配置的离线环境保留 SQLite 回落）。
+- **`assistant_deliveries` 向量写入与向量召回**：`write_delivery()` / `rebuild_deliveries()` 支持按命名策略非阻塞补写 delivery 向量（`sync_turn` 传入 `embed_cfg`，幂等重放不重复请求 embedding）；新增 `vector_delivery_candidates()` 并接入 `recall_pool` 向量召回主链路。
+- **`v3hermes` 冷启动 / 重绑期 `prefetch` 保护**：`V3HermesProvider` 新增 `_init_lock` 与 `_ensure_core_for_read()`，主上下文冷启动或并发 `initialize()` 期间不再静默跳过首轮 `prefetch`，非主上下文（如 `subagent`）降为 DEBUG 日志并补充清晰跳过原因诊断。
+
 ## [4.3.9] - 2026-12-06
 
 ### 修复：Topic V2 后台唤醒缺口、积压时长降级与 CLI `health --json` 接入
