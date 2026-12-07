@@ -269,6 +269,7 @@ def _handle_crl_status(args: dict, **kw) -> str:
             "max_auto_recalls_per_turn": pol.max_auto_recalls_per_turn,
             "cooldown_seconds": pol.cooldown_seconds,
             "budget_seconds": pol.budget_seconds,
+            "fast_lane": pol.fast_lane,
             "turn_id": st["turn_id"],
             "auto_recalls_in_turn": st["auto_recalls_in_turn"],
             "seen_event_count": 0,

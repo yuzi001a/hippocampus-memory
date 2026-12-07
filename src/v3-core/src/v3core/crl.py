@@ -84,6 +84,7 @@ class RecallPolicy:
     max_block_chars: int = 2400
     min_query_chars: int = 4
     bypass_events: tuple[str, ...] = ("EXPLICIT_MEMORY_CUE",)
+    fast_lane: bool = True
 
 
 @dataclass
@@ -125,6 +126,7 @@ class MemoryRetriever(Protocol):
         limit: int = 3,
         session_id: str = "",
         deadline: PrefetchDeadline | None = None,
+        fast_lane: bool = False,
     ) -> list[dict[str, Any]]:
         ...
 
@@ -142,6 +144,7 @@ class InMemoryRetriever:
         limit: int = 3,
         session_id: str = "",
         deadline: PrefetchDeadline | None = None,
+        fast_lane: bool = False,
     ) -> list[dict[str, Any]]:
         if deadline is not None:
             deadline.check(context="crl.in_memory_retriever")
@@ -169,6 +172,7 @@ class V3CoreMemoryRetriever:
         limit: int = 3,
         session_id: str = "",
         deadline: PrefetchDeadline | None = None,
+        fast_lane: bool = False,
     ) -> list[dict[str, Any]]:
         if self._core is None:
             return []
@@ -177,9 +181,14 @@ class V3CoreMemoryRetriever:
             return []
         try:
             try:
-                raw = prefetch_fn(query, limit=limit, deadline=deadline)
+                raw = prefetch_fn(
+                    query, limit=limit, deadline=deadline, fast_lane=fast_lane
+                )
             except TypeError:
-                raw = prefetch_fn(query, limit=limit)
+                try:
+                    raw = prefetch_fn(query, limit=limit, deadline=deadline)
+                except TypeError:
+                    raw = prefetch_fn(query, limit=limit)
         except PrefetchDeadlineExceeded:
             raise
         except Exception as exc:
@@ -416,6 +425,7 @@ def policy_from_config(cfg: Any) -> RecallPolicy:
         max_auto_recalls_per_turn=max(0, int(_get("crl_max_auto_recalls_per_turn", 2))),
         cooldown_seconds=cooldown_s,
         budget_seconds=budget_s,
+        fast_lane=bool(_get("crl_fast_lane", True)),
     )
 
 
@@ -486,12 +496,21 @@ class CognitiveRecallLoop:
 
         deadline = PrefetchDeadline(budget_s=max(0.05, float(self._policy.budget_seconds)))
         try:
-            raw_items = self._retriever.recall(
-                query,
-                limit=self._policy.default_limit,
-                session_id=event.session_id,
-                deadline=deadline,
-            )
+            try:
+                raw_items = self._retriever.recall(
+                    query,
+                    limit=self._policy.default_limit,
+                    session_id=event.session_id,
+                    deadline=deadline,
+                    fast_lane=bool(self._policy.fast_lane),
+                )
+            except TypeError:
+                raw_items = self._retriever.recall(
+                    query,
+                    limit=self._policy.default_limit,
+                    session_id=event.session_id,
+                    deadline=deadline,
+                )
         except PrefetchDeadlineExceeded:
             return _skip("retriever_timeout", bypassed=bypass)
         except Exception as exc:

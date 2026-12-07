@@ -181,6 +181,7 @@ class PrefetchConfig:
     crl_max_auto_recalls_per_turn: int = 2
     crl_cooldown_seconds: float = 30.0
     crl_budget_seconds: float = 8.0
+    crl_fast_lane: bool = True
 
 
 @dataclass
@@ -540,6 +541,7 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             if isinstance(prefetch_raw.get("crl_budget_seconds"), bool)
             else _coerce_float(prefetch_raw.get("crl_budget_seconds"), 8.0)
         ),
+        crl_fast_lane=_coerce_bool(prefetch_raw.get("crl_fast_lane"), True),
     )
 
     # -- Ingest --

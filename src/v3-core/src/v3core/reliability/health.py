@@ -1259,12 +1259,14 @@ class HealthService:
         # DM01 topics.
         topics_total, last_observer_ts = (None, None)
         topics_total, last_observer_ts = _topic_stats(conn)
+        tv2_updated_at, _ = _topic_v2_freshness(conn)
+        effective_topic_ts = _latest_iso_ts(last_observer_ts, tv2_updated_at)
         if topics_total is None:
             dm01_status = STATUS_UNKNOWN
             dm01_summary = "topics table not available"
             age_s = None
         else:
-            age_s = (self.now - _iso_to_epoch(last_observer_ts)) if last_observer_ts else None
+            age_s = (self.now - _iso_to_epoch(effective_topic_ts)) if effective_topic_ts else None
             qa_backlog = 0
             if age_s is not None and age_s > 7 * 24 * 3600:
                 qa_backlog = _qa_backlog(conn)
@@ -1274,14 +1276,17 @@ class HealthService:
             else:
                 dm01_status = STATUS_OK
                 dm01_summary = "topics freshness ok"
+        dm01_evidence: dict[str, Any] = {
+            "topics_total": topics_total,
+            "last_observer_ts": last_observer_ts,
+            "age_seconds": age_s,
+        }
+        if tv2_updated_at is not None:
+            dm01_evidence["last_topic_v2_at"] = tv2_updated_at
         checks.append(CheckResult(
             check_id="DM01_topics", section="derived_memory",
             status=dm01_status, summary=dm01_summary,
-            evidence={
-                "topics_total": topics_total,
-                "last_observer_ts": last_observer_ts,
-                "age_seconds": age_s,
-            },
+            evidence=dm01_evidence,
             duration_ms=0,
         ))
 
@@ -1362,9 +1367,9 @@ class HealthService:
             duration_ms=0,
         ))
 
-        # DM04 derived_last — yin_paragraphs + topics freshness.
+        # DM04 derived_last — yin_paragraphs + topics freshness (Topic V2 aware).
         max_yin = _max_yin_paragraph(conn)
-        max_topic_obs = last_observer_ts
+        max_topic_obs = effective_topic_ts
         ages = []
         for ts in (max_yin, max_topic_obs):
             if ts:
@@ -1380,14 +1385,17 @@ class HealthService:
         else:
             dm04_status = STATUS_OK
             dm04_summary = "derived layer fresh"
+        dm04_evidence: dict[str, Any] = {
+            "last_yin_paragraph_at": max_yin,
+            "last_topic_observer_at": last_observer_ts,
+            "age_seconds": dm04_age,
+        }
+        if tv2_updated_at is not None:
+            dm04_evidence["last_topic_v2_at"] = tv2_updated_at
         checks.append(CheckResult(
             check_id="DM04_derived_last", section="derived_memory",
             status=dm04_status, summary=dm04_summary,
-            evidence={
-                "last_yin_paragraph_at": max_yin,
-                "last_topic_observer_at": max_topic_obs,
-                "age_seconds": dm04_age,
-            },
+            evidence=dm04_evidence,
             duration_ms=0,
         ))
 
@@ -2299,11 +2307,69 @@ def _longqa_child_stats(conn: Any) -> tuple[int, int, int, int, int, int]:
     return tuple(out)
 
 
+def _latest_iso_ts(*timestamps: str | None) -> str | None:
+    best_ts: str | None = None
+    best_ep: float | None = None
+    for ts in timestamps:
+        if not ts:
+            continue
+        try:
+            ep = _iso_to_epoch(ts)
+        except Exception:
+            ep = None
+        if ep is None:
+            if best_ts is None:
+                best_ts = ts
+            continue
+        if best_ep is None or ep > best_ep:
+            best_ep = ep
+            best_ts = ts
+    return best_ts
+
+
+def _topic_v2_freshness(conn: Any) -> tuple[str | None, int | None]:
+    """Read Topic V2 consolidation timestamp & watermark from public.topic_v2_state."""
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT to_regclass('public.topic_v2_state')")
+            reg = cur.fetchone()
+            if not reg or reg[0] is None:
+                return (None, None)
+            cur.execute("SELECT MAX(updated_at), MAX(last_qa_id) FROM public.topic_v2_state")
+            row = cur.fetchone()
+        finally:
+            close = getattr(cur, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    except Exception:
+        return (None, None)
+    if not row:
+        return (None, None)
+    upd, last_qa = row
+    return (_iso_str_or_none(upd), int(last_qa) if last_qa is not None else None)
+
+
 def _topic_stats(conn: Any) -> tuple[int | None, str | None]:
     try:
         cur = conn.cursor()
         try:
-            cur.execute("SELECT COUNT(*), MAX(last_observer_ts) FROM public.topics")
+            try:
+                cur.execute(
+                    "SELECT COUNT(*), "
+                    "GREATEST(COALESCE(MAX(last_observer_ts), MAX(updated_at)), "
+                    "COALESCE(MAX(updated_at), MAX(last_observer_ts))) "
+                    "FROM public.topics"
+                )
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                cur.execute("SELECT COUNT(*), MAX(last_observer_ts) FROM public.topics")
             row = cur.fetchone()
         finally:
             close = getattr(cur, "close", None)

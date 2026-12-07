@@ -130,6 +130,9 @@ The host-adapter milestone is complete enough to stop making integrations the de
   - **Multi-Body Scopes & Advisory Locks (`v3core.memory_scope`)**: `global` / `project` / `agent` / `session` scopes, fail-closed `SCOPE_OWNERSHIP_CONFLICT` mutation protection, `ReadContext` read filtering across `ActiveMemoryReader` and `prefetch`, `session_checkpoints` `scope='project'` cross-body handoff, and PostgreSQL `pg_advisory_lock` serialization on Topic V2 consolidation.
   - **Configurable Embedding Dimensions (`v3core.vector_dim`)**: `hippocampus bootstrap --embed-dim <32..4096>` (auto-stripping IVFFlat above 2000 dims), `yin_pool` dynamic dim DDL, and multi-table `doctor_full` dimension-skew detection.
   - **Cross-Platform Packaging**: POSIX installers (`install/install.sh`, `install/uninstall.sh`) and Ubuntu/macOS wheel packaging CI matrix — see [SHARED-BRAIN-AND-DIMENSIONS.md](SHARED-BRAIN-AND-DIMENSIONS.md).
+- **Phase 5A (`v4.8.0`) — Recall Latency Telemetry, CRL Fast-Lane & Health Hygiene**:
+  - **Recall Telemetry (`v3core.recall_telemetry`)**: PII-free stage-level P50/P95/max tracking (`embed` / `keyword` / `vector` / `topic` / `yin_notes` / `fusion` / `rerank` / `total`) surfaced in `v3_health` (`checks.recall_latency`), whitespace-normalized query embedding caching, and `prefetch.crl_fast_lane` (default `true`) skipping slow rerank/yin/notes during mid-turn CRL recalls.
+  - **Health Warn Zeroing & Topic Hygiene**: `DM01_topics` / `DM04_derived_last` now recognize Topic V2 timestamps, `embedding_backfill` supports `explicit_memories` (`MW05`), and `v3-core topics-v2 --hygiene` reports active-claim bloat & `effective_at` coverage.
 
 **Next milestone:**
 

@@ -260,6 +260,8 @@ def main():
     tv2_p.add_argument("--limit", type=int, default=100, help="单次最多处理的增量 QA 条数 (默认 100)")
     tv2_p.add_argument("--deterministic", action="store_true", help="强制使用离线规则整理，不调用 LLM")
     tv2_p.add_argument("--state-dir", default="", help="覆盖状态与档案目录")
+    tv2_p.add_argument("--hygiene", action="store_true", help="只读巡检 Topic V2 claim 膨胀与 effective_at 覆盖率")
+    tv2_p.add_argument("--bloat-threshold", type=int, default=40, help="膨胀判定阈值（默认 40 条 active claims）")
     tv2_p.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
     # Thin config control plane (subcommands: show / validate /
@@ -327,6 +329,10 @@ def main():
             tv2_argv.append("--deterministic")
         if args.state_dir:
             tv2_argv.extend(["--state-dir", args.state_dir])
+        if getattr(args, "hygiene", False):
+            tv2_argv.append("--hygiene")
+        if getattr(args, "bloat_threshold", 40) != 40:
+            tv2_argv.extend(["--bloat-threshold", str(args.bloat_threshold)])
         if args.json:
             tv2_argv.append("--json")
         sys.exit(topic_v2_main(tv2_argv))

@@ -1845,6 +1845,7 @@ class V3Core:
             "max_auto_recalls_per_turn": pol.max_auto_recalls_per_turn,
             "cooldown_seconds": pol.cooldown_seconds,
             "budget_seconds": pol.budget_seconds,
+            "fast_lane": pol.fast_lane,
             "turn_id": st.get("turn_id", ""),
             "auto_recalls_in_turn": int(st.get("auto_recalls_in_turn", 0)),
             "seen_event_count": len(st.get("seen_event_ids") or []),
@@ -2794,7 +2795,7 @@ class V3Core:
 
     # ── 召回 ──
 
-    def prefetch(self, query: str, limit: int = 5, fmt: str = "list", *, deadline=None):
+    def prefetch(self, query: str, limit: int = 5, fmt: str = "list", *, deadline=None, fast_lane: bool = False):
         """Recall — topic 卡优先，不足时走印→topic→原始对话链式召回
 
         fmt:
@@ -2834,9 +2835,14 @@ class V3Core:
                     "count": 0,
                 }
         try:
+            import time as _t
             from .recall_pool import recall_pool
+            from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
+            _t_total0 = _t.perf_counter()
+            _stage_timings: dict[str, float] = {}
             embed_cfg = safe_embed_cfg(self.config)
             q_emb = None
+            _t_emb0 = _t.perf_counter()
             # 2026-08-09: 首轮也算向量 — 原设计"query 在缓存才算"导致首轮查询
             # (用户问一次的问题) 永远只有关键词, QA 向量语义匹配(speech vs event)失效。
             # embedding 一次 ~100ms, 相对召回收益可接受。缓存仍生效(同 query 复用)。
@@ -2860,6 +2866,7 @@ class V3Core:
                 except Exception as _qe:
                     logger.debug("prefetch: query embedding 失败, 走纯关键词: %s", str(_qe)[:80])
                     q_emb = None
+            _stage_timings["embed_ms"] = round((_t.perf_counter() - _t_emb0) * 1000.0, 2)
 
             # 2026-09-02 P1.3.1: forward rerank cfg/top_n so this public path
             # also exercises the rerank caller (same contract as
@@ -2873,6 +2880,7 @@ class V3Core:
             # the try-block below — _hit_dict / cards / fmt branching —
             # is left untouched so dedupe/PDE/legacy semantics remain
             # byte-for-byte identical).
+            _timed_out = False
             try:
                 ret, _ = recall_pool(
                     query,
@@ -2896,11 +2904,37 @@ class V3Core:
                     # admitted above → tell recall_pool so the prefill
                     # worker reservation does not double-count it.
                     outer_admitted=outer_token is not None,
+                    fast_lane=fast_lane,
+                    stage_timings=_stage_timings,
+                    telemetry_source="",
                 )
+            except PrefetchDeadlineExceeded:
+                _timed_out = True
+                raise
             finally:
                 # P1.3 + A2: outer token released at the seam.  Idempotent.
                 if outer_token is not None:
                     outer_token.close()
+                try:
+                    get_recall_telemetry().record(
+                        RecallTimingRecord(
+                            total_ms=round((_t.perf_counter() - _t_total0) * 1000.0, 2),
+                            embed_ms=float(_stage_timings.get("embed_ms", 0.0)),
+                            keyword_ms=float(_stage_timings.get("keyword_ms", 0.0)),
+                            vector_ms=float(_stage_timings.get("vector_ms", 0.0)),
+                            topic_ms=float(_stage_timings.get("topic_ms", 0.0)),
+                            yin_notes_ms=float(_stage_timings.get("yin_notes_ms", 0.0)),
+                            fusion_ms=float(_stage_timings.get("fusion_ms", 0.0)),
+                            rerank_ms=float(_stage_timings.get("rerank_ms", 0.0)),
+                            fast_lane=bool(fast_lane),
+                            hit_count=len(ret) if not _timed_out and "ret" in locals() else 0,
+                            timed_out=_timed_out,
+                            rerank_skipped=bool(fast_lane or not _rerank_endpoint),
+                            source="crl" if fast_lane else "prefetch",
+                        )
+                    )
+                except Exception:
+                    pass
 
             def _hit_dict(h):
                 return {

@@ -319,10 +319,15 @@ def _classify_memory_write(report) -> list[Diagnosis]:
     # ── MW05: explicit memory NULL embeddings → warning.
     explicit_null = _evidence_int(mw05_ev, "explicit_embedding_null")
     if mw05 is not None and mw05.status == STATUS_WARN and explicit_null > 0:
+        mw05_detail = dict(mw05_ev)
+        mw05_detail.setdefault(
+            "repair_command",
+            "python -m v3core.tools.embedding_backfill --table explicit_memories --apply",
+        )
         out.append(_diag(
             "EXPLICIT_MEMORY_EMBEDDING_NULL", "warning", "memory_write",
             f"{explicit_null} explicit memory row(s) with NULL embedding",
-            mw05_ev, repairable=True,
+            mw05_detail, repairable=True,
         ))
     elif mw05 is not None and mw05.status == STATUS_UNKNOWN and explicit_null == 0:
         out.append(_diag(
