@@ -170,8 +170,8 @@ def test_dm01_and_dm04_respect_topic_v2_freshness(tmp_path: Path):
             s = " ".join(str(sql).lower().split())
             if "from public.topics" in s:
                 self._res = (1029, stale_iso)
-            elif "to_regclass('public.topic_v2_state')" in s:
-                self._res = ("public.topic_v2_state",)
+            elif "from information_schema.tables" in s and "topic_v2_state" in s:
+                self._res = (1,)
             elif "from public.topic_v2_state" in s:
                 self._res = (self._tv2_updated, 19834)
             elif "from public.qa_pairs" in s:

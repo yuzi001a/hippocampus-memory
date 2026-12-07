@@ -2332,9 +2332,12 @@ def _topic_v2_freshness(conn: Any) -> tuple[str | None, int | None]:
     try:
         cur = conn.cursor()
         try:
-            cur.execute("SELECT to_regclass('public.topic_v2_state')")
+            cur.execute(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = 'public' AND table_name = 'topic_v2_state' LIMIT 1"
+            )
             reg = cur.fetchone()
-            if not reg or reg[0] is None:
+            if not reg:
                 return (None, None)
             cur.execute("SELECT MAX(updated_at), MAX(last_qa_id) FROM public.topic_v2_state")
             row = cur.fetchone()
