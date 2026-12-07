@@ -408,6 +408,15 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle_crl_evaluate(self, body: dict) -> None:
         session_id = str(body.get("session_id") or "")
         turn_id = body.get("turn_id")
+        raw_budget = body.get("budget_seconds")
+        if raw_budget is None:
+            raw_budget = body.get("budget_s")
+        budget_s = None
+        if raw_budget is not None and not isinstance(raw_budget, bool):
+            try:
+                budget_s = float(raw_budget)
+            except (TypeError, ValueError):
+                budget_s = None
         try:
             if "tool_name" in body:
                 dec = self.core.observe_tool_result(
@@ -417,12 +426,14 @@ class _Handler(BaseHTTPRequestHandler):
                     turn_id=turn_id,
                     is_error=bool(body.get("is_error", False)),
                     context_hint=str(body.get("context_hint") or ""),
+                    budget_s=budget_s,
                 )
             else:
                 dec = self.core.evaluate_crl_event(
                     body,
                     session_id=session_id,
                     turn_id=turn_id,
+                    budget_s=budget_s,
                 )
             self._send_json(200, {"ok": True, "decision": dec})
         except Exception as e:
