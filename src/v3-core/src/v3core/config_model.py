@@ -180,6 +180,7 @@ class PrefetchConfig:
     crl_enabled: bool = True
     crl_max_auto_recalls_per_turn: int = 2
     crl_cooldown_seconds: float = 30.0
+    crl_budget_seconds: float = 8.0
 
 
 @dataclass
@@ -534,6 +535,11 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             if prefetch_raw.get("crl_cooldown_seconds") is not None
             else 30.0
         ),
+        crl_budget_seconds=(
+            8.0
+            if isinstance(prefetch_raw.get("crl_budget_seconds"), bool)
+            else _coerce_float(prefetch_raw.get("crl_budget_seconds"), 8.0)
+        ),
     )
 
     # -- Ingest --
@@ -637,6 +643,9 @@ def validate_config(cfg: V3Config) -> list[str]:
     # 2026-10-08 P0-B3: qa_tail_quota 应为非负整数; 负值会被回落到默认 3.
     if getattr(cfg.prefetch, "qa_tail_quota", 3) < 0:
         warnings.append("prefetch.qa_tail_quota 应为非负整数，使用默认 3")
+
+    if getattr(cfg.prefetch, "crl_budget_seconds", 8.0) <= 0:
+        warnings.append("prefetch.crl_budget_seconds 应为正数，使用默认 8.0")
 
     if cfg.pg and cfg.pg.port and not (1 <= cfg.pg.port <= 65535):
         warnings.append(f"PG 端口异常: {cfg.pg.port}")

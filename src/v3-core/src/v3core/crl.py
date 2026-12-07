@@ -80,7 +80,7 @@ class RecallPolicy:
     max_auto_recalls_per_turn: int = 2
     cooldown_seconds: float = 30.0
     default_limit: int = 3
-    budget_seconds: float = 3.0
+    budget_seconds: float = 8.0
     max_block_chars: int = 2400
     min_query_chars: int = 4
     bypass_events: tuple[str, ...] = ("EXPLICIT_MEMORY_CUE",)
@@ -392,10 +392,30 @@ def policy_from_config(cfg: Any) -> RecallPolicy:
             val = getattr(prefetch_cfg, name, default)
         return default if val is None else val
 
+    raw_cooldown = _get("crl_cooldown_seconds", 30.0)
+    if isinstance(raw_cooldown, bool):
+        cooldown_s = 30.0
+    else:
+        try:
+            cooldown_s = max(0.0, float(raw_cooldown))
+        except (TypeError, ValueError):
+            cooldown_s = 30.0
+
+    raw_budget = _get("crl_budget_seconds", 8.0)
+    if isinstance(raw_budget, bool):
+        budget_s = 8.0
+    else:
+        try:
+            parsed_budget = float(raw_budget)
+            budget_s = max(0.05, parsed_budget) if parsed_budget > 0 else 8.0
+        except (TypeError, ValueError):
+            budget_s = 8.0
+
     return RecallPolicy(
         enabled=bool(_get("crl_enabled", True)),
         max_auto_recalls_per_turn=max(0, int(_get("crl_max_auto_recalls_per_turn", 2))),
-        cooldown_seconds=max(0.0, float(_get("crl_cooldown_seconds", 30.0))),
+        cooldown_seconds=cooldown_s,
+        budget_seconds=budget_s,
     )
 
 
@@ -461,7 +481,6 @@ class CognitiveRecallLoop:
             if last_ts > 0.0 and (ts - last_ts) < self._policy.cooldown_seconds:
                 return _skip("cooldown_active")
 
-        _append_bounded(seen_ids, event_id, _MAX_SEEN_IDS)
         if self._retriever is None:
             return _skip("no_retriever", bypassed=bypass)
 
@@ -479,6 +498,7 @@ class CognitiveRecallLoop:
             logger.debug("CRL retriever error (fail-open): %s", exc)
             return _skip("retriever_error", bypassed=bypass)
 
+        _append_bounded(seen_ids, event_id, _MAX_SEEN_IDS)
         if not bypass:
             st["auto_recalls_in_turn"] = int(st.get("auto_recalls_in_turn", 0)) + 1
             st["last_recall_ts"] = ts

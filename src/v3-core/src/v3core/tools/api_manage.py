@@ -89,6 +89,11 @@ V3_MANAGE_SCHEMA = {
             "event_type": {"type": "string", "description": "crl_evaluate: CRL 认知事件类型"},
             "query": {"type": "string", "description": "crl_evaluate: 触发回忆查询语句"},
             "turn_id": {"type": "string", "description": "crl_evaluate: 当前 turn_id"},
+            "event_id": {"type": "string", "description": "crl_evaluate: 可选幂等事件 ID"},
+            "budget_seconds": {
+                "type": "number",
+                "description": "crl_evaluate: 可选单次召回预算秒数（默认读 prefetch.crl_budget_seconds，缺省 8.0）",
+            },
         },
         "required": ["action"],
     },
@@ -171,15 +176,23 @@ def handle_v3_manage(args: dict, **kw) -> str:
             core = kw.get("core")
             if core is None or not callable(getattr(core, "evaluate_crl_event", None)):
                 return json.dumps({"success": False, "error": "crl_evaluate requires an initialized V3Core"}, ensure_ascii=False)
+            raw_budget = args.get("budget_seconds")
+            if raw_budget is None:
+                raw_budget = args.get("budget_s")
+            budget_s = None
+            if raw_budget is not None and not isinstance(raw_budget, bool):
+                budget_s = float(raw_budget)
             res = core.evaluate_crl_event(
                 {
                     "event_type": str(args.get("event_type") or ""),
                     "query": str(args.get("query") or ""),
                     "session_id": str(args.get("session_id") or ""),
                     "turn_id": str(args.get("turn_id") or ""),
+                    "event_id": str(args.get("event_id") or ""),
                 },
                 session_id=str(args.get("session_id") or ""),
                 turn_id=args.get("turn_id"),
+                budget_s=budget_s,
             )
             return json.dumps({"success": True, "decision": res}, ensure_ascii=False)
         else:
