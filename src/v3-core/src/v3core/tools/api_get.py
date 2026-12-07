@@ -34,6 +34,7 @@ V3_GET_SCHEMA = {
                 "enum": [
                     "status", "search", "overview", "hand帐", "prefetch",
                     "message", "handbook", "hm", "memory", "topic_timeline",
+                    "checkpoint", "crl_status",
                 ],
                 "description": (
                     "查询目标: status=系统状态, search=搜索卡库, overview=手帐总览, "
@@ -41,7 +42,8 @@ V3_GET_SCHEMA = {
                     "handbook=handbook单条(key必填), hm=hm统一读(source_id必填), "
                     "memory=按 memory_id 读显式记忆 (mode=current 默认跟随更正到当前版本; "
                     "mode=history 返回原始版本+完整版本/关系历史), "
-                    "topic_timeline=按 topic_id 查询 Topic V2 claim 时序轨迹 (支持 as_of/from_ts/to_ts/basis)"
+                    "topic_timeline=按 topic_id 查询 Topic V2 claim 时序轨迹 (支持 as_of/from_ts/to_ts/basis), "
+                    "checkpoint=查询会话任务检查点, crl_status=查询当前 CRL 主动回忆状态与统计"
                 ),
             },
             "query": {"type": "string", "description": "搜索关键词 (search/prefetch mode)"},
@@ -109,6 +111,10 @@ V3_GET_SCHEMA = {
                 "type": "string",
                 "description": "topic_timeline mode 必填: 要查询时序轨迹的 Topic V2 topic_id",
             },
+            "session_id": {
+                "type": "string",
+                "description": "checkpoint / crl_status mode 可选: 目标会话 session_id（省略时使用当前活跃会话）",
+            },
         },
         "required": ["target"],
     },
@@ -165,6 +171,10 @@ def handle_v3_get(args: dict, **kw) -> str:
             return handle_memory_target(args, **kw)
         elif target == "topic_timeline":
             return _handle_topic_timeline(args, **kw)
+        elif target == "checkpoint":
+            return _handle_checkpoint(args, **kw)
+        elif target == "crl_status":
+            return _handle_crl_status(args, **kw)
         else:
             return json.dumps({"success": False, "error": f"unknown target: {target}"}, ensure_ascii=False)
     except Exception as e:
@@ -211,6 +221,59 @@ def _handle_topic_timeline(args: dict, **kw) -> str:
         state_dir=state_dir,
     )
     return json.dumps(res, ensure_ascii=False)
+
+
+def _handle_checkpoint(args: dict, **kw) -> str:
+    """Handle ``v3_get(target='checkpoint')``."""
+    from ..config import _resolve_data_dir
+    from ..session_checkpoint import list_checkpoints, load_latest_checkpoint
+    from .memory_correction import resolve_scope
+
+    core = kw.get("core")
+    sid = str(args.get("session_id") or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
+    if not sid:
+        return json.dumps({"success": False, "error": "session_id is required when no active session"}, ensure_ascii=False)
+
+    if core is not None and callable(getattr(core, "list_session_checkpoints", None)) and args.get("limit"):
+        items = core.list_session_checkpoints(sid, limit=int(args.get("limit", 5)))
+        return json.dumps({"success": True, "session_id": sid, "checkpoints": items, "count": len(items)}, ensure_ascii=False)
+    if core is not None and callable(getattr(core, "get_latest_session_checkpoint", None)):
+        cp = core.get_latest_session_checkpoint(sid)
+        return json.dumps({"success": True, "session_id": sid, "checkpoint": cp}, ensure_ascii=False)
+
+    pool, pg, cfg = resolve_scope(kw)
+    pg_target = pool if pool is not None else pg
+    state_dir = _resolve_data_dir(cfg) if cfg is not None else None
+    if args.get("limit"):
+        items = [c.to_dict() for c in list_checkpoints(sid, pg=pg_target, state_dir=state_dir, limit=int(args.get("limit", 5)))]
+        return json.dumps({"success": True, "session_id": sid, "checkpoints": items, "count": len(items)}, ensure_ascii=False)
+    cp_obj = load_latest_checkpoint(sid, pg=pg_target, state_dir=state_dir)
+    return json.dumps({"success": True, "session_id": sid, "checkpoint": cp_obj.to_dict() if cp_obj else None}, ensure_ascii=False)
+
+
+def _handle_crl_status(args: dict, **kw) -> str:
+    """Handle ``v3_get(target='crl_status')``."""
+    core = kw.get("core")
+    sid = str(args.get("session_id") or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
+    if core is not None and callable(getattr(core, "get_crl_status", None)):
+        return json.dumps(core.get_crl_status(session_id=sid), ensure_ascii=False)
+    from ..crl import new_crl_state, policy_from_config
+
+    pol = policy_from_config(kw.get("effective_config"))
+    st = new_crl_state()
+    return json.dumps(
+        {
+            "success": True,
+            "session_id": sid,
+            "enabled": pol.enabled,
+            "max_auto_recalls_per_turn": pol.max_auto_recalls_per_turn,
+            "cooldown_seconds": pol.cooldown_seconds,
+            "turn_id": st["turn_id"],
+            "auto_recalls_in_turn": st["auto_recalls_in_turn"],
+            "stats": st["stats"],
+        },
+        ensure_ascii=False,
+    )
 
 
 def _hm_forward(args: dict, source_id: str) -> dict:

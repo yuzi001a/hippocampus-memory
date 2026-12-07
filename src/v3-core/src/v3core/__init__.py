@@ -1561,6 +1561,8 @@ class V3Core:
             new_context = self.get_session_context(session_id)
             if new_context is not None:
                 new_context.summary_lifecycle["state"] = "active"
+                if parent_session_id:
+                    new_context.parent_session_id = str(parent_session_id)
         logger.info("V3Core.switch_session → %s (parent=%s, reset=%s, rewound=%s)",
                      session_id, parent_session_id, reset, rewound)
 
@@ -1608,6 +1610,219 @@ class V3Core:
             return json.dumps({"offloaded": 0, "saved_chars": 0})
 
         return json.dumps({"offloaded": offloaded, "saved_chars": saved})
+
+    # ── Phase 3B: Session Checkpoints & Cognitive Recall Loop (CRL) ────────
+
+    def _checkpoint_state_dir(self) -> Path:
+        try:
+            from .config import _resolve_data_dir
+
+            return Path(_resolve_data_dir(self._config))
+        except Exception:
+            return Path(self.get_v3_data_root())
+
+    def _checkpoint_pg_target(self):
+        return getattr(self, "_pg_pool", None) or getattr(self, "_pg", None)
+
+    def save_session_checkpoint(
+        self,
+        session_id: str,
+        *,
+        messages: list | None = None,
+        checkpoint: dict[str, Any] | None = None,
+        parent_session_id: str = "",
+        host: str = "legacy",
+        trigger: str = "manual",
+        **fields,
+    ) -> dict[str, Any]:
+        """Extract or construct a SessionCheckpoint and persist it durably."""
+        from .session_checkpoint import (
+            SessionCheckpoint,
+            extract_checkpoint_from_messages,
+            save_checkpoint,
+        )
+
+        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
+        if not sid:
+            return {"success": False, "error": "session_id 不能为空"}
+        ctx = self.get_session_context(sid, create=True)
+        eff_parent = str(parent_session_id or getattr(ctx, "parent_session_id", "") or "").strip()
+
+        if isinstance(checkpoint, SessionCheckpoint):
+            cp = checkpoint
+        elif isinstance(checkpoint, dict):
+            payload = dict(checkpoint)
+            payload.setdefault("session_id", sid)
+            payload.setdefault("parent_session_id", eff_parent)
+            payload.setdefault("host", host)
+            payload.setdefault("trigger", trigger)
+            cp = SessionCheckpoint.from_dict(payload)
+        elif messages is not None:
+            cp = extract_checkpoint_from_messages(
+                sid,
+                messages,
+                parent_session_id=eff_parent,
+                host=host,
+                trigger=trigger,
+            )
+            for k in ("goal", "summary", "decisions", "completed_steps",
+                      "open_questions", "next_steps", "active_entities", "evidence_refs"):
+                if k in fields and fields[k] is not None:
+                    setattr(cp, k, fields[k])
+        else:
+            payload = {
+                "session_id": sid,
+                "parent_session_id": eff_parent,
+                "host": host,
+                "trigger": trigger,
+                "turn_count": int(getattr(ctx, "turn", 0) or 0),
+                "message_count": int(getattr(ctx, "msg_counter", 0) or 0),
+            }
+            payload.update({k: v for k, v in fields.items() if v is not None})
+            cp = SessionCheckpoint.from_dict(payload)
+
+        res = save_checkpoint(
+            cp,
+            pg=self._checkpoint_pg_target(),
+            state_dir=self._checkpoint_state_dir(),
+        )
+        if res.get("success") and ctx is not None:
+            ctx.checkpoint_count = int(getattr(ctx, "checkpoint_count", 0) or 0) + 1
+        return res
+
+    def get_latest_session_checkpoint(
+        self,
+        session_id: str,
+        *,
+        parent_session_id: str = "",
+        include_parent: bool = True,
+    ) -> dict[str, Any] | None:
+        from .session_checkpoint import load_latest_checkpoint
+
+        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
+        if not sid:
+            return None
+        ctx = self.get_session_context(sid, create=False)
+        eff_parent = str(parent_session_id or (getattr(ctx, "parent_session_id", "") if ctx else "") or "").strip()
+        cp = load_latest_checkpoint(
+            sid,
+            pg=self._checkpoint_pg_target(),
+            state_dir=self._checkpoint_state_dir(),
+            parent_session_id=eff_parent,
+            include_parent=include_parent,
+        )
+        return cp.to_dict() if cp is not None else None
+
+    def list_session_checkpoints(self, session_id: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        from .session_checkpoint import list_checkpoints
+
+        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
+        if not sid:
+            return []
+        cps = list_checkpoints(
+            sid,
+            pg=self._checkpoint_pg_target(),
+            state_dir=self._checkpoint_state_dir(),
+            limit=limit,
+        )
+        return [c.to_dict() for c in cps]
+
+    def evaluate_crl_event(
+        self,
+        event: Any,
+        *,
+        session_id: str = "",
+        turn_id: str | None = None,
+        budget_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate a CognitiveEvent against bounded CRL policy (fail-open)."""
+        from .crl import (
+            CognitiveEvent,
+            CognitiveRecallLoop,
+            V3CoreMemoryRetriever,
+            policy_from_config,
+        )
+
+        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
+        if isinstance(event, dict):
+            ev = CognitiveEvent(
+                event_type=str(event.get("event_type") or ""),
+                query=str(event.get("query") or ""),
+                session_id=str(event.get("session_id") or sid),
+                turn_id=str(turn_id if turn_id is not None else (event.get("turn_id") or "")),
+                event_id=str(event.get("event_id") or ""),
+                source=str(event.get("source") or ""),
+                metadata=dict(event.get("metadata") or {}),
+            )
+        else:
+            ev = event
+            if sid and not ev.session_id:
+                ev.session_id = sid
+            if turn_id is not None and not ev.turn_id:
+                ev.turn_id = str(turn_id)
+
+        ctx = self.get_session_context(ev.session_id or sid or "__default__", create=True)
+        policy = policy_from_config(self.config)
+        if budget_s is not None:
+            policy.budget_seconds = max(0.05, float(budget_s))
+        loop = CognitiveRecallLoop(V3CoreMemoryRetriever(self), policy=policy)
+        decision = loop.evaluate(ev, state=ctx.crl_state)
+        return decision.to_dict()
+
+    def observe_tool_result(
+        self,
+        tool_name: str,
+        tool_output: str,
+        *,
+        session_id: str = "",
+        turn_id: str | None = None,
+        is_error: bool = False,
+        context_hint: str = "",
+    ) -> dict[str, Any]:
+        """Detect cognitive events from a tool result and evaluate CRL (fail-open)."""
+        from .crl import detect_from_tool_observation
+
+        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
+        events = detect_from_tool_observation(
+            tool_name,
+            tool_output,
+            is_error=is_error,
+            context_hint=context_hint,
+            session_id=sid,
+            turn_id=str(turn_id or ""),
+        )
+        if not events:
+            return {
+                "triggered": False,
+                "reason": "no_cognitive_event",
+                "event_type": "",
+                "event_id": "",
+                "query": "",
+                "items": [],
+                "item_count": 0,
+                "block": "",
+                "elapsed_ms": 0.0,
+                "bypassed_limits": False,
+            }
+        return self.evaluate_crl_event(events[0], session_id=sid, turn_id=turn_id)
+
+    def get_crl_status(self, session_id: str = "") -> dict[str, Any]:
+        from .crl import new_crl_state, policy_from_config
+
+        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
+        ctx = self.get_session_context(sid, create=False) if sid else None
+        st = dict(getattr(ctx, "crl_state", None) or new_crl_state())
+        pol = policy_from_config(self.config)
+        return {
+            "success": True,
+            "session_id": sid,
+            "enabled": pol.enabled,
+            "max_auto_recalls_per_turn": pol.max_auto_recalls_per_turn,
+            "cooldown_seconds": pol.cooldown_seconds,
+            "turn_id": st.get("turn_id", ""),
+            "auto_recalls_in_turn": int(st.get("auto_recalls_in_turn", 0)),
+            "stats": dict(st.get("stats") or {}),
+        }
 
     def on_session_end(self, session_id: str, messages: list | None = None,
                        state_db_path: str | None = None) -> None:

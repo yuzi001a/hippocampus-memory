@@ -7,6 +7,14 @@
 
 ---
 
+## [4.6.0] - 2026-12-07
+
+### 新增：阶段三 B — CRL 生产钩子、Session Checkpoint 与 Topic V2 评测基线就绪
+
+- **Cognitive Recall Loop (`v3core.crl`)**：实现 7 类认知事件、零 LLM 工具/文本检测器与有界 fail-open 策略（单轮最多 2 次自动回忆、30s 冷却、`EXPLICIT_MEMORY_CUE` 直通、指纹去重与 `PrefetchDeadline` 预算），打通 `V3Core`、`V3HermesProvider.on_tool_result`、`v3_manage(action="crl_evaluate")`、`v3_get(target="crl_status")` 与 HTTP Bridge `POST /crl/evaluate`。
+- **Session Checkpoints (`v3core.session_checkpoint`)**：新增增量 `public.session_checkpoints` DDL 与本地原子 JSON 双写存储；`on_pre_compress` 在保持 v1 契约的同时持久化任务断点；`MemoryInjector` 支持按 `checkpoint_id` 去重并跨 `parent_session_id` 续接；暴露 `v3_manage(action="checkpoint")`、`v3_get(target="checkpoint")`、`GET/POST /checkpoints` 与 `python -m v3core.session_checkpoint` CLI。
+- **LoCoMo 评测 Bootstrap 同步**：`eval/locomo_recall_v2/lab.py` 自动展开全部 `ALPHA_BOOTSTRAP_INCLUDE` sidecar（含 `topic_claims.effective_at`、`memory_relations`、`derived_memory_invalidations` 与 `session_checkpoints`）。
+
 ## [4.5.0] - 2026-12-07
 
 ### 新增：阶段三 A — M04-2 时间区间查询与 Topic V2 轻量时序语义（`effective_at`）

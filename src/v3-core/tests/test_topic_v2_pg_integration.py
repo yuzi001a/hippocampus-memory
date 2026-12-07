@@ -3290,3 +3290,58 @@ def test_pg16_phase3a_m04_interval_and_topic_claims_effective_at(
     assert tl_iv["success"] is True
     assert len(tl_iv["claims_in_interval"]) == 2
     assert any(ev["event"] == "claim_superseded" for ev in tl_iv["events"])
+
+
+def test_pg16_phase3b_session_checkpoints_and_crl_hooks(
+    pg_pool: PgPool, tmp_path: Path
+):
+    """PG16 integration test for Phase 3B (v4.6.0):
+    1) public.session_checkpoints write/read + parent handoff + MemoryInjector injection;
+    2) V3Core.observe_tool_result CRL recall against real PG16-backed V3Core.
+    """
+    from v3core import V3Core
+    from v3core.config_model import V3Config
+    from v3core.injector import MemoryInjector
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("DELETE FROM public.session_checkpoints")
+        lease.connection.commit()
+
+    cfg = V3Config(mode="local", base_path=str(tmp_path), pg=None)
+    core = V3Core(effective_config=cfg, pg_pool=pg_pool)
+    core.prefetch = lambda q, limit=5, deadline=None: [
+        {"source_id": "qa_pg_1", "title": "PG16 迁移", "content": "使用 session_checkpoints 表持久化任务断点", "kind": "qa", "score": 0.95}
+    ]
+
+    saved = core.save_session_checkpoint(
+        "pg_sess_1",
+        goal="在 PG16 上验证长任务断点",
+        summary="已应用 session_checkpoints DDL",
+        decisions=["使用 jsonb 字段存储列表"],
+        next_steps=["验证 MemoryInjector 跨会话续接"],
+        trigger="pre_compress",
+    )
+    assert saved["success"] is True
+    assert saved["pg_saved"] is True
+
+    core.switch_session("pg_sess_2", parent_session_id="pg_sess_1")
+    inj = MemoryInjector(core)
+    inj._get_identity = lambda ctx=None: ""
+    inj._get_situation = lambda ctx=None: ""
+    inj._format_first_round_block = lambda sid, **kw: ("", [])
+    inj._get_recall = lambda q, **kw: ""
+    block = inj.build_context("继续任务", session_id="pg_sess_2")
+    assert "[任务检查点恢复]" in block
+    assert "在 PG16 上验证长任务断点" in block
+
+    dec = core.observe_tool_result(
+        "psql",
+        "ERROR: session_checkpoints 迁移冲突，需要核对",
+        session_id="pg_sess_2",
+        turn_id="t1",
+        is_error=True,
+    )
+    assert dec["triggered"] is True
+    assert "[CRL 主动回忆 | HYPOTHESIS_CONFLICT]" in dec["block"]
+

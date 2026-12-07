@@ -175,6 +175,11 @@ class PrefetchConfig:
     topic_v2_mode: bool = True
     # Opt-in full-history QA backfill on first Topic V2 boot (default False: start from MAX completed QA ID).
     topic_v2_backfill_history: bool = False
+    # Phase 3B: Session Checkpoint continuity injection + Cognitive Recall Loop (CRL).
+    include_session_checkpoint: bool = True
+    crl_enabled: bool = True
+    crl_max_auto_recalls_per_turn: int = 2
+    crl_cooldown_seconds: float = 30.0
 
 
 @dataclass
@@ -510,6 +515,14 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             if "topic_v2_backfill_history" in prefetch_raw
             else topic_v2_raw.get("backfill_history"),
             False,
+        ),
+        include_session_checkpoint=_coerce_bool(prefetch_raw.get("include_session_checkpoint"), True),
+        crl_enabled=_coerce_bool(prefetch_raw.get("crl_enabled"), True),
+        crl_max_auto_recalls_per_turn=_coerce_int(prefetch_raw.get("crl_max_auto_recalls_per_turn"), 2),
+        crl_cooldown_seconds=float(
+            prefetch_raw.get("crl_cooldown_seconds", 30.0)
+            if prefetch_raw.get("crl_cooldown_seconds") is not None
+            else 30.0
         ),
     )
 

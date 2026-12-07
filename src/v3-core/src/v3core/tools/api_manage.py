@@ -43,8 +43,12 @@ V3_MANAGE_SCHEMA = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["extract", "import_seed", "import_full"],
-                "description": "维护动作: extract=从对话提取记忆 (默认 write=False, preview-only), import_seed=导入记忆文件到印层, import_full=全量导入(碑层)",
+                "enum": ["extract", "import_seed", "import_full", "checkpoint", "crl_evaluate"],
+                "description": (
+                    "维护动作: extract=从对话提取记忆 (默认 write=False, preview-only), "
+                    "import_seed=导入记忆文件到印层, import_full=全量导入(碑层), "
+                    "checkpoint=保存任务检查点, crl_evaluate=评估一次 CRL 认知回忆事件"
+                ),
             },
             "raw_text": {"type": "string", "description": "待提取的对话文本 (extract mode, 最少200字符)"},
             # A0: default=False, description flags it as
@@ -71,6 +75,20 @@ V3_MANAGE_SCHEMA = {
             "tags": {"type": "array", "items": {"type": "string"}, "description": "附加标签 (import_seed)"},
             "dry_run": {"type": "boolean", "description": "import_full: true=预览 (默认 true)", "default": True},
             "max_cards": {"type": "integer", "description": "import_full: 最多处理卡数 (默认 100)"},
+            "session_id": {"type": "string", "description": "checkpoint / crl_evaluate: 目标 session_id"},
+            "parent_session_id": {"type": "string", "description": "checkpoint: 可选父会话 session_id"},
+            "goal": {"type": "string", "description": "checkpoint: 当前任务目标"},
+            "summary": {"type": "string", "description": "checkpoint: 当前进展摘要"},
+            "decisions": {"type": "array", "items": {"type": "string"}, "description": "checkpoint: 已定决策列表"},
+            "completed_steps": {"type": "array", "items": {"type": "string"}, "description": "checkpoint: 已完成步骤"},
+            "open_questions": {"type": "array", "items": {"type": "string"}, "description": "checkpoint: 未决问题"},
+            "next_steps": {"type": "array", "items": {"type": "string"}, "description": "checkpoint: 下一步计划"},
+            "active_entities": {"type": "array", "items": {"type": "string"}, "description": "checkpoint: 活跃实体列表"},
+            "evidence_refs": {"type": "array", "items": {"type": "string"}, "description": "checkpoint: 证据引用列表"},
+            "trigger": {"type": "string", "description": "checkpoint: 触发来源 (manual/pre_compress/session_switch)"},
+            "event_type": {"type": "string", "description": "crl_evaluate: CRL 认知事件类型"},
+            "query": {"type": "string", "description": "crl_evaluate: 触发回忆查询语句"},
+            "turn_id": {"type": "string", "description": "crl_evaluate: 当前 turn_id"},
         },
         "required": ["action"],
     },
@@ -119,6 +137,51 @@ def handle_v3_manage(args: dict, **kw) -> str:
                 "max_cards": args.get("max_cards", 100),
                 "dry_run": args.get("dry_run", True),
             }, **kw)
+        elif action == "checkpoint":
+            core = kw.get("core")
+            sid = str(args.get("session_id") or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
+            if not sid:
+                return json.dumps({"success": False, "error": "session_id required for checkpoint"}, ensure_ascii=False)
+            fields = {
+                k: args[k]
+                for k in ("goal", "summary", "decisions", "completed_steps",
+                          "open_questions", "next_steps", "active_entities", "evidence_refs")
+                if k in args and args[k] is not None
+            }
+            if core is not None and callable(getattr(core, "save_session_checkpoint", None)):
+                res = core.save_session_checkpoint(
+                    sid,
+                    parent_session_id=str(args.get("parent_session_id") or ""),
+                    trigger=str(args.get("trigger") or "manual"),
+                    **fields,
+                )
+                return json.dumps(res, ensure_ascii=False)
+            from ..config import _resolve_data_dir
+            from ..session_checkpoint import SessionCheckpoint, save_checkpoint
+            from .memory_correction import resolve_scope
+
+            pool, pg, cfg = resolve_scope(kw)
+            pg_target = pool if pool is not None else pg
+            state_dir = _resolve_data_dir(cfg) if cfg is not None else None
+            cp_payload = {"session_id": sid, "parent_session_id": str(args.get("parent_session_id") or ""), "trigger": str(args.get("trigger") or "manual")}
+            cp_payload.update(fields)
+            res = save_checkpoint(SessionCheckpoint.from_dict(cp_payload), pg=pg_target, state_dir=state_dir)
+            return json.dumps(res, ensure_ascii=False)
+        elif action == "crl_evaluate":
+            core = kw.get("core")
+            if core is None or not callable(getattr(core, "evaluate_crl_event", None)):
+                return json.dumps({"success": False, "error": "crl_evaluate requires an initialized V3Core"}, ensure_ascii=False)
+            res = core.evaluate_crl_event(
+                {
+                    "event_type": str(args.get("event_type") or ""),
+                    "query": str(args.get("query") or ""),
+                    "session_id": str(args.get("session_id") or ""),
+                    "turn_id": str(args.get("turn_id") or ""),
+                },
+                session_id=str(args.get("session_id") or ""),
+                turn_id=args.get("turn_id"),
+            )
+            return json.dumps({"success": True, "decision": res}, ensure_ascii=False)
         else:
             return json.dumps({"success": False, "error": f"unknown action: {action}"}, ensure_ascii=False)
     except Exception as e:

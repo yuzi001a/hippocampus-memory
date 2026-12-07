@@ -287,6 +287,38 @@ def _compose_bootstrap_sql(repo_root: str) -> str:
 
     composed = alpha_sql.replace(_ALPHA_INCLUDE_MARKER, explicit_sql)
 
+    # Expand additive non-FK-cascade sidecars (memory_relations,
+    # derived_memory_invalidations, embedding_failures, assistant_deliveries,
+    # topic_claims, session_checkpoints) so Topic V2 & Phase 3A/3B eval runs
+    # receive the full schema while preserving _DESTRUCTIVE_RE compatibility.
+    _SAFE_EVAL_SIDECARS = {
+        "memory_relations.sql",
+        "derived_memory_invalidations.sql",
+        "embedding_failures.sql",
+        "assistant_deliveries.sql",
+        "topic_claims.sql",
+        "session_checkpoints.sql",
+    }
+    extra_include_re = re.compile(
+        r"^--\s*>>>\s*ALPHA_BOOTSTRAP_INCLUDE:\s*(?:schema/)?(\S+)\s*<<<\s*$",
+        re.M,
+    )
+
+    def _expand_sidecar(match: re.Match) -> str:
+        name = match.group(1)
+        if name not in _SAFE_EVAL_SIDECARS:
+            return match.group(0)
+        sidecar_path = os.path.join(schema_dir, name)
+        if not os.path.isfile(sidecar_path):
+            raise LabSchemaError(
+                f"lab: included schema sidecar {name!r} not found at {sidecar_path!r}"
+            )
+        sidecar_sql = _read_text(sidecar_path)
+        _validate_bootstrap_sql(sidecar_sql)
+        return sidecar_sql
+
+    composed = extra_include_re.sub(_expand_sidecar, composed)
+
     # Additive eval_queries DDL — appended as a separate tail
     # block. We refuse destructive SQL here too (defensive —
     # the marker is a constant string but the contents could be

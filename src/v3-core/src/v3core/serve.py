@@ -186,8 +186,19 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {
                     "ok": True,
                     "service": "v3core-serve",
-                    "endpoints": ["GET /health", "POST /events", "POST /prefetch", "POST /tool"],
+                    "endpoints": [
+                        "GET /health",
+                        "GET /checkpoints",
+                        "POST /events",
+                        "POST /prefetch",
+                        "POST /tool",
+                        "POST /crl/evaluate",
+                        "POST /checkpoints",
+                    ],
                 })
+                return
+            if self.path == "/checkpoints" or self.path.startswith("/checkpoints?"):
+                self._handle_get_checkpoints()
                 return
             self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
         except Exception as e:
@@ -216,6 +227,12 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/tool" or self.path.startswith("/tool?"):
                 self._handle_tool(body)
+                return
+            if self.path == "/crl/evaluate" or self.path.startswith("/crl/evaluate?"):
+                self._handle_crl_evaluate(body)
+                return
+            if self.path == "/checkpoints" or self.path.startswith("/checkpoints?"):
+                self._handle_post_checkpoints(body)
                 return
 
             self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
@@ -386,6 +403,79 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "result": result})
         except Exception as e:
             logger.warning("tool 失败 (name=%s): %s", name, _safe_err(e))
+            self._send_json(500, {"ok": False, "error": _safe_err(e)})
+
+    def _handle_crl_evaluate(self, body: dict) -> None:
+        session_id = str(body.get("session_id") or "")
+        turn_id = body.get("turn_id")
+        try:
+            if "tool_name" in body:
+                dec = self.core.observe_tool_result(
+                    str(body.get("tool_name") or ""),
+                    str(body.get("tool_output") or ""),
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    is_error=bool(body.get("is_error", False)),
+                    context_hint=str(body.get("context_hint") or ""),
+                )
+            else:
+                dec = self.core.evaluate_crl_event(
+                    body,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                )
+            self._send_json(200, {"ok": True, "decision": dec})
+        except Exception as e:
+            logger.warning("crl/evaluate 失败: %s", _safe_err(e))
+            self._send_json(500, {"ok": False, "error": _safe_err(e)})
+
+    def _handle_post_checkpoints(self, body: dict) -> None:
+        session_id = str(body.get("session_id") or "").strip()
+        if not session_id:
+            self._send_json(400, {"ok": False, "error": "session_id is required"})
+            return
+        try:
+            fields = {
+                k: body[k]
+                for k in ("goal", "summary", "decisions", "completed_steps",
+                          "open_questions", "next_steps", "active_entities", "evidence_refs")
+                if k in body and body[k] is not None
+            }
+            res = self.core.save_session_checkpoint(
+                session_id,
+                messages=body.get("messages"),
+                parent_session_id=str(body.get("parent_session_id") or ""),
+                host=str(body.get("host") or "legacy"),
+                trigger=str(body.get("trigger") or "manual"),
+                **fields,
+            )
+            self._send_json(200, {"ok": bool(res.get("success", True)), **res})
+        except Exception as e:
+            logger.warning("POST /checkpoints 失败: %s", _safe_err(e))
+            self._send_json(500, {"ok": False, "error": _safe_err(e)})
+
+    def _handle_get_checkpoints(self) -> None:
+        from urllib.parse import parse_qs, urlparse
+
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        session_id = (qs.get("session_id") or [""])[0].strip()
+        parent_session_id = (qs.get("parent_session_id") or [""])[0].strip()
+        limit_raw = (qs.get("limit") or [""])[0].strip()
+        if not session_id:
+            self._send_json(400, {"ok": False, "error": "session_id query parameter is required"})
+            return
+        try:
+            if limit_raw:
+                items = self.core.list_session_checkpoints(session_id, limit=int(limit_raw))
+                self._send_json(200, {"ok": True, "session_id": session_id, "checkpoints": items})
+            else:
+                cp = self.core.get_latest_session_checkpoint(
+                    session_id, parent_session_id=parent_session_id, include_parent=True
+                )
+                self._send_json(200, {"ok": True, "session_id": session_id, "checkpoint": cp})
+        except Exception as e:
+            logger.warning("GET /checkpoints 失败: %s", _safe_err(e))
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
 
