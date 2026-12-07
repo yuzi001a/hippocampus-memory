@@ -3424,17 +3424,16 @@ def test_pg16_phase4_shared_brain_and_configurable_dim(
 
     # 4) Non-1024 VECTOR(768) + IVFFlat DDL in isolated temporary schema
     base_ddl = (
-        "CREATE TABLE IF NOT EXISTS explicit_memories ("
-        "memory_id TEXT PRIMARY KEY, embedding VECTOR(1024)"
+        "CREATE TABLE IF NOT EXISTS phase4_dim768.explicit_memories ("
+        "memory_id TEXT PRIMARY KEY, embedding public.VECTOR(1024)"
         ");"
         "CREATE INDEX IF NOT EXISTS em_768_ivf "
-        "ON explicit_memories USING ivfflat (embedding vector_cosine_ops) WITH (lists = 10);"
+        "ON phase4_dim768.explicit_memories USING ivfflat (embedding public.vector_cosine_ops) WITH (lists = 10);"
     )
     ddl_768 = render_ddl_for_vector_dim(base_ddl, 768)
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("CREATE SCHEMA IF NOT EXISTS phase4_dim768")
-        cur.execute("SET LOCAL search_path TO phase4_dim768, public")
         cur.execute(ddl_768)
         cur.execute(
             "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
