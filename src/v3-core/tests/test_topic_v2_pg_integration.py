@@ -3345,3 +3345,103 @@ def test_pg16_phase3b_session_checkpoints_and_crl_hooks(
     assert dec["triggered"] is True
     assert "[CRL 主动回忆 | HYPOTHESIS_CONFLICT]" in dec["block"]
 
+
+def test_pg16_phase4_shared_brain_and_configurable_dim(
+    pg_pool: PgPool, tmp_path: Path
+):
+    """PG16 integration test for Phase 4 (v4.7.0):
+    1) pg_advisory_lock acquisition & release;
+    2) Scoped explicit_memories write, cross-agent SCOPE_OWNERSHIP_CONFLICT refusal,
+       and ReadContext read filtering;
+    3) session_checkpoints scope='project' cross-body handoff;
+    4) Rendered VECTOR(768) + IVFFlat DDL execution in an isolated PG schema.
+    """
+    from v3core.active_memory_store import (
+        ActiveMemoryReader,
+        ActiveMemoryWriter,
+        REQUIRED_CORRECTION_AUTHORITY,
+    )
+    from v3core.memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ReadContext, pg_advisory_lock
+    from v3core.session_checkpoint import SessionCheckpoint, load_latest_checkpoint, save_checkpoint
+    from v3core.vector_dim import render_ddl_for_vector_dim
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("DELETE FROM public.session_checkpoints")
+        cur.execute("DELETE FROM public.memory_relations")
+        cur.execute("DELETE FROM public.explicit_memories")
+        lease.connection.commit()
+
+    # 1) Advisory lock
+    with pg_advisory_lock(pg_pool, "v3core:phase4:test") as acquired:
+        assert acquired is True
+
+    # 2) Scoped explicit_memories + ownership guard + read filtering
+    writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+    m_agent = writer.create(
+        category="note",
+        title="AgentA 私有路径",
+        content="只在 agent-a 可见的本地工作路径",
+        provenance={"scope": "agent", "agent_id": "agent-a"},
+    )
+    m_global = writer.create(
+        category="arch",
+        title="全局共享契约",
+        content="所有 body 共享的全局架构规范",
+        provenance={"scope": "global"},
+    )
+    assert m_agent.success is True and m_global.success is True
+
+    denied = writer.correct(
+        m_agent.memory_id,
+        "AgentB 试图覆盖",
+        authority=REQUIRED_CORRECTION_AUTHORITY,
+        actor_agent_id="agent-b",
+    )
+    assert denied["success"] is False
+    assert denied["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    reader = ActiveMemoryReader(pool=pg_pool)
+    hits_a = reader.search_keyword("路径", read_context=ReadContext(agent_id="agent-a"))
+    hits_b = reader.search_keyword("路径", read_context=ReadContext(agent_id="agent-b"))
+    assert any(h["memory_id"] == m_agent.memory_id for h in hits_a)
+    assert not any(h["memory_id"] == m_agent.memory_id for h in hits_b)
+
+    # 3) Project-scoped checkpoint cross-body handoff on real PG16
+    cp = SessionCheckpoint(
+        checkpoint_id="cp_pg4_proj",
+        session_id="hermes-win-1",
+        agent_id="hermes-win",
+        project_id="proj-alpha",
+        scope="project",
+        goal="PG16 跨 body 接力",
+        summary="已完成前半段",
+    )
+    save_res = save_checkpoint(cp, pg=pg_pool, state_dir=tmp_path)
+    assert save_res["pg_saved"] is True
+    loaded = load_latest_checkpoint("pi-mac-2", pg=pg_pool, project_id="proj-alpha")
+    assert loaded is not None and loaded.checkpoint_id == "cp_pg4_proj"
+
+    # 4) Non-1024 VECTOR(768) + IVFFlat DDL in isolated temporary schema
+    base_ddl = (
+        "CREATE TABLE IF NOT EXISTS explicit_memories ("
+        "memory_id TEXT PRIMARY KEY, embedding VECTOR(1024)"
+        ");"
+        "CREATE INDEX IF NOT EXISTS em_768_ivf "
+        "ON explicit_memories USING ivfflat (embedding vector_cosine_ops) WITH (lists = 10);"
+    )
+    ddl_768 = render_ddl_for_vector_dim(base_ddl, 768)
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("CREATE SCHEMA IF NOT EXISTS phase4_dim768")
+        cur.execute("SET LOCAL search_path TO phase4_dim768, public")
+        cur.execute(ddl_768)
+        cur.execute(
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+            "WHERE attrelid = 'phase4_dim768.explicit_memories'::regclass AND attname = 'embedding'"
+        )
+        assert cur.fetchone()[0] == "vector(768)"
+        cur.execute("DROP SCHEMA phase4_dim768 CASCADE")
+        lease.connection.commit()
+
+

@@ -2686,6 +2686,48 @@ def consolidate_pg_incremental(
     dir_lock = _get_state_dir_lock(root)
 
     with dir_lock, _state_dir_file_lock(root):
+        from .memory_scope import pg_advisory_lock
+
+        with pg_advisory_lock(pg, "v3core:topic_v2:consolidate") as lock_acquired:
+            if not lock_acquired:
+                return {
+                    "processed_qas": 0,
+                    "topics_touched": 0,
+                    "skipped_reason": "pg_advisory_lock_busy",
+                }
+            return _consolidate_pg_incremental_locked(
+                pg,
+                embed_fn=embed_fn,
+                llm_fn=llm_fn,
+                state_dir=state_dir,
+                dry_run=dry_run,
+                batch_limit=batch_limit,
+                embed_model=embed_model,
+                backfill_history=backfill_history,
+                pending_answer_grace_s=pending_answer_grace_s,
+                max_qa_failures=max_qa_failures,
+                max_truncation_failures=max_truncation_failures,
+            )
+
+
+def _consolidate_pg_incremental_locked(
+    pg: Any,
+    *,
+    embed_fn: Callable[[str], list[float]],
+    llm_fn: Callable[[list[dict[str, str]]], str] | None = None,
+    state_dir: str | Path,
+    dry_run: bool = False,
+    batch_limit: int = 100,
+    embed_model: str = "",
+    backfill_history: bool = False,
+    pending_answer_grace_s: float = 900.0,
+    max_qa_failures: int = 3,
+    max_truncation_failures: int = 6,
+) -> dict[str, Any]:
+    root = Path(state_dir)
+    state_path = root / "topic_v2_state.json"
+    dossiers_path = root / "topic_v2_dossiers.json"
+    if True:
         last_qa_id, has_local_state = _parse_local_topic_v2_state(state_path)
         qa_failure_counts, local_dead_letters = _read_local_failure_state(state_path)
         qa_truncation_counts = _read_local_truncation_counts(state_path)

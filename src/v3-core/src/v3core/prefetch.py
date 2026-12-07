@@ -192,7 +192,8 @@ def prefetch(query: str, limit: int = 5, config=None,
              card_index: dict | None = None, pg=None, q_emb: list[float] | None = None,
              pg_was_connected: bool = False, fmt: str = "list",
              core=None, *, deadline=None, trace=None,
-             max_chars: int | None = None, trace_out: list | None = None):
+             max_chars: int | None = None, trace_out: list | None = None,
+             read_context=None):
     """Recall related memories.
 
     fmt controls output shape:
@@ -323,7 +324,11 @@ def prefetch(query: str, limit: int = 5, config=None,
 
     engine = RecallV2Engine()
     result = engine.recall(query, **engine_kwargs)
-    return [h.to_dict() for h in result.hits]
+    hits = [h.to_dict() for h in result.hits]
+    if read_context is not None:
+        from .memory_scope import filter_items_by_scope
+        hits = filter_items_by_scope(hits, read_context)
+    return hits
 
 
 def _read_session_summary_block(source_id: str, config=None) -> str:

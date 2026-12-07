@@ -1666,7 +1666,8 @@ class V3Core:
                 trigger=trigger,
             )
             for k in ("goal", "summary", "decisions", "completed_steps",
-                      "open_questions", "next_steps", "active_entities", "evidence_refs"):
+                      "open_questions", "next_steps", "active_entities", "evidence_refs",
+                      "agent_id", "project_id", "scope"):
                 if k in fields and fields[k] is not None:
                     setattr(cp, k, fields[k])
         else:
@@ -1696,6 +1697,8 @@ class V3Core:
         *,
         parent_session_id: str = "",
         include_parent: bool = True,
+        project_id: str = "",
+        agent_id: str = "",
     ) -> dict[str, Any] | None:
         from .session_checkpoint import load_latest_checkpoint
 
@@ -1704,12 +1707,17 @@ class V3Core:
             return None
         ctx = self.get_session_context(sid, create=False)
         eff_parent = str(parent_session_id or (getattr(ctx, "parent_session_id", "") if ctx else "") or "").strip()
+        body_cfg = getattr(self._config, "body", None)
+        eff_proj = str(project_id or getattr(body_cfg, "project_id", "") or "").strip()
+        eff_agent = str(agent_id or getattr(body_cfg, "agent_id", "") or "").strip()
         cp = load_latest_checkpoint(
             sid,
             pg=self._checkpoint_pg_target(),
             state_dir=self._checkpoint_state_dir(),
             parent_session_id=eff_parent,
             include_parent=include_parent,
+            project_id=eff_proj,
+            agent_id=eff_agent,
         )
         return cp.to_dict() if cp is not None else None
 

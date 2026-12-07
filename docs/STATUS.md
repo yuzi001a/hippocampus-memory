@@ -126,10 +126,14 @@ The host-adapter milestone is complete enough to stop making integrations the de
 - **Phase 3B — CRL & Long-Task Continuity (`v4.6.0`)**:
   - **Cognitive Recall Loop (`v3core.crl`)**: 7 event types, zero-LLM detectors, bounded policy (max 2 auto-recalls/turn, 30s cooldown, `EXPLICIT_MEMORY_CUE` bypass, `PrefetchDeadline` fail-open), wired into `V3Core`, `V3HermesProvider.on_tool_result`, `v3_manage(action='crl_evaluate')` / `v3_get(target='crl_status')`, and `POST /crl/evaluate`.
   - **Session Checkpoints (`v3core.session_checkpoint`)**: additive `public.session_checkpoints` + atomic local JSON dual-store, `on_pre_compress` checkpoint persistence (preserving v1 API), `MemoryInjector` continuity injection + `parent_session_id` handoff, `v3_manage(action='checkpoint')` / `v3_get(target='checkpoint')`, `GET/POST /checkpoints`, and LoCoMo lab full-sidecar bootstrap parity — see [CRL-AND-CHECKPOINTS.md](CRL-AND-CHECKPOINTS.md).
+- **Phase 4 — Shared Brain + Local Bodies (`v4.7.0`)**:
+  - **Multi-Body Scopes & Advisory Locks (`v3core.memory_scope`)**: `global` / `project` / `agent` / `session` scopes, fail-closed `SCOPE_OWNERSHIP_CONFLICT` mutation protection, `ReadContext` read filtering across `ActiveMemoryReader` and `prefetch`, `session_checkpoints` `scope='project'` cross-body handoff, and PostgreSQL `pg_advisory_lock` serialization on Topic V2 consolidation.
+  - **Configurable Embedding Dimensions (`v3core.vector_dim`)**: `hippocampus bootstrap --embed-dim <32..4096>` (auto-stripping IVFFlat above 2000 dims), `yin_pool` dynamic dim DDL, and multi-table `doctor_full` dimension-skew detection.
+  - **Cross-Platform Packaging**: POSIX installers (`install/install.sh`, `install/uninstall.sh`) and Ubuntu/macOS wheel packaging CI matrix — see [SHARED-BRAIN-AND-DIMENSIONS.md](SHARED-BRAIN-AND-DIMENSIONS.md).
 
-**Next development phases:**
+**Next milestone:**
 
-1. **Shared Brain + Local Bodies (Phase 4)**: multi-writer `agent`/`project`/`scope` boundaries, configurable embedding dimensions, and cross-platform packaging toward Beta / v1.0.
+1. **Beta / v1.0 Stabilization**: production soak validation across Phase 3/4 surfaces and formal Beta tag release.
 
 ## Research signal
 

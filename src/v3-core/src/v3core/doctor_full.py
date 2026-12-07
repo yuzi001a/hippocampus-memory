@@ -1234,7 +1234,8 @@ def _check_dimensions_consistency(cfg_view: dict[str, Any],
                 ),
                 "evidence": {"configured": int(configured), "database": None},
             }
-        db_dim = _probe_db_vector_dim(parsed_dsn, timeout)
+        db_dims = _probe_db_vector_dims(parsed_dsn, timeout)
+        db_dim = db_dims.get("qa_pairs") if db_dims else _probe_db_vector_dim(parsed_dsn, timeout)
         if db_dim is None:
             return {
                 "id": "dimensions_consistency",
@@ -1244,7 +1245,19 @@ def _check_dimensions_consistency(cfg_view: dict[str, Any],
                     f"Configured dim is {configured}; verify the schema "
                     "matches before running the pipeline."
                 ),
-                "evidence": {"configured": int(configured), "database": None},
+                "evidence": {"configured": int(configured), "database": None, "tables": db_dims},
+            }
+        unique_dims = set(db_dims.values()) if db_dims else {int(db_dim)}
+        if len(unique_dims) > 1:
+            return {
+                "id": "dimensions_consistency",
+                "status": "fail",
+                "detail": (
+                    f"cross-table vector dim skew detected: {db_dims}. "
+                    f"Configured dim is {configured}; re-bootstrap with "
+                    f"`hippocampus bootstrap --embed-dim {configured}`."
+                ),
+                "evidence": {"configured": int(configured), "database": int(db_dim), "tables": db_dims},
             }
         if int(db_dim) == int(configured):
             return {
@@ -1254,7 +1267,7 @@ def _check_dimensions_consistency(cfg_view: dict[str, Any],
                     f"configured embed dim ({configured}) matches the "
                     f"database vector column dim ({db_dim})"
                 ),
-                "evidence": {"configured": int(configured), "database": int(db_dim)},
+                "evidence": {"configured": int(configured), "database": int(db_dim), "tables": db_dims},
             }
         return {
             "id": "dimensions_consistency",
@@ -1262,13 +1275,64 @@ def _check_dimensions_consistency(cfg_view: dict[str, Any],
             "detail": (
                 f"dim mismatch: configured={configured}, database={db_dim}. "
                 "The pipeline will fail to insert mismatched vectors. "
-                "Either update storage.embed.dim in config.yaml or re-apply "
-                "the schema after dropping the vector column."
+                f"Either update storage.embed.dim in config.yaml or re-bootstrap a fresh DB with "
+                f"`hippocampus bootstrap --embed-dim {configured}`."
             ),
-            "evidence": {"configured": int(configured), "database": int(db_dim)},
+            "evidence": {"configured": int(configured), "database": int(db_dim), "tables": db_dims},
         }
 
     return _safe(_do, fallback_id="dimensions_consistency")
+
+
+def _probe_db_vector_dims(parsed_dsn: dict[str, Any], timeout: float) -> dict[str, int]:
+    """Return ``{table: dim}`` for canonical pgvector tables present in ``public``."""
+    try:
+        import psycopg2  # type: ignore
+    except Exception:  # noqa: BLE001
+        return {}
+    password = parsed_dsn.get("password") or os.environ.get(
+        "V3CORE_PG_PASSWORD", ""
+    ) or os.environ.get("PGPASSWORD", "")
+    try:
+        conn = psycopg2.connect(
+            host=parsed_dsn.get("host", ""),
+            port=int(parsed_dsn.get("port") or 0),
+            database=parsed_dsn.get("database", ""),
+            user=parsed_dsn.get("user", ""),
+            password=password or "",
+            connect_timeout=max(1, int(timeout)),
+        )
+    except Exception:  # noqa: BLE001
+        return {}
+    dims: dict[str, int] = {}
+    try:
+        with conn.cursor() as cur:
+            for tbl in ("qa_pairs", "conversation_stream", "explicit_memories", "topics", "assistant_deliveries"):
+                try:
+                    cur.execute(
+                        "SELECT format_type(atttypid, atttypmod) "
+                        "FROM pg_attribute "
+                        "WHERE attrelid = (%s)::regclass "
+                        "  AND attname = 'embedding'",
+                        (f"public.{tbl}",),
+                    )
+                    row = cur.fetchone()
+                except Exception:  # noqa: BLE001
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    row = None
+                if row and row[0]:
+                    m = re.search(r"\((\d+)\)", str(row[0]))
+                    if m:
+                        dims[tbl] = int(m.group(1))
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return dims
 
 
 def _probe_db_vector_dim(parsed_dsn: dict[str, Any], timeout: float) -> int | None:

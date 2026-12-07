@@ -48,10 +48,11 @@ evidence window.
 
 ### 1.3. Embedding dimensionality
 
-The active-memory table uses `VECTOR(1024)` (the bge-m3 default). If
-your embedding provider returns a different dimension, you need a
-different DDL — which is a non-trivial ops change. The supported surface
-does **not** cover non-1024-dim embeddings.
+The default schema uses `VECTOR(1024)` (the bge-m3 default). Starting in `v4.7.0`,
+fresh databases can declare a custom dimension (`32..4096`) via
+`hippocampus bootstrap --embed-dim <DIM>` (or `bootstrap_alpha_db.py --embed-dim <DIM>`),
+aligned with `storage.embed.dim` in `config.yaml`. Existing 1024-dim databases
+still require recreating or re-bootstrapping if you change embedding dimensions.
 
 ### 1.4. Hermes host version
 

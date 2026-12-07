@@ -377,7 +377,25 @@ class _Handler(BaseHTTPRequestHandler):
             return
         session_id = body.get("session_id", "")
         try:
-            block = self.core.prefetch_to_context_block(query, session_id)
+            read_ctx = None
+            if any(k in body for k in ("agent_id", "project_id", "include_scopes")):
+                from .memory_scope import ReadContext
+                inc = body.get("include_scopes")
+                read_ctx = ReadContext(
+                    agent_id=str(body.get("agent_id") or "").strip(),
+                    project_id=str(body.get("project_id") or "").strip(),
+                    session_id=str(session_id or "").strip(),
+                    include_scopes=tuple(inc) if isinstance(inc, (list, tuple)) else None,
+                )
+            if read_ctx is not None and callable(getattr(self.core, "prefetch", None)):
+                hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx)
+                block = "\n".join(
+                    f"- [{h.get('title', '')}] {h.get('content', '')}".strip()
+                    for h in (hits or [])
+                    if isinstance(h, dict)
+                )
+            else:
+                block = self.core.prefetch_to_context_block(query, session_id)
             self._send_json(200, {"ok": True, "block": block})
         except Exception as e:
             logger.warning("prefetch 失败 (query=%r): %s", query[:50], _safe_err(e))
@@ -438,7 +456,8 @@ class _Handler(BaseHTTPRequestHandler):
             fields = {
                 k: body[k]
                 for k in ("goal", "summary", "decisions", "completed_steps",
-                          "open_questions", "next_steps", "active_entities", "evidence_refs")
+                          "open_questions", "next_steps", "active_entities", "evidence_refs",
+                          "agent_id", "project_id", "scope")
                 if k in body and body[k] is not None
             }
             res = self.core.save_session_checkpoint(
@@ -461,6 +480,8 @@ class _Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         session_id = (qs.get("session_id") or [""])[0].strip()
         parent_session_id = (qs.get("parent_session_id") or [""])[0].strip()
+        project_id = (qs.get("project_id") or [""])[0].strip()
+        agent_id = (qs.get("agent_id") or [""])[0].strip()
         limit_raw = (qs.get("limit") or [""])[0].strip()
         if not session_id:
             self._send_json(400, {"ok": False, "error": "session_id query parameter is required"})
@@ -471,7 +492,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "session_id": session_id, "checkpoints": items})
             else:
                 cp = self.core.get_latest_session_checkpoint(
-                    session_id, parent_session_id=parent_session_id, include_parent=True
+                    session_id,
+                    parent_session_id=parent_session_id,
+                    include_parent=True,
+                    project_id=project_id,
+                    agent_id=agent_id,
                 )
                 self._send_json(200, {"ok": True, "session_id": session_id, "checkpoint": cp})
         except Exception as e:

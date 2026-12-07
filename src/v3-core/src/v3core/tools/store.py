@@ -73,6 +73,9 @@ V3_STORE_SCHEMA = {
             # 显式传 ``source`` / ``source_j_ids`` 时不被丢弃, 但工具
             # schema 不再把这些字段写在公共契约上.
             "source_id": {"type": "string", "description": "optional caller-provided source id (forwarded to core; do not fabricate)"},
+            "scope": {"type": "string", "enum": ["global", "project", "agent", "session"], "description": "optional visibility scope (global/project/agent/session)"},
+            "project_id": {"type": "string", "description": "optional project boundary identifier (required when scope='project')"},
+            "agent_id": {"type": "string", "description": "optional agent boundary identifier (required when scope='agent')"},
         },
         "required": ["category", "title", "content"],
     },
@@ -82,6 +85,7 @@ V3_STORE_SCHEMA = {
 # 工具层绝不伪造这些字段 — caller 没传就不传, 让 core 走确定性的请求身份兜底.
 _PROVENANCE_KEYS = ("source_id", "source", "source_j_ids", "when", "where",
                     "who", "why", "confidence", "observation_count",
+                    "scope", "project_id", "agent_id",
                     # M03 frozen source-reference keys. Validated (never
                     # fabricated) by ``ActiveMemoryWriter`` through the ONE
                     # canonical resolver; a present-but-unresolvable reference
@@ -91,7 +95,7 @@ _PROVENANCE_KEYS = ("source_id", "source", "source_j_ids", "when", "where",
 #: M03 source-reference keys that must reach the writer inside the
 #: ``provenance`` dict (``store_card`` merges it) rather than as loose kwargs,
 #: so they land in ``explicit_memories.provenance`` after validation.
-_SOURCE_REF_KEYS = ("source_conversation_stream_id", "source_qa_id")
+_SOURCE_REF_KEYS = ("source_conversation_stream_id", "source_qa_id", "scope", "project_id", "agent_id")
 
 
 def _extract_provenance(args: dict) -> dict:

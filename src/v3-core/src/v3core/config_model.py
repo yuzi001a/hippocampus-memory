@@ -190,6 +190,15 @@ class IngestConfig:
     live_buffer_flush_sec: float = 30.0
 
 
+@dataclass
+class BodyIdentityConfig:
+    """Phase 4 Local Body identity & default scope for Shared Brain."""
+    agent_id: str = ""
+    project_id: str = ""
+    host: str = ""
+    default_scope: str = "global"
+
+
 # ── 兼容性映射 ──
 _LEGACY_KEY_MAP = {
     "basePath": "base_path",
@@ -266,6 +275,7 @@ class V3Config:
     tkg: TKGConfig = field(default_factory=TKGConfig)
     prefetch: PrefetchConfig = field(default_factory=PrefetchConfig)
     ingest: IngestConfig = field(default_factory=IngestConfig)
+    body: BodyIdentityConfig = field(default_factory=BodyIdentityConfig)
     prompts: dict[str, str] = field(default_factory=dict)
     # 模型参数形状表 (config.yaml 的 models: 段) — 见 v3core.model_params
     models: dict[str, dict] = field(default_factory=dict)
@@ -542,6 +552,14 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         # 如果显式给了 decay 块, 用它
         half_life = _coerce_int(decay_block.get("half_life_days"), half_life)
 
+    body_raw = src.get("body") or src.get("identity") or {}
+    body_cfg = BodyIdentityConfig(
+        agent_id=str(body_raw.get("agent_id") or "").strip(),
+        project_id=str(body_raw.get("project_id") or "").strip(),
+        host=str(body_raw.get("host") or "").strip(),
+        default_scope=str(body_raw.get("default_scope") or "global").strip() or "global",
+    )
+
     return V3Config(
         mode=str(src.get("mode", "cloud") or "cloud"),
         base_path=str(src.get("basePath", "") or src.get("base_path", "") or ""),
@@ -553,6 +571,7 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         tkg=tkg,
         prefetch=prefetch,
         ingest=ingest,
+        body=body_cfg,
         # 整个 prompts dict 入新版字段
         prompts={k: str(v) for k, v in prompts.items() if isinstance(k, str) and v is not None}
                 if isinstance(prompts, dict) else {},

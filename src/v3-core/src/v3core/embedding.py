@@ -884,7 +884,13 @@ def embed_batch(
                     f"model={model} fp={fp}"
                 )
             # Map back to original order
-            return [emb_by_idx[idx] for idx in idx_map]
+            vectors = [emb_by_idx[idx] for idx in idx_map]
+            if embed_cfg.get("strict_dim"):
+                from .vector_dim import validate_embedding_vector
+
+                for vec in vectors:
+                    validate_embedding_vector(vec, dim)
+            return vectors
         except requests.HTTPError as e:
             _resp_body = ""
             if e.response is not None:
