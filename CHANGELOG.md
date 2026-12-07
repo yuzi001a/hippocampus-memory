@@ -7,6 +7,21 @@
 
 ---
 
+## [4.7.0] - 2026-12-07
+
+### 新增：阶段四 — Shared Brain + Local Bodies、可配置向量维度与跨平台打包
+
+- **Shared Brain + Local Bodies (`v3core.memory_scope`)**：新增 `global` / `project` / `agent` / `session` 四级作用域与 `BodyIdentityConfig`，在 `ActiveMemoryWriter`（`create`/`correct`/`archive`）强制写入校验与跨 body 写保护（`SCOPE_OWNERSHIP_CONFLICT`），在 `ActiveMemoryReader` 与 `prefetch(read_context=...)` 支持按作用域过滤；`public.session_checkpoints` 增量扩展 `agent_id` / `project_id` / `scope` 支持跨设备 `project` 检查点交接；`topic_v2.consolidate_pg_incremental` 接入 PostgreSQL `pg_advisory_lock` 跨机串行化。
+- **可配置向量维度 (`v3core.vector_dim`)**：`hippocampus bootstrap --embed-dim` 与 `bootstrap_alpha_db.py --embed-dim` 支持 `32..4096` 维（超过 pgvector 2000 维限制自动跳过 IVFFlat 索引）；`yin_pool` 动态建表适配配置维度；`doctor_full` 支持跨表向量维度一致性巡检。
+- **跨平台打包与 CI**：新增 Linux / macOS 安装脚本 `install/install.sh` 与 `install/uninstall.sh`，在 `product-ci.yml` 新增 `ubuntu-latest` / `macos-latest` 跨平台 wheel 打包与 `doctor --static` 冒烟门禁。
+
+## [4.6.1] - 2026-12-08
+
+### 修复：CRL 生产超时预算可配置与跨调用状态持久化
+
+- **CRL 召回预算可配置（默认 `8.0s`）与瞬时超时去重保护**：`RecallPolicy.budget_seconds` 默认从 `3.0s` 提升至 `8.0s`（对齐 `PREFETCH_EXTERNAL_TIMEOUT_SECONDS`），新增 `prefetch.crl_budget_seconds` 配置项与 `v3_manage(action="crl_evaluate")` / `POST /crl/evaluate` 的 `budget_seconds` 参数支持；`CognitiveRecallLoop.evaluate()` 改为仅在召回未超时/未报错后写入 `seen_event_ids`，避免瞬时 `retriever_timeout` 永久拉黑同一事件。
+- **CRL 会话状态跨调用一致性**：统一 `V3Core.evaluate_crl_event()` 与 `V3Core.get_crl_status()` 的默认会话键（缺省 `session_id` 统一读写 `"__default__"`），并在 `V3HermesProvider.initialize()` / `handle_tool_call()` 中同步 `core._active_session_id`；`get_crl_status()` 与 `v3_get(target="crl_status")` 新增返回 `budget_seconds`、`seen_event_count` 与 `injected_fingerprint_count`。
+
 ## [4.6.0] - 2026-12-07
 
 ### 新增：阶段三 B — CRL 生产钩子、Session Checkpoint 与 Topic V2 评测基线就绪

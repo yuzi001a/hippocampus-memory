@@ -77,6 +77,9 @@ V3_ADD_SCHEMA = {
             # 容由 handle_v3_add 透传给 handle_v3_store / handle_hm_write,
             # 仍走 ``_PROVENANCE_KEYS`` 白名单 (store._extract_provenance).
             "source_id": {"type": "string", "description": "optional caller-provided source id (forwarded to core; do not fabricate)"},
+            "scope": {"type": "string", "enum": ["global", "project", "agent", "session"], "description": "optional visibility scope (global/project/agent/session)"},
+            "project_id": {"type": "string", "description": "optional project boundary identifier (required when scope='project')"},
+            "agent_id": {"type": "string", "description": "optional agent boundary identifier (required when scope='agent')"},
         },
         "required": ["category", "title", "content"],
     },

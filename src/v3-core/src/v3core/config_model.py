@@ -180,6 +180,7 @@ class PrefetchConfig:
     crl_enabled: bool = True
     crl_max_auto_recalls_per_turn: int = 2
     crl_cooldown_seconds: float = 30.0
+    crl_budget_seconds: float = 8.0
 
 
 @dataclass
@@ -188,6 +189,15 @@ class IngestConfig:
     cron: str = "0 2 * * *"
     live_buffer_batch: int = 8
     live_buffer_flush_sec: float = 30.0
+
+
+@dataclass
+class BodyIdentityConfig:
+    """Phase 4 Local Body identity & default scope for Shared Brain."""
+    agent_id: str = ""
+    project_id: str = ""
+    host: str = ""
+    default_scope: str = "global"
 
 
 # ── 兼容性映射 ──
@@ -266,6 +276,7 @@ class V3Config:
     tkg: TKGConfig = field(default_factory=TKGConfig)
     prefetch: PrefetchConfig = field(default_factory=PrefetchConfig)
     ingest: IngestConfig = field(default_factory=IngestConfig)
+    body: BodyIdentityConfig = field(default_factory=BodyIdentityConfig)
     prompts: dict[str, str] = field(default_factory=dict)
     # 模型参数形状表 (config.yaml 的 models: 段) — 见 v3core.model_params
     models: dict[str, dict] = field(default_factory=dict)
@@ -524,6 +535,11 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             if prefetch_raw.get("crl_cooldown_seconds") is not None
             else 30.0
         ),
+        crl_budget_seconds=(
+            8.0
+            if isinstance(prefetch_raw.get("crl_budget_seconds"), bool)
+            else _coerce_float(prefetch_raw.get("crl_budget_seconds"), 8.0)
+        ),
     )
 
     # -- Ingest --
@@ -542,6 +558,14 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         # 如果显式给了 decay 块, 用它
         half_life = _coerce_int(decay_block.get("half_life_days"), half_life)
 
+    body_raw = src.get("body") or src.get("identity") or {}
+    body_cfg = BodyIdentityConfig(
+        agent_id=str(body_raw.get("agent_id") or "").strip(),
+        project_id=str(body_raw.get("project_id") or "").strip(),
+        host=str(body_raw.get("host") or "").strip(),
+        default_scope=str(body_raw.get("default_scope") or "global").strip() or "global",
+    )
+
     return V3Config(
         mode=str(src.get("mode", "cloud") or "cloud"),
         base_path=str(src.get("basePath", "") or src.get("base_path", "") or ""),
@@ -553,6 +577,7 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         tkg=tkg,
         prefetch=prefetch,
         ingest=ingest,
+        body=body_cfg,
         # 整个 prompts dict 入新版字段
         prompts={k: str(v) for k, v in prompts.items() if isinstance(k, str) and v is not None}
                 if isinstance(prompts, dict) else {},
@@ -618,6 +643,9 @@ def validate_config(cfg: V3Config) -> list[str]:
     # 2026-10-08 P0-B3: qa_tail_quota 应为非负整数; 负值会被回落到默认 3.
     if getattr(cfg.prefetch, "qa_tail_quota", 3) < 0:
         warnings.append("prefetch.qa_tail_quota 应为非负整数，使用默认 3")
+
+    if getattr(cfg.prefetch, "crl_budget_seconds", 8.0) <= 0:
+        warnings.append("prefetch.crl_budget_seconds 应为正数，使用默认 8.0")
 
     if cfg.pg and cfg.pg.port and not (1 <= cfg.pg.port <= 65535):
         warnings.append(f"PG 端口异常: {cfg.pg.port}")

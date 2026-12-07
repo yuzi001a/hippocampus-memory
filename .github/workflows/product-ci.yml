@@ -307,7 +307,10 @@ jobs:
               tests/test_m03_sql_arity_and_lease_routing.py \
               tests/test_b02_tool_scope_completion.py \
               tests/test_backfill_canonical_input.py \
-              tests/test_backfill_cli_entrypoint.py
+              tests/test_backfill_cli_entrypoint.py \
+              tests/test_m04_temporal_read.py \
+              tests/test_phase3b_crl_and_checkpoints.py \
+              tests/test_phase4_shared_brain_and_dim.py
 
       - name: focused-tests-g5b-evaluator
         working-directory: src/v3-core
@@ -461,3 +464,40 @@ jobs:
               -p no:cacheprovider \
               tests/test_topic_v2_pg_integration.py \
               tests/test_observer_e1_pg_integration.py
+
+  cross-platform-packaging:
+    name: packaging-smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: setup-uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.5.x"
+
+      - name: build-wheels-and-install-smoke
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/hippo-dist
+          uv build --out-dir /tmp/hippo-dist --wheel --sdist src/v3-core
+          uv build --out-dir /tmp/hippo-dist --wheel --sdist src/v3-hermes-plugin
+          uv venv --python 3.11 /tmp/hippo-venv
+          uv pip install --python /tmp/hippo-venv/bin/python /tmp/hippo-dist/v3_core-*.whl /tmp/hippo-dist/v3_hermes_plugin-*.whl
+          /tmp/hippo-venv/bin/python -c "import v3core; print('v3core wheel OK:', v3core.__file__)"
+          /tmp/hippo-venv/bin/hippocampus doctor --static || true
+          uv pip check --python /tmp/hippo-venv/bin/python

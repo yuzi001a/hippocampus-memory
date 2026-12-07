@@ -1109,7 +1109,9 @@ def _bootstrap_resolve_dsn(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
-def _bootstrap_apply_sql(parsed: dict[str, Any]) -> dict[str, Any]:
+def _bootstrap_apply_sql(
+    parsed: dict[str, Any], *, embed_dim: int | None = None,
+) -> dict[str, Any]:
     """Apply the packaged ``alpha_bootstrap.sql`` (with the explicit
     include marker replaced by the ``explicit_memories.sql`` body)
     against the parsed target.
@@ -1117,6 +1119,13 @@ def _bootstrap_apply_sql(parsed: dict[str, Any]) -> dict[str, Any]:
     Connects with ``connect_timeout=5``; closes the connection in
     ``finally``; never logs or prints the password.
     """
+    from .vector_dim import DEFAULT_VECTOR_DIM, render_ddl_for_vector_dim, validate_vector_dim
+
+    try:
+        dim = validate_vector_dim(embed_dim) if embed_dim is not None else DEFAULT_VECTOR_DIM
+    except ValueError as e:
+        return {"applied": False, "error": str(e)}
+
     try:
         import psycopg2  # type: ignore
     except ImportError as e:
@@ -1126,15 +1135,17 @@ def _bootstrap_apply_sql(parsed: dict[str, Any]) -> dict[str, Any]:
         }
     try:
         alpha_text = _package_sql("alpha_bootstrap.sql")
-        sql_text = _expand_alpha_include(alpha_text)
+        expanded_text = _expand_alpha_include(alpha_text)
+        sql_text = render_ddl_for_vector_dim(expanded_text, dim)
     except FileNotFoundError as e:
         return {"applied": False, "error": _safe_repr(e)}
     redacted = _redact_dsn(parsed)
     report: dict[str, Any] = {
         "applied": False,
         "target": redacted,
+        "embed_dim": dim,
         "sql_bytes": len(sql_text.encode("utf-8")),
-        "include_expanded": sql_text != alpha_text,
+        "include_expanded": expanded_text != alpha_text,
     }
     conn = None
     try:
@@ -1160,7 +1171,7 @@ def _bootstrap_apply_sql(parsed: dict[str, Any]) -> dict[str, Any]:
             # Without this, every brand-new install failed `doctor --full`
             # (`schema_version: fail`, "v0.2 upgrade targets missing").
             try:
-                upgrade_text = _package_sql("upgrade_v0_2.sql")
+                upgrade_text = render_ddl_for_vector_dim(_package_sql("upgrade_v0_2.sql"), dim)
             except FileNotFoundError as e:
                 upgrade_text = ""
                 report["upgrade_applied"] = False
@@ -1212,7 +1223,7 @@ def _bootstrap(args: argparse.Namespace) -> int:
     except FileNotFoundError as e:
         print(_safe_repr(e), file=sys.stderr)
         return 2
-    result = _bootstrap_apply_sql(parsed)
+    result = _bootstrap_apply_sql(parsed, embed_dim=getattr(args, "embed_dim", None))
     out = {
         "command": "bootstrap",
         "target": _redact_dsn(parsed),
@@ -2376,6 +2387,12 @@ def _build_parser() -> argparse.ArgumentParser:
     bootstrap.add_argument("--port", default=None, type=int)
     bootstrap.add_argument("--database", default=None)
     bootstrap.add_argument("--user", default=None)
+    bootstrap.add_argument(
+        "--embed-dim",
+        type=int,
+        default=None,
+        help="Optional pgvector dimension for fresh bootstrap (32..4096, default 1024).",
+    )
 
     upgrade = sub.add_parser(
         "upgrade",

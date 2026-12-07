@@ -1666,7 +1666,8 @@ class V3Core:
                 trigger=trigger,
             )
             for k in ("goal", "summary", "decisions", "completed_steps",
-                      "open_questions", "next_steps", "active_entities", "evidence_refs"):
+                      "open_questions", "next_steps", "active_entities", "evidence_refs",
+                      "agent_id", "project_id", "scope"):
                 if k in fields and fields[k] is not None:
                     setattr(cp, k, fields[k])
         else:
@@ -1696,6 +1697,8 @@ class V3Core:
         *,
         parent_session_id: str = "",
         include_parent: bool = True,
+        project_id: str = "",
+        agent_id: str = "",
     ) -> dict[str, Any] | None:
         from .session_checkpoint import load_latest_checkpoint
 
@@ -1704,12 +1707,17 @@ class V3Core:
             return None
         ctx = self.get_session_context(sid, create=False)
         eff_parent = str(parent_session_id or (getattr(ctx, "parent_session_id", "") if ctx else "") or "").strip()
+        body_cfg = getattr(self._config, "body", None)
+        eff_proj = str(project_id or getattr(body_cfg, "project_id", "") or "").strip()
+        eff_agent = str(agent_id or getattr(body_cfg, "agent_id", "") or "").strip()
         cp = load_latest_checkpoint(
             sid,
             pg=self._checkpoint_pg_target(),
             state_dir=self._checkpoint_state_dir(),
             parent_session_id=eff_parent,
             include_parent=include_parent,
+            project_id=eff_proj,
+            agent_id=eff_agent,
         )
         return cp.to_dict() if cp is not None else None
 
@@ -1727,6 +1735,10 @@ class V3Core:
         )
         return [c.to_dict() for c in cps]
 
+    def _resolve_crl_session_key(self, session_id: str = "") -> tuple[str, str]:
+        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
+        return sid, (sid or "__default__")
+
     def evaluate_crl_event(
         self,
         event: Any,
@@ -1740,10 +1752,11 @@ class V3Core:
             CognitiveEvent,
             CognitiveRecallLoop,
             V3CoreMemoryRetriever,
+            new_crl_state,
             policy_from_config,
         )
 
-        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
+        sid, _ = self._resolve_crl_session_key(session_id)
         if isinstance(event, dict):
             ev = CognitiveEvent(
                 event_type=str(event.get("event_type") or ""),
@@ -1761,12 +1774,18 @@ class V3Core:
             if turn_id is not None and not ev.turn_id:
                 ev.turn_id = str(turn_id)
 
-        ctx = self.get_session_context(ev.session_id or sid or "__default__", create=True)
+        ctx_key = str(ev.session_id or sid or "__default__").strip() or "__default__"
+        ctx = self.get_session_context(ctx_key, create=True)
+        state = getattr(ctx, "crl_state", None)
+        if not isinstance(state, dict) or "stats" not in state:
+            state = new_crl_state()
+            ctx.crl_state = state
         policy = policy_from_config(self.config)
         if budget_s is not None:
             policy.budget_seconds = max(0.05, float(budget_s))
         loop = CognitiveRecallLoop(V3CoreMemoryRetriever(self), policy=policy)
-        decision = loop.evaluate(ev, state=ctx.crl_state)
+        decision = loop.evaluate(ev, state=state)
+        ctx.crl_state = state
         return decision.to_dict()
 
     def observe_tool_result(
@@ -1778,11 +1797,12 @@ class V3Core:
         turn_id: str | None = None,
         is_error: bool = False,
         context_hint: str = "",
+        budget_s: float | None = None,
     ) -> dict[str, Any]:
         """Detect cognitive events from a tool result and evaluate CRL (fail-open)."""
         from .crl import detect_from_tool_observation
 
-        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
+        sid, _ = self._resolve_crl_session_key(session_id)
         events = detect_from_tool_observation(
             tool_name,
             tool_output,
@@ -1804,14 +1824,19 @@ class V3Core:
                 "elapsed_ms": 0.0,
                 "bypassed_limits": False,
             }
-        return self.evaluate_crl_event(events[0], session_id=sid, turn_id=turn_id)
+        return self.evaluate_crl_event(
+            events[0], session_id=sid, turn_id=turn_id, budget_s=budget_s
+        )
 
     def get_crl_status(self, session_id: str = "") -> dict[str, Any]:
         from .crl import new_crl_state, policy_from_config
 
-        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
-        ctx = self.get_session_context(sid, create=False) if sid else None
-        st = dict(getattr(ctx, "crl_state", None) or new_crl_state())
+        sid, ctx_key = self._resolve_crl_session_key(session_id)
+        ctx = self.get_session_context(ctx_key, create=False)
+        raw_st = getattr(ctx, "crl_state", None)
+        st = raw_st if isinstance(raw_st, dict) else new_crl_state()
+        stats = dict(st.get("stats") or {})
+        stats["skipped_by_reason"] = dict(stats.get("skipped_by_reason") or {})
         pol = policy_from_config(self.config)
         return {
             "success": True,
@@ -1819,9 +1844,12 @@ class V3Core:
             "enabled": pol.enabled,
             "max_auto_recalls_per_turn": pol.max_auto_recalls_per_turn,
             "cooldown_seconds": pol.cooldown_seconds,
+            "budget_seconds": pol.budget_seconds,
             "turn_id": st.get("turn_id", ""),
             "auto_recalls_in_turn": int(st.get("auto_recalls_in_turn", 0)),
-            "stats": dict(st.get("stats") or {}),
+            "seen_event_count": len(st.get("seen_event_ids") or []),
+            "injected_fingerprint_count": len(st.get("injected_fingerprints") or []),
+            "stats": stats,
         }
 
     def on_session_end(self, session_id: str, messages: list | None = None,

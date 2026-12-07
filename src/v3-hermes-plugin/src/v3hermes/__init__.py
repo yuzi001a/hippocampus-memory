@@ -389,6 +389,8 @@ class V3HermesProvider(MemoryProvider):
                 self._restore_pending_summaries()
                 if session_id:
                     self._current_session_id = session_id
+                    if not getattr(core, "_active_session_id", ""):
+                        core._active_session_id = session_id
                     context = self.get_session_context(session_id)
                     if context is not None:
                         context.summary_lifecycle["state"] = "active"
@@ -473,6 +475,9 @@ class V3HermesProvider(MemoryProvider):
         core = self._ensure_core_for_read(wait_timeout=1.0, allow_lazy_init=False)
         if not core:
             return '{"success": false, "error": "V3Core 未初始化"}'
+        cur_sid = getattr(self, "_current_session_id", "") or ""
+        if cur_sid and not getattr(core, "_active_session_id", ""):
+            core._active_session_id = cur_sid
         # v3_prefetch / v3_get_message_context 需要 V3Core 实例
         if name == 'v3_prefetch':
             import json

@@ -489,3 +489,38 @@ def test_phase3b_pre_compress_saves_checkpoint_and_on_tool_result_is_fail_open(t
     core.observe_tool_result = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
     assert provider.on_tool_result("pytest", "AssertionError", is_error=True) == ""
 
+
+def test_hermes_provider_crl_active_session_sync(tmp_path: Path):
+    """V3HermesProvider syncs _current_session_id to core._active_session_id across v3_manage -> v3_get."""
+    import json
+    from v3core import V3Core
+    from v3core.config_model import V3Config
+
+    cfg = V3Config(mode="local", base_path=str(tmp_path), pg=None)
+    core = V3Core(effective_config=cfg)
+    core.prefetch = lambda q, limit=5, deadline=None: [
+        {"source_id": "qa_sync_1", "title": "JetStream", "content": "PgPool 连接池", "kind": "qa", "score": 0.9}
+    ]
+    provider = _provider(core=core)
+    provider._current_session_id = "hermes_live_1"
+
+    pm = json.loads(provider.handle_tool_call(
+        "v3_manage",
+        {
+            "action": "crl_evaluate",
+            "event_type": "EXPLICIT_MEMORY_CUE",
+            "query": "PgPool 连接池",
+        },
+    ))
+    assert pm["success"] is True
+    assert pm["decision"]["triggered"] is True
+    assert core._active_session_id == "hermes_live_1"
+
+    pg_status = json.loads(provider.handle_tool_call("v3_get", {"target": "crl_status"}))
+    assert pg_status["success"] is True
+    assert pg_status["session_id"] == "hermes_live_1"
+    assert pg_status["budget_seconds"] == 8.0
+    assert pg_status["stats"]["evaluated"] == 1
+    assert pg_status["stats"]["triggered"] == 1
+
+

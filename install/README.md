@@ -1,4 +1,13 @@
-# Hippocampus v0.2 — one-command Windows installer
+# Hippocampus — cross-platform installers (Windows / Linux / macOS)
+
+The `install/` directory contains user-facing wrappers:
+- **Windows**: `install.ps1` / `uninstall.ps1` (delegates to `hippocampus install`).
+- **Linux & macOS**: `install.sh` / `uninstall.sh` (discovers `v3_core-*.whl` and `v3_hermes_plugin-*.whl` or source tree, installs via `uv` or `pip`, and runs `hippocampus doctor --static`).
+
+```bash
+# Linux / macOS
+bash install/install.sh --wheel-dir ./dist
+```
 
 The `install/` directory contains the **user-facing installer** for the
 Hippocampus v0.2 First User Release. It is intentionally small: every byte

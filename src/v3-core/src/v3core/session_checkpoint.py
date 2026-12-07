@@ -121,6 +121,9 @@ class SessionCheckpoint:
     turn_count: int = 0
     message_count: int = 0
     created_at: str = field(default_factory=_now_iso)
+    agent_id: str = ""
+    project_id: str = ""
+    scope: str = "session"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -140,6 +143,9 @@ class SessionCheckpoint:
             "turn_count": int(self.turn_count),
             "message_count": int(self.message_count),
             "created_at": self.created_at,
+            "agent_id": self.agent_id,
+            "project_id": self.project_id,
+            "scope": self.scope,
         }
 
     @classmethod
@@ -167,6 +173,9 @@ class SessionCheckpoint:
             turn_count=int(d.get("turn_count") or 0),
             message_count=int(d.get("message_count") or 0),
             created_at=created_str,
+            agent_id=str(d.get("agent_id") or ""),
+            project_id=str(d.get("project_id") or ""),
+            scope=str(d.get("scope") or "session"),
         )
 
     def format_context_block(self, max_chars: int = 1800) -> str:
@@ -342,27 +351,43 @@ def _write_local_list(path: Path, items: list[dict[str, Any]]) -> None:
     os.replace(tmp, path)
 
 
+def _has_pg_checkpoint_scope_cols(cur: Any) -> bool:
+    try:
+        cur.execute(
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'session_checkpoints' "
+            "AND column_name IN ('agent_id', 'project_id', 'scope')"
+        )
+        row = cur.fetchone()
+        return bool(row and int(row[0] or 0) >= 3)
+    except Exception:
+        return False
+
+
 def _row_to_checkpoint(row: Sequence[Any]) -> SessionCheckpoint:
-    return SessionCheckpoint.from_dict(
-        {
-            "checkpoint_id": row[0],
-            "session_id": row[1],
-            "parent_session_id": row[2],
-            "host": row[3],
-            "trigger": row[4],
-            "goal": row[5],
-            "summary": row[6],
-            "decisions": row[7],
-            "completed_steps": row[8],
-            "open_questions": row[9],
-            "next_steps": row[10],
-            "active_entities": row[11],
-            "evidence_refs": row[12],
-            "turn_count": row[13],
-            "message_count": row[14],
-            "created_at": row[15],
-        }
-    )
+    payload: dict[str, Any] = {
+        "checkpoint_id": row[0],
+        "session_id": row[1],
+        "parent_session_id": row[2],
+        "host": row[3],
+        "trigger": row[4],
+        "goal": row[5],
+        "summary": row[6],
+        "decisions": row[7],
+        "completed_steps": row[8],
+        "open_questions": row[9],
+        "next_steps": row[10],
+        "active_entities": row[11],
+        "evidence_refs": row[12],
+        "turn_count": row[13],
+        "message_count": row[14],
+        "created_at": row[15],
+    }
+    if len(row) >= 19:
+        payload["agent_id"] = row[16]
+        payload["project_id"] = row[17]
+        payload["scope"] = row[18]
+    return SessionCheckpoint.from_dict(payload)
 
 
 def save_checkpoint(
@@ -395,40 +420,82 @@ def save_checkpoint(
                 if conn is not None:
                     with conn.cursor() as cur:
                         if _has_pg_checkpoint_table(cur):
-                            cur.execute(
-                                """
-                                INSERT INTO public.session_checkpoints (
-                                    checkpoint_id, session_id, parent_session_id, host, trigger,
-                                    goal, summary, decisions, completed_steps, open_questions,
-                                    next_steps, active_entities, evidence_refs,
-                                    turn_count, message_count, created_at
-                                ) VALUES (
-                                    %s, %s, %s, %s, %s,
-                                    %s, %s, %s::jsonb, %s::jsonb, %s::jsonb,
-                                    %s::jsonb, %s::jsonb, %s::jsonb,
-                                    %s, %s, %s::timestamptz
+                            has_scope = _has_pg_checkpoint_scope_cols(cur)
+                            if has_scope:
+                                cur.execute(
+                                    """
+                                    INSERT INTO public.session_checkpoints (
+                                        checkpoint_id, session_id, parent_session_id, host, trigger,
+                                        goal, summary, decisions, completed_steps, open_questions,
+                                        next_steps, active_entities, evidence_refs,
+                                        turn_count, message_count, created_at,
+                                        agent_id, project_id, scope
+                                    ) VALUES (
+                                        %s, %s, %s, %s, %s,
+                                        %s, %s, %s::jsonb, %s::jsonb, %s::jsonb,
+                                        %s::jsonb, %s::jsonb, %s::jsonb,
+                                        %s, %s, %s::timestamptz,
+                                        %s, %s, %s
+                                    )
+                                    ON CONFLICT (checkpoint_id) DO NOTHING
+                                    """,
+                                    (
+                                        checkpoint.checkpoint_id,
+                                        checkpoint.session_id,
+                                        checkpoint.parent_session_id,
+                                        checkpoint.host,
+                                        checkpoint.trigger,
+                                        checkpoint.goal,
+                                        checkpoint.summary,
+                                        json.dumps(checkpoint.decisions, ensure_ascii=False),
+                                        json.dumps(checkpoint.completed_steps, ensure_ascii=False),
+                                        json.dumps(checkpoint.open_questions, ensure_ascii=False),
+                                        json.dumps(checkpoint.next_steps, ensure_ascii=False),
+                                        json.dumps(checkpoint.active_entities, ensure_ascii=False),
+                                        json.dumps(checkpoint.evidence_refs, ensure_ascii=False),
+                                        int(checkpoint.turn_count),
+                                        int(checkpoint.message_count),
+                                        checkpoint.created_at,
+                                        checkpoint.agent_id,
+                                        checkpoint.project_id,
+                                        checkpoint.scope or "session",
+                                    ),
                                 )
-                                ON CONFLICT (checkpoint_id) DO NOTHING
-                                """,
-                                (
-                                    checkpoint.checkpoint_id,
-                                    checkpoint.session_id,
-                                    checkpoint.parent_session_id,
-                                    checkpoint.host,
-                                    checkpoint.trigger,
-                                    checkpoint.goal,
-                                    checkpoint.summary,
-                                    json.dumps(checkpoint.decisions, ensure_ascii=False),
-                                    json.dumps(checkpoint.completed_steps, ensure_ascii=False),
-                                    json.dumps(checkpoint.open_questions, ensure_ascii=False),
-                                    json.dumps(checkpoint.next_steps, ensure_ascii=False),
-                                    json.dumps(checkpoint.active_entities, ensure_ascii=False),
-                                    json.dumps(checkpoint.evidence_refs, ensure_ascii=False),
-                                    int(checkpoint.turn_count),
-                                    int(checkpoint.message_count),
-                                    checkpoint.created_at,
-                                ),
-                            )
+                            else:
+                                cur.execute(
+                                    """
+                                    INSERT INTO public.session_checkpoints (
+                                        checkpoint_id, session_id, parent_session_id, host, trigger,
+                                        goal, summary, decisions, completed_steps, open_questions,
+                                        next_steps, active_entities, evidence_refs,
+                                        turn_count, message_count, created_at
+                                    ) VALUES (
+                                        %s, %s, %s, %s, %s,
+                                        %s, %s, %s::jsonb, %s::jsonb, %s::jsonb,
+                                        %s::jsonb, %s::jsonb, %s::jsonb,
+                                        %s, %s, %s::timestamptz
+                                    )
+                                    ON CONFLICT (checkpoint_id) DO NOTHING
+                                    """,
+                                    (
+                                        checkpoint.checkpoint_id,
+                                        checkpoint.session_id,
+                                        checkpoint.parent_session_id,
+                                        checkpoint.host,
+                                        checkpoint.trigger,
+                                        checkpoint.goal,
+                                        checkpoint.summary,
+                                        json.dumps(checkpoint.decisions, ensure_ascii=False),
+                                        json.dumps(checkpoint.completed_steps, ensure_ascii=False),
+                                        json.dumps(checkpoint.open_questions, ensure_ascii=False),
+                                        json.dumps(checkpoint.next_steps, ensure_ascii=False),
+                                        json.dumps(checkpoint.active_entities, ensure_ascii=False),
+                                        json.dumps(checkpoint.evidence_refs, ensure_ascii=False),
+                                        int(checkpoint.turn_count),
+                                        int(checkpoint.message_count),
+                                        checkpoint.created_at,
+                                    ),
+                                )
                             if not getattr(conn, "autocommit", False):
                                 conn.commit()
                             pg_saved = True
@@ -451,11 +518,14 @@ def load_latest_checkpoint(
     state_dir: str | Path | None = None,
     parent_session_id: str = "",
     include_parent: bool = True,
+    project_id: str = "",
+    agent_id: str = "",
 ) -> SessionCheckpoint | None:
-    """Load the latest checkpoint for ``session_id`` (or its ``parent_session_id``)."""
+    """Load latest checkpoint for ``session_id`` (or ``parent_session_id`` / project scope)."""
     candidates = [str(session_id or "").strip()]
     if include_parent and parent_session_id and str(parent_session_id).strip() not in candidates:
         candidates.append(str(parent_session_id).strip())
+    proj = str(project_id or "").strip()
 
     if pg is not None:
         try:
@@ -463,21 +533,31 @@ def load_latest_checkpoint(
                 if conn is not None:
                     with conn.cursor() as cur:
                         if _has_pg_checkpoint_table(cur):
+                            has_scope = _has_pg_checkpoint_scope_cols(cur)
+                            cols = (
+                                "checkpoint_id, session_id, parent_session_id, host, trigger, "
+                                "goal, summary, decisions, completed_steps, open_questions, "
+                                "next_steps, active_entities, evidence_refs, "
+                                "turn_count, message_count, created_at"
+                                + (", agent_id, project_id, scope" if has_scope else "")
+                            )
                             for sid in candidates:
                                 if not sid:
                                     continue
                                 cur.execute(
-                                    """
-                                    SELECT checkpoint_id, session_id, parent_session_id, host, trigger,
-                                           goal, summary, decisions, completed_steps, open_questions,
-                                           next_steps, active_entities, evidence_refs,
-                                           turn_count, message_count, created_at
-                                    FROM public.session_checkpoints
-                                    WHERE session_id = %s
-                                    ORDER BY created_at DESC
-                                    LIMIT 1
-                                    """,
+                                    f"SELECT {cols} FROM public.session_checkpoints "
+                                    "WHERE session_id = %s ORDER BY created_at DESC LIMIT 1",
                                     (sid,),
+                                )
+                                row = cur.fetchone()
+                                if row is not None:
+                                    return _row_to_checkpoint(row)
+                            if has_scope and proj:
+                                cur.execute(
+                                    f"SELECT {cols} FROM public.session_checkpoints "
+                                    "WHERE project_id = %s AND scope = 'project' "
+                                    "ORDER BY created_at DESC LIMIT 1",
+                                    (proj,),
                                 )
                                 row = cur.fetchone()
                                 if row is not None:
@@ -493,6 +573,17 @@ def load_latest_checkpoint(
                 items = _read_local_list(_local_path_for(state_dir, sid))
                 if items:
                     return SessionCheckpoint.from_dict(items[-1])
+            if proj:
+                cp_dir = Path(state_dir) / _CHECKPOINT_DIR_NAME
+                if cp_dir.is_dir():
+                    best: dict[str, Any] | None = None
+                    for fp in sorted(cp_dir.glob("*.json")):
+                        for item in _read_local_list(fp):
+                            if str(item.get("project_id") or "") == proj and str(item.get("scope") or "") == "project":
+                                if best is None or str(item.get("created_at") or "") >= str(best.get("created_at") or ""):
+                                    best = item
+                    if best is not None:
+                        return SessionCheckpoint.from_dict(best)
     return None
 
 

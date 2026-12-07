@@ -1,10 +1,12 @@
 -- =============================================================================
--- session_checkpoints — Phase 3B durable continuity checkpoints.
+-- session_checkpoints — Phase 3B / Phase 4 durable continuity checkpoints.
 --
--- Additive and idempotent by construction (CREATE TABLE / CREATE INDEX IF NOT
--- EXISTS only). Stores structured task-continuity snapshots (goal, summary,
--- decisions, completed_steps, open_questions, next_steps, active_entities,
--- evidence_refs) across pre_compress, session switch, and manual checkpoints.
+-- Additive and idempotent by construction (CREATE TABLE / CREATE INDEX /
+-- ADD COLUMN IF NOT EXISTS only). Stores structured task-continuity snapshots
+-- (goal, summary, decisions, completed_steps, open_questions, next_steps,
+-- active_entities, evidence_refs) across pre_compress, session switch, and
+-- manual checkpoints, plus Phase 4 Shared Brain scope metadata (agent_id,
+-- project_id, scope).
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS public.session_checkpoints (
@@ -23,11 +25,26 @@ CREATE TABLE IF NOT EXISTS public.session_checkpoints (
     evidence_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
     turn_count INTEGER NOT NULL DEFAULT 0,
     message_count INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    agent_id TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'session'
 );
+
+ALTER TABLE public.session_checkpoints
+    ADD COLUMN IF NOT EXISTS agent_id TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE public.session_checkpoints
+    ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE public.session_checkpoints
+    ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'session';
 
 CREATE INDEX IF NOT EXISTS session_checkpoints_session_created_idx
     ON public.session_checkpoints (session_id, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS session_checkpoints_parent_created_idx
     ON public.session_checkpoints (parent_session_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS session_checkpoints_project_scope_idx
+    ON public.session_checkpoints (project_id, scope, created_at DESC);

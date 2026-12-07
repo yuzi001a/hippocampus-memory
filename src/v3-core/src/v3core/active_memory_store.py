@@ -1089,6 +1089,15 @@ class ActiveMemoryWriter:
 
         prov = dict(provenance) if provenance else {}
 
+        # Phase 4: validate Shared Brain / Local Body scope metadata if present.
+        if any(k in prov for k in ("scope", "project_id", "agent_id")):
+            try:
+                from .memory_scope import MemoryScope
+                sc = MemoryScope.from_mapping(prov).validate()
+                prov = sc.merge_into_provenance(prov)
+            except ValueError as exc:
+                return _failed("", "", str(exc))
+
         # canonical id — preserve caller values unchanged (whitespace-only is
         # treated as empty for the "supplied" check, but the raw selected
         # memory_id is what we surface as source_id).
@@ -1240,7 +1249,14 @@ class ActiveMemoryWriter:
     def write(self, *args: Any, **kwargs: Any) -> MemoryWriteResult:
         return self.create(*args, **kwargs)
 
-    def archive(self, memory_id: str, hard: bool = False) -> MemoryArchiveResult:
+    def archive(
+        self,
+        memory_id: str,
+        hard: bool = False,
+        *,
+        actor_agent_id: Optional[str] = None,
+        actor_project_id: Optional[str] = None,
+    ) -> MemoryArchiveResult:
         """Archive (soft) or reject (hard) one canonical row.
 
         Reads all statuses. ``hard=True`` → no DELETE. Soft path UPDATEs
@@ -1268,7 +1284,7 @@ class ActiveMemoryWriter:
             try:
                 cur = lease.connection.cursor()
                 cur.execute(
-                    f"SELECT memory_id, status FROM {_TABLE} WHERE memory_id = %s",
+                    f"SELECT memory_id, status, provenance FROM {_TABLE} WHERE memory_id = %s",
                     (mid,),
                 )
                 row = cur.fetchone()
@@ -1292,6 +1308,22 @@ class ActiveMemoryWriter:
             return MemoryArchiveResult(memory_id=mid, found=False)
 
         current_status = row[1] if len(row) > 1 else ""
+        target_prov = row[2] if len(row) > 2 else {}
+
+        if actor_agent_id is not None or actor_project_id is not None:
+            from .memory_scope import MemoryScope, ReadContext, can_mutate
+            allowed, err_code = can_mutate(
+                MemoryScope.from_mapping(target_prov if isinstance(target_prov, dict) else {}),
+                ReadContext(agent_id=actor_agent_id or "", project_id=actor_project_id or ""),
+            )
+            if not allowed:
+                return MemoryArchiveResult(
+                    memory_id=mid,
+                    found=True,
+                    hard_rejected=True,
+                    status=current_status or "",
+                    error=err_code,
+                )
 
         if hard:
             return MemoryArchiveResult(
@@ -1352,6 +1384,8 @@ class ActiveMemoryWriter:
         authority: Optional[str] = None,
         source_conversation_stream_id: Optional[str] = None,
         source_qa_id: Optional[str] = None,
+        actor_agent_id: Optional[str] = None,
+        actor_project_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Correct one canonical memory: replace it, or withdraw it (M01).
 
@@ -1488,6 +1522,20 @@ class ActiveMemoryWriter:
                     if target_row is None:
                         conn.rollback()
                         return _correction_not_found(target)
+
+                    if actor_agent_id is not None or actor_project_id is not None:
+                        from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, MemoryScope, ReadContext, can_mutate
+                        target_dict = _row_to_dict(target_row)
+                        allowed, _ = can_mutate(
+                            MemoryScope.from_mapping(target_dict.get("provenance")),
+                            ReadContext(agent_id=actor_agent_id or "", project_id=actor_project_id or ""),
+                        )
+                        if not allowed:
+                            conn.rollback()
+                            return _correction_error(
+                                ERR_SCOPE_OWNERSHIP_CONFLICT,
+                                "跨 body 写保护：当前 actor 无权更正该作用域记忆",
+                            )
 
                     # 2) existing outgoing edge decides dedupe vs conflict
                     cur.execute(
@@ -2646,7 +2694,9 @@ class ActiveMemoryReader:
         self._pg = pg
         self._deadline = deadline
 
-    def search_keyword(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+    def search_keyword(
+        self, query: str, limit: int = 20, *, read_context: Any = None,
+    ) -> list[dict[str, Any]]:
         """Title / content / tags ILIKE match; status='active' only."""
         if not query:
             return []
@@ -2688,9 +2738,15 @@ class ActiveMemoryReader:
         except Exception as exc:
             logger.warning("search_keyword SQL failed: %s", exc)
             return []
-        return [_row_to_dict(r) for r in rows]
+        items = [_row_to_dict(r) for r in rows]
+        if read_context is not None:
+            from .memory_scope import filter_items_by_scope
+            items = filter_items_by_scope(items, read_context)
+        return items
 
-    def search_vector(self, q_emb: Iterable[float], limit: int = 20) -> list[dict[str, Any]]:
+    def search_vector(
+        self, q_emb: Iterable[float], limit: int = 20, *, read_context: Any = None,
+    ) -> list[dict[str, Any]]:
         """Cosine-distance ANN; status='active' AND embedding IS NOT NULL."""
         vec = list(q_emb) if q_emb is not None else []
         if not vec:
@@ -2737,6 +2793,9 @@ class ActiveMemoryReader:
             except (TypeError, ValueError):
                 row["cosine"] = 0.0
             out.append(row)
+        if read_context is not None:
+            from .memory_scope import filter_items_by_scope
+            out = filter_items_by_scope(out, read_context)
         return out
 
     def get_by_memory_id(self, memory_id: str) -> Optional[dict[str, Any]]:

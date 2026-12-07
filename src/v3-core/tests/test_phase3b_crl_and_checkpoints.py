@@ -31,6 +31,7 @@ from v3core.crl import (
     detect_from_text,
     detect_from_tool_observation,
     new_crl_state,
+    policy_from_config,
 )
 from v3core.injector import MemoryInjector
 from v3core.serve import build_handler
@@ -340,3 +341,199 @@ def test_locomo_lab_compose_bootstrap_expands_topic_v2_and_phase3b_sidecars():
     assert "CREATE TABLE IF NOT EXISTS public.memory_relations" in sql
     assert "CREATE TABLE IF NOT EXISTS public.derived_memory_invalidations" in sql
     assert "CREATE TABLE IF NOT EXISTS public.session_checkpoints" in sql
+
+
+def test_crl_budget_config_and_timeout_does_not_poison_seen_ids():
+    from v3core.config_model import from_legacy_dict, validate_config
+
+    assert RecallPolicy().budget_seconds == 8.0
+    assert policy_from_config(None).budget_seconds == 8.0
+
+    cfg = from_legacy_dict({"prefetch": {"crl_budget_seconds": 10.5}})
+    assert cfg.prefetch.crl_budget_seconds == 10.5
+    assert policy_from_config(cfg).budget_seconds == 10.5
+    assert policy_from_config({"prefetch": {"crl_budget_seconds": 12}}).budget_seconds == 12.0
+
+    for bad in (0, -3, True, "bad"):
+        assert policy_from_config({"prefetch": {"crl_budget_seconds": bad}}).budget_seconds == 8.0
+
+    bad_cfg = from_legacy_dict({"prefetch": {"crl_budget_seconds": -2}})
+    assert any("crl_budget_seconds" in w for w in validate_config(bad_cfg))
+
+    class _SometimesSlowRetriever:
+        def recall(self, query, *, limit=3, session_id="", deadline=None):
+            if deadline is not None and deadline.budget_s < 0.2:
+                time.sleep(0.08)
+                deadline.check(context="slow_crl")
+            return _sample_items()[:limit]
+
+    st = new_crl_state()
+    ev = CognitiveEvent(
+        event_type="HYPOTHESIS_CONFLICT",
+        query="PgPool 超时",
+        turn_id="t1",
+        event_id="ev_retry",
+    )
+    d_to = CognitiveRecallLoop(
+        _SometimesSlowRetriever(),
+        RecallPolicy(budget_seconds=0.05),
+    ).evaluate(ev, state=st, now=10.0)
+    assert d_to.triggered is False
+    assert d_to.reason == "retriever_timeout"
+    assert st["stats"]["evaluated"] == 1
+    assert st["stats"]["skipped_by_reason"]["retriever_timeout"] == 1
+    assert st["seen_event_ids"] == []
+
+    # Retrying the same event_id with sufficient budget succeeds
+    d_ok = CognitiveRecallLoop(
+        _SometimesSlowRetriever(),
+        RecallPolicy(budget_seconds=1.0),
+    ).evaluate(ev, state=st, now=11.0)
+    assert d_ok.triggered is True
+    assert d_ok.reason == "ok"
+    assert st["seen_event_ids"] == ["ev_retry"]
+
+    # Third call with same event_id is now deduplicated
+    d_dup = CognitiveRecallLoop(
+        _SometimesSlowRetriever(),
+        RecallPolicy(budget_seconds=1.0),
+    ).evaluate(ev, state=st, now=12.0)
+    assert d_dup.triggered is False
+    assert d_dup.reason == "duplicate_event"
+
+
+def test_crl_state_persists_across_tools_http_and_hermes_provider(tmp_path: Path):
+    from v3core.config_model import V3Config
+    from v3core.tools.api_get import handle_v3_get
+    from v3core.tools.api_manage import handle_v3_manage
+
+    cfg = V3Config(mode="local", base_path=str(tmp_path), pg=None)
+    core = V3Core(effective_config=cfg)
+    core.prefetch = lambda q, limit=5, deadline=None: _sample_items()[:limit]
+
+    # 1. Omitted session_id + empty _active_session_id -> must read/write same __default__ state
+    r1 = json.loads(handle_v3_manage(
+        {
+            "action": "crl_evaluate",
+            "event_type": "HYPOTHESIS_CONFLICT",
+            "query": "PgPool 超时",
+            "turn_id": "t1",
+            "event_id": "e1",
+        },
+        core=core,
+    ))
+    assert r1["success"] is True
+    assert r1["decision"]["triggered"] is True
+
+    r2 = json.loads(handle_v3_manage(
+        {
+            "action": "crl_evaluate",
+            "event_type": "NEW_ENTITY",
+            "query": "JetStream",
+            "turn_id": "t1",
+            "event_id": "e2",
+        },
+        core=core,
+    ))
+    assert r2["decision"]["triggered"] is False
+    assert r2["decision"]["reason"] == "cooldown_active"
+
+    r3 = json.loads(handle_v3_manage(
+        {
+            "action": "crl_evaluate",
+            "event_type": "HYPOTHESIS_CONFLICT",
+            "query": "PgPool 超时",
+            "turn_id": "t1",
+            "event_id": "e1",
+        },
+        core=core,
+    ))
+    assert r3["decision"]["triggered"] is False
+    assert r3["decision"]["reason"] == "duplicate_event"
+
+    st = json.loads(handle_v3_get({"target": "crl_status"}, core=core))
+    assert st["success"] is True
+    assert st["budget_seconds"] == 8.0
+    assert st["auto_recalls_in_turn"] == 1
+    assert st["stats"]["evaluated"] == 3
+    assert st["stats"]["triggered"] == 1
+    assert st["stats"]["skipped_by_reason"]["cooldown_active"] == 1
+    assert st["stats"]["skipped_by_reason"]["duplicate_event"] == 1
+
+    # 2. Per-call budget_seconds override via v3_manage
+    def _slow_prefetch(q, limit=5, deadline=None):
+        if deadline is not None and deadline.budget_s < 0.2:
+            time.sleep(0.08)
+            deadline.check(context="slow_tool")
+        return [{
+            "source_id": "slow_recovered_1",
+            "title": "慢速恢复记忆",
+            "content": "预算放大后成功召回",
+            "kind": "topic",
+            "score": 0.91,
+        }]
+
+    core.prefetch = _slow_prefetch
+    r_to = json.loads(handle_v3_manage(
+        {
+            "action": "crl_evaluate",
+            "event_type": "EXPLICIT_MEMORY_CUE",
+            "query": "Topic V2",
+            "event_id": "e_budget",
+            "budget_seconds": 0.05,
+        },
+        core=core,
+    ))
+    assert r_to["decision"]["triggered"] is False
+    assert r_to["decision"]["reason"] == "retriever_timeout"
+
+    r_ok = json.loads(handle_v3_manage(
+        {
+            "action": "crl_evaluate",
+            "event_type": "EXPLICIT_MEMORY_CUE",
+            "query": "Topic V2",
+            "event_id": "e_budget",
+            "budget_seconds": 1.0,
+        },
+        core=core,
+    ))
+    assert r_ok["decision"]["triggered"] is True
+    assert r_ok["decision"]["reason"] == "ok"
+
+    # 3. HTTP Bridge POST /crl/evaluate + POST /tool v3_get(crl_status) without session_id
+    from http.server import ThreadingHTTPServer
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(core))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/crl/evaluate",
+            body=json.dumps({
+                "event_type": "EXPLICIT_MEMORY_CUE",
+                "query": "NATS JetStream",
+                "budget_seconds": 1.0,
+            }),
+            headers={"Content-Type": "application/json"},
+        )
+        hr1 = json.loads(conn.getresponse().read().decode("utf-8"))
+        assert hr1["ok"] is True
+
+        conn.request(
+            "POST",
+            "/tool",
+            body=json.dumps({"name": "v3_get", "args": {"target": "crl_status"}}),
+            headers={"Content-Type": "application/json"},
+        )
+        hr2 = json.loads(conn.getresponse().read().decode("utf-8"))
+        assert hr2["ok"] is True
+        hr2_res = json.loads(hr2["result"])
+        assert hr2_res["stats"]["evaluated"] >= 6
+        assert hr2_res["budget_seconds"] == 8.0
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -41,15 +41,18 @@ def _get_conn(pg):
     return pg._connect() if hasattr(pg, "_connect") else pg
 
 
-def ensure_table(pg) -> bool:
+def ensure_table(pg, dim: int = 1024) -> bool:
     """确保 yin_paragraphs 表存在。"""
     conn = _get_conn(pg)
     if not conn:
         return False
     try:
+        from .vector_dim import render_ddl_for_vector_dim
+
+        ddl = render_ddl_for_vector_dim(_SCHEMA_SQL, dim)
         with conn.cursor() as cur:
             cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            cur.execute(_SCHEMA_SQL)
+            cur.execute(ddl)
         conn.commit()
         return True
     except Exception as e:
@@ -70,7 +73,13 @@ def ingest_yin(yin_content: str, yin_version: str, pg, embed_cfg: dict | None = 
     conn = _get_conn(pg)
     if not conn:
         return 0
-    ensure_table(pg)
+    dim_val = 1024
+    if isinstance(embed_cfg, dict) and embed_cfg.get("dim"):
+        try:
+            dim_val = int(embed_cfg["dim"])
+        except (TypeError, ValueError):
+            dim_val = 1024
+    ensure_table(pg, dim=dim_val)
 
     # 解析 fingerprint: 有 embed_cfg 即校验合法性.
     fp = ""

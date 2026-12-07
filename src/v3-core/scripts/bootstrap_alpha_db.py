@@ -230,7 +230,7 @@ def _enforce_production_boundary(parsed: dict[str, Any], args: argparse.Namespac
 # ---------------------------------------------------------------------------
 
 
-def load_alpha_ddl(repo_root: Path) -> tuple[str, list[str]]:
+def load_alpha_ddl(repo_root: Path, *, embed_dim: int = 1024) -> tuple[str, list[str]]:
     """Load and concatenate alpha_bootstrap.sql + explicit_memories.sql.
 
     Returns the combined DDL string and the list of include paths actually
@@ -263,6 +263,13 @@ def load_alpha_ddl(repo_root: Path) -> tuple[str, list[str]]:
     pieces.append(bootstrap_sql[cursor:])
 
     combined = "".join(pieces)
+    if embed_dim != 1024:
+        src_dir = repo_root / "src" / "v3-core" / "src"
+        if str(src_dir) not in sys.path:
+            sys.path.insert(0, str(src_dir))
+        from v3core.vector_dim import render_ddl_for_vector_dim
+
+        combined = render_ddl_for_vector_dim(combined, embed_dim)
     return combined, includes_resolved
 
 
@@ -350,6 +357,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="只解析 + 装载 DDL, 不连接数据库。常用于 CI / 合同测试。",
     )
     p.add_argument(
+        "--embed-dim",
+        type=int,
+        default=1024,
+        help="Target pgvector dimension (32..4096, default 1024).",
+    )
+    p.add_argument(
         "--log-level",
         default=os.environ.get("V3CORE_BOOTSTRAP_LOG", "INFO"),
     )
@@ -433,8 +446,8 @@ def main(argv: list[str] | None = None) -> int:
         return 4
 
     try:
-        ddl, includes = load_alpha_ddl(repo_root)
-    except FileNotFoundError as e:
+        ddl, includes = load_alpha_ddl(repo_root, embed_dim=int(getattr(args, "embed_dim", 1024)))
+    except (FileNotFoundError, ValueError) as e:
         print(json.dumps({"status": "error", "stage": "load_ddl", "detail": str(e)}))
         return 4
 
