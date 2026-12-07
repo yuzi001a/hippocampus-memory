@@ -915,6 +915,8 @@ class V3HermesProvider(MemoryProvider):
                 new_context = self.get_session_context(new_session_id)
                 if new_context is not None:
                     new_context.summary_lifecycle["state"] = "active"
+                    if parent_session_id:
+                        new_context.parent_session_id = str(parent_session_id)
             logger.info(
                 "on_session_switch → %s (parent=%s, reset=%s, rewound=%s)",
                 new_session_id, parent_session_id, reset, rewound,
@@ -923,7 +925,7 @@ class V3HermesProvider(MemoryProvider):
             logger.debug("on_session_switch 失败: %s", _safe_err(e))
 
     def on_pre_compress(self, messages) -> str:
-        """压缩前 — 先卸大工具输出，再从清理后的消息捞高信号"""
+        """压缩前 — 先卸大工具输出，持久化 SessionCheckpoint，再返回高信号连续性块"""
         if not self._core:
             return ""
         try:
@@ -933,13 +935,63 @@ class V3HermesProvider(MemoryProvider):
                 context.summary_lifecycle["state"] = "pre_compress"
             if session_id:
                 self._core.offload_messages(session_id, messages)
+            cp_block = ""
+            save_cp = getattr(self._core, "save_session_checkpoint", None)
+            if session_id and callable(save_cp):
+                try:
+                    cp_res = save_cp(
+                        session_id,
+                        messages=messages,
+                        parent_session_id=getattr(context, "parent_session_id", "") if context else "",
+                        host="hermes",
+                        trigger="pre_compress",
+                    )
+                    cp_dict = (cp_res or {}).get("checkpoint") if isinstance(cp_res, dict) else None
+                    if isinstance(cp_dict, dict):
+                        from v3core.session_checkpoint import SessionCheckpoint
+                        cp_block = SessionCheckpoint.from_dict(cp_dict).format_context_block(max_chars=1600)
+                except Exception as cp_exc:
+                    logger.debug("on_pre_compress checkpoint 保存跳过: %s", _safe_err(cp_exc))
             snippets = self._core.get_high_signal_snippets(messages)
             if context is not None:
                 context.summary_lifecycle["state"] = "active"
-            return snippets
+            parts = [p for p in (cp_block, snippets) if p]
+            return "\n\n".join(parts)
         except Exception as e:
             logger.debug("on_pre_compress 失败: %s", _safe_err(e))
             return ""
+
+    def on_tool_result(
+        self,
+        tool_name: str,
+        result: str,
+        *,
+        session_id: str = "",
+        is_error: bool = False,
+        turn_id: str = "",
+        **kwargs,
+    ) -> str:
+        """工具结果后置 CRL 钩子 — fail-open，必要时返回紧凑回忆块"""
+        if not self._core:
+            return ""
+        try:
+            observe = getattr(self._core, "observe_tool_result", None)
+            if not callable(observe):
+                return ""
+            sid = session_id or getattr(self, "_current_session_id", "") or ""
+            dec = observe(
+                tool_name,
+                result,
+                session_id=sid,
+                turn_id=turn_id,
+                is_error=is_error,
+                context_hint=str(kwargs.get("context_hint") or ""),
+            )
+            if isinstance(dec, dict) and dec.get("triggered"):
+                return str(dec.get("block") or "")
+        except Exception as e:
+            logger.debug("on_tool_result CRL 失败 (fail-open): %s", _safe_err(e))
+        return ""
 
     # ── backup ──
 

@@ -34,8 +34,24 @@ class V3SessionContext:
     turn: int = 0
     checkpoint_count: int = 0
     msg_counter: int = 0
+    parent_session_id: str = ""
     summary_lifecycle: dict[str, Any] = field(
         default_factory=lambda: {"state": "active", "pending": 0}
+    )
+    crl_state: dict[str, Any] = field(
+        default_factory=lambda: {
+            "turn_id": "",
+            "auto_recalls_in_turn": 0,
+            "last_recall_ts": 0.0,
+            "seen_event_ids": [],
+            "injected_fingerprints": [],
+            "stats": {
+                "evaluated": 0,
+                "triggered": 0,
+                "injected": 0,
+                "skipped_by_reason": {},
+            },
+        }
     )
     # Per-session identity set of message keys already seen by sync_turn.
     #

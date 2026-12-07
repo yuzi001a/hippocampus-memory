@@ -27,6 +27,8 @@ CAPABILITIES: dict[str, str] = {
     "tools": "v1",
     "source_read": "v1",
     "status": "v1",
+    "crl": "v1",
+    "checkpoints": "v1",
 }
 
 # Event payload fields.  ``session_id`` + an event id are required; every

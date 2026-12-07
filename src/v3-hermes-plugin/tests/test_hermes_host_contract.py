@@ -454,3 +454,38 @@ def test_prefetch_cold_start_lazy_initializes_when_available(monkeypatch, caplog
     caplog.set_level(logging.WARNING, logger="v3hermes")
     assert provider2.prefetch("cold query", session_id="s-miss") == ""
     assert any("V3Core 未初始化" in r.getMessage() and "not_initialized" in r.getMessage() for r in caplog.records)
+
+
+def test_phase3b_pre_compress_saves_checkpoint_and_on_tool_result_is_fail_open(tmp_path: Path):
+    """Phase 3B: on_pre_compress keeps v1 API while saving SessionCheckpoint; on_tool_result fails open."""
+    from v3core import V3Core
+    from v3core.config_model import V3Config
+
+    assert v3hermes.V3HermesProvider.pre_compress_checkpoint_api_version == 1
+    cfg = V3Config(mode="local", base_path=str(tmp_path), pg=None)
+    core = V3Core(effective_config=cfg)
+    core.prefetch = lambda q, limit=5, deadline=None: [
+        {"source_id": "qa_1", "title": "PgPool", "content": "需要排空队列", "kind": "qa", "score": 0.9}
+    ]
+    provider = _provider(core=core)
+    provider._current_session_id = "s-parent"
+    provider.on_session_switch("s-child", parent_session_id="s-parent")
+
+    ctx = provider.get_session_context("s-child")
+    assert ctx.parent_session_id == "s-parent"
+
+    msgs = [
+        {"role": "user", "content": "请完成 Phase 3B 发布"},
+        {"role": "assistant", "content": "决定保留 v1 压缩契约，已完成 CRL 引擎。"},
+    ]
+    block = provider.on_pre_compress(msgs)
+    assert "[任务检查点恢复]" in block
+    assert core.get_latest_session_checkpoint("s-child") is not None
+
+    crl_block = provider.on_tool_result("pytest", "AssertionError: PgPool 队列冲突", is_error=True, turn_id="t1")
+    assert "[CRL 主动回忆 | HYPOTHESIS_CONFLICT]" in crl_block
+
+    # Fail-open when observe_tool_result raises
+    core.observe_tool_result = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+    assert provider.on_tool_result("pytest", "AssertionError", is_error=True) == ""
+

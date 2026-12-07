@@ -144,6 +144,7 @@ class MemoryInjector:
         self._strategy = strategy
         self._last_identity_injected: str = ""  # 去重
         self._last_situation_injected: str = ""  # 去重（手帐机制 C）
+        self._last_checkpoint_id: str = ""  # 去重（Phase 3B session checkpoint）
         # 首轮召回 session 幂等：已成功组装首轮的 session 集合
         self._first_round_done: set[str] = set()
         # M03: last first-round recall saw a degraded (unreadable) invalidation
@@ -208,6 +209,9 @@ class MemoryInjector:
         try:
             identity = self._get_identity(context)
             situation = self._get_situation(context)  # 手帐机制 C
+            checkpoint_id_candidate, checkpoint_block = self._get_session_checkpoint(
+                session_id, context
+            )
             if deadline is not None:
                 deadline.check(context="after identity/situation")
         except PrefetchDeadlineExceeded:
@@ -296,6 +300,11 @@ class MemoryInjector:
         # 首轮召回永远排在 query recall 之后 (与设计契约一致 — 头部与首轮单元
         # 在最终组装阶段原子加入).
         parts_ordered = self._order_parts(identity, situation, recall, "")
+        if checkpoint_block:
+            if self._strategy == STRATEGY_RECALL_FIRST:
+                parts_ordered = [recall, checkpoint_block, situation, identity, ""]
+            else:
+                parts_ordered = [identity, situation, checkpoint_block, recall, ""]
         chosen: list[str] = []
         seen_parts: set[str] = set()
         budget = max_chars
@@ -315,6 +324,11 @@ class MemoryInjector:
             chosen.append(p)
             seen_parts.add(p)
             budget -= sep_cost + len(p)
+            if checkpoint_block and p == checkpoint_block and checkpoint_id_candidate:
+                if context is not None:
+                    context.injection_dedupe["last_checkpoint_id"] = checkpoint_id_candidate
+                else:
+                    self._last_checkpoint_id = checkpoint_id_candidate
 
         # ── 首轮单元最终组装: header + 每个 unit 独立按完整预算竞争
         # 1) header 必须搭配至少一个 unit 原子评估 (避免 orphan header 输出);
@@ -430,6 +444,42 @@ class MemoryInjector:
         if self._strategy == STRATEGY_RECALL_FIRST:
             return [recall, situation, identity, first]
         return [identity, situation, recall, first]
+
+    def _get_session_checkpoint(self, session_id: str, context=None) -> tuple[str, str]:
+        """Read latest session/parent checkpoint and dedupe by checkpoint_id."""
+        if not session_id:
+            return "", ""
+        try:
+            cfg = getattr(self._core, "_config", None) or getattr(self._core, "config", None)
+            pf = cfg.get("prefetch") if isinstance(cfg, dict) else getattr(cfg, "prefetch", None)
+            if pf is not None:
+                enabled = pf.get("include_session_checkpoint", True) if isinstance(pf, dict) else getattr(pf, "include_session_checkpoint", True)
+                if enabled is False:
+                    return "", ""
+            getter = getattr(self._core, "get_latest_session_checkpoint", None)
+            if not callable(getter):
+                return "", ""
+            parent_sid = getattr(context, "parent_session_id", "") if context is not None else ""
+            raw = getter(session_id, parent_session_id=parent_sid, include_parent=True)
+            if not isinstance(raw, dict):
+                return "", ""
+            cp_id = str(raw.get("checkpoint_id") or "").strip()
+            if not cp_id:
+                return "", ""
+            last_id = (
+                str(context.injection_dedupe.get("last_checkpoint_id") or "")
+                if context is not None
+                else self._last_checkpoint_id
+            )
+            if cp_id == last_id:
+                return "", ""
+            from .session_checkpoint import SessionCheckpoint
+
+            block = SessionCheckpoint.from_dict(raw).format_context_block(max_chars=1800)
+            return (cp_id, block) if block else ("", "")
+        except Exception as exc:
+            logger.debug("injector _get_session_checkpoint 跳过: %s", exc)
+            return "", ""
 
     # ── 首轮召回 ────────────────────────────────────────────────────────────
 

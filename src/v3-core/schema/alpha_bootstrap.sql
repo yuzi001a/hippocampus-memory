@@ -480,6 +480,11 @@ CREATE INDEX IF NOT EXISTS yin_history_is_current_idx
 -- -----------------------------------------------------------------------------
 -- >>> ALPHA_BOOTSTRAP_INCLUDE: schema/topic_claims.sql <<<
 
+-- -----------------------------------------------------------------------------
+-- session_checkpoints — Phase 3B durable continuity checkpoints.
+-- -----------------------------------------------------------------------------
+-- >>> ALPHA_BOOTSTRAP_INCLUDE: schema/session_checkpoints.sql <<<
+
 COMMIT;
 
 -- =============================================================================

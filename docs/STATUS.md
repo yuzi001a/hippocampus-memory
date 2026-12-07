@@ -123,11 +123,13 @@ The host-adapter milestone is complete enough to stop making integrations the de
 - **Phase 3A — Temporal Depth (`v4.5.0`)**:
   - **M04-2 interval queries**: `ActiveMemoryReader.read_version(..., from_ts=..., to_ts=..., basis='recorded'|'effective')` + `v3_get(target='memory'|'hm')` return single-snapshot ordered `segments` and `transitions` over `[from_ts, to_ts]`, preserving fail-closed `EFFECTIVE_TIME_INDETERMINATE` and `NO_VERSION_IN_INTERVAL`.
   - **Topic V2 `effective_at` & claim timeline**: additive `public.topic_claims.effective_at`, `v3_topic_correct(..., effective_at=...)`, `query_topic_claims_timeline()` / `v3_get(target='topic_timeline')`, and `topics-v2 --timeline`.
+- **Phase 3B — CRL & Long-Task Continuity (`v4.6.0`)**:
+  - **Cognitive Recall Loop (`v3core.crl`)**: 7 event types, zero-LLM detectors, bounded policy (max 2 auto-recalls/turn, 30s cooldown, `EXPLICIT_MEMORY_CUE` bypass, `PrefetchDeadline` fail-open), wired into `V3Core`, `V3HermesProvider.on_tool_result`, `v3_manage(action='crl_evaluate')` / `v3_get(target='crl_status')`, and `POST /crl/evaluate`.
+  - **Session Checkpoints (`v3core.session_checkpoint`)**: additive `public.session_checkpoints` + atomic local JSON dual-store, `on_pre_compress` checkpoint persistence (preserving v1 API), `MemoryInjector` continuity injection + `parent_session_id` handoff, `v3_manage(action='checkpoint')` / `v3_get(target='checkpoint')`, `GET/POST /checkpoints`, and LoCoMo lab full-sidecar bootstrap parity — see [CRL-AND-CHECKPOINTS.md](CRL-AND-CHECKPOINTS.md).
 
 **Next development phases:**
 
-1. **CRL & Long-Task Continuity (`v4.6.x`, Phase 3B)**: Cognitive Recall Loop (CRL) production hooks + session checkpoints + re-running LoCoMo / three-layer eval baselines on Topic V2.
-2. **Shared Brain + Local Bodies (Phase 4)**: multi-writer `agent`/`project`/`scope` boundaries, configurable embedding dimensions, and cross-platform packaging toward Beta / v1.0.
+1. **Shared Brain + Local Bodies (Phase 4)**: multi-writer `agent`/`project`/`scope` boundaries, configurable embedding dimensions, and cross-platform packaging toward Beta / v1.0.
 
 ## Research signal
 

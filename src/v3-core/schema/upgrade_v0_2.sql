@@ -238,6 +238,11 @@ CREATE INDEX IF NOT EXISTS conversation_stream_session_source_idx
 -- >>> ALPHA_BOOTSTRAP_INCLUDE: schema/topic_claims.sql <<<
 
 -- -----------------------------------------------------------------------------
+-- session_checkpoints — Phase 3B durable continuity checkpoints.
+-- -----------------------------------------------------------------------------
+-- >>> ALPHA_BOOTSTRAP_INCLUDE: schema/session_checkpoints.sql <<<
+
+-- -----------------------------------------------------------------------------
 -- v0.4 — the cumulative schema revision this upgrade brings an existing
 -- install to. Recorded LAST, inside the same transaction, so the row can only
 -- exist if every statement above committed.
