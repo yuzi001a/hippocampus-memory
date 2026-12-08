@@ -3458,7 +3458,13 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
     8) benchmark_v490.run_pg_ab_benchmark on disposable PG16.
     """
     import os
-    from datetime import datetime, timezone
+    import sys
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    eval_root = str(Path(__file__).resolve().parents[1])
+    if eval_root not in sys.path:
+        sys.path.insert(0, eval_root)
     from eval.locomo_recall_v2.benchmark_v490 import run_pg_ab_benchmark
     from v3core import recall_pool as rp
     from v3core.active_memory_store import (
@@ -3476,9 +3482,16 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
     # Seed QA row + bloated topic with active & superseded claims + NULL explicit_memory
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
+        cur.execute("DELETE FROM public.topic_claim_evidence")
+        cur.execute("DELETE FROM public.topic_claims")
+        cur.execute("DELETE FROM public.topics")
+        cur.execute("DELETE FROM public.derived_memory_invalidations")
+        cur.execute("DELETE FROM public.memory_relations")
+        cur.execute("DELETE FROM public.explicit_memories")
+        cur.execute("DELETE FROM public.yin_paragraphs")
         cur.execute(
-            "INSERT INTO public.qa_pairs (id, session_id, question, answer) "
-            "VALUES (9001, 's_v490', '旧方案是什么', '旧方案是直接重连') "
+            "INSERT INTO public.qa_pairs (id, source_id, session_id, question, answer) "
+            "VALUES (9001, 'qa_v490_9001', 's_v490', '旧方案是什么', '旧方案是直接重连') "
             "ON CONFLICT (id) DO NOTHING"
         )
         cur.execute(
@@ -3536,7 +3549,7 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
                 "explicit_memories",
                 embed_cfg={"endpoint": "http://mock", "model": "bge-m3", "_fingerprint": "fp_pg16", "dim": 1024},
                 apply=True,
-                limit=50,
+                limit=500,
             )
             assert st_bf.repaired >= 1
         finally:
@@ -3597,7 +3610,7 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
     iv = reader.read_version(
         m0.memory_id,
         from_ts="2026-01-01T00:00:00+00:00",
-        to_ts=datetime.now(timezone.utc).isoformat(),
+        to_ts=(datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(),
         basis="recorded",
     )
     assert iv["success"] is True
@@ -3620,6 +3633,9 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
         },
         pool=pg_pool,
         effective_config={"basePath": str(tmp_path)},
+        embed_fn=_EMBED_FN,
+        embed_model="p49-fp",
+        runtime_context=True,
     ))
     assert tc_res["success"] is True
     tl = query_topic_claims_timeline(
@@ -3631,7 +3647,7 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
         state_dir=tmp_path,
     )
     assert tl["success"] is True
-    assert any("并校验健康" in c["claim_text"] for c in tl["claims"])
+    assert any("并校验健康" in c["claim_text"] for c in tl["claims_in_interval"])
 
     # 8) Disposable PG16 A/B benchmark
     dsn = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "")

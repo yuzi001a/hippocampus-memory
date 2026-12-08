@@ -393,7 +393,13 @@ def run_pg_ab_benchmark(dsn: str) -> dict[str, Any]:
 
     conn = psycopg2.connect(dsn)
     try:
-        lab.bootstrap_schema(conn, str(Path(__file__).resolve().parents[3]))
+        repo_root = Path(__file__).resolve().parents[4]
+        if not (repo_root / "src" / "v3-core" / "schema").is_dir():
+            repo_root = next(
+                (p for p in Path(__file__).resolve().parents if (p / "src" / "v3-core" / "schema").is_dir()),
+                Path(__file__).resolve().parents[4],
+            )
+        lab.bootstrap_schema(conn, str(repo_root))
         conn.commit()
         with conn.cursor() as cur:
             for t in topics:
