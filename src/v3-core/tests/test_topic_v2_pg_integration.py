@@ -3887,6 +3887,55 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
         assert "历史演变 (Superseded):" in hit_hist.content
         assert "内存碎片过高" in hit_hist.content
 
+        # v4.11.2 TopicRecall.enrich_matches_with_claims parity + LLM grounding guard on real PG16
+        from v3core.topic_recall import TopicRecall
+
+        tr_enriched = TopicRecall(pool=pg_pool).enrich_matches_with_claims(
+            "以前为什么放弃 Memcached-V411？",
+            [(0.9, {"id": target_tid, "title": "缓存", "summary": "", "body": "raw"})],
+        )
+        assert tr_enriched[0][1]["temporal_intent"] == "historical"
+        assert tr_enriched[0][1]["superseded_claims"]
+        assert "历史演变 (Superseded):" in tr_enriched[0][1]["body"]
+
+        qa_param = _insert_qa(
+            pg_pool,
+            source_id=f"{_QA_PREFIX}v411_param",
+            session_id="sess_v411",
+            turn_id=3,
+            question="时间线核查结果如何？",
+            answer="调用 as_of=2026-12-09T00:00:00+08:00 核查无误。",
+            ts=t_now,
+        )
+        consolidate_pg_incremental(
+            pg_store,
+            embed_fn=_EMBED_FN,
+            llm_fn=lambda _m: json.dumps(
+                {
+                    "action": "attach",
+                    "target_topic_id": target_tid,
+                    "topic_title": "缓存",
+                    "update_type": "add",
+                    "claim_text": "核查 as_of=2026-12-09T00:00:00+08:00 通过",
+                    "effective_at": "2026-12-09T00:00:00+08:00",
+                    "keywords": ["timeline"],
+                }
+            ),
+            state_dir=tmp_path / "v411_state",
+            dry_run=False,
+            embed_model="v411-fp",
+        )
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "SELECT c.effective_at FROM public.topic_claims c "
+                "JOIN public.topic_claim_evidence e ON e.claim_id = c.claim_id "
+                "WHERE e.qa_id = %s",
+                (qa_param,),
+            )
+            param_rows = cur.fetchall()
+        assert param_rows and all(r[0] is None for r in param_rows)
+
         # 3) Real PG16 bloated-topic compaction (dry-run, apply, idempotency, numeric guard)
         with pg_pool.lease() as lease:
             cur = lease.connection.cursor()

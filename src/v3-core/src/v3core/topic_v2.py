@@ -387,7 +387,7 @@ _EFF_ISO_TS_RE = re.compile(
     r"\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2}))\b"
 )
 _EFF_ZH_DATE_CUE_RE = re.compile(
-    r"(?:自|从|于|将于|起自|生效(?:时间|日期)?[为：:]?)\s*(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?"
+    r"(?P<cue>自|从|于|将于|起自|生效(?:时间|日期)?[为：:]?)\s*(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?"
 )
 _EFF_EN_DATE_CUE_RE = re.compile(
     r"\b(?:effective(?:\s+(?:from|on|as\s+of))?|starting(?:\s+on)?|since|as\s+of|from)\s+(\d{4})-(\d{1,2})-(\d{1,2})\b",
@@ -395,6 +395,14 @@ _EFF_EN_DATE_CUE_RE = re.compile(
 )
 _EFF_TRANSITION_VERB_RE = re.compile(
     r"(?:生效|启用|上线|切换|改为|改用|采用|废弃|迁移|定于|开始|发布|升级|停止|effective|switch|migrat|deprecat|adopt|launch|rollout|cutoff|start)",
+    re.I,
+)
+_EFF_PARAM_PREFIX_RE = re.compile(
+    r"(?:as_of|from_ts|to_ts|updated_at|created_at|timestamp|superseded_at|last_at|effective_at_count|scanned)\s*[:=]\s*['\"]?$",
+    re.I,
+)
+_EFF_LOCAL_CUE_RE = re.compile(
+    r"(?:生效|起实施|起启用|起采用|起切换|起改为|起改用|正式上线|正式启用|正式切换|改为|改用|采用|切换|启用|上线|实施|迁移|发布|废弃|停止|effective|starting|in\s+effect|switch|migrat|adopt|launch|rollout|deprecat)",
     re.I,
 )
 _EFF_STANDALONE_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
@@ -408,23 +416,47 @@ _EFF_NOW_EN_RE = re.compile(
 )
 
 
-def _normalize_effective_at(raw: str, *, anchor_ts: str = "") -> str:
-    """Normalize an explicit ISO-8601 or YYYY-MM-DD string; fail-closed to ''."""
+def _has_non_effective_prefix(src: str, start_idx: int) -> bool:
+    prefix = src[max(0, start_idx - 36) : start_idx]
+    return bool(_EFF_PARAM_PREFIX_RE.search(prefix))
+
+
+def _normalize_effective_at(
+    raw: str,
+    *,
+    anchor_ts: str = "",
+    now: datetime | None = None,
+    allow_future: bool = False,
+) -> str:
+    """Normalize an explicit ISO-8601 or YYYY-MM-DD string; fail-closed on invalid/future."""
     s = str(raw or "").strip()
     if not s:
         return ""
+    anchor_dt = _parse_iso_ts(anchor_ts)
+    ref_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+    upper_bound = (max(anchor_dt, ref_now) if anchor_dt is not None else ref_now) + timedelta(days=1)
+
     dt = _parse_iso_ts(s)
     if dt is not None and dt.tzinfo is not None:
-        return dt.isoformat()
+        dt_utc = dt.astimezone(timezone.utc)
+        if not allow_future and dt_utc > upper_bound:
+            return ""
+        return dt_utc.isoformat()
     m_date = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
     if m_date:
         try:
             y, mo, d = int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3))
             if not (2000 <= y <= 2100):
                 return ""
-            anchor_dt = _parse_iso_ts(anchor_ts)
             tz = anchor_dt.tzinfo if (anchor_dt is not None and anchor_dt.tzinfo is not None) else timezone.utc
-            return datetime(y, mo, d, 0, 0, 0, tzinfo=tz).isoformat()
+            dt_utc = datetime(y, mo, d, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+            if not allow_future and dt_utc > upper_bound:
+                return ""
+            return dt_utc.isoformat()
         except ValueError:
             return ""
     return ""
@@ -437,7 +469,7 @@ def extract_explicit_effective_at(
     now: datetime | None = None,
     allow_future: bool = False,
 ) -> str:
-    """Extract verifiable ``effective_at`` ONLY from explicit dates or effective-now cues."""
+    """Extract verifiable ``effective_at`` ONLY from grounded local effective-time cues."""
     src = str(text or "").strip()
     if not src:
         return ""
@@ -458,38 +490,62 @@ def extract_explicit_effective_at(
             return ""
         return dt_utc.isoformat()
 
-    m_iso = _EFF_ISO_TS_RE.search(src)
-    if m_iso:
-        norm = _normalize_effective_at(m_iso.group(1), anchor_ts=anchor_ts)
+    for m_iso in _EFF_ISO_TS_RE.finditer(src):
+        if _has_non_effective_prefix(src, m_iso.start()):
+            continue
+        ctx = src[max(0, m_iso.start() - 24) : min(len(src), m_iso.end() + 24)]
+        if not _EFF_LOCAL_CUE_RE.search(ctx):
+            continue
+        norm = _normalize_effective_at(
+            m_iso.group(1), anchor_ts=anchor_ts, now=ref_now, allow_future=allow_future
+        )
         if norm:
-            accepted = _accept_dt(_parse_iso_ts(norm))
-            if accepted:
-                return accepted
+            return norm
 
-    for pat in (_EFF_ZH_DATE_CUE_RE, _EFF_EN_DATE_CUE_RE):
-        m_cue = pat.search(src)
-        if m_cue:
+    for m_cue in _EFF_ZH_DATE_CUE_RE.finditer(src):
+        if _has_non_effective_prefix(src, m_cue.start()):
+            continue
+        cue_kw = str(m_cue.group("cue") or "")
+        if not any(k in cue_kw for k in ("生效", "起自", "将于")):
+            ctx = src[max(0, m_cue.start() - 12) : min(len(src), m_cue.end() + 24)]
+            if not _EFF_LOCAL_CUE_RE.search(ctx):
+                continue
+        try:
+            y, mo, d = int(m_cue.group(2)), int(m_cue.group(3)), int(m_cue.group(4))
+            if 2000 <= y <= 2100:
+                accepted = _accept_dt(datetime(y, mo, d, 0, 0, 0, tzinfo=tz))
+                if accepted:
+                    return accepted
+        except ValueError:
+            pass
+
+    for m_cue in _EFF_EN_DATE_CUE_RE.finditer(src):
+        if _has_non_effective_prefix(src, m_cue.start()):
+            continue
+        try:
+            y, mo, d = int(m_cue.group(1)), int(m_cue.group(2)), int(m_cue.group(3))
+            if 2000 <= y <= 2100:
+                accepted = _accept_dt(datetime(y, mo, d, 0, 0, 0, tzinfo=tz))
+                if accepted:
+                    return accepted
+        except ValueError:
+            pass
+
+    for pat in (_EFF_STANDALONE_ISO_DATE_RE, _EFF_STANDALONE_ZH_DATE_RE):
+        for m_sd in pat.finditer(src):
+            if _has_non_effective_prefix(src, m_sd.start()):
+                continue
+            ctx = src[max(0, m_sd.start() - 24) : min(len(src), m_sd.end() + 24)]
+            if not _EFF_LOCAL_CUE_RE.search(ctx):
+                continue
             try:
-                y, mo, d = int(m_cue.group(1)), int(m_cue.group(2)), int(m_cue.group(3))
+                y, mo, d = int(m_sd.group(1)), int(m_sd.group(2)), int(m_sd.group(3))
                 if 2000 <= y <= 2100:
                     accepted = _accept_dt(datetime(y, mo, d, 0, 0, 0, tzinfo=tz))
                     if accepted:
                         return accepted
             except ValueError:
                 pass
-
-    if _EFF_TRANSITION_VERB_RE.search(src):
-        for pat in (_EFF_STANDALONE_ISO_DATE_RE, _EFF_STANDALONE_ZH_DATE_RE):
-            m_sd = pat.search(src)
-            if m_sd:
-                try:
-                    y, mo, d = int(m_sd.group(1)), int(m_sd.group(2)), int(m_sd.group(3))
-                    if 2000 <= y <= 2100:
-                        accepted = _accept_dt(datetime(y, mo, d, 0, 0, 0, tzinfo=tz))
-                        if accepted:
-                            return accepted
-                except ValueError:
-                    pass
 
     if anchor_dt is not None and anchor_dt.tzinfo is not None:
         if _EFF_NOW_ZH_RE.search(src) or _EFF_NOW_EN_RE.search(src):
@@ -1390,9 +1446,12 @@ class TopicConsolidatorV2:
 
         eff_at = ""
         if action != "skip":
-            eff_at = _normalize_effective_at(str(data.get("effective_at") or ""), anchor_ts=ts)
-            if not eff_at:
-                eff_at = extract_explicit_effective_at(f"{question}\n{answer}", anchor_ts=ts)
+            grounded_eff = extract_explicit_effective_at(f"{question}\n{answer}", anchor_ts=ts)
+            if not grounded_eff and claim_text:
+                grounded_eff = extract_explicit_effective_at(claim_text, anchor_ts=ts)
+            llm_eff = _normalize_effective_at(str(data.get("effective_at") or ""), anchor_ts=ts)
+            if grounded_eff:
+                eff_at = llm_eff if (llm_eff and llm_eff[:10] == grounded_eff[:10]) else grounded_eff
 
         return Phase1Note(
             action=action,

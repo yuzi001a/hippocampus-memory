@@ -571,3 +571,165 @@ def test_v4111_prefetch_json_exposes_temporal_and_superseded_fields(monkeypatch,
     assert "历史演变 (Superseded):" in cards[0]["content"]
     assert "content" not in cards[1]
     assert "superseded_claims" not in cards[1]
+
+
+# ── 8) v4.11.2 regressions: LLM grounding guard & handle_v3_prefetch parity ──
+
+
+def test_v4112_effective_at_rejects_query_params_and_ungrounded_llm_dates():
+    ref = datetime(2026, 12, 9, 1, 30, tzinfo=timezone.utc)
+    anchor = "2026-12-09T01:00:00+08:00"
+
+    # Query params / log timestamps MUST be rejected
+    assert extract_explicit_effective_at("查询 as_of=2026-12-09T00:00:00+08:00 核查结果", anchor_ts=anchor, now=ref) == ""
+    assert extract_explicit_effective_at("updated_at=2026-12-08T17:27:34Z 记录", anchor_ts=anchor, now=ref) == ""
+    assert extract_explicit_effective_at("于 2026-12-08 查了一次日志", anchor_ts=anchor, now=ref) == ""
+    assert (
+        extract_explicit_effective_at(
+            "2026-12-01 这是一段很长很长很长很长很长很长很长的背景说明然后才说启用了新模块",
+            anchor_ts=anchor,
+            now=ref,
+        )
+        == ""
+    )
+
+    # Valid adjacent cues still pass
+    assert (
+        extract_explicit_effective_at("商务部第 48 号公告技术出口前登记要求 2026-10-16 生效", anchor_ts=anchor, now=ref)
+        == "2026-10-16T00:00:00+00:00"
+    )
+
+    # Phase 1 LLM returning ungrounded/param/future effective_at MUST be rejected
+    def bad_llm(_msgs):
+        return json.dumps(
+            {
+                "action": "create",
+                "topic_title": "核查记录",
+                "update_type": "add",
+                "claim_text": "核查 timeline 参数",
+                "effective_at": "2026-12-09T00:00:00+08:00",
+                "keywords": ["timeline"],
+            }
+        )
+
+    c_bad = TopicConsolidatorV2(embed_fn=lambda _t: [1.0, 0.0], llm_fn=bad_llm)
+    n_bad = c_bad.distill_qa(
+        {
+            "id": 901,
+            "question": "核查结果如何？",
+            "answer": "执行 v3_get(target='topic_timeline', as_of=2026-12-09T00:00:00+08:00) 验证通过。",
+            "timestamp": anchor,
+        },
+        [],
+    )
+    assert n_bad is not None and n_bad.effective_at == ""
+
+    def good_llm(_msgs):
+        return json.dumps(
+            {
+                "action": "create",
+                "topic_title": "公告",
+                "update_type": "add",
+                "claim_text": "第 48 号公告 2026-10-16 生效",
+                "effective_at": "2026-10-16T00:00:00+00:00",
+                "keywords": ["公告"],
+            }
+        )
+
+    c_good = TopicConsolidatorV2(embed_fn=lambda _t: [1.0, 0.0], llm_fn=good_llm)
+    n_good = c_good.distill_qa(
+        {
+            "id": 902,
+            "question": "第 48 号公告何时生效？",
+            "answer": "第 48 号公告 2026-10-16 生效。",
+            "timestamp": anchor,
+        },
+        [],
+    )
+    assert n_good is not None and n_good.effective_at == "2026-10-16T00:00:00+00:00"
+
+
+def test_v4112_handle_v3_prefetch_aligns_temporal_and_superseded_fields(monkeypatch):
+    from v3core.tools import handle_v3_prefetch
+
+    class _FakeCur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            s = " ".join(str(sql).lower().split())
+            if "to_regclass('public.topic_claims')" in s:
+                self._one = ("public.topic_claims", "public.topic_claim_evidence")
+            else:
+                self._rows = [
+                    (
+                        "c_act_1",
+                        "t_align",
+                        "当前使用 PgPool 连接池",
+                        "decision",
+                        "active",
+                        "2026-12-01T00:00:00+00:00",
+                        "2026-12-01T00:00:00+00:00",
+                        "",
+                        "",
+                        None,
+                        [10],
+                    ),
+                    (
+                        "c_sup_1",
+                        "t_align",
+                        "早期单连接直连",
+                        "decision",
+                        "superseded",
+                        None,
+                        "2026-10-01T00:00:00+00:00",
+                        "c_act_1",
+                        "并发连接风暴",
+                        "2026-12-01T00:00:00+00:00",
+                        [5],
+                    ),
+                ]
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakePool:
+        @contextlib.contextmanager
+        def lease(self, timeout=5.0):
+            yield SimpleNamespace(connection=SimpleNamespace(cursor=lambda: _FakeCur()))
+
+    from v3core.topic_recall import TopicRecall as _RealTopicRecall
+
+    _real_enrich = _RealTopicRecall.enrich_matches_with_claims
+
+    class _FakeTopicRecall:
+        def __init__(self, embed_cfg=None, pool=None):
+            self._pool = pool
+
+        def match(self, query, top_k=5):
+            return [(0.92, {"id": "t_align", "title": "连接池", "summary": "", "body": "raw"})]
+
+        def enrich_matches_with_claims(self, query, matches, **kw):
+            return _real_enrich(self, query, matches, **kw)
+
+    monkeypatch.setattr("v3core.topic_recall.TopicRecall", _FakeTopicRecall)
+    monkeypatch.setattr("v3core.embedding.safe_embed_cfg", lambda cfg: {"endpoint": "http://e"})
+
+    raw = handle_v3_prefetch(
+        {"query": "以前为什么放弃单连接直连？", "format": "json"},
+        effective_config={},
+        pool=_FakePool(),
+    )
+    payload = json.loads(raw)
+    assert payload["success"] is True
+    assert payload["count"] == 1
+    card = payload["cards"][0]
+    assert card["temporal_intent"] == "historical"
+    assert card["superseded_claims"][0]["supersede_reason"] == "并发连接风暴"
+    assert "历史演变 (Superseded):" in card["content"]

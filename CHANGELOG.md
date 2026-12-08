@@ -7,6 +7,18 @@
 
 ---
 
+## [4.11.2] - 2026-12-09
+
+### 修复：封死 LLM 写入侧 `effective_at` 误抽取，并对齐 `v3_get(target="prefetch")` 与 `v3_prefetch` 车道
+
+- **`effective_at` 全链路依据校验与参数时间戳屏蔽（`v3core.topic_v2`）**：
+  - `_normalize_effective_at()` 新增未来日期 fail-closed 拦截；
+  - `extract_explicit_effective_at()` 显式屏蔽 `as_of=`、`from_ts=`、`to_ts=`、`updated_at=`、`created_at=`、`timestamp=` 等参数/日志前缀，且要求裸 ISO 时间戳与独立日期在紧邻上下文（±24 字）内出现明确的生效/切换提示词；
+  - Phase 1 LLM 写入路径不再直接信任模型吐出的 `"effective_at"`，必须经过 `extract_explicit_effective_at` 独立印证与未来日期守卫。
+- **对齐 `v3_get(target="prefetch")` 与 `v3_prefetch`（`v3core.topic_recall` / `v3core.tools`）**：
+  - `TopicRecall.enrich_matches_with_claims()` 接入 `classify_temporal_intent()`、`historical` 模式 `superseded_claims` 召回与配额预留；
+  - `handle_v3_prefetch()`（`v3_get(target="prefetch", format="json")`）接入 `enrich_matches_with_claims()` 并透出 `temporal_intent`、`active_claims`、`superseded_claims` 与完整 1200 字内 `content`。
+
 ## [4.11.1] - 2026-12-08
 
 ### 修复：`historical` 历史演变配额预留、`prefetch` JSON 时序字段透出、`latest` 正则补全与未来日期守卫
