@@ -93,6 +93,7 @@ class RerankConfig:
     # 缺省 1.5s — 与 P1.2-A1 internal 6.5s budget 与外部 8.0s join timeout 的
     # 间隙一致; 不存在 / 非正数 / 类型异常均回落 1.5.
     min_remaining_s: float = 1.5
+    top_n: int = 30
 
     @property
     def configured(self) -> bool:
@@ -498,6 +499,7 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             model=str(rerank_raw.get("model", "") or ""),
             # 2026-09-02 P1.3.1: 缺默 1.5; 字段缺失 / 非正数 / 类型异常回落 1.5.
             min_remaining_s=_coerce_float(rerank_raw.get("min_remaining_s"), 1.5),
+            top_n=_coerce_int(rerank_raw.get("top_n"), 30),
         )
     else:
         rerank = None
@@ -654,6 +656,8 @@ def validate_config(cfg: V3Config) -> list[str]:
     if cfg.rerank and cfg.rerank.endpoint:
         if cfg.rerank.proxy:
             warnings.append(f"Rerank 走代理 {cfg.rerank.proxy}")
+        if isinstance(cfg.rerank.top_n, bool) or int(cfg.rerank.top_n) <= 0:
+            warnings.append("Rerank top_n 必须为正整数，运行时将回落默认值 30")
 
     if not cfg.embed or not cfg.embed.endpoint:
         warnings.append("Embed 未配置，向量搜索/召回依赖文件模式")

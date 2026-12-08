@@ -184,6 +184,20 @@ def _extract_rerank_cfg(cfg) -> dict:
     return {}
 
 
+def _resolve_rerank_top_n(rerank_cfg: dict | None, *, default: int = 30) -> int | None:
+    """Resolve effective ``rerank_top_n`` from rerank config dict (None when unconfigured)."""
+    if not isinstance(rerank_cfg, dict) or not rerank_cfg.get("endpoint"):
+        return None
+    raw = rerank_cfg.get("top_n")
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _safe_err(e: Exception, max_len: int = 80) -> str:
     """脱敏异常信息 -- 屏蔽 password/DSN/Bearer/apiKey"""
     s = str(e)[:200]
@@ -1732,19 +1746,64 @@ class V3Core:
         )
         return cp.to_dict() if cp is not None else None
 
-    def list_session_checkpoints(self, session_id: str, *, limit: int = 5) -> list[dict[str, Any]]:
+    def list_session_checkpoints(
+        self,
+        session_id: str = "",
+        *,
+        limit: int = 5,
+        all_sessions: bool = False,
+        project_id: str = "",
+        agent_id: str = "",
+        scope: str = "",
+    ) -> list[dict[str, Any]]:
         from .session_checkpoint import list_checkpoints
 
-        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
-        if not sid:
-            return []
+        raw_sid = str(session_id or "").strip()
+        if all_sessions or raw_sid == "*":
+            sid = "*"
+        else:
+            sid = str(raw_sid or getattr(self, "_active_session_id", "") or "").strip()
+            if not sid:
+                return []
         cps = list_checkpoints(
             sid,
             pg=self._checkpoint_pg_target(),
             state_dir=self._checkpoint_state_dir(),
             limit=limit,
+            project_id=project_id,
+            agent_id=agent_id,
+            scope=scope,
         )
         return [c.to_dict() for c in cps]
+
+    def delete_session_checkpoint(self, checkpoint_id: str, *, session_id: str = "") -> dict[str, Any]:
+        from .session_checkpoint import delete_checkpoint
+
+        return delete_checkpoint(
+            checkpoint_id,
+            session_id=session_id,
+            pg=self._checkpoint_pg_target(),
+            state_dir=self._checkpoint_state_dir(),
+        )
+
+    def prune_session_checkpoints(
+        self,
+        *,
+        session_id: str = "",
+        keep_last_n: int | None = 5,
+        max_age_days: int | None = None,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        from .session_checkpoint import prune_checkpoints
+
+        return prune_checkpoints(
+            session_id=session_id,
+            keep_last_n=keep_last_n,
+            max_age_days=max_age_days,
+            dry_run=dry_run,
+            pg=self._checkpoint_pg_target(),
+            state_dir=self._checkpoint_state_dir(),
+        )
 
     def _resolve_crl_session_key(self, session_id: str = "") -> tuple[str, str]:
         sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
@@ -2564,7 +2623,7 @@ class V3Core:
         
         hits, _ = recall_pool(query, card_index=card_index, pg=self.pg, q_emb=q_emb,
                            include_card_vector=True,
-                           rerank_top_n=10 if rerank_cfg.get("endpoint") else None,
+                           rerank_top_n=_resolve_rerank_top_n(rerank_cfg, default=10),
                            rerank_cfg=rerank_cfg, limit=limit,
                            pg_was_connected=self._pg_was_connected,
                            config=cfg,
@@ -3171,7 +3230,7 @@ class V3Core:
                     pg_was_connected=self._pg_was_connected,
                     core=self,
                     deadline=deadline,
-                    rerank_top_n=30 if _rerank_endpoint else None,
+                    rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
                     rerank_cfg=_rerank_cfg,
                     # P1.3 + A2 follow-up: own outer-reader token already
                     # admitted above → tell recall_pool so the prefill
@@ -3391,7 +3450,7 @@ class V3Core:
                             limit=8,  # 2026-08-12 B-1: 5→8 — 归因 B 类 15.5% (证据在候选 5-29 位被 limit=5 截断); 预算 MAX_INJECT_CHARS 兜底
                             core=self,
                             deadline=deadline,
-                            rerank_top_n=30 if _rerank_endpoint else None,
+                            rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
                             rerank_cfg=_rerank_cfg,
                             # P1.3 + A2 follow-up: own outer-reader token
                             # already admitted above → tell recall_pool so

@@ -118,13 +118,15 @@ _PHASE1_SYSTEM_PROMPT = (
     '  "replaces_claim_ids": ["若 evolve/correct，可选填被替代的旧 claim_id 列表"],\n'
     '  "replaces_text": "若 update_type 为 evolve/correct/historical_note，填写被替代或已下线的旧方案标识",\n'
     '  "reason": "变更/替代/下线原因",\n'
+    '  "effective_at": "可选 ISO-8601 时间戳；仅当对话明确给出具体生效日期或「从今天起/即日起/effective immediately」时填写，不确定必须留空",\n'
     '  "keywords": ["关键词1", "关键词2"]\n'
     "}\n"
     "规则：1) 发生 A->B 演进或纠正时必须标为 evolve/correct，优先填写 replaces_claim_ids 并填 replaces_text；\n"
     "2) 回溯历史下线原因时标为 historical_note，不得污染当前结论；\n"
     "3) claim_text 只陈述真实明确信息，不杜撰；\n"
-    "4) 若当前 QA 只是零碎上下文或子模块代号、缺乏独立主题价值，优先 attach 到最相关的候选主题或 skip，避免拆出碎小主题。"
-    "action 为 skip 时，update_type 必须同样是 \"skip\"（其余字段留空或省略），不要填 add 等变更类型。\n"
+    "4) 若当前 QA 只是零碎上下文或子模块代号、缺乏独立主题价值，优先 attach 到最相关的候选主题或 skip，避免拆出碎小主题；\n"
+    '5) effective_at 严禁猜测或编造；无明确生效时间时必须留空 ""。'
+    'action 为 skip 时，update_type 必须同样是 "skip"（其余字段留空或省略），不要填 add 等变更类型。\n'
 )
 
 
@@ -378,6 +380,96 @@ class Phase1Note:
     evidence_qa_id: int
     timestamp: str
     replaces_claim_ids: tuple[str, ...] = ()
+    effective_at: str = ""
+
+
+_EFF_ISO_TS_RE = re.compile(
+    r"\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2}))\b"
+)
+_EFF_ZH_DATE_CUE_RE = re.compile(
+    r"(?:自|从|于|将于|截至|起自|生效(?:时间|日期)?[为：:]?)\s*(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?"
+)
+_EFF_EN_DATE_CUE_RE = re.compile(
+    r"\b(?:effective(?:\s+(?:from|on|as\s+of))?|starting(?:\s+on)?|since|as\s+of|from)\s+(\d{4})-(\d{1,2})-(\d{1,2})\b",
+    re.I,
+)
+_EFF_TRANSITION_VERB_RE = re.compile(
+    r"(?:生效|启用|上线|切换|改为|改用|采用|废弃|迁移|定于|开始|发布|升级|停止|effective|switch|migrat|deprecat|adopt|launch|rollout|cutoff|start)",
+    re.I,
+)
+_EFF_STANDALONE_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_EFF_STANDALONE_ZH_DATE_RE = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日")
+_EFF_NOW_ZH_RE = re.compile(
+    r"(?:从今天起|从现在起|即日起|今日起|从此刻起|现已正式(?:切换|改为|改用|启用|上线|废弃)|(?:今天|现在)起(?:改用|改为|切换|启用|生效))"
+)
+_EFF_NOW_EN_RE = re.compile(
+    r"\b(?:effective\s+immediately|starting\s+today|as\s+of\s+today|from\s+today\s+on(?:wards?)?|effective\s+now)\b",
+    re.I,
+)
+
+
+def _normalize_effective_at(raw: str, *, anchor_ts: str = "") -> str:
+    """Normalize an explicit ISO-8601 or YYYY-MM-DD string; fail-closed to ''."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    dt = _parse_iso_ts(s)
+    if dt is not None and dt.tzinfo is not None:
+        return dt.isoformat()
+    m_date = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if m_date:
+        try:
+            y, mo, d = int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3))
+            if not (2000 <= y <= 2100):
+                return ""
+            anchor_dt = _parse_iso_ts(anchor_ts)
+            tz = anchor_dt.tzinfo if (anchor_dt is not None and anchor_dt.tzinfo is not None) else timezone.utc
+            return datetime(y, mo, d, 0, 0, 0, tzinfo=tz).isoformat()
+        except ValueError:
+            return ""
+    return ""
+
+
+def extract_explicit_effective_at(text: str, *, anchor_ts: str = "") -> str:
+    """Extract verifiable ``effective_at`` ONLY from explicit dates or effective-now cues."""
+    src = str(text or "").strip()
+    if not src:
+        return ""
+    anchor_dt = _parse_iso_ts(anchor_ts)
+    tz = anchor_dt.tzinfo if (anchor_dt is not None and anchor_dt.tzinfo is not None) else timezone.utc
+
+    m_iso = _EFF_ISO_TS_RE.search(src)
+    if m_iso:
+        norm = _normalize_effective_at(m_iso.group(1), anchor_ts=anchor_ts)
+        if norm:
+            return norm
+
+    for pat in (_EFF_ZH_DATE_CUE_RE, _EFF_EN_DATE_CUE_RE):
+        m_cue = pat.search(src)
+        if m_cue:
+            try:
+                y, mo, d = int(m_cue.group(1)), int(m_cue.group(2)), int(m_cue.group(3))
+                if 2000 <= y <= 2100:
+                    return datetime(y, mo, d, 0, 0, 0, tzinfo=tz).isoformat()
+            except ValueError:
+                pass
+
+    if _EFF_TRANSITION_VERB_RE.search(src):
+        for pat in (_EFF_STANDALONE_ISO_DATE_RE, _EFF_STANDALONE_ZH_DATE_RE):
+            m_sd = pat.search(src)
+            if m_sd:
+                try:
+                    y, mo, d = int(m_sd.group(1)), int(m_sd.group(2)), int(m_sd.group(3))
+                    if 2000 <= y <= 2100:
+                        return datetime(y, mo, d, 0, 0, 0, tzinfo=tz).isoformat()
+                except ValueError:
+                    pass
+
+    if anchor_dt is not None and anchor_dt.tzinfo is not None:
+        if _EFF_NOW_ZH_RE.search(src) or _EFF_NOW_EN_RE.search(src):
+            return anchor_dt.isoformat()
+
+    return ""
 
 
 @dataclass(frozen=True)
@@ -1268,6 +1360,12 @@ class TopicConsolidatorV2:
                     )
                     return None
 
+        eff_at = ""
+        if action != "skip":
+            eff_at = _normalize_effective_at(str(data.get("effective_at") or ""), anchor_ts=ts)
+            if not eff_at:
+                eff_at = extract_explicit_effective_at(f"{question}\n{answer}", anchor_ts=ts)
+
         return Phase1Note(
             action=action,
             target_topic_id=target_id,
@@ -1280,6 +1378,7 @@ class TopicConsolidatorV2:
             evidence_qa_id=qa_id,
             timestamp=ts,
             replaces_claim_ids=rep_ids,
+            effective_at=eff_at,
         )
 
     def _distill_deterministic(
@@ -1292,6 +1391,7 @@ class TopicConsolidatorV2:
         candidates: list[tuple[float, TopicDossier]],
     ) -> Phase1Note:
         title_hint = _derive_topic_title(question, answer)
+        det_eff = extract_explicit_effective_at(f"{question}\n{answer}", anchor_ts=ts)
 
         # 1. Explicit bilingual user correction / rule override (checked before evolve).
         m_corr = _CORRECT_ZH_RE.search(answer) or _CORRECT_EN_RE.search(answer)
@@ -1312,6 +1412,7 @@ class TopicConsolidatorV2:
                 keywords=new_codes,
                 evidence_qa_id=qa_id,
                 timestamp=ts,
+                effective_at=det_eff,
             )
 
         # 2. Explicit A -> B architecture/decision evolution.
@@ -1333,6 +1434,7 @@ class TopicConsolidatorV2:
                 keywords=new_codes,
                 evidence_qa_id=qa_id,
                 timestamp=ts,
+                effective_at=det_eff,
             )
 
         # 3. Historical postmortem explaining why an obsolete module was retired.
@@ -1357,6 +1459,7 @@ class TopicConsolidatorV2:
                 keywords=[],
                 evidence_qa_id=qa_id,
                 timestamp=ts,
+                effective_at=det_eff,
             )
 
         # 4. Problem / limitation report on an existing approach (skip trivial chitchat/acks).
@@ -1396,6 +1499,7 @@ class TopicConsolidatorV2:
             keywords=codes[:4],
             evidence_qa_id=qa_id,
             timestamp=ts,
+            effective_at=det_eff,
         )
 
     def apply_note(
@@ -1492,6 +1596,7 @@ class TopicConsolidatorV2:
                             evidence_qa_ids=list(claim.evidence_qa_ids),
                             claim_id=claim.claim_id,
                             kind=claim.kind or "decision",
+                            effective_at=claim.effective_at,
                         )
                     )
                 else:
@@ -1505,6 +1610,7 @@ class TopicConsolidatorV2:
                         kind="rule" if note.update_type == "correct" else "decision",
                         evidence_qa_ids=[note.evidence_qa_id],
                         updated_at=note.timestamp,
+                        effective_at=note.effective_at,
                     )
                 )
             # Prune obsolete identifier from keywords and add new clean keywords.
@@ -1539,6 +1645,8 @@ class TopicConsolidatorV2:
                         if note.claim_text in c.text and note.evidence_qa_id not in c.evidence_qa_ids:
                             c.evidence_qa_ids.append(note.evidence_qa_id)
                             c.updated_at = note.timestamp or c.updated_at
+                            if not c.effective_at and note.effective_at:
+                                c.effective_at = note.effective_at
                             break
                 else:
                     new_cid = f"c_{note.evidence_qa_id}_{len(target.current_claims) + len(target.superseded_claims) + 1}"
@@ -1549,6 +1657,7 @@ class TopicConsolidatorV2:
                             kind="problem" if note.update_type == "problem" else "fact",
                             evidence_qa_ids=[note.evidence_qa_id] if note.evidence_qa_id > 0 else [],
                             updated_at=note.timestamp,
+                            effective_at=note.effective_at,
                         )
                     )
             for kw in note.keywords:
@@ -4452,6 +4561,415 @@ def query_topic_claims_timeline(
     return out
 
 
+_COMPACT_PUNCT_RE = re.compile(r"[\s`~!@#$%^&*()\-_=+\[\]{};:'\",.<>/?\\|，。！？；：、“”‘’（）【】《》]+")
+_COMPACT_NUM_RE = re.compile(r"\b\d+(?:\.\d+)*\b")
+
+
+def _normalize_claim_for_compaction(text: str) -> str:
+    return _COMPACT_PUNCT_RE.sub("", str(text or "").strip().lower())
+
+
+def _numeric_discriminators(text: str) -> set[str]:
+    return set(_COMPACT_NUM_RE.findall(str(text or "")))
+
+
+def _claim_pair_similarity(a_text: str, b_text: str) -> float:
+    na = _normalize_claim_for_compaction(a_text)
+    nb = _normalize_claim_for_compaction(b_text)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    a_nums = _numeric_discriminators(a_text)
+    b_nums = _numeric_discriminators(b_text)
+    if a_nums and b_nums and a_nums != b_nums:
+        return 0.0
+    shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
+    if len(shorter) >= 8 and shorter in longer and (len(shorter) / max(1, len(longer))) >= 0.70:
+        return 0.90
+    ta = _extract_tokens(a_text)
+    tb = _extract_tokens(b_text)
+    if len(ta) >= 3 and len(tb) >= 3:
+        return len(ta & tb) / max(1, len(ta | tb))
+    return 0.0
+
+
+def _plan_topic_compaction_clusters(
+    claims: Sequence[Mapping[str, Any]],
+    *,
+    similarity_threshold: float = 0.72,
+) -> list[dict[str, Any]]:
+    """Cluster exact/near-duplicate active claims in one topic with deterministic winners."""
+    items = [dict(c) for c in (claims or ()) if str(c.get("claim_id") or "").strip()]
+    n = len(items)
+    if n < 2:
+        return []
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            if rx < ry:
+                parent[ry] = rx
+            else:
+                parent[rx] = ry
+
+    for i in range(n):
+        ki = str(items[i].get("kind") or "fact").lower()
+        ti = str(items[i].get("claim_text") or "")
+        for j in range(i + 1, n):
+            kj = str(items[j].get("kind") or "fact").lower()
+            if ki != kj and "legacy_seed" not in (ki, kj):
+                continue
+            tj = str(items[j].get("claim_text") or "")
+            if _claim_pair_similarity(ti, tj) >= similarity_threshold:
+                _union(i, j)
+
+    groups: dict[int, list[dict[str, Any]]] = {}
+    for idx, item in enumerate(items):
+        groups.setdefault(_find(idx), []).append(item)
+
+    plans: list[dict[str, Any]] = []
+    for _root, comp in sorted(groups.items()):
+        if len(comp) < 2:
+            continue
+        # Deterministic winner: smallest claim_id breaks ties; higher priority attrs win.
+        comp_sorted = sorted(comp, key=lambda c: str(c.get("claim_id") or ""))
+        comp_sorted.sort(
+            key=lambda c: (
+                0 if str(c.get("kind") or "fact").lower() == "legacy_seed" else 1,
+                len(c.get("evidence_qa_ids") or ()),
+                1 if c.get("effective_at") else 0,
+                str(c.get("effective_at") or ""),
+                str(c.get("updated_at") or ""),
+                len(str(c.get("claim_text") or "")),
+            ),
+            reverse=True,
+        )
+        winner = comp_sorted[0]
+        losers = comp_sorted[1:]
+        plans.append(
+            {
+                "winner_claim_id": str(winner["claim_id"]),
+                "winner_text": str(winner.get("claim_text") or ""),
+                "loser_claim_ids": [str(l["claim_id"]) for l in losers],
+                "loser_texts": [str(l.get("claim_text") or "") for l in losers],
+            }
+        )
+    return plans
+
+
+def backfill_claims_effective_at(
+    pg: Any,
+    *,
+    dry_run: bool = True,
+    limit: int = 500,
+    topic_id: str = "",
+) -> dict[str, Any]:
+    """Backfill ``topic_claims.effective_at`` strictly from verifiable dates/cues."""
+    if pg is None:
+        return {"available": False, "reason": "pg_unavailable", "dry_run": bool(dry_run)}
+    lim = max(1, min(10000, int(limit or 500)))
+    tid_filter = str(topic_id or "").strip()
+
+    @contextlib.contextmanager
+    def _maybe_lock():
+        if dry_run:
+            yield True
+            return
+        from .memory_scope import pg_advisory_lock
+
+        with pg_advisory_lock(pg, "v3core:topic_v2:consolidate") as acquired:
+            yield acquired
+
+    try:
+        with _maybe_lock() as lock_acquired:
+            if not dry_run and not lock_acquired:
+                return {
+                    "available": True,
+                    "dry_run": False,
+                    "skipped_reason": "pg_advisory_lock_busy",
+                    "scanned": 0,
+                    "matched": 0,
+                    "updated": 0,
+                    "skipped_ambiguous": 0,
+                    "samples": [],
+                }
+            with _pg_conn_ctx(pg) as conn:
+                if conn is None:
+                    return {"available": False, "reason": "pg_unavailable", "dry_run": bool(dry_run)}
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT to_regclass('public.topic_claims'), "
+                        "to_regclass('public.topic_claim_evidence'), "
+                        "to_regclass('public.qa_pairs')"
+                    )
+                    reg = cur.fetchone()
+                    if not reg or reg[0] is None:
+                        return {"available": False, "reason": "topic_claims_missing", "dry_run": bool(dry_run)}
+                    if not _topic_claims_has_effective_at(cur):
+                        return {"available": False, "reason": "effective_at_column_missing", "dry_run": bool(dry_run)}
+
+                    has_ev = reg[1] is not None and reg[2] is not None
+                    where_sql = "c.effective_at IS NULL"
+                    params: list[Any] = []
+                    if tid_filter:
+                        where_sql += " AND c.topic_id = %s"
+                        params.append(tid_filter)
+                    params.append(lim)
+
+                    if has_ev:
+                        cur.execute(
+                            "SELECT c.claim_id, c.topic_id, c.claim_text, "
+                            "COALESCE(q.question, ''), COALESCE(q.answer, ''), q.timestamp "
+                            "FROM public.topic_claims c "
+                            "LEFT JOIN LATERAL ("
+                            "  SELECT qp.question, qp.answer, qp.timestamp "
+                            "  FROM public.topic_claim_evidence e "
+                            "  JOIN public.qa_pairs qp ON qp.id = e.qa_id "
+                            "  WHERE e.claim_id = c.claim_id AND e.relation = 'supports' "
+                            "  ORDER BY qp.timestamp ASC NULLS LAST, qp.id ASC LIMIT 1"
+                            ") q ON TRUE "
+                            f"WHERE {where_sql} "
+                            "ORDER BY c.updated_at ASC NULLS LAST, c.claim_id ASC LIMIT %s",
+                            tuple(params),
+                        )
+                    else:
+                        cur.execute(
+                            "SELECT c.claim_id, c.topic_id, c.claim_text, '', '', NULL "
+                            f"FROM public.topic_claims c WHERE {where_sql} "
+                            "ORDER BY c.updated_at ASC NULLS LAST, c.claim_id ASC LIMIT %s",
+                            tuple(params),
+                        )
+                    rows = cur.fetchall() or []
+
+                    updates: list[tuple[str, str]] = []
+                    samples: list[dict[str, Any]] = []
+                    skipped_ambiguous = 0
+                    for r_cid, r_tid, r_text, q_q, q_a, q_ts in rows:
+                        cid_s = str(r_cid or "")
+                        ts_iso = q_ts.isoformat() if hasattr(q_ts, "isoformat") else str(q_ts or "")
+                        eff = extract_explicit_effective_at(str(r_text or ""), anchor_ts=ts_iso)
+                        src = "claim_text"
+                        if not eff and (q_q or q_a):
+                            eff = extract_explicit_effective_at(f"{q_q}\n{q_a}", anchor_ts=ts_iso)
+                            src = "supporting_qa"
+                        if not eff:
+                            skipped_ambiguous += 1
+                            continue
+                        updates.append((eff, cid_s))
+                        if len(samples) < 20:
+                            samples.append(
+                                {
+                                    "claim_id": cid_s,
+                                    "topic_id": str(r_tid or ""),
+                                    "effective_at": eff,
+                                    "source": src,
+                                }
+                            )
+
+                    updated = 0
+                    if not dry_run and updates:
+                        for eff_iso, cid_s in updates:
+                            cur.execute(
+                                "UPDATE public.topic_claims SET effective_at = %s::timestamptz "
+                                "WHERE claim_id = %s AND effective_at IS NULL",
+                                (eff_iso, cid_s),
+                            )
+                            updated += int(getattr(cur, "rowcount", 0) or 0)
+                        if not getattr(conn, "autocommit", False):
+                            conn.commit()
+
+                    return {
+                        "available": True,
+                        "dry_run": bool(dry_run),
+                        "scanned": len(rows),
+                        "matched": len(updates),
+                        "updated": updated,
+                        "skipped_ambiguous": skipped_ambiguous,
+                        "samples": samples,
+                    }
+    except Exception as exc:
+        return {"available": False, "reason": str(exc)[:120], "dry_run": bool(dry_run)}
+
+
+def compact_bloated_topics(
+    pg: Any,
+    *,
+    bloat_threshold: int = 25,
+    similarity_threshold: float = 0.72,
+    dry_run: bool = True,
+    topic_id: str = "",
+    max_topics: int = 50,
+) -> dict[str, Any]:
+    """Idempotently compact duplicate active claims in bloated topics (zero deletes)."""
+    if pg is None:
+        return {"available": False, "reason": "pg_unavailable", "dry_run": bool(dry_run)}
+    thresh = max(2, int(bloat_threshold or 25))
+    max_t = max(1, min(500, int(max_topics or 50)))
+    tid_filter = str(topic_id or "").strip()
+
+    @contextlib.contextmanager
+    def _maybe_lock():
+        if dry_run:
+            yield True
+            return
+        from .memory_scope import pg_advisory_lock
+
+        with pg_advisory_lock(pg, "v3core:topic_v2:consolidate") as acquired:
+            yield acquired
+
+    try:
+        with _maybe_lock() as lock_acquired:
+            if not dry_run and not lock_acquired:
+                return {
+                    "available": True,
+                    "dry_run": False,
+                    "skipped_reason": "pg_advisory_lock_busy",
+                    "bloat_threshold": thresh,
+                    "topics_scanned": 0,
+                    "topics_compacted": 0,
+                    "clusters_merged": 0,
+                    "claims_superseded": 0,
+                    "evidence_migrated": 0,
+                    "plans": [],
+                }
+            with _pg_conn_ctx(pg) as conn:
+                if conn is None:
+                    return {"available": False, "reason": "pg_unavailable", "dry_run": bool(dry_run)}
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT to_regclass('public.topic_claims'), "
+                        "to_regclass('public.topic_claim_evidence')"
+                    )
+                    reg = cur.fetchone()
+                    if not reg or reg[0] is None:
+                        return {"available": False, "reason": "topic_claims_missing", "dry_run": bool(dry_run)}
+                    has_evidence = reg[1] is not None
+
+                    if tid_filter:
+                        target_tids = [tid_filter]
+                    else:
+                        cur.execute(
+                            "SELECT topic_id FROM public.topic_claims "
+                            "WHERE status = 'active' "
+                            "GROUP BY topic_id "
+                            "HAVING COUNT(*) >= %s "
+                            "ORDER BY COUNT(*) DESC, topic_id ASC "
+                            "LIMIT %s",
+                            (thresh, max_t),
+                        )
+                        target_tids = [str(r[0]) for r in (cur.fetchall() or []) if r and r[0]]
+
+                    topics_compacted = 0
+                    clusters_merged = 0
+                    claims_superseded = 0
+                    evidence_migrated = 0
+                    all_plans: list[dict[str, Any]] = []
+
+                    for tid in target_tids:
+                        if has_evidence:
+                            cur.execute(
+                                "SELECT c.claim_id, c.claim_text, COALESCE(c.kind, 'fact'), "
+                                "c.effective_at, c.updated_at, "
+                                "COALESCE(array_agg(DISTINCT e.qa_id) "
+                                "  FILTER (WHERE e.qa_id IS NOT NULL), ARRAY[]::bigint[]) "
+                                "FROM public.topic_claims c "
+                                "LEFT JOIN public.topic_claim_evidence e "
+                                "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
+                                "WHERE c.topic_id = %s AND c.status = 'active' "
+                                "GROUP BY c.claim_id, c.claim_text, c.kind, c.effective_at, c.updated_at "
+                                "ORDER BY c.claim_id ASC",
+                                (tid,),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT c.claim_id, c.claim_text, COALESCE(c.kind, 'fact'), "
+                                "c.effective_at, c.updated_at, ARRAY[]::bigint[] "
+                                "FROM public.topic_claims c "
+                                "WHERE c.topic_id = %s AND c.status = 'active' "
+                                "ORDER BY c.claim_id ASC",
+                                (tid,),
+                            )
+                        c_rows = cur.fetchall() or []
+                        topic_claims: list[dict[str, Any]] = []
+                        for r_cid, r_text, r_kind, r_eff, r_upd, r_qas in c_rows:
+                            topic_claims.append(
+                                {
+                                    "claim_id": str(r_cid or ""),
+                                    "claim_text": str(r_text or ""),
+                                    "kind": str(r_kind or "fact"),
+                                    "effective_at": r_eff.isoformat() if hasattr(r_eff, "isoformat") else str(r_eff or ""),
+                                    "updated_at": r_upd.isoformat() if hasattr(r_upd, "isoformat") else str(r_upd or ""),
+                                    "evidence_qa_ids": [int(q) for q in (r_qas or ())],
+                                }
+                            )
+                        clusters = _plan_topic_compaction_clusters(
+                            topic_claims, similarity_threshold=similarity_threshold
+                        )
+                        if not clusters:
+                            continue
+                        topics_compacted += 1
+                        clusters_merged += len(clusters)
+                        all_plans.append(
+                            {
+                                "topic_id": tid,
+                                "active_before": len(topic_claims),
+                                "clusters": clusters,
+                            }
+                        )
+                        if not dry_run:
+                            for cl in clusters:
+                                winner_id = cl["winner_claim_id"]
+                                for loser_id in cl["loser_claim_ids"]:
+                                    cur.execute(
+                                        "UPDATE public.topic_claims "
+                                        "SET status = 'superseded', "
+                                        "    replaced_by_claim_id = %s, "
+                                        "    supersede_reason = 'compacted_duplicate', "
+                                        "    superseded_at = NOW(), "
+                                        "    updated_at = NOW() "
+                                        "WHERE claim_id = %s AND status = 'active'",
+                                        (winner_id, loser_id),
+                                    )
+                                    claims_superseded += int(getattr(cur, "rowcount", 0) or 0)
+                                    if has_evidence:
+                                        cur.execute(
+                                            "INSERT INTO public.topic_claim_evidence "
+                                            "(claim_id, topic_id, qa_id, relation) "
+                                            "SELECT %s, topic_id, qa_id, relation "
+                                            "FROM public.topic_claim_evidence "
+                                            "WHERE claim_id = %s "
+                                            "ON CONFLICT (claim_id, qa_id, relation) DO NOTHING",
+                                            (winner_id, loser_id),
+                                        )
+                                        evidence_migrated += int(getattr(cur, "rowcount", 0) or 0)
+
+                    if not dry_run and claims_superseded > 0 and not getattr(conn, "autocommit", False):
+                        conn.commit()
+
+                    return {
+                        "available": True,
+                        "dry_run": bool(dry_run),
+                        "bloat_threshold": thresh,
+                        "topics_scanned": len(target_tids),
+                        "topics_compacted": topics_compacted,
+                        "clusters_merged": clusters_merged,
+                        "claims_superseded": claims_superseded if not dry_run else sum(len(cl["loser_claim_ids"]) for p in all_plans for cl in p["clusters"]),
+                        "evidence_migrated": evidence_migrated,
+                        "plans": all_plans[:20],
+                    }
+    except Exception as exc:
+        return {"available": False, "reason": str(exc)[:120], "dry_run": bool(dry_run)}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for inspecting or incrementally running Topic V2 consolidation."""
     import argparse
@@ -4488,7 +5006,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--to-ts", default=None, help="Temporal interval end ISO-8601 timestamp with timezone.")
     parser.add_argument("--basis", choices=("recorded", "effective"), default="recorded", help="Temporal basis (recorded or effective).")
     parser.add_argument("--hygiene", action="store_true", help="Inspect Topic V2 claim bloat & effective_at coverage (read-only).")
-    parser.add_argument("--bloat-threshold", type=int, default=40, help="Active claim threshold for bloat reporting (default: 40).")
+    parser.add_argument("--backfill-effective-at", action="store_true", help="Backfill topic_claims.effective_at from explicit dates/cues (dry-run unless --apply).")
+    parser.add_argument("--compact", action="store_true", help="Compact duplicate active claims in bloated topics (dry-run unless --apply).")
+    parser.add_argument("--apply", action="store_true", help="Apply writes for --backfill-effective-at or --compact (default is dry-run).")
+    parser.add_argument("--topic-id", default="", help="Optional topic_id filter for --backfill-effective-at or --compact.")
+    parser.add_argument("--bloat-threshold", type=int, default=None, help="Active claim threshold for hygiene (default: 40) or compact (default: 25).")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -4517,7 +5039,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.hygiene:
         hyg = inspect_topic_hygiene(
             _best_effort_pg(),
-            bloat_claim_threshold=int(getattr(args, "bloat_threshold", 40) or 40),
+            bloat_claim_threshold=int(args.bloat_threshold if args.bloat_threshold is not None else 40),
         )
         if args.json:
             print(json.dumps(hyg, ensure_ascii=False, indent=2))
@@ -4532,6 +5054,42 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"effective_at_coverage={hyg['effective_at_coverage']:.2%}"
                 )
         return 0
+
+    if args.backfill_effective_at:
+        bf = backfill_claims_effective_at(
+            _best_effort_pg(),
+            dry_run=not bool(args.apply),
+            limit=max(1, int(args.limit or 500)),
+            topic_id=str(args.topic_id or ""),
+        )
+        if args.json:
+            print(json.dumps(bf, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"topic_v2 backfill-effective-at: available={bf.get('available')} "
+                f"dry_run={bf.get('dry_run')} scanned={bf.get('scanned', 0)} "
+                f"matched={bf.get('matched', 0)} updated={bf.get('updated', 0)} "
+                f"skipped_ambiguous={bf.get('skipped_ambiguous', 0)}"
+            )
+        return 0 if bf.get("available") else 1
+
+    if args.compact:
+        comp = compact_bloated_topics(
+            _best_effort_pg(),
+            bloat_threshold=int(args.bloat_threshold if args.bloat_threshold is not None else 25),
+            dry_run=not bool(args.apply),
+            topic_id=str(args.topic_id or ""),
+        )
+        if args.json:
+            print(json.dumps(comp, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"topic_v2 compact: available={comp.get('available')} "
+                f"dry_run={comp.get('dry_run')} topics_scanned={comp.get('topics_scanned', 0)} "
+                f"topics_compacted={comp.get('topics_compacted', 0)} "
+                f"claims_superseded={comp.get('claims_superseded', 0)}"
+            )
+        return 0 if comp.get("available") else 1
 
     if args.timeline:
         res_tl = query_topic_claims_timeline(

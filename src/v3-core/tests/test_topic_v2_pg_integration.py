@@ -3777,4 +3777,180 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
             lease.connection.commit()
 
 
+def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
+    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path
+):
+    from types import SimpleNamespace
+
+    from v3core.claim_recall import enrich_topic_hits_with_claims
+    from v3core.session_checkpoint import (
+        SessionCheckpoint,
+        delete_checkpoint,
+        list_checkpoints,
+        prune_checkpoints,
+        save_checkpoint,
+    )
+    from v3core.tools.health import _prefetch_self_check
+    from v3core.topic_v2 import backfill_claims_effective_at, compact_bloated_topics
+
+    try:
+        # 1) Real PG16 effective_at automatic extraction + backfill
+        t_eff = datetime(2026, 11, 10, 8, 0, tzinfo=timezone.utc)
+        t_now = datetime(2026, 12, 5, 9, 0, tzinfo=timezone.utc)
+        qa_dated = _insert_qa(
+            pg_pool,
+            source_id=f"{_QA_PREFIX}v411_1",
+            session_id="sess_v411",
+            turn_id=1,
+            question="缓存集群用什么？",
+            answer="自 2026-11-10 起我们采用 Redis-V411 作为主缓存。",
+            ts=t_eff,
+        )
+        _insert_qa(
+            pg_pool,
+            source_id=f"{_QA_PREFIX}v411_2",
+            session_id="sess_v411",
+            turn_id=2,
+            question="数据库版本是什么？",
+            answer="PostgreSQL 16 存储所有向量。",
+            ts=t_now,
+        )
+        consolidate_pg_incremental(
+            pg_store,
+            embed_fn=_EMBED_FN,
+            llm_fn=None,
+            state_dir=tmp_path / "v411_state",
+            dry_run=False,
+            embed_model="v411-fp",
+            backfill_history=True,
+        )
+
+        # Verify dated claim got effective_at, undated claim stayed NULL, and health probe hits real topic
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("SELECT claim_id, topic_id, effective_at FROM public.topic_claims ORDER BY claim_id")
+            c_rows = cur.fetchall()
+        assert len(c_rows) >= 2
+        eff_rows = [r for r in c_rows if r[2] is not None]
+        null_rows = [r for r in c_rows if r[2] is None]
+        assert len(eff_rows) >= 1 and len(null_rows) >= 1
+        target_tid = str(eff_rows[0][1])
+
+        # Real PG16 health probe self-check samples from topics
+        hc = _prefetch_self_check(pg_store, pg_pool, pg_connected=True)
+        assert hc["working"] is True
+        assert hc["probe_source"] == "topics"
+        assert hc["lease_probe_ok"] is True
+
+        # Insert an explicit-cue claim with NULL effective_at and verify dry-run vs apply backfill
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status, effective_at) "
+                "VALUES ('c_v411_bf', %s, '自 2026-12-01 起启用连接池复用', 'fact', 'active', NULL)",
+                (target_tid,),
+            )
+            lease.connection.commit()
+
+        bf_dry = backfill_claims_effective_at(pg_store, dry_run=True, topic_id=target_tid)
+        assert bf_dry["available"] is True and bf_dry["matched"] == 1 and bf_dry["updated"] == 0
+        bf_apply = backfill_claims_effective_at(pg_store, dry_run=False, topic_id=target_tid)
+        assert bf_apply["available"] is True and bf_apply["updated"] == 1
+
+        # 2) Real PG16 temporal intent claim_recall (latest vs historical)
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "INSERT INTO public.topic_claims "
+                "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, supersede_reason, superseded_at) "
+                "VALUES ('c_v411_sup', %s, '早期使用 Memcached-V411', 'decision', 'superseded', 'c_v411_bf', '内存碎片过高', NOW())",
+                (target_tid,),
+            )
+            lease.connection.commit()
+
+        hit_latest = SimpleNamespace(kind="topic", source_id=f"topic_{target_tid}", title="缓存", content="orig", content_preview="orig")
+        enrich_topic_hits_with_claims("现在缓存采用什么？", [hit_latest], pg_store)
+        assert "核心结论 (Active Claims):" in hit_latest.content
+        assert "历史演变 (Superseded):" not in hit_latest.content
+
+        hit_hist = SimpleNamespace(kind="topic", source_id=f"topic_{target_tid}", title="缓存", content="orig", content_preview="orig")
+        enrich_topic_hits_with_claims("以前为什么放弃 Memcached-V411？", [hit_hist], pg_store)
+        assert "历史演变 (Superseded):" in hit_hist.content
+        assert "内存碎片过高" in hit_hist.content
+
+        # 3) Real PG16 bloated-topic compaction (dry-run, apply, idempotency, numeric guard)
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status) VALUES "
+                "('c_v411_d1', %s, '网关服务监听本地健康检查端口', 'fact', 'active'), "
+                "('c_v411_d2', %s, '网关服务监听本地健康检查端口。', 'fact', 'active'), "
+                "('c_v411_n1', %s, '服务端口为 8080', 'fact', 'active'), "
+                "('c_v411_n2', %s, '服务端口为 9090', 'fact', 'active')",
+                (target_tid, target_tid, target_tid, target_tid),
+            )
+            cur.execute(
+                "INSERT INTO public.topic_claim_evidence (claim_id, topic_id, qa_id, relation) "
+                "VALUES ('c_v411_d2', %s, %s, 'supports') ON CONFLICT DO NOTHING",
+                (target_tid, qa_dated),
+            )
+            lease.connection.commit()
+
+        comp_dry = compact_bloated_topics(pg_store, bloat_threshold=2, dry_run=True, topic_id=target_tid)
+        assert comp_dry["available"] is True and comp_dry["claims_superseded"] == 1
+        comp_apply = compact_bloated_topics(pg_store, bloat_threshold=2, dry_run=False, topic_id=target_tid)
+        assert comp_apply["available"] is True and comp_apply["claims_superseded"] == 1
+        comp_idem = compact_bloated_topics(pg_store, bloat_threshold=2, dry_run=False, topic_id=target_tid)
+        assert comp_idem["claims_superseded"] == 0
+
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "SELECT claim_id, status, replaced_by_claim_id, supersede_reason "
+                "FROM public.topic_claims WHERE claim_id IN ('c_v411_d1', 'c_v411_d2', 'c_v411_n1', 'c_v411_n2') "
+                "ORDER BY claim_id"
+            )
+            comp_rows = {r[0]: r[1:] for r in cur.fetchall()}
+        assert comp_rows["c_v411_d2"][0] == "active"
+        assert comp_rows["c_v411_d1"] == ("superseded", "c_v411_d2", "compacted_duplicate")
+        assert comp_rows["c_v411_n1"][0] == "active"
+        assert comp_rows["c_v411_n2"][0] == "active"
+
+        # 4) Real PG16 session_checkpoints list / delete / prune
+        cp_dir = tmp_path / "cp_state"
+        for i, d_off in enumerate((12, 6, 1)):
+            save_checkpoint(
+                SessionCheckpoint(
+                    checkpoint_id=f"cp_pg_{i}",
+                    session_id="sess_pg_v411",
+                    goal=f"g_{i}",
+                    created_at=(datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc) - timedelta(days=d_off)).isoformat(),
+                ),
+                pg=pg_store,
+                state_dir=cp_dir,
+            )
+        assert len(list_checkpoints("*", pg=pg_store, state_dir=cp_dir, limit=20)) >= 3
+        pr_res = prune_checkpoints(
+            session_id="sess_pg_v411",
+            keep_last_n=2,
+            dry_run=False,
+            pg=pg_store,
+            state_dir=cp_dir,
+        )
+        assert pr_res["pruned_count"] == 1 and pr_res["pruned_checkpoint_ids"] == ["cp_pg_0"]
+        del_res = delete_checkpoint("cp_pg_1", session_id="sess_pg_v411", pg=pg_store, state_dir=cp_dir)
+        assert del_res["deleted"] is True and del_res["pg_deleted"] == 1
+        assert [c.checkpoint_id for c in list_checkpoints("sess_pg_v411", pg=pg_store, state_dir=cp_dir, limit=10)] == ["cp_pg_2"]
+    finally:
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("DELETE FROM public.session_checkpoints WHERE session_id = 'sess_pg_v411'")
+            cur.execute("DELETE FROM public.topic_claim_evidence")
+            cur.execute("DELETE FROM public.topic_claims")
+            cur.execute("DELETE FROM public.topics")
+            cur.execute("DELETE FROM public.topic_v2_state")
+            cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (f"{_QA_PREFIX}v411_%",))
+            lease.connection.commit()
+
+
 

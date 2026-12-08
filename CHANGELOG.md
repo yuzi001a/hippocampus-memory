@@ -7,6 +7,17 @@
 
 ---
 
+## [4.11.0] - 2026-12-08
+
+### 新增与优化：Topic V2 `effective_at` 自动抽取/回填、时序意图路由、膨胀主题压缩与生命周期闭环（零 DDL）
+
+- **Topic V2 `effective_at` 自动抽取与回填（`v3core.topic_v2`）**：Phase 1 prompt、LLM 解析器与离线确定性抽取新增 `effective_at` 提取，仅在对话或文本明确出现具体生效日期或锚定 QA 时间戳的「从今天起 / 即日起 / effective immediately」提示时写入（绝不臆造，未知保持 `NULL`），并在 `evolve`/`correct` 替换旧 claim 时完整保留原 `effective_at`；新增 `backfill_claims_effective_at` 与 CLI `v3-core topics-v2 --backfill-effective-at [--apply]`。
+- **主召回时序意图自动路由（`v3core.claim_recall`）**：新增零 LLM 轻量分类器 `classify_temporal_intent`（`normal` / `latest` / `time_range` / `historical`）；`latest` 强化最新有效 claim 排序，`time_range` 按 `effective_at` 区间加减权并修复同分时间戳平局排序，`historical` 仅在明确追溯原因时于独立的 `历史演变 (Superseded):` 段展示 `superseded` claims 与 `supersede_reason`，保持 `normal`/`latest` 下 `stale_claim_leak_rate == 0.0`。
+- **膨胀主题去重压缩（`v3core.topic_v2`）**：新增幂等、默认 dry-run 的 `compact_bloated_topics` 与 CLI `v3-core topics-v2 --compact [--apply] [--bloat-threshold N]`；在 PG advisory lock 与单事务内将高度重复的 active claims 标记为 `status='superseded'`（`supersede_reason='compacted_duplicate'`、`replaced_by_claim_id`）并迁移 `topic_claim_evidence`，数字差异条款（如端口/版本号）严格隔离不误合并、零物理删除。
+- **健康检查探针真实信号（`v3core.tools.health`）**：`_select_probe_query()` 在已建库时优先从 `topics.title` 或 `explicit_memories.content` 采样真实词条（空库回退 `"health check"`），并输出 `probe_query`、`probe_source` 与 `lease_probe_ok`，保留全部既有契约。
+- **`rerank.top_n` 可配（`v3core.config_model` / `v3core.config` / `v3core.__init__`）**：新增 `RerankConfig.top_n`（默认 `30`），贯通 `from_legacy_dict`、`validate_config` 与 `V3Core.prefetch` / `prefetch_to_context_block` / `search_cards` 调用链。
+- **Session Checkpoints 全生命周期管理（`v3core.session_checkpoint` / `v3core.tools.api_get` / `v3core.tools.api_manage`）**：扩展 `list_checkpoints` 支持跨会话（`session_id="*"`）与 scope 过滤，新增 `delete_checkpoint` 与 `prune_checkpoints`（`keep_last_n` / `max_age_days`、默认 `dry_run=True`，双写同步清理 PG 与本地 JSON），并接入 `v3_get(target="checkpoints")`、`v3_manage(action="checkpoint_delete" | "checkpoint_prune")` 及 `python -m v3core.session_checkpoint` CLI。
+
 ## [4.10.0] - 2026-12-08
 
 ### 优化：QA 向量 CTE 索引下推、HTTP Keep-Alive、热身 25s/Skip 语义与自检 Lease 解包修复

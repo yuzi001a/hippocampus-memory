@@ -419,7 +419,8 @@ _LEGACY_DEFAULT_CONFIG: dict[str, Any] = {
         "rerank": {"endpoint": "", "proxy": "", "timeout": 30, "apiKey": "",
                   # 2026-09-02 P1.3.1: recall_pool._rerank 在 deadline 剩余预算
                   # 小于该值时走受控 RRF 回退 (skip + log), 避免发起 remote HTTP.
-                  "min_remaining_s": 1.5},
+                  "min_remaining_s": 1.5,
+                  "top_n": 30},
     },
     "tkg": {"enabled": False, "conflict_threshold": 0.85},
     "e1": {"enabled": True},
