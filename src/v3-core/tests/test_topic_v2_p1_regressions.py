@@ -4588,3 +4588,30 @@ def test_v450_topic_claims_effective_at_and_timeline_query(tmp_path):
         pool=pool, effective_config={"basePath": str(tmp_path)}, runtime_context=True,
     ))
     assert bad_cc["success"] is False
+
+
+def test_source_cursor_uses_only_this_batch_not_event_time_or_dossier_max():
+    """A newer dossier or an older source timestamp is not an ingest receipt."""
+    calls = []
+
+    def llm(messages):
+        qid = json.loads(messages[-1]["content"])["qa_id"]
+        calls.append(qid)
+        if qid == 20 and calls.count(20) == 1:
+            raise TimeoutError("temporary model outage")
+        return json.dumps({"action": "skip", "update_type": "skip"})
+
+    # ID gaps are normal (rollbacks / trajectory filtering). A backdated import
+    # must not jump the retry, nor may an unrelated dossier seed the cursor.
+    rows = [
+        {"id": i, "timestamp": _utc(age), "question": "Which meeting?", "answer": "Friday."}
+        for i, age in [(12, 1), (20, 2), (31, 3)]
+    ]
+    existing = [TopicDossier(topic_id="unrelated", title="Other", last_evidence_qa_id=99)]
+    cons = TopicConsolidatorV2(embed_fn=_embed, llm_fn=llm)
+    _, first = cons.consolidate_qa_stream(rows, existing, source_cursor=7)
+    assert (calls, first.max_qa_id, first.failed_qa_ids) == ([12, 20], 12, (20,))
+    _, second = cons.consolidate_qa_stream(
+        [q for q in rows if q["id"] > first.max_qa_id], existing, source_cursor=first.max_qa_id
+    )
+    assert (calls, second.max_qa_id, second.failed_qa_ids) == ([12, 20, 20, 31], 31, ())
