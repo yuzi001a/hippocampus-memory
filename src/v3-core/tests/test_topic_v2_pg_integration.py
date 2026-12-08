@@ -3911,8 +3911,8 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
                 "ORDER BY claim_id"
             )
             comp_rows = {r[0]: r[1:] for r in cur.fetchall()}
-        assert comp_rows["c_v411_d1"][0] == "active"
-        assert comp_rows["c_v411_d2"] == ("superseded", "c_v411_d1", "compacted_duplicate")
+        assert comp_rows["c_v411_d2"][0] == "active"
+        assert comp_rows["c_v411_d1"] == ("superseded", "c_v411_d2", "compacted_duplicate")
         assert comp_rows["c_v411_n1"][0] == "active"
         assert comp_rows["c_v411_n2"][0] == "active"
 
