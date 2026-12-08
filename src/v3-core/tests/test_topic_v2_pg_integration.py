@@ -3537,11 +3537,13 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
 
         # 2) explicit_memories backfill clears MW05
         from v3core import embed_failures as ef_mod
-        from v3core.embed_failures import EmbedOutcome
+        from v3core.embed_failures import EmbedOutcome, EmbedOutcomeStatus
 
         orig_efw = ef_mod.embed_for_write
         ef_mod.embed_for_write = lambda text, cfg, **kw: EmbedOutcome(
-            ok=True, vector=[0.01] * 1024, fingerprint="fp_pg16"
+            status=EmbedOutcomeStatus.OK,
+            vector=[0.01] * 1024,
+            model_fingerprint="fp_pg16",
         )
         try:
             st_bf = backfill_table(
@@ -3650,11 +3652,24 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
     assert any("并校验健康" in c["claim_text"] for c in tl["claims_in_interval"])
 
     # 8) Disposable PG16 A/B benchmark
-    dsn = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "")
-    if dsn:
-        ab = run_pg_ab_benchmark(dsn)
-        assert ab["optimized"]["stale_claim_leak_rate"] == 0.0
-        assert ab["optimized"]["active_fact_recall"] >= ab["baseline"]["active_fact_recall"]
+    try:
+        dsn = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "")
+        if dsn:
+            ab = run_pg_ab_benchmark(dsn)
+            assert ab["optimized"]["stale_claim_leak_rate"] == 0.0
+            assert ab["optimized"]["active_fact_recall"] >= ab["baseline"]["active_fact_recall"]
+    finally:
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("DELETE FROM public.topic_claim_evidence")
+            cur.execute("DELETE FROM public.topic_claims")
+            cur.execute("DELETE FROM public.topics")
+            cur.execute("DELETE FROM public.topic_v2_state")
+            cur.execute("DELETE FROM public.derived_memory_invalidations")
+            cur.execute("DELETE FROM public.memory_relations")
+            cur.execute("DELETE FROM public.explicit_memories")
+            cur.execute("DELETE FROM public.qa_pairs WHERE id = 9001")
+            lease.connection.commit()
 
 
 
