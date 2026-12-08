@@ -526,6 +526,7 @@ def test_v4111_prefetch_json_exposes_temporal_and_superseded_fields(monkeypatch,
         _pg_pool = None
         _pg_was_connected = False
         store = SimpleNamespace(get_index=lambda: {"files": {}})
+        _prefetch_impl = V3Core._prefetch_impl
 
         def _active_read_context(self):
             return None
