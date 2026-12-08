@@ -3842,13 +3842,14 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
         assert hc["probe_source"] == "topics"
         assert hc["lease_probe_ok"] is True
 
-        # Insert an explicit-cue claim with NULL effective_at and verify dry-run vs apply backfill
+        # Insert an explicit-cue claim with NULL effective_at AND a future/expiry claim, verify dry-run vs apply backfill
         with pg_pool.lease() as lease:
             cur = lease.connection.cursor()
             cur.execute(
-                "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status, effective_at) "
-                "VALUES ('c_v411_bf', %s, '自 2026-12-01 起启用连接池复用', 'fact', 'active', NULL)",
-                (target_tid,),
+                "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status, effective_at) VALUES "
+                "('c_v411_bf', %s, '自 2026-12-01 起启用连接池复用', 'fact', 'active', NULL), "
+                "('c_v411_future', %s, '截至 2027-01-06 有效的临时规则', 'fact', 'active', NULL)",
+                (target_tid, target_tid),
             )
             lease.connection.commit()
 
@@ -3857,7 +3858,7 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
         bf_apply = backfill_claims_effective_at(pg_store, dry_run=False, topic_id=target_tid)
         assert bf_apply["available"] is True and bf_apply["updated"] == 1
 
-        # 2) Real PG16 temporal intent claim_recall (latest vs historical)
+        # 2) Real PG16 temporal intent claim_recall (latest vs historical, even on dense topic)
         with pg_pool.lease() as lease:
             cur = lease.connection.cursor()
             cur.execute(
@@ -3866,15 +3867,23 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
                 "VALUES ('c_v411_sup', %s, '早期使用 Memcached-V411', 'decision', 'superseded', 'c_v411_bf', '内存碎片过高', NOW())",
                 (target_tid,),
             )
+            for idx in range(12):
+                cur.execute(
+                    "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status) "
+                    "VALUES (%s, %s, %s, 'fact', 'active') ON CONFLICT DO NOTHING",
+                    (f"c_v411_dense_{idx}", target_tid, f"高密度活跃结论 #{idx}：" + ("系统稳定运行参数记录 " * 6)),
+                )
             lease.connection.commit()
 
         hit_latest = SimpleNamespace(kind="topic", source_id=f"topic_{target_tid}", title="缓存", content="orig", content_preview="orig")
-        enrich_topic_hits_with_claims("现在缓存采用什么？", [hit_latest], pg_store)
+        enrich_topic_hits_with_claims("最新的缓存方案是什么？", [hit_latest], pg_store)
+        assert getattr(hit_latest, "temporal_intent", None) == "latest"
         assert "核心结论 (Active Claims):" in hit_latest.content
         assert "历史演变 (Superseded):" not in hit_latest.content
 
         hit_hist = SimpleNamespace(kind="topic", source_id=f"topic_{target_tid}", title="缓存", content="orig", content_preview="orig")
         enrich_topic_hits_with_claims("以前为什么放弃 Memcached-V411？", [hit_hist], pg_store)
+        assert len(hit_hist.content) <= 1200
         assert "历史演变 (Superseded):" in hit_hist.content
         assert "内存碎片过高" in hit_hist.content
 

@@ -41,9 +41,9 @@ _HISTORICAL_INTENT_RE = re.compile(
 
 _LATEST_INTENT_RE = re.compile(
     r"(?:(?:现在|目前|当前).{0,12}(?:用什么|是什么|采用|方案|状态|怎么|版本|使用)|"
-    r"最新(?:决定|方案|状态|版本|进展)|如今|"
+    r"最新(?:的)?.{0,10}(?:决定|方案|状态|版本|进展|配置|策略|架构|规则|是什么|用什么)|如今|"
     r"\b(?:currently\s+(?:use|using)|what\s+do\s+we\s+use\s+now|"
-    r"latest\s+(?:decision|version|status|approach)|right\s+now|as\s+of\s+now)\b)",
+    r"latest\s+(?:decision|version|status|approach|strategy|config)|right\s+now|as\s+of\s+now)\b)",
     re.I,
 )
 
@@ -569,46 +569,100 @@ def format_claim_enriched_topic_content(
     if not selected_claims and not superseded_claims:
         return fallback_body
 
-    lines: list[str] = []
-    clean_summary = str(summary or "").strip()
-    if clean_summary:
-        lines.append(clean_summary[:220])
-    if selected_claims:
-        lines.append("核心结论 (Active Claims):")
-        for c in selected_claims:
-            text = str(c.get("claim_text") or "").strip().replace("\n", " ")
-            if not text:
-                continue
-            meta_parts: list[str] = []
-            eff_at = c.get("effective_at")
-            if eff_at:
-                meta_parts.append(f"effective: {str(eff_at)[:10]}")
-            qas = c.get("evidence_qa_ids") or ()
-            if qas:
-                qa_str = ",".join(f"#{int(q)}" for q in qas[:3])
-                meta_parts.append(f"qa: {qa_str}")
-            suffix = f" ({'; '.join(meta_parts)})" if meta_parts else ""
-            lines.append(f"- {text}{suffix}")
+    cap_chars = max(120, int(max_chars))
+    clean_summary = str(summary or "").strip()[:220]
 
-    if superseded_claims:
-        lines.append("历史演变 (Superseded):")
-        for s in superseded_claims:
-            text = str(s.get("claim_text") or "").strip().replace("\n", " ")
-            if not text:
-                continue
-            meta_parts = []
-            reason = str(s.get("supersede_reason") or "").strip().replace("\n", " ")
-            if reason:
-                meta_parts.append(f"reason: {reason[:120]}")
-            sup_at = s.get("superseded_at")
-            if sup_at:
-                meta_parts.append(f"superseded: {str(sup_at)[:10]}")
-            suffix = f" ({'; '.join(meta_parts)})" if meta_parts else ""
-            lines.append(f"- [已替代] {text}{suffix}")
+    active_lines: list[str] = []
+    for c in selected_claims or ():
+        text = str(c.get("claim_text") or "").strip().replace("\n", " ")
+        if not text:
+            continue
+        meta_parts: list[str] = []
+        eff_at = c.get("effective_at")
+        if eff_at:
+            meta_parts.append(f"effective: {str(eff_at)[:10]}")
+        qas = c.get("evidence_qa_ids") or ()
+        if qas:
+            qa_str = ",".join(f"#{int(q)}" for q in qas[:3])
+            meta_parts.append(f"qa: {qa_str}")
+        suffix = f" ({'; '.join(meta_parts)})" if meta_parts else ""
+        active_lines.append(f"- {text}{suffix}")
 
-    block = "\n".join(lines).strip()
-    if len(block) > max_chars:
-        block = block[: max_chars - 1].rstrip() + "…"
+    sup_lines: list[str] = []
+    for s in superseded_claims or ():
+        text = str(s.get("claim_text") or "").strip().replace("\n", " ")
+        if not text:
+            continue
+        meta_parts = []
+        reason = str(s.get("supersede_reason") or "").strip().replace("\n", " ")
+        if reason:
+            meta_parts.append(f"reason: {reason[:120]}")
+        sup_at = s.get("superseded_at")
+        if sup_at:
+            meta_parts.append(f"superseded: {str(sup_at)[:10]}")
+        suffix = f" ({'; '.join(meta_parts)})" if meta_parts else ""
+        sup_lines.append(f"- [已替代] {text}{suffix}")
+
+    if not sup_lines:
+        lines: list[str] = []
+        if clean_summary:
+            lines.append(clean_summary)
+        if active_lines:
+            lines.append("核心结论 (Active Claims):")
+            lines.extend(active_lines)
+        block = "\n".join(lines).strip()
+        if len(block) > cap_chars:
+            block = block[: cap_chars - 1].rstrip() + "…"
+        return block or fallback_body
+
+    # Historical mode: reserve dedicated budget for Superseded claims FIRST so dense
+    # topics (e.g. 16 active / 8 superseded) never truncate away the historical section.
+    sup_budget = min(cap_chars, max(420, int(cap_chars * 0.42)))
+    sup_out: list[str] = ["历史演变 (Superseded):"]
+    sup_len = len(sup_out[0])
+    for line in sup_lines:
+        add_len = len(line) + 1
+        if len(sup_out) == 1:
+            if sup_len + add_len <= sup_budget:
+                sup_out.append(line)
+                sup_len += add_len
+            else:
+                avail = max(24, sup_budget - sup_len - 2)
+                sup_out.append(line[:avail].rstrip() + "…")
+                sup_len = len("\n".join(sup_out))
+                break
+        elif sup_len + add_len <= sup_budget:
+            sup_out.append(line)
+            sup_len += add_len
+    sup_block = "\n".join(sup_out)
+
+    active_budget = max(0, cap_chars - len(sup_block) - 1)
+    prefix_out: list[str] = []
+    prefix_len = 0
+    if clean_summary and active_budget >= len(clean_summary) + 140:
+        prefix_out.append(clean_summary)
+        prefix_len += len(clean_summary)
+    if active_lines and active_budget > prefix_len + 32:
+        hdr = "核心结论 (Active Claims):"
+        hdr_add = len(hdr) + (1 if prefix_out else 0)
+        if prefix_len + hdr_add < active_budget:
+            prefix_out.append(hdr)
+            prefix_len += hdr_add
+            added_active = 0
+            for line in active_lines:
+                add_len = len(line) + 1
+                if prefix_len + add_len <= active_budget:
+                    prefix_out.append(line)
+                    prefix_len += add_len
+                    added_active += 1
+            if added_active == 0 and active_budget - prefix_len > 24:
+                avail = active_budget - prefix_len - 2
+                prefix_out.append(active_lines[0][:avail].rstrip() + "…")
+
+    parts = [p for p in ("\n".join(prefix_out).strip(), sup_block) if p]
+    block = "\n".join(parts).strip()
+    if len(block) > cap_chars:
+        block = block[: cap_chars - 1].rstrip() + "…"
     return block or fallback_body
 
 
@@ -655,18 +709,27 @@ def enrich_topic_hits_with_claims(
         raw_claims = claims_by_topic.get(tid) or []
         if not raw_claims:
             continue
-        selected = select_relevant_claims(
-            query,
-            raw_claims,
-            max_claims=max_claims_per_topic,
-            temporal_intent=intent,
-            now=now,
-        )
-        superseded = (
-            select_historical_superseded_claims(query, raw_claims)
-            if intent.mode == "historical"
-            else []
-        )
+        if intent.mode == "historical":
+            selected = select_relevant_claims(
+                query,
+                raw_claims,
+                max_claims=min(max_claims_per_topic, 3),
+                max_chars=560,
+                temporal_intent=intent,
+                now=now,
+            )
+            superseded = select_historical_superseded_claims(
+                query, raw_claims, max_claims=3, max_chars=480
+            )
+        else:
+            selected = select_relevant_claims(
+                query,
+                raw_claims,
+                max_claims=max_claims_per_topic,
+                temporal_intent=intent,
+                now=now,
+            )
+            superseded = []
         if not selected and not superseded:
             continue
         orig_body = str(getattr(h, "content", "") or getattr(h, "content_preview", "") or "")

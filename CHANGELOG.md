@@ -7,6 +7,15 @@
 
 ---
 
+## [4.11.1] - 2026-12-08
+
+### 修复：`historical` 历史演变配额预留、`prefetch` JSON 时序字段透出、`latest` 正则补全与未来日期守卫
+
+- **`historical` 渲染配额预留（`v3core.claim_recall`）**：`format_claim_enriched_topic_content()` 在存在 `superseded_claims` 时优先预留 `max(420, 42%)` 字符给 `历史演变 (Superseded):`，剩余空间再填充 `核心结论 (Active Claims):`，并在 `enrich_topic_hits_with_claims()` 中收紧 `historical` 模式下的 active 预算，彻底解决高密度主题（如 16 active / 8 superseded）在 `max_chars=1200` 下历史段被截没的问题。
+- **`prefetch` JSON 透出结构化时序字段（`v3core.__init__`）**：`V3Core.prefetch()` 返回字典在保留原有 5 字段的同时，对经过 claim 富化或带时序意图的命中增量透出 `temporal_intent`、`active_claims`、`superseded_claims` 与完整 1200 字内 `content`，无需 side-channel 即可直接读取完整历史演变。
+- **补全 `latest` 意图正则（`v3core.claim_recall`）**：`_LATEST_INTENT_RE` 支持 `最新的…方案/决定/状态/版本/配置/策略` 等带「的」与定语的问法（如「最新的召回方案是什么」）。
+- **收紧 `effective_at` 抽取与回填未来日期守卫（`v3core.topic_v2`）**：移除 `_EFF_ZH_DATE_CUE_RE` 中表示到期/截止语义的「截至」，并为 `extract_explicit_effective_at()` / `backfill_claims_effective_at()` 增加默认拒绝未来日期（`> max(anchor_ts, now) + 1 天`）的 fail-closed 守卫。
+
 ## [4.11.0] - 2026-12-08
 
 ### 新增与优化：Topic V2 `effective_at` 自动抽取/回填、时序意图路由、膨胀主题压缩与生命周期闭环（零 DDL）

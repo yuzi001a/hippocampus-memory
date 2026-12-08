@@ -456,3 +456,118 @@ def test_backfill_and_compact_fail_open_without_pg():
     assert bf["available"] is False and bf["reason"] == "pg_unavailable"
     comp = compact_bloated_topics(None)
     assert comp["available"] is False and comp["reason"] == "pg_unavailable"
+
+
+# ── 7) v4.11.1 regressions: historical quota, latest regex, prefetch JSON, future guard ──
+
+
+def test_v4111_historical_quota_preserved_on_dense_topic():
+    active_claims = [
+        {
+            "claim_id": f"c_act_{i}",
+            "claim_text": f"活跃结论条目 #{i}：详细记录了系统当前的配置参数、连接池上限与路由策略细节" * 2,
+            "effective_at": "2026-12-01T00:00:00+00:00",
+            "evidence_qa_ids": [100 + i],
+        }
+        for i in range(16)
+    ]
+    superseded_claims = [
+        {
+            "claim_id": "c_sup_1",
+            "claim_text": "早期使用单连接直连方案",
+            "supersede_reason": "连接风暴导致超时",
+            "superseded_at": "2026-10-15T00:00:00+00:00",
+        },
+        {
+            "claim_id": "c_sup_2",
+            "claim_text": "中期使用固定 3 秒 CRL 预算",
+            "supersede_reason": "冷启动首轮命中被截断",
+            "superseded_at": "2026-11-20T00:00:00+00:00",
+        },
+    ]
+    rendered = format_claim_enriched_topic_content(
+        "高密度主题",
+        "主题摘要信息",
+        active_claims,
+        max_chars=1200,
+        superseded_claims=superseded_claims,
+    )
+    assert len(rendered) <= 1200
+    assert "历史演变 (Superseded):" in rendered
+    assert "连接风暴导致超时" in rendered
+    assert "冷启动首轮命中被截断" in rendered
+
+
+def test_v4111_latest_regex_and_future_date_guard():
+    ref = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    assert classify_temporal_intent("最新的召回方案是什么", now=ref).mode == "latest"
+    assert classify_temporal_intent("最新的决定是什么？", now=ref).mode == "latest"
+    assert classify_temporal_intent("最新的代理配置怎么改", now=ref).mode == "latest"
+    assert classify_temporal_intent("PostgreSQL 连接池怎么配？", now=ref).mode == "normal"
+
+    # Reject expiry ("截至") and future effective dates by default
+    anchor = "2026-12-08T10:00:00+00:00"
+    assert extract_explicit_effective_at("截至 2027-01-06 有效的临时规则", anchor_ts=anchor, now=ref) == ""
+    assert extract_explicit_effective_at("自 2027-01-06 起切换新网关", anchor_ts=anchor, now=ref) == ""
+    assert (
+        extract_explicit_effective_at("自 2027-01-06 起切换新网关", anchor_ts=anchor, now=ref, allow_future=True)
+        == "2027-01-06T00:00:00+00:00"
+    )
+    assert extract_explicit_effective_at("截至 2026-11-15 有效的临时规则", anchor_ts=anchor, now=ref) == ""
+
+
+def test_v4111_prefetch_json_exposes_temporal_and_superseded_fields(monkeypatch, tmp_path):
+    from v3core import V3Core
+
+    class _DummyCore:
+        _config = {"basePath": str(tmp_path)}
+        config = _config
+        pg = None
+        _pg_pool = None
+        _pg_was_connected = False
+        store = SimpleNamespace(get_index=lambda: {"files": {}})
+        _prefetch_impl = V3Core._prefetch_impl
+
+        def _active_read_context(self):
+            return None
+
+        def _admit_outer_reader(self, deadline):
+            return None
+
+    dummy = _DummyCore()
+    topic_hit = SimpleNamespace(
+        source_id="topic_t_hist",
+        title="召回演进",
+        rrf_score=0.95,
+        kind="topic",
+        content_preview="核心结论...\n历史演变 (Superseded):"[:200],
+        content="核心结论 (Active Claims):\n- 使用新方案\n历史演变 (Superseded):\n- [已替代] 旧方案 (reason: 延迟过高)",
+        temporal_intent="historical",
+        active_claims=[{"claim_id": "c1", "claim_text": "使用新方案", "effective_at": None, "evidence_qa_ids": [1]}],
+        superseded_claims=[
+            {
+                "claim_id": "c0",
+                "claim_text": "旧方案",
+                "supersede_reason": "延迟过高",
+                "superseded_at": "2026-11-01T00:00:00+00:00",
+            }
+        ],
+    )
+    qa_hit = SimpleNamespace(
+        source_id="qa_99",
+        title="QA",
+        rrf_score=0.5,
+        kind="qa",
+        content_preview="qa preview",
+        content="qa full body",
+    )
+
+    monkeypatch.setattr("v3core.recall_pool.recall_pool", lambda *a, **kw: ([topic_hit, qa_hit], False))
+    monkeypatch.setattr("v3core.safe_embed_cfg", lambda cfg: None)
+    cards = V3Core.prefetch(dummy, "以前为什么放弃旧方案？", limit=5, fmt="json", record_telemetry=False)
+    assert isinstance(cards, list) and len(cards) == 2
+    assert cards[0]["temporal_intent"] == "historical"
+    assert cards[0]["superseded_claims"][0]["supersede_reason"] == "延迟过高"
+    assert "历史演变 (Superseded):" in cards[0]["content"]
+    assert "content" not in cards[1]
+    assert "superseded_claims" not in cards[1]
