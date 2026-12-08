@@ -180,6 +180,7 @@ def test_recall_pool_qa_chunk_vector_sql_pushes_order_by_limit_per_leg(monkeypat
         rp.recall_pool(
             "PgPool vector",
             pg=fake_pg,
+            config={},
             q_emb=[0.1, 0.2, 0.3],
             include_keyword=False,
             include_card_vector=True,

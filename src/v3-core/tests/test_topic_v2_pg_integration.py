@@ -3743,7 +3743,7 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
                 h_reader = ActiveMemoryReader(pg=h_view)
                 assert isinstance(h_reader.search_keyword("修订策略", limit=5), list)
 
-            v410_vec, _ = _EMBED_FN("v410 vector")
+            v410_vec = _EMBED_FN("v410 vector")
             rp_hits, rp_fail = rp_mod.recall_pool(
                 "v410 vector",
                 pg=pg_store,
