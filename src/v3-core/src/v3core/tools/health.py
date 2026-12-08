@@ -754,6 +754,15 @@ def handle_v3_health(args: dict, **kw) -> str:
             "status": "skipped",
             "reason": "pg_not_connected",
         }
+    # 16. Recall latency telemetry (in-memory P50/P95/max stage timings, PII-free)
+    try:
+        from ..recall_telemetry import get_recall_telemetry
+        result["checks"]["recall_latency"] = get_recall_telemetry().snapshot()
+    except Exception as e:
+        result["checks"]["recall_latency"] = {
+            "sample_count": 0,
+            "error": _safe_err(e)[:160],
+        }
     observer_stalled = bool(result["checks"].get("observer", {}).get("stalled", True))
     result["healthy"] = bool(pg_ok and prefetch_ok and topic_ok
                              and fingerprint_ok and e1_ok and not observer_stalled and llm_ok)

@@ -20,6 +20,8 @@ import logging
 from dataclasses import dataclass, field, fields, asdict
 from typing import Any
 
+from ._deadline import DEFAULT_WARMUP_BUDGET_SECONDS, INTERNAL_PREFETCH_BUDGET_SECONDS
+
 logger = logging.getLogger(__name__)
 
 
@@ -181,6 +183,10 @@ class PrefetchConfig:
     crl_max_auto_recalls_per_turn: int = 2
     crl_cooldown_seconds: float = 30.0
     crl_budget_seconds: float = 8.0
+    crl_fast_lane: bool = True
+    internal_budget_seconds: float = INTERNAL_PREFETCH_BUDGET_SECONDS
+    warmup_on_init: bool = True
+    warmup_budget_seconds: float = DEFAULT_WARMUP_BUDGET_SECONDS
 
 
 @dataclass
@@ -540,6 +546,24 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             if isinstance(prefetch_raw.get("crl_budget_seconds"), bool)
             else _coerce_float(prefetch_raw.get("crl_budget_seconds"), 8.0)
         ),
+        crl_fast_lane=_coerce_bool(prefetch_raw.get("crl_fast_lane"), True),
+        internal_budget_seconds=(
+            INTERNAL_PREFETCH_BUDGET_SECONDS
+            if isinstance(prefetch_raw.get("internal_budget_seconds"), bool)
+            else _coerce_float(
+                prefetch_raw.get("internal_budget_seconds"),
+                INTERNAL_PREFETCH_BUDGET_SECONDS,
+            )
+        ),
+        warmup_on_init=_coerce_bool(prefetch_raw.get("warmup_on_init"), True),
+        warmup_budget_seconds=(
+            DEFAULT_WARMUP_BUDGET_SECONDS
+            if isinstance(prefetch_raw.get("warmup_budget_seconds"), bool)
+            else _coerce_float(
+                prefetch_raw.get("warmup_budget_seconds"),
+                DEFAULT_WARMUP_BUDGET_SECONDS,
+            )
+        ),
     )
 
     # -- Ingest --
@@ -646,6 +670,12 @@ def validate_config(cfg: V3Config) -> list[str]:
 
     if getattr(cfg.prefetch, "crl_budget_seconds", 8.0) <= 0:
         warnings.append("prefetch.crl_budget_seconds 应为正数，使用默认 8.0")
+
+    if getattr(cfg.prefetch, "internal_budget_seconds", INTERNAL_PREFETCH_BUDGET_SECONDS) <= 0:
+        warnings.append("prefetch.internal_budget_seconds 应为正数，使用默认 6.5")
+
+    if getattr(cfg.prefetch, "warmup_budget_seconds", DEFAULT_WARMUP_BUDGET_SECONDS) <= 0:
+        warnings.append("prefetch.warmup_budget_seconds 应为正数，使用默认 15.0")
 
     if cfg.pg and cfg.pg.port and not (1 <= cfg.pg.port <= 65535):
         warnings.append(f"PG 端口异常: {cfg.pg.port}")

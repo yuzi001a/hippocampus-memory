@@ -42,6 +42,8 @@ from v3core._deadline import (
     PREFETCH_EXTERNAL_TIMEOUT_SECONDS,
     PrefetchDeadline,
     PrefetchDeadlineExceeded,
+    resolve_internal_prefetch_budget,
+    resolve_warmup_settings,
 )
 from v3core.session_context import V3SessionContext
 from v3core.config import _find_config, resolve_config
@@ -201,6 +203,10 @@ class V3HermesProvider(MemoryProvider):
         self._summary_generation = 0
         self._summary_enqueued_jobs: set[str] = set()
         self._summary_completed_jobs: set[str] = set()
+        self._warmup_lock = threading.Lock()
+        self._warmup_stop = threading.Event()
+        self._warmup_thread: threading.Thread | None = None
+        self._warmup_generation = 0
 
     @property
     def name(self) -> str:
@@ -240,6 +246,24 @@ class V3HermesProvider(MemoryProvider):
         with self._summary_lock:
             # Invalidate workers that captured the old Runtime before teardown.
             self._summary_generation += 1
+        warmup_lock = getattr(self, "_warmup_lock", None)
+        warmup_stop = getattr(self, "_warmup_stop", None)
+        warmup_thread = None
+        if warmup_lock is not None and warmup_stop is not None:
+            with warmup_lock:
+                self._warmup_generation = getattr(self, "_warmup_generation", 0) + 1
+                warmup_stop.set()
+                warmup_thread = getattr(self, "_warmup_thread", None)
+        if (
+            warmup_thread is not None
+            and warmup_thread is not threading.current_thread()
+            and warmup_thread.is_alive()
+        ):
+            warmup_thread.join(timeout=0.5)
+        if warmup_lock is not None and (warmup_thread is None or not warmup_thread.is_alive()):
+            with warmup_lock:
+                if getattr(self, "_warmup_thread", None) is warmup_thread:
+                    self._warmup_thread = None
         self._initialized = False
         core = self._core
         if core is not None:
@@ -313,8 +337,50 @@ class V3HermesProvider(MemoryProvider):
         """Compatibility snapshot; Context.msg_counter is authoritative."""
         return {sid: context.msg_counter for sid, context in self._context_registry().items()}
 
+    def _start_background_warmup(self, core, runtime, *, budget_s: float) -> threading.Thread | None:
+        """Spawn a non-blocking context-bound warmup job after initialize() releases _init_lock."""
+        if not callable(getattr(core, "warmup_recall_paths", None)):
+            return None
+        warmup_lock = getattr(self, "_warmup_lock", None)
+        warmup_stop = getattr(self, "_warmup_stop", None)
+        if warmup_lock is None or warmup_stop is None:
+            return None
+        with warmup_lock:
+            if runtime is not None and getattr(runtime, "_v3_recall_warmed", False):
+                return None
+            if runtime is not None:
+                try:
+                    runtime._v3_recall_warmed = True
+                except Exception:
+                    pass
+            self._warmup_generation = getattr(self, "_warmup_generation", 0) + 1
+            gen = self._warmup_generation
+            warmup_stop.clear()
+
+            def _run() -> None:
+                try:
+                    if (
+                        gen != getattr(self, "_warmup_generation", 0)
+                        or warmup_stop.is_set()
+                        or getattr(self, "_core", None) is not core
+                    ):
+                        return
+                    core.warmup_recall_paths(budget_s=budget_s, stop_event=warmup_stop)
+                except Exception as exc:
+                    logger.debug("background recall warmup skipped: %s", _safe_err(exc)[:100])
+
+            thread = _spawn_background_job(_run, name="v3-recall-warmup")
+            self._warmup_thread = thread
+        try:
+            thread.start()
+        except Exception as exc:
+            logger.debug("background recall warmup start failed: %s", _safe_err(exc)[:100])
+            return None
+        return thread
+
     def initialize(self, session_id: str, **kwargs) -> None:
         """Hermes ABC: initialize with session context."""
+        warmup_target: tuple[Any, Any, float] | None = None
         with self._init_lock:
             self._init_attempted = True
             try:
@@ -399,6 +465,9 @@ class V3HermesProvider(MemoryProvider):
                     session_id,
                     self._platform,
                 )
+                warmup_enabled, warmup_budget = resolve_warmup_settings(getattr(core, "config", None))
+                if warmup_enabled:
+                    warmup_target = (core, runtime, warmup_budget)
             except StaleRuntimeError:
                 # Config generation conflicts must be visible to the caller; a
                 # stale request must never look like a successful initialization.
@@ -406,6 +475,12 @@ class V3HermesProvider(MemoryProvider):
             except Exception as e:
                 self._last_init_error = _safe_err(e)
                 logger.warning("V3HermesProvider initialize 失败: %s", self._last_init_error)
+        if warmup_target is not None:
+            self._start_background_warmup(
+                warmup_target[0],
+                warmup_target[1],
+                budget_s=warmup_target[2],
+            )
 
     def _ensure_core_for_read(
         self,
@@ -518,15 +593,14 @@ class V3HermesProvider(MemoryProvider):
         if not query:
             logger.debug("prefetch 跳过: query 为空")
             return ""
-        requested_budget = (
-            PREFETCH_EXTERNAL_TIMEOUT_SECONDS
+        init_budget = (
+            INTERNAL_PREFETCH_BUDGET_SECONDS
             if timeout is None
-            else float(timeout)
+            else min(float(timeout), INTERNAL_PREFETCH_BUDGET_SECONDS)
         )
-        budget = min(requested_budget, INTERNAL_PREFETCH_BUDGET_SECONDS)
         core = self._ensure_core_for_read(
             session_id=session_id,
-            wait_timeout=min(2.0, max(0.1, budget * 0.5)),
+            wait_timeout=min(2.0, max(0.1, init_budget * 0.5)),
             allow_lazy_init=True,
         )
         if not core:
@@ -547,6 +621,10 @@ class V3HermesProvider(MemoryProvider):
                     reason,
                 )
             return ""
+        configured_budget = resolve_internal_prefetch_budget(getattr(core, "config", None))
+        budget = configured_budget if timeout is None else min(float(timeout), configured_budget)
+        if budget <= 0:
+            budget = INTERNAL_PREFETCH_BUDGET_SECONDS
         deadline = PrefetchDeadline(budget_s=budget)
         started = time.monotonic()
         try:
@@ -558,12 +636,14 @@ class V3HermesProvider(MemoryProvider):
             if not block:
                 logger.info("prefetch 未召回任何结果 (query=%r, session=%s)", query, session_id)
             return block
-        except PrefetchDeadlineExceeded:
-            logger.info(
-                "prefetch internal deadline exceeded elapsed=%.3fs budget=%.3fs query_len=%d",
+        except PrefetchDeadlineExceeded as exc:
+            logger.warning(
+                "prefetch internal deadline exceeded elapsed=%.3fs budget=%.3fs query_len=%d session_id=%s context=%s",
                 time.monotonic() - started,
                 budget,
                 len(query),
+                session_id or getattr(self, "_current_session_id", "") or "-",
+                getattr(exc, "context", "") or "-",
             )
             return ""
         except Exception as e:

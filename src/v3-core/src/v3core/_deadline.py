@@ -6,6 +6,7 @@ call arguments; this module deliberately has no global or thread-local state.
 from __future__ import annotations
 
 import copy
+import math
 import time
 from typing import Any, Optional
 
@@ -16,6 +17,7 @@ from typing import Any, Optional
 # not an algorithm or candidate-size limit.
 PREFETCH_EXTERNAL_TIMEOUT_SECONDS = 8.0
 INTERNAL_PREFETCH_BUDGET_SECONDS = 6.5
+DEFAULT_WARMUP_BUDGET_SECONDS = 15.0
 
 # A synchronous connection factory cannot be interrupted safely from the
 # outside.  Runtime therefore declares the driver's physical connect bound
@@ -204,3 +206,57 @@ def bind_store_deadline(store: Any, deadline) -> Any:
     if "_pool" not in getattr(store, "__dict__", {}) and "pool" not in getattr(store, "__dict__", {}):
         setattr(view, "_pool", wrapped_pool)
     return view
+
+
+def _extract_prefetch_value(config: Any, key: str, default: Any = None) -> Any:
+    """Read a field from ``config.prefetch`` (object or dict), falling back to *default*."""
+    if config is None:
+        return default
+    if isinstance(config, dict):
+        pf = config.get("prefetch")
+        if isinstance(pf, dict) and key in pf:
+            return pf[key]
+        return default
+    pf = getattr(config, "prefetch", None)
+    if pf is None:
+        return default
+    if isinstance(pf, dict):
+        return pf.get(key, default)
+    return getattr(pf, key, default)
+
+
+def _coerce_positive_finite_float(raw: Any, default: float) -> float:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val) or val <= 0.0:
+        return default
+    return val
+
+
+def resolve_internal_prefetch_budget(config: Any) -> float:
+    """Resolve ``prefetch.internal_budget_seconds`` with fail-safe 6.5s default."""
+    raw = _extract_prefetch_value(config, "internal_budget_seconds", None)
+    return _coerce_positive_finite_float(raw, INTERNAL_PREFETCH_BUDGET_SECONDS)
+
+
+def resolve_warmup_settings(config: Any) -> tuple[bool, float]:
+    """Resolve ``(warmup_on_init, warmup_budget_seconds)`` from ``prefetch`` config."""
+    raw_enabled = _extract_prefetch_value(config, "warmup_on_init", True)
+    if isinstance(raw_enabled, bool):
+        enabled = raw_enabled
+    elif raw_enabled is None:
+        enabled = True
+    elif isinstance(raw_enabled, str):
+        enabled = raw_enabled.strip().lower() not in ("false", "0", "no", "off")
+    else:
+        enabled = bool(raw_enabled)
+
+    raw_budget = _extract_prefetch_value(
+        config, "warmup_budget_seconds", DEFAULT_WARMUP_BUDGET_SECONDS
+    )
+    budget = _coerce_positive_finite_float(raw_budget, DEFAULT_WARMUP_BUDGET_SECONDS)
+    return enabled, budget

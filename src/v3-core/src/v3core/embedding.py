@@ -767,7 +767,8 @@ def call_query_embedding(
     """
     from .embed_chunks import prepare_query_embedding_text
 
-    prepared = prepare_query_embedding_text(text, embed_cfg, tokenizer_override=tokenizer_override)
+    normalized_text = re.sub(r"\s+", " ", str(text or "").strip()) if isinstance(text, str) else text
+    prepared = prepare_query_embedding_text(normalized_text, embed_cfg, tokenizer_override=tokenizer_override)
     if stats is not None:
         stats["query_original_tokens"] = prepared.original_tokens
         stats["query_prepared_tokens"] = prepared.prepared_tokens

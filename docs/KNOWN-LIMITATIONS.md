@@ -281,8 +281,9 @@ These are design decisions, not bugs:
   load two memory providers at once. This is by design.
 - The supported surface deliberately uses `pg_dump -Fc` rather than
   logical replication. Continuous backup is a separate ops decision.
-- The active-memory schema is `VECTOR(1024)` only. If you need a
-  different dim, you are outside the supported surface.
+- Changing embedding dimensions on an **existing** populated database is
+  not done in-place; fresh databases support `32..4096` dims via
+  `hippocampus bootstrap --embed-dim <DIM>` (`v4.7.0+`).
 - `v3-core` does **not** implement a server. It's a library + CLI. If
   you need a network-facing service, wrap it in your own process.
 - `explicit_memories` is the canonical active-memory store. Raw

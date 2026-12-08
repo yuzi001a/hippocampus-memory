@@ -7,6 +7,15 @@
 
 ---
 
+## [4.8.0] - 2026-12-08
+
+### 新增：召回分段耗时遥测、CRL 快车道与健康巡检清零
+
+- **召回全链路分段遥测（`v3core.recall_telemetry`）**：`V3Core.prefetch()` 与 `recall_pool()` 新增无 PII 的阶段耗时环形缓冲记录（`total_ms`、`embed_ms`、`keyword_ms`、`vector_ms`、`topic_ms`、`yin_notes_ms`、`fusion_ms`、`rerank_ms`），并在 `v3_health` 暴露 `checks.recall_latency`（P50/P95/avg/max 与近期样本）。
+- **Query 向量缓存空白归一 + CRL 快车道**：`call_query_embedding()` 归一化空白字符以提升对话内首轮 prefetch 与 CRL 中段回忆的缓存复用率；新增 `prefetch.crl_fast_lane`（默认 `true`），CRL 中段回忆默认跳过重 rerank 与慢速 yin/notes 路径，保留高速关键词/向量/Topic 矩阵召回与 Topic V2 新鲜度守卫。
+- **历史健康告警与膨胀巡检清零**：修正 `DM01_topics` 与 `DM04_derived_last` 对 Topic V2 单写者时间戳（`topics.updated_at` / `topic_v2_state.updated_at`）的识别，消除长期假告警；`embedding_backfill` 接入 `explicit_memories` 官方回填表（对齐 `MW05` 修复命令提示）；新增只读 `inspect_topic_hygiene()` 与 `v3-core topics-v2 --hygiene` 巡检主题 claim 膨胀与 `effective_at` 覆盖率。
+- **冷启动异步预热与注入预算可配**：`V3HermesProvider.initialize()` 释放锁后通过 `_spawn_background_job` 异步执行 `V3Core.warmup_recall_paths()`（并发预热 2 条 PG 连接消除 1.5s 建连准入悬崖、加载 `TopicRecallCache` 与 QA snapshot、预热 query embedding/rerank，不污染 `recall_telemetry` 与 `injection_dedupe`）；新增 `prefetch.internal_budget_seconds`（默认 `6.5`）、`prefetch.warmup_on_init`（默认 `true`）、`prefetch.warmup_budget_seconds`（默认 `15.0`）；超时日志升级为 `WARNING` 并附带 `session_id` 与 `context`。
+
 ## [4.7.0] - 2026-12-07
 
 ### 新增：阶段四 — Shared Brain + Local Bodies、可配置向量维度与跨平台打包

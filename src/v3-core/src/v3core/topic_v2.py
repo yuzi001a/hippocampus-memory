@@ -3846,6 +3846,105 @@ def inspect_dossiers_summary(
     return out
 
 
+def inspect_topic_hygiene(
+    pg: Any,
+    *,
+    bloat_claim_threshold: int = 40,
+    top_n: int = 10,
+) -> dict[str, Any]:
+    """SELECT-only inspection of Topic V2 claim bloat & temporal coverage."""
+    threshold = max(1, int(bloat_claim_threshold))
+    lim = max(1, int(top_n))
+    if pg is None:
+        return {"available": False, "reason": "pg_unavailable"}
+    try:
+        with _pg_conn_ctx(pg) as conn:
+            if conn is None:
+                return {"available": False, "reason": "pg_unavailable"}
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('public.topic_claims')")
+                reg = cur.fetchone()
+                if not reg or reg[0] is None:
+                    return {"available": False, "reason": "topic_claims_missing"}
+
+                cur.execute(
+                    "SELECT "
+                    "COUNT(DISTINCT topic_id), "
+                    "COUNT(*) FILTER (WHERE status = 'active'), "
+                    "COUNT(*) FILTER (WHERE status = 'superseded'), "
+                    "COUNT(*) FILTER (WHERE status = 'retracted'), "
+                    "COUNT(*) FILTER (WHERE effective_at IS NOT NULL) "
+                    "FROM public.topic_claims"
+                )
+                agg = cur.fetchone() or (0, 0, 0, 0, 0)
+                topics_with_claims = int(agg[0] or 0)
+                active_total = int(agg[1] or 0)
+                superseded_total = int(agg[2] or 0)
+                retracted_total = int(agg[3] or 0)
+                effective_at_count = int(agg[4] or 0)
+                total_claims = active_total + superseded_total + retracted_total
+
+                cur.execute(
+                    "SELECT c.topic_id, COALESCE(t.title, ''), "
+                    "COUNT(*) FILTER (WHERE c.status = 'active') AS active_cnt, "
+                    "COUNT(*) FILTER (WHERE c.status = 'superseded') AS sup_cnt "
+                    "FROM public.topic_claims c "
+                    "LEFT JOIN public.topics t ON t.topic_id = c.topic_id "
+                    "GROUP BY c.topic_id, t.title "
+                    "HAVING COUNT(*) FILTER (WHERE c.status = 'active') >= %s "
+                    "ORDER BY active_cnt DESC, c.topic_id ASC "
+                    "LIMIT %s",
+                    (threshold, lim),
+                )
+                bloated_rows = cur.fetchall() or []
+
+                cur.execute(
+                    "SELECT COALESCE(MAX(cnt), 0) FROM ("
+                    "  SELECT COUNT(*) AS cnt FROM public.topic_claims "
+                    "  WHERE status = 'active' GROUP BY topic_id"
+                    ") sub"
+                )
+                max_row = cur.fetchone()
+                max_active = int((max_row[0] if max_row else 0) or 0)
+
+                cur.execute(
+                    "SELECT COUNT(*) FROM ("
+                    "  SELECT topic_id FROM public.topic_claims "
+                    "  WHERE status = 'active' GROUP BY topic_id HAVING COUNT(*) >= %s"
+                    ") b",
+                    (threshold,),
+                )
+                bloat_cnt_row = cur.fetchone()
+                bloated_count = int((bloat_cnt_row[0] if bloat_cnt_row else 0) or 0)
+
+        avg_active = round(active_total / topics_with_claims, 2) if topics_with_claims > 0 else 0.0
+        eff_cov = round(effective_at_count / total_claims, 4) if total_claims > 0 else 0.0
+        return {
+            "available": True,
+            "total_topics_with_claims": topics_with_claims,
+            "active_claims_total": active_total,
+            "superseded_claims_total": superseded_total,
+            "retracted_claims_total": retracted_total,
+            "avg_active_claims_per_topic": avg_active,
+            "max_active_claims_in_topic": max_active,
+            "bloat_claim_threshold": threshold,
+            "bloated_topic_count": bloated_count,
+            "bloated_topics": [
+                {
+                    "topic_id": str(r[0]),
+                    "title": str(r[1] or ""),
+                    "active_claims": int(r[2] or 0),
+                    "superseded_claims": int(r[3] or 0),
+                }
+                for r in bloated_rows
+            ],
+            "effective_at_count": effective_at_count,
+            "effective_at_coverage": eff_cov,
+        }
+    except Exception as exc:
+        return {"available": False, "reason": str(exc)[:120]}
+
+
 def get_topic_v2_health_snapshot(
     cfg: Any = None,
     *,
@@ -3952,6 +4051,10 @@ def get_topic_v2_health_snapshot(
         out["worker"] = worker_info
     if pg_error:
         out["pg_error"] = pg_error
+    if pg is not None:
+        hyg = inspect_topic_hygiene(pg)
+        if hyg.get("available"):
+            out["hygiene"] = hyg
     return out
 
 
@@ -4384,6 +4487,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--from-ts", default=None, help="Temporal interval start ISO-8601 timestamp with timezone.")
     parser.add_argument("--to-ts", default=None, help="Temporal interval end ISO-8601 timestamp with timezone.")
     parser.add_argument("--basis", choices=("recorded", "effective"), default="recorded", help="Temporal basis (recorded or effective).")
+    parser.add_argument("--hygiene", action="store_true", help="Inspect Topic V2 claim bloat & effective_at coverage (read-only).")
+    parser.add_argument("--bloat-threshold", type=int, default=40, help="Active claim threshold for bloat reporting (default: 40).")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -4408,6 +4513,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .pg_store import PgEmbedStore
 
         return PgEmbedStore(cfg)
+
+    if args.hygiene:
+        hyg = inspect_topic_hygiene(
+            _best_effort_pg(),
+            bloat_claim_threshold=int(getattr(args, "bloat_threshold", 40) or 40),
+        )
+        if args.json:
+            print(json.dumps(hyg, ensure_ascii=False, indent=2))
+        else:
+            if not hyg.get("available"):
+                print(f"topic_v2 hygiene: unavailable ({hyg.get('reason', 'unknown')})")
+            else:
+                print(
+                    f"topic_v2 hygiene: topics={hyg['total_topics_with_claims']} "
+                    f"active={hyg['active_claims_total']} superseded={hyg['superseded_claims_total']} "
+                    f"bloated(>={hyg['bloat_claim_threshold']})={hyg['bloated_topic_count']} "
+                    f"effective_at_coverage={hyg['effective_at_coverage']:.2%}"
+                )
+        return 0
 
     if args.timeline:
         res_tl = query_topic_claims_timeline(

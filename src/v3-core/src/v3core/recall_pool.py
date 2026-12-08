@@ -10,6 +10,7 @@ import logging
 import math
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 from .types import RecallHit
@@ -870,6 +871,47 @@ def _qa_snapshot_load(
         cache["rows"] = prepped
         cache["version"] = version
         return cache
+
+
+def warm_qa_snapshot(pg, config, *, deadline=None) -> bool:
+    """Pre-load the versioned QA snapshot cache for long-query keyword recall.
+
+    Fail-open on missing pool/DB errors; propagates ``PrefetchDeadlineExceeded``.
+    """
+    if pg is None or _resolve_qa_snapshot_min_terms(config) <= 0:
+        return False
+    pool = getattr(pg, "pool", None)
+    while isinstance(pool, DeadlinePoolView):
+        pool = getattr(pool, "_pool", None)
+    if not isinstance(pool, PgPool):
+        return False
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context="warm_qa_snapshot")
+    try:
+        with _lease_pg_connection(pg, deadline=bound) as conn:
+            if not conn:
+                return False
+            with conn.cursor() as cur:
+                cur.execute("SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs")
+                row = cur.fetchone() or (0, 0)
+                total = int(row[0] or 0)
+                max_id = int(row[1] or 0) if len(row) > 1 else 0
+                version = (total, max_id)
+                snap = _qa_snapshot_load(
+                    pg,
+                    pool,
+                    cur,
+                    version,
+                    config,
+                    deadline=bound,
+                )
+                return bool(snap is not None and snap.get("rows") is not None)
+    except PrefetchDeadlineExceeded:
+        raise
+    except Exception as exc:
+        logger.debug("warm_qa_snapshot skipped (%s)", _safe_err(exc)[:120])
+        return False
 
 
 # 2026-09-04 P1.3.1 deadline-closure: low-frequency deadline probe inside
@@ -2244,6 +2286,104 @@ def recall_pool(
     deadline: Optional[PrefetchDeadline] = None,
     outer_admitted: bool = False,
     trace=None,
+    fast_lane: bool = False,
+    stage_timings: Optional[dict[str, float]] = None,
+    telemetry_source: str = "recall_pool",
+):
+    """Multi-path recall + RRF + optional rerank + facts enrichment."""
+    _t0 = time.perf_counter()
+    _timings: dict[str, float] = stage_timings if stage_timings is not None else {}
+    _meta: dict[str, Any] = {
+        "hit_count": 0,
+        "rerank_skipped": False,
+        "timed_out": False,
+    }
+    eff_yin = False if fast_lane else include_yin
+    eff_notes = False if fast_lane else include_notes
+    eff_rerank_top_n = None if fast_lane else rerank_top_n
+    try:
+        final, pg_fail = _recall_pool_impl(
+            query,
+            card_index=card_index,
+            pg=pg,
+            q_emb=q_emb,
+            include_keyword=include_keyword,
+            include_card_vector=include_card_vector,
+            include_message_vector=include_message_vector,
+            include_effective=include_effective,
+            include_topic=include_topic,
+            include_yin=eff_yin,
+            include_notes=eff_notes,
+            rerank_top_n=eff_rerank_top_n,
+            rerank_cfg=rerank_cfg,
+            limit=limit,
+            pg_was_connected=pg_was_connected,
+            config=config,
+            sqlite_store=sqlite_store,
+            core=core,
+            deadline=deadline,
+            outer_admitted=outer_admitted,
+            trace=trace,
+            _timings=_timings,
+            _meta=_meta,
+        )
+        _meta["hit_count"] = len(final)
+        return final, pg_fail
+    except PrefetchDeadlineExceeded:
+        _meta["timed_out"] = True
+        raise
+    finally:
+        _timings["total_ms"] = round((time.perf_counter() - _t0) * 1000.0, 2)
+        if telemetry_source:
+            try:
+                from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
+
+                get_recall_telemetry().record(
+                    RecallTimingRecord(
+                        total_ms=float(_timings.get("total_ms", 0.0)),
+                        embed_ms=float(_timings.get("embed_ms", 0.0)),
+                        keyword_ms=float(_timings.get("keyword_ms", 0.0)),
+                        vector_ms=float(_timings.get("vector_ms", 0.0)),
+                        topic_ms=float(_timings.get("topic_ms", 0.0)),
+                        yin_notes_ms=float(_timings.get("yin_notes_ms", 0.0)),
+                        fusion_ms=float(_timings.get("fusion_ms", 0.0)),
+                        rerank_ms=float(_timings.get("rerank_ms", 0.0)),
+                        fast_lane=bool(fast_lane),
+                        hit_count=int(_meta.get("hit_count", 0)),
+                        timed_out=bool(_meta.get("timed_out", False)),
+                        rerank_skipped=bool(_meta.get("rerank_skipped", False)),
+                        source=str(telemetry_source),
+                    )
+                )
+            except Exception:
+                pass
+
+
+def _recall_pool_impl(
+    query,
+    card_index=None,
+    pg=None,
+    q_emb=None,
+    include_keyword=True,
+    include_card_vector=False,
+    include_message_vector=False,
+    include_effective=False,
+    include_topic=True,
+    include_yin=True,
+    include_notes=True,
+    rerank_top_n=10,
+    rerank_cfg=None,
+    limit=10,
+    pg_was_connected=False,
+    config=None,
+    sqlite_store=None,
+    core=None,
+    *,
+    deadline: Optional[PrefetchDeadline] = None,
+    outer_admitted: bool = False,
+    trace=None,
+    _timings: Optional[dict[str, float]] = None,
+    _meta: Optional[dict[str, Any]] = None,
 ):
     """Multi-path recall + RRF + optional rerank + facts enrichment.
 
@@ -2407,6 +2547,7 @@ def recall_pool(
     # The QA-vector hit still flows through vec_ids.add(_qsid) unchanged
     # so the frozen qa_vec_rank ranking path picks it up.
     _qa_vec_ids_for_probe: list[str] = []
+    _t_kw0 = time.perf_counter()
     if include_keyword:
         if deadline is not None:
             deadline.check(context="keyword path")
@@ -3252,6 +3393,9 @@ def recall_pool(
         _probe(trace, 'lane_finish', 'qa', skipped=True, reason='include_keyword=False')
 
     # Vector topic path — TopicRecall 向量搜索（替代旧 card_vector）
+    if _timings is not None:
+        _timings["keyword_ms"] = round((time.perf_counter() - _t_kw0) * 1000.0, 2)
+    _t_vec0 = time.perf_counter()
     _probe(trace, 'lane_start', 'vector')
     if include_card_vector:
         if deadline is not None:
@@ -3705,6 +3849,9 @@ def recall_pool(
             logger.debug("effective recall failed: %s", _safe_err(e)[:100])
 
     # Topic recall path (5th RRF path) — 层次化主题召回, 权重最高
+    if _timings is not None:
+        _timings["vector_ms"] = round((time.perf_counter() - _t_vec0) * 1000.0, 2)
+    _t_topic0 = time.perf_counter()
     _probe(trace, 'lane_start', 'topic')
     if include_topic:
         if deadline is not None:
@@ -3783,6 +3930,9 @@ def recall_pool(
         _probe(trace, 'lane_finish', 'topic', skipped=True, reason='include_topic=False')
 
     # ── 2026-08-06 Step 3c: 印段落召回 (yin_paragraphs — E1 印切段入库) ──
+    if _timings is not None:
+        _timings["topic_ms"] = round((time.perf_counter() - _t_topic0) * 1000.0, 2)
+    _t_yn0 = time.perf_counter()
     if include_yin and pg is not None:
         if deadline is not None:
             deadline.check(context="yin path")
@@ -3989,8 +4139,11 @@ def recall_pool(
     )
 
     # PG fail detection
+    if _timings is not None:
+        _timings["yin_notes_ms"] = round((time.perf_counter() - _t_yn0) * 1000.0, 2)
     if deadline is not None:
         deadline.check(context="before RRF")
+    _t_fus0 = time.perf_counter()
     pg_fail = False
     if pg_was_connected and not _pg_is_connected(pg, deadline):
         pg_fail = True
@@ -4320,6 +4473,9 @@ def recall_pool(
             pass
 
     # Optional rerank
+    if _timings is not None:
+        _timings["fusion_ms"] = round((time.perf_counter() - _t_fus0) * 1000.0, 2)
+    _t_rr0 = time.perf_counter()
     ranked = scored
     if rerank_top_n and len(ranked) > rerank_top_n and rerank_cfg:
         if trace is not None:
@@ -4409,6 +4565,8 @@ def recall_pool(
             pass
 
     else:
+        if _meta is not None:
+            _meta["rerank_skipped"] = True
         # A5 (G6B Slice B): rerank was skipped.  Emit a warn probe with
         # the SINGLE real reason — derived only from the real condition.
         # Order of the original conjunct matters: try the most specific
@@ -4426,6 +4584,12 @@ def recall_pool(
             pass
 
     final = ranked[:limit]
+    if _timings is not None:
+        _timings["rerank_ms"] = (
+            round((time.perf_counter() - _t_rr0) * 1000.0, 2)
+            if not (_meta and _meta.get("rerank_skipped"))
+            else 0.0
+        )
     # A6 (G6B Slice B): selection stage — record each hit inside the
     # final limit as ``select``, and each hit outside the limit as
     # ``drop / OUTSIDE_LIMIT / selection``.  Guarded so a faulty sink

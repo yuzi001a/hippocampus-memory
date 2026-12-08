@@ -98,6 +98,14 @@ CANONICAL_TABLES: dict[str, dict] = {
         "marker_key_sql": "t.source_id",
         "note": "autonomous assistant delivery text, trimmed first 2000 chars — matches assistant_delivery._best_effort_embed_delivery",
     },
+    "explicit_memories": {
+        "pk": "memory_id",
+        "vec_col": "embedding",
+        "model_col": "embed_model",
+        "text_col": "content",
+        "mode": "plain",
+        "note": "canonical active-memory content — matches ActiveMemoryWriter._embed_and_persist",
+    },
 }
 
 
@@ -215,6 +223,8 @@ def _row_text(table: str, row: dict) -> str:
         return f"{section}. {(row.get('content') or '')[:1500]}"
     if table == "assistant_deliveries":
         return str(row.get("content") or "").strip()[:2000]
+    if table == "explicit_memories":
+        return str(row.get("content") or "")
     raise KeyError(table)
 
 
