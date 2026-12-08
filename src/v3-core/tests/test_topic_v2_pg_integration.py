@@ -3663,6 +3663,9 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
         from v3core import V3Core
         from v3core._deadline import PrefetchDeadline
         from v3core.config_model import V3Config
+        from v3core.recall_telemetry import get_recall_telemetry
+
+        tracker = get_recall_telemetry()
 
         warm_pool = PgPool(
             lambda: _REAL_CONNECT(_TEST_DSN),
