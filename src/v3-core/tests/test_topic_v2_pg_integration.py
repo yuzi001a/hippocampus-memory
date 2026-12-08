@@ -3780,6 +3780,8 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
 def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
     pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path
 ):
+    from types import SimpleNamespace
+
     from v3core.claim_recall import enrich_topic_hits_with_claims
     from v3core.session_checkpoint import (
         SessionCheckpoint,
