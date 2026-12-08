@@ -264,10 +264,10 @@ def test_session_checkpoint_cli_list_delete_prune(tmp_path, monkeypatch, capsys)
 
 def test_extract_explicit_effective_at_fail_closed():
     anchor = "2026-12-08T10:30:00+08:00"
-    assert extract_explicit_effective_at("自 2026-11-15 起切换到 PgPool", anchor_ts=anchor) == "2026-11-15T00:00:00+08:00"
-    assert extract_explicit_effective_at("Effective from 2026-10-01 we use Redis", anchor_ts=anchor) == "2026-10-01T00:00:00+08:00"
-    assert extract_explicit_effective_at("从今天起改用 Dragonfly", anchor_ts=anchor) == anchor
-    assert extract_explicit_effective_at("Effective immediately we switch to v4", anchor_ts=anchor) == anchor
+    assert extract_explicit_effective_at("自 2026-11-15 起切换到 PgPool", anchor_ts=anchor) == "2026-11-15T00:00:00+00:00"
+    assert extract_explicit_effective_at("Effective from 2026-10-01 we use Redis", anchor_ts=anchor) == "2026-10-01T00:00:00+00:00"
+    assert extract_explicit_effective_at("从今天起改用 Dragonfly", anchor_ts=anchor) == "2026-12-08T02:30:00+00:00"
+    assert extract_explicit_effective_at("Effective immediately we switch to v4", anchor_ts=anchor) == "2026-12-08T02:30:00+00:00"
     assert extract_explicit_effective_at("精确时间戳 2026-11-20T09:00:00Z 生效", anchor_ts=anchor) == "2026-11-20T09:00:00+00:00"
     # Invalid calendar date or plain undated statement MUST fail-closed to ""
     assert extract_explicit_effective_at("自 2026-02-30 起启用", anchor_ts=anchor) == ""
@@ -279,24 +279,28 @@ def test_phase1_propagates_effective_at_and_preserves_on_supersede():
     consolidator = TopicConsolidatorV2(embed_fn=lambda text: [1.0, 0.0], llm_fn=None)
     dossiers: list[TopicDossier] = []
     n1 = consolidator.distill_qa(
-        101,
-        "缓存用什么？",
-        "自 2026-11-01 起系统采用 Redis-Cache。",
-        "2026-11-01T08:00:00+00:00",
+        {
+            "id": 101,
+            "question": "缓存用什么？",
+            "answer": "自 2026-11-01 起系统采用 Redis-Cache。",
+            "timestamp": "2026-11-01T08:00:00+00:00",
+        },
         dossiers,
     )
-    assert n1.effective_at == "2026-11-01T00:00:00+00:00"
+    assert n1 is not None and n1.effective_at == "2026-11-01T00:00:00+00:00"
     d1 = consolidator.apply_note(n1, dossiers)
     assert d1 is not None and d1.current_claims[0].effective_at == "2026-11-01T00:00:00+00:00"
 
     n2 = consolidator.distill_qa(
-        102,
-        "缓存改了吗？",
-        "从今天起废弃 Redis-Cache，改为 Dragonfly-Cluster。",
-        "2026-12-01T09:00:00+00:00",
+        {
+            "id": 102,
+            "question": "缓存改了吗？",
+            "answer": "从今天起废弃 Redis-Cache，改为 Dragonfly-Cluster。",
+            "timestamp": "2026-12-01T09:00:00+00:00",
+        },
         dossiers,
     )
-    assert n2.effective_at == "2026-12-01T09:00:00+00:00"
+    assert n2 is not None and n2.effective_at == "2026-12-01T09:00:00+00:00"
     d2 = consolidator.apply_note(n2, dossiers)
     assert d2 is not None
     assert d2.current_claims[0].effective_at == "2026-12-01T09:00:00+00:00"

@@ -387,14 +387,14 @@ _EFF_ISO_TS_RE = re.compile(
     r"\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2}))\b"
 )
 _EFF_ZH_DATE_CUE_RE = re.compile(
-    r"(?:自|从|于|将于|截至|起自|生效(?:时间|日期)?[为：:]?\s*)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?"
+    r"(?:自|从|于|将于|截至|起自|生效(?:时间|日期)?[为：:]?)\s*(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?"
 )
 _EFF_EN_DATE_CUE_RE = re.compile(
     r"\b(?:effective(?:\s+(?:from|on|as\s+of))?|starting(?:\s+on)?|since|as\s+of|from)\s+(\d{4})-(\d{1,2})-(\d{1,2})\b",
     re.I,
 )
 _EFF_TRANSITION_VERB_RE = re.compile(
-    r"(?:生效|启用|上线|切换|改为|改用|废弃|迁移|定于|开始|发布|升级|停止|effective|switch|migrat|deprecat|adopt|launch|rollout|cutoff|start)",
+    r"(?:生效|启用|上线|切换|改为|改用|采用|废弃|迁移|定于|开始|发布|升级|停止|effective|switch|migrat|deprecat|adopt|launch|rollout|cutoff|start)",
     re.I,
 )
 _EFF_STANDALONE_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")

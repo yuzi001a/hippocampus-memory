@@ -40,8 +40,8 @@ _HISTORICAL_INTENT_RE = re.compile(
 )
 
 _LATEST_INTENT_RE = re.compile(
-    r"(?:现在(?:用什么|是什么|采用|的方案|状态|怎么)|目前(?:用什么|是什么|采用|的方案|状态)|"
-    r"当前(?:用什么|是什么|采用|方案|版本|状态)|最新(?:决定|方案|状态|版本|进展)|如今|"
+    r"(?:(?:现在|目前|当前).{0,12}(?:用什么|是什么|采用|方案|状态|怎么|版本|使用)|"
+    r"最新(?:决定|方案|状态|版本|进展)|如今|"
     r"\b(?:currently\s+(?:use|using)|what\s+do\s+we\s+use\s+now|"
     r"latest\s+(?:decision|version|status|approach)|right\s+now|as\s+of\s+now)\b)",
     re.I,
@@ -266,42 +266,72 @@ def fetch_claims_for_topics(
                     return {}
                 has_evidence = reg[1] is not None
 
-                if has_evidence:
-                    cur.execute(
-                        "SELECT c.claim_id, c.topic_id, c.claim_text, "
-                        "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
-                        "c.effective_at, c.updated_at, "
-                        "COALESCE(c.replaced_by_claim_id, ''), "
-                        "COALESCE(c.supersede_reason, ''), "
-                        "c.superseded_at, "
-                        "COALESCE(array_agg(DISTINCT e.qa_id) "
-                        "  FILTER (WHERE e.qa_id IS NOT NULL), ARRAY[]::bigint[]) "
-                        "FROM public.topic_claims c "
-                        "LEFT JOIN public.topic_claim_evidence e "
-                        "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
-                        "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) "
-                        "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
-                        "  c.status, c.effective_at, c.updated_at, "
-                        "  c.replaced_by_claim_id, c.supersede_reason, c.superseded_at "
-                        "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
-                        "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
-                        (tids, list(allowed_statuses)),
-                    )
+                if include_superseded:
+                    if has_evidence:
+                        cur.execute(
+                            "SELECT c.claim_id, c.topic_id, c.claim_text, "
+                            "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
+                            "c.effective_at, c.updated_at, "
+                            "COALESCE(c.replaced_by_claim_id, ''), "
+                            "COALESCE(c.supersede_reason, ''), "
+                            "c.superseded_at, "
+                            "COALESCE(array_agg(DISTINCT e.qa_id) "
+                            "  FILTER (WHERE e.qa_id IS NOT NULL), ARRAY[]::bigint[]) "
+                            "FROM public.topic_claims c "
+                            "LEFT JOIN public.topic_claim_evidence e "
+                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
+                            "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) "
+                            "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
+                            "  c.status, c.effective_at, c.updated_at, "
+                            "  c.replaced_by_claim_id, c.supersede_reason, c.superseded_at "
+                            "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
+                            "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
+                            (tids, list(allowed_statuses)),
+                        )
+                    else:
+                        cur.execute(
+                            "SELECT c.claim_id, c.topic_id, c.claim_text, "
+                            "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
+                            "c.effective_at, c.updated_at, "
+                            "COALESCE(c.replaced_by_claim_id, ''), "
+                            "COALESCE(c.supersede_reason, ''), "
+                            "c.superseded_at, "
+                            "ARRAY[]::bigint[] "
+                            "FROM public.topic_claims c "
+                            "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) "
+                            "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
+                            "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
+                            (tids, list(allowed_statuses)),
+                        )
                 else:
-                    cur.execute(
-                        "SELECT c.claim_id, c.topic_id, c.claim_text, "
-                        "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
-                        "c.effective_at, c.updated_at, "
-                        "COALESCE(c.replaced_by_claim_id, ''), "
-                        "COALESCE(c.supersede_reason, ''), "
-                        "c.superseded_at, "
-                        "ARRAY[]::bigint[] "
-                        "FROM public.topic_claims c "
-                        "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) "
-                        "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
-                        "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
-                        (tids, list(allowed_statuses)),
-                    )
+                    if has_evidence:
+                        cur.execute(
+                            "SELECT c.claim_id, c.topic_id, c.claim_text, "
+                            "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
+                            "c.effective_at, c.updated_at, "
+                            "COALESCE(array_agg(DISTINCT e.qa_id) "
+                            "  FILTER (WHERE e.qa_id IS NOT NULL), ARRAY[]::bigint[]) "
+                            "FROM public.topic_claims c "
+                            "LEFT JOIN public.topic_claim_evidence e "
+                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
+                            "WHERE c.topic_id = ANY(%s) AND c.status = 'active' "
+                            "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
+                            "  c.status, c.effective_at, c.updated_at "
+                            "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
+                            "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
+                            (tids,),
+                        )
+                    else:
+                        cur.execute(
+                            "SELECT c.claim_id, c.topic_id, c.claim_text, "
+                            "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
+                            "c.effective_at, c.updated_at, ARRAY[]::bigint[] "
+                            "FROM public.topic_claims c "
+                            "WHERE c.topic_id = ANY(%s) AND c.status = 'active' "
+                            "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
+                            "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
+                            (tids,),
+                        )
                 rows = cur.fetchall() or []
     except PrefetchDeadlineExceeded:
         raise
@@ -312,7 +342,11 @@ def fetch_claims_for_topics(
     grouped: dict[str, list[dict[str, Any]]] = {}
     counts: dict[str, list[int]] = {}
     for row in rows:
-        cid, tid, text, kind, status, eff_at, upd_at, rep_by, sup_reason, sup_at, qa_ids = row
+        if len(row) >= 11:
+            cid, tid, text, kind, status, eff_at, upd_at, rep_by, sup_reason, sup_at, qa_ids = row[:11]
+        else:
+            cid, tid, text, kind, status, eff_at, upd_at, qa_ids = row[:8]
+            rep_by, sup_reason, sup_at = "", "", None
         st = str(status or "").lower()
         if st not in allowed_statuses:
             continue
