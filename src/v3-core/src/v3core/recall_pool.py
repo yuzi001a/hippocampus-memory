@@ -3587,6 +3587,7 @@ def _recall_pool_impl(
                 _am_vec_ids_for_probe = []
             # G6B Slice D (D2): the explicit lane now always finishes below,
             # outside the ``if include_card_vector:`` branch.
+            _vec_mult = int((config.get("recall") or {}).get("vector_top_mult", 4)) if isinstance(config, dict) else 4
             if include_topic:
                 _emb_cfg = _extract_embed(config) if config is not None else None
                 # Runtime cache when a real runtime-backed Core is passed; legacy
@@ -3595,7 +3596,6 @@ def _recall_pool_impl(
                     _tr = _resolve_topic_recall(core, _emb_cfg, pg)
                 else:
                     _tr = _resolve_topic_recall(core, _emb_cfg, pg, deadline=deadline)
-                _vec_mult = int((config.get("recall") or {}).get("vector_top_mult", 4))
                 # 2026-08-17: 把上游已算好的 q_emb 透传给 TopicRecall.match,
                 # 避免长 query (>1000 字符) 因 cache key 与上游 call_embedding 不同
                 # 而再次调 provider embedding (实测多耗 0.5-1.9s). q_emb 缺失时
