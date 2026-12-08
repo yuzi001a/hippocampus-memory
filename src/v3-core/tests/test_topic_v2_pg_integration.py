@@ -3650,7 +3650,7 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
             state_dir=tmp_path,
         )
         assert tl["success"] is True
-        assert any("并校验健康" in c["claim_text"] for c in tl["claims_in_interval"])
+        assert any("并校验健康" in str(c.get("text") or c.get("claim_text") or "") for c in tl["claims_in_interval"])
 
         # 8) Disposable PG16 A/B benchmark
         dsn = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "")
