@@ -3683,10 +3683,57 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
             assert warm_report["ok"] is True
             assert warm_report["pool_warmed"] >= 2
             assert warm_report["qa_snapshot_warmed"] is True
+            assert warm_report["topic_snapshot_warmed"] is True
+            assert warm_report["prefetch_warmed"] is True
             assert warm_pool.stats()["idle"] >= 2
             assert tracker.snapshot()["sample_count"] == 0
             with warm_pool.lease(deadline=PrefetchDeadline(budget_s=2.0)) as wl:
                 assert wl.connection is not None
+
+            # Incremental QA snapshot delta sync on real PG16
+            from v3core.recall_pool import warm_qa_snapshot
+
+            before_cnt = len(getattr(warm_pool, "_prefetch_qa_snapshot_cache")["rows"])
+            with pg_pool.lease() as lease:
+                cur = lease.connection.cursor()
+                cur.execute(
+                    "INSERT INTO public.qa_pairs (id, source_id, timestamp, question, answer, session_id) "
+                    "VALUES (9002, 'src_v491_9002', NOW(), 'v491 增量快照', '仅追平新增行', 's_v491') "
+                    "ON CONFLICT (id) DO NOTHING"
+                )
+                lease.connection.commit()
+            assert warm_qa_snapshot(warm_core._pg, warm_cfg, deadline=PrefetchDeadline(budget_s=5.0)) is True
+            after_cnt = len(getattr(warm_pool, "_prefetch_qa_snapshot_cache")["rows"])
+            assert after_cnt == before_cnt + 1
+
+            # Wait-for-idle on real PG16 when in_use=1, idle=0 and remaining <= connect_timeout
+            import threading as _threading
+
+            wait_pool = PgPool(
+                lambda: _REAL_CONNECT(_TEST_DSN),
+                max_connections=4,
+                min_connections=0,
+                connect_timeout=5.0,
+            )
+            try:
+                held_lease = wait_pool.lease(timeout=2.0)
+                try:
+                    def _rel():
+                        import time as _t
+                        _t.sleep(0.05)
+                        held_lease.close()
+
+                    rel_t = _threading.Thread(target=_rel, daemon=True)
+                    rel_t.start()
+                    try:
+                        with wait_pool.lease(timeout=2.0, deadline=PrefetchDeadline(budget_s=2.0)) as rl:
+                            assert rl.connection is not None
+                    finally:
+                        rel_t.join(timeout=2.0)
+                finally:
+                    held_lease.close()
+            finally:
+                wait_pool.shutdown(timeout=5.0)
         finally:
             warm_pool.shutdown(timeout=5.0)
     finally:
@@ -3699,7 +3746,7 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
             cur.execute("DELETE FROM public.derived_memory_invalidations")
             cur.execute("DELETE FROM public.memory_relations")
             cur.execute("DELETE FROM public.explicit_memories")
-            cur.execute("DELETE FROM public.qa_pairs WHERE id = 9001")
+            cur.execute("DELETE FROM public.qa_pairs WHERE id IN (9001, 9002)")
             lease.connection.commit()
 
 

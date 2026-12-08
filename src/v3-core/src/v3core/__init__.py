@@ -435,6 +435,10 @@ class V3Core:
         self._flush_worker: threading.Thread | None = None
         self._qa_durability_lock = threading.RLock()
         self._core_lock = threading.RLock()
+        self._user_recall_lock = threading.Lock()
+        self._active_user_recalls: int = 0
+        self._user_recall_idle = threading.Event()
+        self._user_recall_idle.set()
 
     # ── 配置 ──
 
@@ -2801,6 +2805,26 @@ class V3Core:
 
     # ── 召回 ──
 
+    @contextlib.contextmanager
+    def _user_recall_priority(self):
+        """Mark an active user-facing recall so background warmup yields the pool."""
+        lock = getattr(self, "_user_recall_lock", None)
+        idle_ev = getattr(self, "_user_recall_idle", None)
+        if lock is None or idle_ev is None:
+            yield
+            return
+        with lock:
+            self._active_user_recalls = int(getattr(self, "_active_user_recalls", 0)) + 1
+            idle_ev.clear()
+        try:
+            yield
+        finally:
+            with lock:
+                rem = max(0, int(getattr(self, "_active_user_recalls", 0)) - 1)
+                self._active_user_recalls = rem
+                if rem == 0:
+                    idle_ev.set()
+
     def warmup_recall_paths(
         self,
         *,
@@ -2808,11 +2832,12 @@ class V3Core:
         stop_event: threading.Event | None = None,
         query: str = "__v3_warmup__",
     ) -> dict[str, Any]:
-        """Warm PG pool, TopicRecallCache, QA snapshot, and embedding/rerank paths.
+        """Warm PG pool, TopicRecallCache, QA/topic snapshots, and embedding/recall paths.
 
         Safe to run in a background thread after ``initialize()``: uses a
-        dedicated budget, never touches ``MemoryInjector`` or ``_session_contexts``,
-        and records no user-facing ``recall_telemetry`` samples.
+        dedicated budget, yields to active user recalls, never touches
+        ``MemoryInjector`` or ``_session_contexts``, and records no
+        user-facing ``recall_telemetry`` samples.
         """
         import time as _t
 
@@ -2833,23 +2858,47 @@ class V3Core:
             "pool_warmed": 0,
             "topic_recall_warmed": False,
             "qa_snapshot_warmed": False,
+            "topic_snapshot_warmed": False,
             "embed_warmed": False,
             "prefetch_warmed": False,
+            "yielded_to_user": False,
+            "yield_count": 0,
+            "stage_errors": {},
             "aborted": False,
             "error": "",
         }
+
+        def _yield_if_user_active() -> None:
+            if (
+                int(getattr(self, "_active_user_recalls", 0) or 0) > 0
+                and not _aborted()
+                and not deadline.is_exceeded()
+            ):
+                report["yielded_to_user"] = True
+                report["yield_count"] = int(report["yield_count"]) + 1
+                idle_ev = getattr(self, "_user_recall_idle", None)
+                if idle_ev is not None:
+                    idle_ev.wait(timeout=min(3.0, max(0.05, deadline.remaining())))
+
+        def _record_stage_error(stage: str, exc: BaseException) -> None:
+            msg = f"{type(exc).__name__}: {_safe_err(exc)[:120]}"
+            report["stage_errors"][stage] = msg
+            logger.warning("warmup_recall_paths stage=%s failed: %s", stage, msg)
+
         try:
-            # Stage 1: concurrent PG pool warmup (eliminates 1.5s connect-admission cliff)
+            # Stage 1: headroom-aware PG pool warmup (never starve user first turn)
+            _yield_if_user_active()
             pool = getattr(self, "_pg_pool", None)
             if not _aborted() and pool is not None and callable(getattr(pool, "lease", None)):
                 leases: list[Any] = []
                 try:
                     pool_max = int(
-                        getattr(pool, "_max", 0)
+                        getattr(pool, "_max_connections", 0)
+                        or getattr(pool, "_max", 0)
                         or getattr(pool, "max_connections", 0)
                         or 2
                     )
-                    target = min(2, max(1, pool_max))
+                    target = min(2, max(1, pool_max - 2)) if pool_max >= 3 else 1
                     existing = 0
                     stats_fn = getattr(pool, "stats", None)
                     if callable(stats_fn):
@@ -2861,7 +2910,14 @@ class V3Core:
                         report["pool_warmed"] = existing
                     else:
                         for _ in range(target):
-                            if _aborted() or deadline.is_exceeded():
+                            if (
+                                _aborted()
+                                or deadline.is_exceeded()
+                                or int(getattr(self, "_active_user_recalls", 0) or 0) > 0
+                            ):
+                                if int(getattr(self, "_active_user_recalls", 0) or 0) > 0:
+                                    report["yielded_to_user"] = True
+                                    report["yield_count"] = int(report["yield_count"]) + 1
                                 break
                             rem = deadline.remaining()
                             lease_timeout = min(2.0, max(0.2, rem))
@@ -2870,9 +2926,9 @@ class V3Core:
                             else:
                                 lease = pool.lease(timeout=lease_timeout)
                             leases.append(lease)
-                        report["pool_warmed"] = len(leases)
+                        report["pool_warmed"] = max(existing, len(leases))
                 except Exception as exc:
-                    logger.debug("warmup_recall_paths pool stage skipped: %s", _safe_err(exc)[:100])
+                    _record_stage_error("pool", exc)
                 finally:
                     for lease in leases:
                         try:
@@ -2881,6 +2937,7 @@ class V3Core:
                             pass
 
             # Stage 2: TopicRecallCache / TopicRecall matrix load
+            _yield_if_user_active()
             if not _aborted() and not deadline.is_exceeded():
                 try:
                     cache = getattr(self, "topic_recall_cache", None)
@@ -2895,9 +2952,10 @@ class V3Core:
                             ensure()
                             report["topic_recall_warmed"] = True
                 except Exception as exc:
-                    logger.debug("warmup_recall_paths topic_recall skipped: %s", _safe_err(exc)[:100])
+                    _record_stage_error("topic_recall", exc)
 
-            # Stage 3: QA snapshot cache pre-load
+            # Stage 3a: QA snapshot cache pre-load
+            _yield_if_user_active()
             if not _aborted() and not deadline.is_exceeded() and self.pg is not None:
                 try:
                     from .recall_pool import warm_qa_snapshot
@@ -2906,9 +2964,22 @@ class V3Core:
                         warm_qa_snapshot(self.pg, self.config, deadline=deadline)
                     )
                 except Exception as exc:
-                    logger.debug("warmup_recall_paths qa_snapshot skipped: %s", _safe_err(exc)[:100])
+                    _record_stage_error("qa_snapshot", exc)
+
+            # Stage 3b: Topic snapshot cache pre-load
+            _yield_if_user_active()
+            if not _aborted() and not deadline.is_exceeded() and self.pg is not None:
+                try:
+                    from .recall_pool import warm_topic_snapshot
+
+                    report["topic_snapshot_warmed"] = bool(
+                        warm_topic_snapshot(self.pg, self.config, deadline=deadline)
+                    )
+                except Exception as exc:
+                    _record_stage_error("topic_snapshot", exc)
 
             # Stage 4: Embedding cold-start HTTP/TLS & model warmup
+            _yield_if_user_active()
             if not _aborted() and not deadline.is_exceeded():
                 try:
                     embed_cfg = safe_embed_cfg(self.config)
@@ -2917,42 +2988,47 @@ class V3Core:
                             query,
                             embed_cfg,
                             cache=True,
-                            timeout=max(0.1, min(8.0, deadline.remaining())),
+                            timeout=max(0.1, min(6.0, deadline.remaining())),
                             retries=0,
                         )
                         report["embed_warmed"] = True
                 except Exception as exc:
-                    logger.debug("warmup_recall_paths embed skipped: %s", _safe_err(exc)[:100])
+                    _record_stage_error("embed", exc)
 
-            # Stage 5: Throwaway prefetch (warms full recall_pool + rerank path without telemetry/dedupe)
+            # Stage 5: Fast-lane throwaway prefetch (warms recall_pool SQL plans without telemetry/dedupe)
+            _yield_if_user_active()
             if not _aborted() and not deadline.is_exceeded():
                 try:
                     self.prefetch(
                         query,
                         limit=1,
                         deadline=deadline,
+                        fast_lane=True,
                         record_telemetry=False,
                     )
                     report["prefetch_warmed"] = True
                 except Exception as exc:
-                    logger.debug("warmup_recall_paths prefetch skipped: %s", _safe_err(exc)[:100])
+                    _record_stage_error("prefetch", exc)
 
             report["aborted"] = _aborted()
             report["ok"] = not report["aborted"]
         except Exception as exc:
             report["error"] = _safe_err(exc)[:120]
-            logger.debug("warmup_recall_paths error: %s", report["error"])
+            logger.warning("warmup_recall_paths error: %s", report["error"])
         finally:
             report["elapsed_ms"] = round((_t.perf_counter() - t0) * 1000.0, 2)
             self._last_warmup_report = report
             logger.info(
-                "V3Core warmup_recall_paths elapsed=%.1fms pool=%s topic=%s qa_snap=%s embed=%s prefetch=%s aborted=%s",
+                "V3Core warmup_recall_paths elapsed=%.1fms pool=%s topic=%s qa_snap=%s topic_snap=%s embed=%s prefetch=%s yielded=%s errors=%s aborted=%s",
                 report["elapsed_ms"],
                 report["pool_warmed"],
                 report["topic_recall_warmed"],
                 report["qa_snapshot_warmed"],
+                report["topic_snapshot_warmed"],
                 report["embed_warmed"],
                 report["prefetch_warmed"],
+                report["yielded_to_user"],
+                len(report["stage_errors"]),
                 report["aborted"],
             )
         return report
@@ -2967,25 +3043,31 @@ class V3Core:
         fast_lane: bool = False,
         record_telemetry: bool = True,
     ):
-        """Recall — topic 卡优先，不足时走印→topic→原始对话链式召回
-
-        fmt:
-          - "list"  (default): flat list of topic card hits
-          - "chain": chain_recall dict with yin_context + entries
-
-        Returns list[dict] when fmt='list', or dict when fmt='chain'.
-
-        P1.3 + A2 admission: pool-owned outer-reader admission around the
-        full recall path.  When the pool rejects, return a controlled
-        empty result — do NOT fall through to the legacy unguarded
-        fallback (the ``except Exception -> old path`` swallow would
-        silently bypass the writer reserve and recreate the RED shape).
-        Legacy/fake stores without ``try_acquire_outer_reader`` retain
-        their old behavior through a fail-safe compatibility branch.
-        """
+        """Recall — topic 卡优先，不足时走印→topic→原始对话链式召回"""
         deadline = coerce_deadline(deadline)
         if deadline is not None:
             deadline.check(context="core prefetch")
+        priority_cm = self._user_recall_priority() if record_telemetry else contextlib.nullcontext()
+        with priority_cm:
+            return self._prefetch_impl(
+                query,
+                limit=limit,
+                fmt=fmt,
+                deadline=deadline,
+                fast_lane=fast_lane,
+                record_telemetry=record_telemetry,
+            )
+
+    def _prefetch_impl(
+        self,
+        query: str,
+        limit: int = 5,
+        fmt: str = "list",
+        *,
+        deadline=None,
+        fast_lane: bool = False,
+        record_telemetry: bool = True,
+    ):
         # P1.3 + A2 outer admission — minimal local seam: acquire just
         # before the recall_pool call below and release in a finally
         # scoped to that single call.  Rejection returns a controlled
@@ -4024,16 +4106,17 @@ class V3Core:
         if deadline is not None:
             deadline.check(context="build_memory_context")
         session_id = session_id or getattr(self, "_active_session_id", "")
-        if strategy is not None:
-            # 临时策略, 不影响 injector 内部缓存
-            inj = MemoryInjector(self, strategy=strategy)
+        with self._user_recall_priority():
+            if strategy is not None:
+                # 临时策略, 不影响 injector 内部缓存
+                inj = MemoryInjector(self, strategy=strategy)
+                if deadline is None:
+                    return inj.build_context(query, session_id=session_id)
+                return inj.build_context(query, session_id=session_id, deadline=deadline)
+            injector = self.get_injector()
             if deadline is None:
-                return inj.build_context(query, session_id=session_id)
-            return inj.build_context(query, session_id=session_id, deadline=deadline)
-        injector = self.get_injector()
-        if deadline is None:
-            return injector.build_context(query, session_id=session_id)
-        return injector.build_context(query, session_id=session_id, deadline=deadline)
+                return injector.build_context(query, session_id=session_id)
+            return injector.build_context(query, session_id=session_id, deadline=deadline)
 
     def reset_injector(self, session_id: str | None = None) -> None:
         """Reset injection dedupe for one session (or the active legacy session)."""

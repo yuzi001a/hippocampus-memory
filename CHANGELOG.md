@@ -7,6 +7,14 @@
 
 ---
 
+## [4.9.1] - 2026-12-08
+
+### 修复：热身让路用户首轮、连接池等归还与 `keyword_ms` 增量快照压降
+
+- **连接池等归还替代 `physical connection admission` 自杀（`v3core.pg_pool`）**：`PgPool.lease()` 在 `idle=0` 且剩余预算 `<= connect_timeout` 时，若池中已有在用/在建连接（`in_use > 0` 或 `creating > 0`），改为等待先归还的空闲连接复用，避免抢占建连槽位后直接报错丢召回。
+- **后台热身礼让用户首轮 + 阶段 `WARNING` 诊断（`v3core.__init__`）**：`V3Core.build_memory_context()` 与用户 `prefetch()` 标记 `_user_recall_priority()`，`warmup_recall_paths()` 按池余量（`pool_max >= 3` 时最多 2 条，否则 1 条）顺序借还、每个阶段前检查并在用户召回活跃时主动让路；新增 `warm_topic_snapshot`、Stage 5 改走 `fast_lane=True`、所有阶段异常升级为 `WARNING` 并记录到 `report["stage_errors"]`。
+- **QA 快照增量追平与短查询复用（`v3core.recall_pool`）**：`_qa_snapshot_load()` 在 `new_count > old_count` 且 `new_max_id > old_max_id` 时走 `WHERE id > last_max_id` 增量追加（删行/异常自动回退全量），不再每多聊一轮就全表重拉；当池上 QA snapshot 已预热时，1–4 词短查询直接复用内存 QA + Topic 快照，消除 3.3s PG `ILIKE` 扫描瓶颈。
+
 ## [4.9.0] - 2026-12-08
 
 ### 新增：Claim 级结构化主题召回与量化评测闭环
