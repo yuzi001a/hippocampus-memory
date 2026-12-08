@@ -387,7 +387,7 @@ _EFF_ISO_TS_RE = re.compile(
     r"\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2}))\b"
 )
 _EFF_ZH_DATE_CUE_RE = re.compile(
-    r"(?:自|从|于|将于|截至|起自|生效(?:时间|日期)?[为：:]?)\s*(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?"
+    r"(?:自|从|于|将于|起自|生效(?:时间|日期)?[为：:]?)\s*(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?"
 )
 _EFF_EN_DATE_CUE_RE = re.compile(
     r"\b(?:effective(?:\s+(?:from|on|as\s+of))?|starting(?:\s+on)?|since|as\s+of|from)\s+(\d{4})-(\d{1,2})-(\d{1,2})\b",
@@ -430,19 +430,41 @@ def _normalize_effective_at(raw: str, *, anchor_ts: str = "") -> str:
     return ""
 
 
-def extract_explicit_effective_at(text: str, *, anchor_ts: str = "") -> str:
+def extract_explicit_effective_at(
+    text: str,
+    *,
+    anchor_ts: str = "",
+    now: datetime | None = None,
+    allow_future: bool = False,
+) -> str:
     """Extract verifiable ``effective_at`` ONLY from explicit dates or effective-now cues."""
     src = str(text or "").strip()
     if not src:
         return ""
     anchor_dt = _parse_iso_ts(anchor_ts)
     tz = anchor_dt.tzinfo if (anchor_dt is not None and anchor_dt.tzinfo is not None) else timezone.utc
+    ref_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+    upper_bound = (max(anchor_dt, ref_now) if anchor_dt is not None else ref_now) + timedelta(days=1)
+
+    def _accept_dt(dt: datetime | None) -> str:
+        if dt is None:
+            return ""
+        dt_utc = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        if not allow_future and dt_utc > upper_bound:
+            return ""
+        return dt_utc.isoformat()
 
     m_iso = _EFF_ISO_TS_RE.search(src)
     if m_iso:
         norm = _normalize_effective_at(m_iso.group(1), anchor_ts=anchor_ts)
         if norm:
-            return norm
+            accepted = _accept_dt(_parse_iso_ts(norm))
+            if accepted:
+                return accepted
 
     for pat in (_EFF_ZH_DATE_CUE_RE, _EFF_EN_DATE_CUE_RE):
         m_cue = pat.search(src)
@@ -450,7 +472,9 @@ def extract_explicit_effective_at(text: str, *, anchor_ts: str = "") -> str:
             try:
                 y, mo, d = int(m_cue.group(1)), int(m_cue.group(2)), int(m_cue.group(3))
                 if 2000 <= y <= 2100:
-                    return datetime(y, mo, d, 0, 0, 0, tzinfo=tz).isoformat()
+                    accepted = _accept_dt(datetime(y, mo, d, 0, 0, 0, tzinfo=tz))
+                    if accepted:
+                        return accepted
             except ValueError:
                 pass
 
@@ -461,13 +485,17 @@ def extract_explicit_effective_at(text: str, *, anchor_ts: str = "") -> str:
                 try:
                     y, mo, d = int(m_sd.group(1)), int(m_sd.group(2)), int(m_sd.group(3))
                     if 2000 <= y <= 2100:
-                        return datetime(y, mo, d, 0, 0, 0, tzinfo=tz).isoformat()
+                        accepted = _accept_dt(datetime(y, mo, d, 0, 0, 0, tzinfo=tz))
+                        if accepted:
+                            return accepted
                 except ValueError:
                     pass
 
     if anchor_dt is not None and anchor_dt.tzinfo is not None:
         if _EFF_NOW_ZH_RE.search(src) or _EFF_NOW_EN_RE.search(src):
-            return anchor_dt.isoformat()
+            accepted = _accept_dt(anchor_dt)
+            if accepted:
+                return accepted
 
     return ""
 
@@ -4672,6 +4700,8 @@ def backfill_claims_effective_at(
     dry_run: bool = True,
     limit: int = 500,
     topic_id: str = "",
+    now: datetime | None = None,
+    allow_future: bool = False,
 ) -> dict[str, Any]:
     """Backfill ``topic_claims.effective_at`` strictly from verifiable dates/cues."""
     if pg is None:
@@ -4756,10 +4786,20 @@ def backfill_claims_effective_at(
                     for r_cid, r_tid, r_text, q_q, q_a, q_ts in rows:
                         cid_s = str(r_cid or "")
                         ts_iso = q_ts.isoformat() if hasattr(q_ts, "isoformat") else str(q_ts or "")
-                        eff = extract_explicit_effective_at(str(r_text or ""), anchor_ts=ts_iso)
+                        eff = extract_explicit_effective_at(
+                            str(r_text or ""),
+                            anchor_ts=ts_iso,
+                            now=now,
+                            allow_future=allow_future,
+                        )
                         src = "claim_text"
                         if not eff and (q_q or q_a):
-                            eff = extract_explicit_effective_at(f"{q_q}\n{q_a}", anchor_ts=ts_iso)
+                            eff = extract_explicit_effective_at(
+                                f"{q_q}\n{q_a}",
+                                anchor_ts=ts_iso,
+                                now=now,
+                                allow_future=allow_future,
+                            )
                             src = "supporting_qa"
                         if not eff:
                             skipped_ambiguous += 1

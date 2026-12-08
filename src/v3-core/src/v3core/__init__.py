@@ -3270,13 +3270,45 @@ class V3Core:
                         pass
 
             def _hit_dict(h):
-                return {
+                d = {
                     "source_id": h.source_id,
                     "title": h.title,
                     "score": h.rrf_score,
                     "kind": h.kind,
                     "content_preview": (h.content_preview or "")[:200],
                 }
+                t_intent = getattr(h, "temporal_intent", None)
+                if t_intent:
+                    d["temporal_intent"] = str(t_intent)
+                act_claims = getattr(h, "active_claims", None)
+                if act_claims:
+                    d["active_claims"] = [
+                        {
+                            "claim_id": str(c.get("claim_id") or ""),
+                            "claim_text": str(c.get("claim_text") or ""),
+                            "effective_at": c.get("effective_at"),
+                            "evidence_qa_ids": list(c.get("evidence_qa_ids") or ()),
+                        }
+                        for c in act_claims
+                        if isinstance(c, dict)
+                    ]
+                sup_claims = getattr(h, "superseded_claims", None)
+                if sup_claims:
+                    d["superseded_claims"] = [
+                        {
+                            "claim_id": str(s.get("claim_id") or ""),
+                            "claim_text": str(s.get("claim_text") or ""),
+                            "supersede_reason": str(s.get("supersede_reason") or ""),
+                            "superseded_at": s.get("superseded_at"),
+                        }
+                        for s in sup_claims
+                        if isinstance(s, dict)
+                    ]
+                if act_claims or sup_claims:
+                    full_content = str(getattr(h, "content", "") or "")
+                    if full_content:
+                        d["content"] = full_content[:1200]
+                return d
 
             cards = [_hit_dict(h) for h in ret]
             if fmt == "chain":
