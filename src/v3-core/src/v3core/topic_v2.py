@@ -1767,15 +1767,27 @@ class TopicConsolidatorV2:
         existing_dossiers: Sequence[TopicDossier] | None = None,
         *,
         allow_update_existing_qa: bool = False,
+        source_cursor: int | None = None,
     ) -> tuple[list[TopicDossier], ConsolidationReport]:
-        """Incrementally consolidate chronological QA pairs into structured dossiers."""
+        """Consolidate QAs; an ID-keyset consumer must supply its starting cursor.
+
+        Standalone/offline and explicit reprocessing batches retain event-time
+        order. A fresh PG batch instead follows its source IDs: conversation
+        timestamps may be backdated, and dossier evidence is not a queue receipt.
+        The original timestamp is still passed unmodified to the distiller.
+        """
         dossiers: list[TopicDossier] = [
             TopicDossier.from_dict(d.to_dict()) for d in (existing_dossiers or [])
         ]
-        ordered = sorted(
-            qa_pairs,
-            key=lambda q: (_format_iso_ts(q.get("timestamp")), int(q.get("id") or 0)),
-        )
+        if source_cursor is not None:
+            ordered = sorted(qa_pairs, key=lambda q: int(q["id"]))
+            max_qa_id = source_cursor
+        else:
+            ordered = sorted(
+                qa_pairs,
+                key=lambda q: (_format_iso_ts(q.get("timestamp")), int(q.get("id") or 0)),
+            )
+            max_qa_id = max((d.last_evidence_qa_id for d in dossiers), default=0)
         initial_ids = {d.topic_id for d in dossiers}
         updated_ids: set[str] = set()
         superseded_before = sum(len(d.superseded_claims) for d in dossiers)
@@ -1784,7 +1796,6 @@ class TopicConsolidatorV2:
         failed_qa_ids: list[int] = []
         deterministic_failed_qa_ids: list[int] = []
         truncation_failed_qa_ids: list[int] = []
-        max_qa_id = max((d.last_evidence_qa_id for d in dossiers), default=0)
 
         for qa in ordered:
             qid = int(qa.get("id") or 0)
@@ -1798,7 +1809,7 @@ class TopicConsolidatorV2:
                         deterministic_failed_qa_ids.append(qid)
                     elif getattr(self, "_last_llm_failure_reason", "") == "truncation":
                         truncation_failed_qa_ids.append(qid)
-                # Preserve exact chronological watermark: halt before advancing past failed QA.
+                # Stop at the first failure in this consumer's processing order.
                 break
             if note is None or note.action == "skip" or note.update_type == "skip":
                 skipped += 1
@@ -3156,7 +3167,7 @@ def _consolidate_pg_incremental_locked(
         # subsequent completed QA cannot advance last_qa_id past it. Abandoned empty-answer
         # QAs older than pending_answer_grace_s are skipped cleanly so they never deadlock.
         pending_incomplete_qa_ids: list[int] = []
-        skipped_empty_max_id = last_qa_id
+        expired_empty_ids: set[int] = set()
         for qa in raw_fetched_qas:
             if str(qa.get("answer") or "").strip():
                 new_qas.append(qa)
@@ -3169,7 +3180,7 @@ def _consolidate_pg_incremental_locked(
             if is_recent_pending:
                 pending_incomplete_qa_ids.append(int(qa["id"]))
                 break
-            skipped_empty_max_id = max(skipped_empty_max_id, int(qa["id"]))
+            expired_empty_ids.add(int(qa["id"]))
 
         claims_store = "pg" if (has_pg_claims and has_pg_state) else "degraded"
         before_map = {d.topic_id: d.to_dict() for d in dossiers}
@@ -3191,7 +3202,7 @@ def _consolidate_pg_incremental_locked(
             and not pre_consumed_reprocess_ids
             and not reembedded_dossiers
             and not claims_backfill_ids
-            and skipped_empty_max_id <= last_qa_id
+            and not expired_empty_ids
         ):
             if not dry_run and (initialized_baseline or (has_pg_state and not pg_state_present)):
                 with _pg_conn_ctx(pg) as conn:
@@ -3288,11 +3299,8 @@ def _consolidate_pg_incremental_locked(
             updated_dossiers, new_report = consolidator.consolidate_qa_stream(
                 new_qas,
                 existing_dossiers=updated_dossiers,
+                source_cursor=last_qa_id,
             )
-            inc_failed = set(new_report.failed_qa_ids)
-            for rid in reprocess_qa_ids:
-                if rid > last_qa_id and rid <= new_report.max_qa_id and rid not in inc_failed:
-                    succeeded_reprocess_ids.append(rid)
 
         combined_failed = list(rep_report.failed_qa_ids if rep_report else ()) + list(
             new_report.failed_qa_ids if new_report else ()
@@ -3305,7 +3313,6 @@ def _consolidate_pg_incremental_locked(
         )
         remaining_failed = list(combined_failed)
         newly_dead_lettered: list[int] = []
-        dead_letter_advance_max = last_qa_id
         for qid in sorted(combined_det_failed):
             qa_failure_counts[qid] = qa_failure_counts.get(qid, 0) + 1
             if max_qa_failures > 0 and qa_failure_counts[qid] >= max_qa_failures:
@@ -3317,8 +3324,6 @@ def _consolidate_pg_incremental_locked(
                 remaining_failed = [x for x in remaining_failed if x != qid]
                 if qid in set(reprocess_qa_ids) and qid not in succeeded_reprocess_ids:
                     succeeded_reprocess_ids.append(qid)
-                if qid > dead_letter_advance_max:
-                    dead_letter_advance_max = qid
                 logger.warning(
                     "topic_v2: dead-lettering poison qa_id=%s after %d deterministic failures",
                     qid,
@@ -3337,14 +3342,27 @@ def _consolidate_pg_incremental_locked(
                 remaining_failed = [x for x in remaining_failed if x != qid]
                 if qid in set(reprocess_qa_ids) and qid not in succeeded_reprocess_ids:
                     succeeded_reprocess_ids.append(qid)
-                if qid > dead_letter_advance_max:
-                    dead_letter_advance_max = qid
                 logger.warning(
                     "topic_v2: dead-lettering repeatedly truncated qa_id=%s after %d budget-truncation failures",
                     qid,
                     max_truncation_failures,
                 )
         dead_letter_qa_ids = sorted(set(dead_letter_qa_ids))
+
+        # Advance over the settled prefix of *this bounded SQL page*, never a
+        # maximum from a dossier, a future empty row, or an older reprocess job.
+        # Missing numeric IDs are fine; an unattempted row in the page is not.
+        settled_ids = expired_empty_ids.union(newly_dead_lettered)
+        if new_report is not None:
+            settled_ids.update(q["id"] for q in new_qas if q["id"] <= new_report.max_qa_id)
+        new_max_qa = last_qa_id
+        for qa in raw_fetched_qas:
+            if qa["id"] not in settled_ids:
+                break
+            new_max_qa = qa["id"]
+        succeeded_reprocess_ids.extend(
+            rid for rid in reprocess_qa_ids if last_qa_id < rid <= new_max_qa and rid in settled_ids
+        )
 
         report = ConsolidationReport(
             processed_qas=(rep_report.processed_qas if rep_report else 0) + (new_report.processed_qas if new_report else 0),
@@ -3356,7 +3374,7 @@ def _consolidate_pg_incremental_locked(
             ),
             superseded_claims=(rep_report.superseded_claims if rep_report else 0) + (new_report.superseded_claims if new_report else 0),
             skipped_qas=(rep_report.skipped_qas if rep_report else 0) + (new_report.skipped_qas if new_report else 0),
-            max_qa_id=new_report.max_qa_id if new_report is not None else max(last_qa_id, skipped_empty_max_id),
+            max_qa_id=new_max_qa,
             failed_qa_ids=tuple(remaining_failed),
             deterministic_failed_qa_ids=tuple(sorted(combined_det_failed - set(newly_dead_lettered))),
             truncation_failed_qa_ids=tuple(sorted(combined_trunc_failed - set(newly_dead_lettered))),
@@ -3370,13 +3388,6 @@ def _consolidate_pg_incremental_locked(
         claims_sync_dossiers = [
             d for d in updated_dossiers if d.topic_id in changed_ids or d.topic_id in claims_backfill_ids
         ]
-        # Never advance watermark beyond last succeeded/explicitly-skipped/dead-lettered QA (nor past any pending incomplete QA).
-        candidate_max_qa = max(last_qa_id, report.max_qa_id, dead_letter_advance_max)
-        if not remaining_failed:
-            candidate_max_qa = max(candidate_max_qa, skipped_empty_max_id)
-        if pending_incomplete_qa_ids:
-            candidate_max_qa = min(candidate_max_qa, min(pending_incomplete_qa_ids) - 1)
-        new_max_qa = max(last_qa_id, candidate_max_qa)
         for qid in list(qa_failure_counts.keys()):
             if (qid <= new_max_qa or qid in set(succeeded_reprocess_ids)) and qid not in set(remaining_failed):
                 qa_failure_counts.pop(qid, None)

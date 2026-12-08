@@ -937,6 +937,115 @@ def test_pg_r2_legacy_migration_reembeds_and_missing_action_retries(
     assert "Dragonfly-Cluster-V2" in strip_topic_v2_header(final_row[0])
 
 
+def _cursor_qa(pool: PgPool, turn: int, ts: datetime, answer: str) -> int:
+    return _insert_qa(
+        pool, source_id=f"{_QA_PREFIX}cursor_{turn}", session_id="sess_cursor",
+        turn_id=turn, question=f"Question {turn}?", answer=answer, ts=ts,
+    )
+
+
+def _cursor_maintainer(pool: PgPool, state_dir: Path, *, retry_once=None, poison=None):
+    calls = []
+
+    def model(messages):
+        qa = json.loads(messages[-1]["content"])
+        qid = int(qa["qa_id"])
+        calls.append(qid)
+        if qid == retry_once and calls.count(qid) == 1:
+            raise TimeoutError("temporarily unavailable")
+        if qid == poison:
+            return "invalid-json"
+        return json.dumps({
+            "action": "create", "update_type": "add",
+            "topic_title": qa["question"], "claim_text": qa["answer"],
+        })
+
+    def maintain():
+        return json.loads(handle_v3_topic_maintain(
+            {"dry_run": False, "backfill_history": True},
+            pool=pool, effective_config={"basePath": str(state_dir)}, runtime_context=True,
+            embed_fn=_EMBED_FN, llm_fn=model,
+        ))
+
+    return maintain, calls
+
+
+def _assert_saved_cursor(pool, state_dir, expected, dead_letters=()):
+    with pool.lease() as lease, lease.connection.cursor() as cur:
+        cur.execute("SELECT last_qa_id, dead_letter_qa_ids FROM public.topic_v2_state "
+                    "WHERE state_key = 'default'")
+        assert cur.fetchone() == (expected, list(dead_letters))
+    mirror = json.loads((state_dir / "topic_v2_state.json").read_text(encoding="utf-8"))
+    assert (mirror["last_qa_id"], mirror["dead_letter_qa_ids"]) == (expected, list(dead_letters))
+
+
+def _cursor_claims(pool, ids):
+    with pool.lease() as lease, lease.connection.cursor() as cur:
+        cur.execute(
+            "SELECT e.qa_id, c.claim_text FROM public.topic_claim_evidence e "
+            "JOIN public.topic_claims c USING (claim_id, topic_id) "
+            "WHERE e.qa_id = ANY(%s) AND e.relation = 'supports' AND c.status = 'active' "
+            "ORDER BY e.qa_id", (ids,),
+        )
+        return cur.fetchall()
+
+
+def test_pg_maintain_cursor_retries_in_id_order_across_runs(pg_pool: PgPool, tmp_path: Path):
+    t = datetime.now(timezone.utc) - timedelta(days=10)
+    first = _cursor_qa(pg_pool, 1, t, "First fact")
+    retry = _cursor_qa(pg_pool, 2, t + timedelta(days=1), "Retried fact")
+    backdated = _cursor_qa(pg_pool, 3, t - timedelta(days=1), "Backdated fact")
+    ids = [first, retry, backdated]
+    maintain, calls = _cursor_maintainer(pg_pool, tmp_path, retry_once=retry)
+
+    failed = maintain()
+    assert failed["failed_qa_ids"] == [retry]
+    assert failed["new_last_qa_id"] == first
+    assert calls == [first, retry]
+    _assert_saved_cursor(pg_pool, tmp_path, first)
+    assert _cursor_claims(pg_pool, ids) == [(first, "First fact")]
+
+    recovered = maintain()
+    assert recovered["previous_last_qa_id"] == first
+    assert recovered["failed_qa_ids"] == []
+    assert recovered["new_last_qa_id"] == backdated
+    _assert_saved_cursor(pg_pool, tmp_path, backdated)
+    assert _cursor_claims(pg_pool, ids) == [
+        (first, "First fact"), (retry, "Retried fact"), (backdated, "Backdated fact"),
+    ]
+    idle = maintain()
+    assert idle["processed_qas"] == idle["upserted_claims"] == 0
+    assert calls == [first, retry, retry, backdated]
+
+
+def test_pg_maintain_cursor_dead_letter_does_not_skip_pending_qa(pg_pool: PgPool, tmp_path: Path):
+    t = datetime.now(timezone.utc) - timedelta(days=10)
+    poison = _cursor_qa(pg_pool, 1, t, "Unparseable")
+    good = _cursor_qa(pg_pool, 2, t + timedelta(hours=1), "Must survive quarantine")
+    empty = _cursor_qa(pg_pool, 3, t - timedelta(days=1), "")
+    ids = [poison, good, empty]
+    maintain, calls = _cursor_maintainer(pg_pool, tmp_path, poison=poison)
+
+    for _ in range(2):
+        attempt = maintain()
+        assert attempt["failed_qa_ids"] == [poison]
+        assert attempt["new_last_qa_id"] == 0
+    quarantine = maintain()
+    assert quarantine["newly_dead_lettered_qa_ids"] == [poison]
+    assert quarantine["new_last_qa_id"] == poison  # not the pre-scanned aged empty
+    _assert_saved_cursor(pg_pool, tmp_path, poison, [poison])
+    assert calls == [poison] * 3
+    assert _cursor_claims(pg_pool, ids) == []
+
+    drained = maintain()
+    assert drained["failed_qa_ids"] == []
+    assert drained["new_last_qa_id"] == empty
+    _assert_saved_cursor(pg_pool, tmp_path, empty, [poison])
+    assert _cursor_claims(pg_pool, ids) == [(good, "Must survive quarantine")]
+    assert maintain()["processed_qas"] == 0
+    assert calls == [poison] * 3 + [good]
+
+
 def test_pg_r3_newer_note_and_yin_preserved_via_real_prefetch(
     pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path
 ):
