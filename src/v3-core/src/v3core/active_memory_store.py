@@ -319,7 +319,10 @@ class _PgStoreLeaseAdapter:
 
     def __init__(self, ctx) -> None:
         self._ctx = ctx
-        self._conn = ctx.__enter__()
+        entered = ctx.__enter__()
+        if not hasattr(entered, "cursor") and hasattr(entered, "connection"):
+            entered = entered.connection
+        self._conn = entered
         self._closed = False
 
     @property

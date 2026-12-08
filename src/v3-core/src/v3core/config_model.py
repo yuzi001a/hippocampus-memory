@@ -677,7 +677,7 @@ def validate_config(cfg: V3Config) -> list[str]:
         warnings.append("prefetch.internal_budget_seconds 应为正数，使用默认 6.5")
 
     if getattr(cfg.prefetch, "warmup_budget_seconds", DEFAULT_WARMUP_BUDGET_SECONDS) <= 0:
-        warnings.append("prefetch.warmup_budget_seconds 应为正数，使用默认 15.0")
+        warnings.append("prefetch.warmup_budget_seconds 应为正数，使用默认 25.0")
 
     if cfg.pg and cfg.pg.port and not (1 <= cfg.pg.port <= 65535):
         warnings.append(f"PG 端口异常: {cfg.pg.port}")

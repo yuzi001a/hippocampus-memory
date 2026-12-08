@@ -29,6 +29,7 @@ from .embedding import (
 )
 from .prefetch import prefetch_to_context_block
 from ._deadline import (
+    DEFAULT_WARMUP_BUDGET_SECONDS,
     PREFETCH_CONNECT_TIMEOUT_SECONDS,
     PrefetchDeadline,
     PrefetchDeadlineExceeded,
@@ -2828,7 +2829,7 @@ class V3Core:
     def warmup_recall_paths(
         self,
         *,
-        budget_s: float = 15.0,
+        budget_s: float = DEFAULT_WARMUP_BUDGET_SECONDS,
         stop_event: threading.Event | None = None,
         query: str = "__v3_warmup__",
     ) -> dict[str, Any]:
@@ -2863,6 +2864,7 @@ class V3Core:
             "prefetch_warmed": False,
             "yielded_to_user": False,
             "yield_count": 0,
+            "stage_skips": {},
             "stage_errors": {},
             "aborted": False,
             "error": "",
@@ -2879,6 +2881,11 @@ class V3Core:
                 idle_ev = getattr(self, "_user_recall_idle", None)
                 if idle_ev is not None:
                     idle_ev.wait(timeout=min(3.0, max(0.05, deadline.remaining())))
+
+        def _record_stage_skip(stage: str, exc: BaseException) -> None:
+            msg = f"{type(exc).__name__}: {_safe_err(exc)[:120]}"
+            report["stage_skips"][stage] = msg
+            logger.info("warmup_recall_paths stage=%s skipped (budget): %s", stage, msg)
 
         def _record_stage_error(stage: str, exc: BaseException) -> None:
             msg = f"{type(exc).__name__}: {_safe_err(exc)[:120]}"
@@ -2927,6 +2934,8 @@ class V3Core:
                                 lease = pool.lease(timeout=lease_timeout)
                             leases.append(lease)
                         report["pool_warmed"] = max(existing, len(leases))
+                except PrefetchDeadlineExceeded as exc:
+                    _record_stage_skip("pool", exc)
                 except Exception as exc:
                     _record_stage_error("pool", exc)
                 finally:
@@ -2951,6 +2960,8 @@ class V3Core:
                         if callable(ensure):
                             ensure()
                             report["topic_recall_warmed"] = True
+                except PrefetchDeadlineExceeded as exc:
+                    _record_stage_skip("topic_recall", exc)
                 except Exception as exc:
                     _record_stage_error("topic_recall", exc)
 
@@ -2963,6 +2974,8 @@ class V3Core:
                     report["qa_snapshot_warmed"] = bool(
                         warm_qa_snapshot(self.pg, self.config, deadline=deadline)
                     )
+                except PrefetchDeadlineExceeded as exc:
+                    _record_stage_skip("qa_snapshot", exc)
                 except Exception as exc:
                     _record_stage_error("qa_snapshot", exc)
 
@@ -2975,6 +2988,8 @@ class V3Core:
                     report["topic_snapshot_warmed"] = bool(
                         warm_topic_snapshot(self.pg, self.config, deadline=deadline)
                     )
+                except PrefetchDeadlineExceeded as exc:
+                    _record_stage_skip("topic_snapshot", exc)
                 except Exception as exc:
                     _record_stage_error("topic_snapshot", exc)
 
@@ -2992,6 +3007,8 @@ class V3Core:
                             retries=0,
                         )
                         report["embed_warmed"] = True
+                except PrefetchDeadlineExceeded as exc:
+                    _record_stage_skip("embed", exc)
                 except Exception as exc:
                     _record_stage_error("embed", exc)
 
@@ -3007,6 +3024,8 @@ class V3Core:
                         record_telemetry=False,
                     )
                     report["prefetch_warmed"] = True
+                except PrefetchDeadlineExceeded as exc:
+                    _record_stage_skip("prefetch", exc)
                 except Exception as exc:
                     _record_stage_error("prefetch", exc)
 
@@ -3019,7 +3038,7 @@ class V3Core:
             report["elapsed_ms"] = round((_t.perf_counter() - t0) * 1000.0, 2)
             self._last_warmup_report = report
             logger.info(
-                "V3Core warmup_recall_paths elapsed=%.1fms pool=%s topic=%s qa_snap=%s topic_snap=%s embed=%s prefetch=%s yielded=%s errors=%s aborted=%s",
+                "V3Core warmup_recall_paths elapsed=%.1fms pool=%s topic=%s qa_snap=%s topic_snap=%s embed=%s prefetch=%s yielded=%s skips=%s errors=%s aborted=%s",
                 report["elapsed_ms"],
                 report["pool_warmed"],
                 report["topic_recall_warmed"],
@@ -3028,6 +3047,7 @@ class V3Core:
                 report["embed_warmed"],
                 report["prefetch_warmed"],
                 report["yielded_to_user"],
+                len(report["stage_skips"]),
                 len(report["stage_errors"]),
                 report["aborted"],
             )

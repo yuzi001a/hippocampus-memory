@@ -3644,27 +3644,39 @@ def _recall_pool_impl(
                                     _qa_cur.execute("SELECT to_regclass('public.qa_embedding_chunks')")
                                     _has_qa_chunks = bool((_qa_cur.fetchone() or [None])[0])
                                     _qa_limit = max(rerank_top_n or 0, limit * _vec_mult)
+                                    _per_leg_limit = max(_qa_limit * 3, 90)
                                     if _has_qa_chunks:
                                         _qa_sql = (
-                                            "WITH qa_hits AS ("
+                                            "WITH qa_base AS ("
                                             " SELECT id, timestamp, question, answer, "
                                             " 1 - (embedding <=> %s::vector) AS cosine "
                                             " FROM qa_pairs WHERE embedding IS NOT NULL "
                                             " AND answer IS NOT NULL "
                                             " AND session_id NOT LIKE '%%.trajectory%%' "
-                                            " UNION ALL "
-                                            " SELECT q.id, q.timestamp, q.question, q.answer, "
-                                            " 1 - (c.embedding <=> %s::vector) AS cosine "
-                                            " FROM qa_embedding_chunks c "
+                                            " ORDER BY embedding <=> %s::vector LIMIT %s"
+                                            "), chunk_top AS ("
+                                            " SELECT qa_id, 1 - (embedding <=> %s::vector) AS cosine "
+                                            " FROM qa_embedding_chunks WHERE embedding IS NOT NULL "
+                                            " ORDER BY embedding <=> %s::vector LIMIT %s"
+                                            "), qa_chunk AS ("
+                                            " SELECT q.id, q.timestamp, q.question, q.answer, c.cosine "
+                                            " FROM chunk_top c "
                                             " JOIN qa_pairs q ON q.id = c.qa_id "
-                                            " WHERE c.embedding IS NOT NULL "
-                                            " AND q.answer IS NOT NULL "
+                                            " WHERE q.answer IS NOT NULL "
                                             " AND q.session_id NOT LIKE '%%.trajectory%%'"
+                                            "), qa_hits AS ("
+                                            " SELECT id, timestamp, question, answer, cosine FROM qa_base "
+                                            " UNION ALL "
+                                            " SELECT id, timestamp, question, answer, cosine FROM qa_chunk"
                                             ") SELECT id, timestamp, question, answer, MAX(cosine) AS cosine "
                                             "FROM qa_hits GROUP BY id, timestamp, question, answer "
                                             "ORDER BY MAX(cosine) DESC LIMIT %s"
                                         )
-                                        _qa_params = (_emb_str, _emb_str, _qa_limit)
+                                        _qa_params = (
+                                            _emb_str, _emb_str, _per_leg_limit,
+                                            _emb_str, _emb_str, _per_leg_limit,
+                                            _qa_limit,
+                                        )
                                     else:
                                         _qa_sql = (
                                             "SELECT id, timestamp, question, answer, "

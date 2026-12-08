@@ -441,7 +441,7 @@ _LEGACY_DEFAULT_CONFIG: dict[str, Any] = {
                      "qa_tail_quota": 3,
                      "internal_budget_seconds": 6.5,
                      "warmup_on_init": True,
-                     "warmup_budget_seconds": 15.0},
+                     "warmup_budget_seconds": 25.0},
     "ingest": {"cron": "0 2 * * *",
                "live_buffer": {"batch": 8, "flush_sec": 30.0}},
     "prompts": {},  # 用户可覆盖内置 prompt: {"extract": "...", "e1_system": "...", ...}

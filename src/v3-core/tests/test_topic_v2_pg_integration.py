@@ -3734,6 +3734,31 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
                     held_lease.close()
             finally:
                 wait_pool.shutdown(timeout=5.0)
+
+            # 10) Real PG16 _PrefetchPgView unwrapping + pushed-down QA/chunk vector CTE
+            from v3core.tools.health import _PrefetchPgView
+
+            with pg_pool.lease() as h_lease:
+                h_view = _PrefetchPgView(h_lease.connection)
+                h_reader = ActiveMemoryReader(pg=h_view)
+                assert isinstance(h_reader.search_keyword("修订策略", limit=5), list)
+
+            v410_vec, _ = _EMBED_FN("v410 vector")
+            rp_hits, rp_fail = rp_mod.recall_pool(
+                "v410 vector",
+                pg=pg_store,
+                q_emb=v410_vec,
+                include_keyword=False,
+                include_card_vector=True,
+                include_topic=False,
+                include_yin=False,
+                include_notes=False,
+                rerank_top_n=None,
+                limit=5,
+                telemetry_source="",
+            )
+            assert rp_fail is False
+            assert isinstance(rp_hits, list)
         finally:
             warm_pool.shutdown(timeout=5.0)
     finally:
