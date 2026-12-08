@@ -3707,6 +3707,8 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
             assert after_cnt == before_cnt + 1
 
             # Wait-for-idle on real PG16 when in_use=1, idle=0 and remaining <= connect_timeout
+            import threading as _threading
+
             wait_pool = PgPool(
                 lambda: _REAL_CONNECT(_TEST_DSN),
                 max_connections=4,
@@ -3715,19 +3717,21 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
             )
             try:
                 held_lease = wait_pool.lease(timeout=2.0)
-
-                def _rel():
-                    import time as _t
-                    _t.sleep(0.05)
-                    held_lease.close()
-
-                rel_t = threading.Thread(target=_rel, daemon=True)
-                rel_t.start()
                 try:
-                    with wait_pool.lease(timeout=2.0, deadline=PrefetchDeadline(budget_s=2.0)) as rl:
-                        assert rl.connection is not None
+                    def _rel():
+                        import time as _t
+                        _t.sleep(0.05)
+                        held_lease.close()
+
+                    rel_t = _threading.Thread(target=_rel, daemon=True)
+                    rel_t.start()
+                    try:
+                        with wait_pool.lease(timeout=2.0, deadline=PrefetchDeadline(budget_s=2.0)) as rl:
+                            assert rl.connection is not None
+                    finally:
+                        rel_t.join(timeout=2.0)
                 finally:
-                    rel_t.join(timeout=2.0)
+                    held_lease.close()
             finally:
                 wait_pool.shutdown(timeout=5.0)
         finally:
