@@ -3658,6 +3658,34 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
             ab = run_pg_ab_benchmark(dsn)
             assert ab["optimized"]["stale_claim_leak_rate"] == 0.0
             assert ab["optimized"]["active_fact_recall"] >= ab["baseline"]["active_fact_recall"]
+
+        # 9) Real PG16 cold-start warmup_recall_paths
+        from v3core import V3Core
+        from v3core._deadline import PrefetchDeadline
+        from v3core.config_model import V3Config
+
+        warm_pool = PgPool(
+            lambda: _REAL_CONNECT(_TEST_DSN),
+            max_connections=4,
+            min_connections=0,
+            connect_timeout=5.0,
+        )
+        try:
+            assert warm_pool.stats()["idle"] == 0
+            tracker.reset()
+            warm_cfg = V3Config(mode="cloud", base_path=str(tmp_path), pg=None)
+            warm_core = V3Core(effective_config=warm_cfg, pg_pool=warm_pool)
+            warm_core._pg = PgEmbedStore(config=warm_cfg, pool=warm_pool)
+            warm_report = warm_core.warmup_recall_paths(budget_s=15.0)
+            assert warm_report["ok"] is True
+            assert warm_report["pool_warmed"] >= 2
+            assert warm_report["qa_snapshot_warmed"] is True
+            assert warm_pool.stats()["idle"] >= 2
+            assert tracker.snapshot()["sample_count"] == 0
+            with warm_pool.lease(deadline=PrefetchDeadline(budget_s=2.0)) as wl:
+                assert wl.connection is not None
+        finally:
+            warm_pool.shutdown(timeout=5.0)
     finally:
         with pg_pool.lease() as lease:
             cur = lease.connection.cursor()
