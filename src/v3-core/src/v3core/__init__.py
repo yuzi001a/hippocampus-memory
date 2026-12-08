@@ -2893,7 +2893,8 @@ class V3Core:
                 leases: list[Any] = []
                 try:
                     pool_max = int(
-                        getattr(pool, "_max", 0)
+                        getattr(pool, "_max_connections", 0)
+                        or getattr(pool, "_max", 0)
                         or getattr(pool, "max_connections", 0)
                         or 2
                     )
