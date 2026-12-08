@@ -17,7 +17,7 @@ from typing import Any, Optional
 # not an algorithm or candidate-size limit.
 PREFETCH_EXTERNAL_TIMEOUT_SECONDS = 8.0
 INTERNAL_PREFETCH_BUDGET_SECONDS = 6.5
-DEFAULT_WARMUP_BUDGET_SECONDS = 15.0
+DEFAULT_WARMUP_BUDGET_SECONDS = 25.0
 
 # A synchronous connection factory cannot be interrupted safely from the
 # outside.  Runtime therefore declares the driver's physical connect bound

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
 from typing import Any
 
 import requests
@@ -23,6 +24,20 @@ except (ImportError, AttributeError):
             return _impl(e, max_len)
 
 logger = logging.getLogger("v3core.rerank")
+
+_ORIG_REQUESTS_POST = requests.post
+_HTTP_LOCAL = threading.local()
+
+
+def _http_post(url: str, **kwargs):
+    """Reuse thread-local Keep-Alive Session unless ``requests.post`` is monkeypatched."""
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _HTTP_LOCAL.session = sess
+    return sess.post(url, **kwargs)
 
 
 def rerank(
@@ -69,7 +84,7 @@ def rerank(
     proxies = {"http": proxy, "https": proxy} if proxy else None
 
     try:
-        resp = requests.post(
+        resp = _http_post(
             endpoint, json=body, headers=headers,
             proxies=proxies, timeout=timeout,
         )

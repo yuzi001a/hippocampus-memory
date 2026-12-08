@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from typing import Any, Iterable, NamedTuple
@@ -47,6 +48,20 @@ logger = logging.getLogger("v3core.embedding")
 _EMBED_CACHE: dict[str, tuple[float, list[float]]] = {}
 _EMBED_TTL = 600.0  # 10分钟，覆盖对话流中重复 query
 _FINGERPRINT_LEN = 12  # sha256 前缀长度（足以唯一标识 model 字符串）
+
+_ORIG_REQUESTS_POST = requests.post
+_HTTP_LOCAL = threading.local()
+
+
+def _http_post(url: str, **kwargs):
+    """Reuse thread-local Keep-Alive Session unless ``requests.post`` is monkeypatched."""
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _HTTP_LOCAL.session = sess
+    return sess.post(url, **kwargs)
 
 
 # ─── Embed profile (阶段1) ─────────────────────────────────────────────
@@ -655,7 +670,7 @@ def call_embedding(
     for attempt in range(eff_retries + 1):
         attempts_made = attempt + 1
         try:
-            resp = requests.post(
+            resp = _http_post(
                 endpoint, json=body, headers=headers, proxies=proxies, timeout=eff_timeout
             )
             resp.raise_for_status()
@@ -857,7 +872,7 @@ def embed_batch(
     last_err: Exception | None = None
     for attempt in range(retries):
         try:
-            resp = requests.post(
+            resp = _http_post(
                 endpoint, json=body, headers=headers, proxies=proxies, timeout=60
             )
             resp.raise_for_status()

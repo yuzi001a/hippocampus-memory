@@ -3587,6 +3587,7 @@ def _recall_pool_impl(
                 _am_vec_ids_for_probe = []
             # G6B Slice D (D2): the explicit lane now always finishes below,
             # outside the ``if include_card_vector:`` branch.
+            _vec_mult = int((config.get("recall") or {}).get("vector_top_mult", 4)) if isinstance(config, dict) else 4
             if include_topic:
                 _emb_cfg = _extract_embed(config) if config is not None else None
                 # Runtime cache when a real runtime-backed Core is passed; legacy
@@ -3595,7 +3596,6 @@ def _recall_pool_impl(
                     _tr = _resolve_topic_recall(core, _emb_cfg, pg)
                 else:
                     _tr = _resolve_topic_recall(core, _emb_cfg, pg, deadline=deadline)
-                _vec_mult = int((config.get("recall") or {}).get("vector_top_mult", 4))
                 # 2026-08-17: 把上游已算好的 q_emb 透传给 TopicRecall.match,
                 # 避免长 query (>1000 字符) 因 cache key 与上游 call_embedding 不同
                 # 而再次调 provider embedding (实测多耗 0.5-1.9s). q_emb 缺失时
@@ -3644,27 +3644,39 @@ def _recall_pool_impl(
                                     _qa_cur.execute("SELECT to_regclass('public.qa_embedding_chunks')")
                                     _has_qa_chunks = bool((_qa_cur.fetchone() or [None])[0])
                                     _qa_limit = max(rerank_top_n or 0, limit * _vec_mult)
+                                    _per_leg_limit = max(_qa_limit * 3, 90)
                                     if _has_qa_chunks:
                                         _qa_sql = (
-                                            "WITH qa_hits AS ("
+                                            "WITH qa_base AS ("
                                             " SELECT id, timestamp, question, answer, "
                                             " 1 - (embedding <=> %s::vector) AS cosine "
                                             " FROM qa_pairs WHERE embedding IS NOT NULL "
                                             " AND answer IS NOT NULL "
                                             " AND session_id NOT LIKE '%%.trajectory%%' "
-                                            " UNION ALL "
-                                            " SELECT q.id, q.timestamp, q.question, q.answer, "
-                                            " 1 - (c.embedding <=> %s::vector) AS cosine "
-                                            " FROM qa_embedding_chunks c "
+                                            " ORDER BY embedding <=> %s::vector LIMIT %s"
+                                            "), chunk_top AS ("
+                                            " SELECT qa_id, 1 - (embedding <=> %s::vector) AS cosine "
+                                            " FROM qa_embedding_chunks WHERE embedding IS NOT NULL "
+                                            " ORDER BY embedding <=> %s::vector LIMIT %s"
+                                            "), qa_chunk AS ("
+                                            " SELECT q.id, q.timestamp, q.question, q.answer, c.cosine "
+                                            " FROM chunk_top c "
                                             " JOIN qa_pairs q ON q.id = c.qa_id "
-                                            " WHERE c.embedding IS NOT NULL "
-                                            " AND q.answer IS NOT NULL "
+                                            " WHERE q.answer IS NOT NULL "
                                             " AND q.session_id NOT LIKE '%%.trajectory%%'"
+                                            "), qa_hits AS ("
+                                            " SELECT id, timestamp, question, answer, cosine FROM qa_base "
+                                            " UNION ALL "
+                                            " SELECT id, timestamp, question, answer, cosine FROM qa_chunk"
                                             ") SELECT id, timestamp, question, answer, MAX(cosine) AS cosine "
                                             "FROM qa_hits GROUP BY id, timestamp, question, answer "
                                             "ORDER BY MAX(cosine) DESC LIMIT %s"
                                         )
-                                        _qa_params = (_emb_str, _emb_str, _qa_limit)
+                                        _qa_params = (
+                                            _emb_str, _emb_str, _per_leg_limit,
+                                            _emb_str, _emb_str, _per_leg_limit,
+                                            _qa_limit,
+                                        )
                                     else:
                                         _qa_sql = (
                                             "SELECT id, timestamp, question, answer, "

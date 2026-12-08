@@ -7,6 +7,15 @@
 
 ---
 
+## [4.10.0] - 2026-12-08
+
+### 优化：QA 向量 CTE 索引下推、HTTP Keep-Alive、热身 25s/Skip 语义与自检 Lease 解包修复
+
+- **QA + Chunk 向量检索索引下推（`v3core.recall_pool`）**：将 `qa_pairs UNION ALL qa_embedding_chunks` 改写为每路先按 `ORDER BY embedding <=> %s::vector LIMIT _per_leg_limit` 下推的 `qa_base` + `chunk_top` CTE，避免两张表全量扫描与 ~2 万行全文 `GROUP BY`，显著压降 `vector_ms`。
+- **Embedding / Rerank 线程局部 HTTP Keep-Alive（`v3core.embedding` / `v3core.rerank`）**：复用线程局部 `requests.Session` 消除每次召回的重复 TCP/TLS 握手开销，同时保持对 `requests.post` monkeypatch 单测的 100% 兼容。
+- **热身默认预算升至 `25.0s` 与 `stage_skips` 语义（`v3core._deadline` / `v3core.__init__`）**：`DEFAULT_WARMUP_BUDGET_SECONDS` 从 `15.0` 提至 `25.0`，使 Stage 5 在 `yield` 后仍有充裕预算；各阶段捕获 `PrefetchDeadlineExceeded` 时记录为 `stage_skips`（`INFO` 日志），不再污染 `stage_errors`（`errors=0`）。
+- **修复健康自检 `_BorrowedPgLease` 解包（`v3core.active_memory_store`）**：`_PgStoreLeaseAdapter.__init__` 在 `ctx.__enter__()` 返回带 `.connection` 但无 `.cursor` 的 lease 包装器（如 `tools/health.py` 的 `_BorrowedPgLease`）时自动解包到底层 DBAPI 连接，消除 `v3_health` 下的 `search_keyword SQL failed: '_BorrowedPgLease' object has no attribute 'cursor'`。
+
 ## [4.9.1] - 2026-12-08
 
 ### 修复：热身让路用户首轮、连接池等归还与 `keyword_ms` 增量快照压降
