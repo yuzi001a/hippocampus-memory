@@ -514,6 +514,56 @@ class TopicRecall:
         results.sort(key=lambda x: x[0], reverse=True)
         return results[:top_k]
 
+    def enrich_matches_with_claims(
+        self,
+        query: str,
+        matches: list,
+        *,
+        max_claims_per_topic: int = 5,
+        deadline=None,
+    ) -> list:
+        """Enrich matched ``(sim, topic_dict)`` pairs with active claims when PG is available."""
+        if not matches:
+            return matches
+        pool = getattr(self, "_pool", None)
+        if pool is None:
+            return matches
+        try:
+            from .claim_recall import (
+                fetch_active_claims_for_topics,
+                format_claim_enriched_topic_content,
+                select_relevant_claims,
+            )
+
+            tids = [str(t.get("id") or "") for _, t in matches if t.get("id") is not None]
+            claims_map = fetch_active_claims_for_topics(
+                pool, tids, max_claims_per_topic=max(25, max_claims_per_topic * 4), deadline=deadline
+            )
+            if not claims_map:
+                return matches
+            out = []
+            for sim, topic in matches:
+                tcopy = dict(topic)
+                tid = str(tcopy.get("id") or "")
+                raw_claims = claims_map.get(tid) or []
+                selected = select_relevant_claims(query, raw_claims, max_claims=max_claims_per_topic) if raw_claims else []
+                if selected:
+                    orig_body = str(tcopy.get("body") or tcopy.get("summary") or "")
+                    tcopy["body"] = format_claim_enriched_topic_content(
+                        str(tcopy.get("title") or ""),
+                        str(tcopy.get("summary") or ""),
+                        selected,
+                        fallback_body=orig_body,
+                    )
+                    tcopy["active_claims"] = selected
+                out.append((sim, tcopy))
+            return out
+        except PrefetchDeadlineExceeded:
+            raise
+        except Exception as exc:
+            logger.debug("topic_recall claim enrichment skipped: %s", _safe_err(exc)[:100])
+            return matches
+
     def get_related_topics(self, topic_id: int, max_count: int = MAX_SUBTOPICS) -> list:
         """沿边找关联主题"""
         related = []

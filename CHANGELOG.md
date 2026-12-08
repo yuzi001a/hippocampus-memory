@@ -7,6 +7,13 @@
 
 ---
 
+## [4.9.0] - 2026-12-08
+
+### 新增：Claim 级结构化主题召回与量化评测闭环
+
+- **Claim 级结构化主题召回（`v3core.claim_recall`）**：新增 `prefetch.claim_aware_topic_recall`（默认 `true`），在 `recall_pool()` 与 `TopicRecall.enrich_matches_with_claims()` 命中主题后，批量检索 `public.topic_claims (status='active')` 与 `topic_claim_evidence`，按词法重叠、CJK bigram、证据数与时间线索（`effective_at`）精选核心结论并附带 `#qa_id` 溯源，彻底排除 `superseded`/`retracted` 过期结论泄露。
+- **量化 A/B 评测基准与未覆盖 E2E 闭环**：新增 `eval.locomo_recall_v2.benchmark_v490` 对比基线与 `claim_aware + fast_lane` 的事实召回率、过期泄露率、单位千字信息密度与延迟；在 `isolated-pg-topic-v2`（PG16）补齐多版本 `explicit_memories` M04-2 区间读、M03 经 `topic_claim_evidence` 抑制主题、`correct_claim + effective_at` 时间线与 `explicit_memories` 回填闭环测试。
+
 ## [4.8.0] - 2026-12-08
 
 ### 新增：召回分段耗时遥测、CRL 快车道与健康巡检清零

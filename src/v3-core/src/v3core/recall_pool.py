@@ -4628,6 +4628,21 @@ def _recall_pool_impl(
             except Exception as e:
                 logger.warning("_fetch_facts failed (skipped): %s", _safe_err(e)[:200])
 
+    # Claim-aware Topic V2 enrichment (post-selection, preserves RRF/rerank order)
+    if pg is not None and _resolve_claim_aware_topic_recall(config):
+        _t_ce0 = time.perf_counter()
+        try:
+            from .claim_recall import enrich_topic_hits_with_claims
+
+            enrich_topic_hits_with_claims(query, final, pg, deadline=deadline)
+        except PrefetchDeadlineExceeded:
+            raise
+        except Exception as _ce_exc:
+            logger.debug("claim_recall enrichment skipped: %s", _safe_err(_ce_exc)[:120])
+        finally:
+            if _timings is not None:
+                _timings["claim_enrich_ms"] = round((time.perf_counter() - _t_ce0) * 1000.0, 2)
+
     return final, pg_fail
 
 # -------------------------------------------------------------------------
@@ -4670,6 +4685,18 @@ def _resolve_topic_v2_mode(config) -> bool:
     pf = getattr(config, "prefetch", None)
     if pf is not None:
         return bool(getattr(pf, "topic_v2_mode", True))
+    return True
+
+
+def _resolve_claim_aware_topic_recall(config) -> bool:
+    """Resolve ``prefetch.claim_aware_topic_recall`` flag (defaults to True)."""
+    if config is None:
+        return True
+    if isinstance(config, dict):
+        return bool((config.get("prefetch") or {}).get("claim_aware_topic_recall", True))
+    pf = getattr(config, "prefetch", None)
+    if pf is not None:
+        return bool(getattr(pf, "claim_aware_topic_recall", True))
     return True
 
 

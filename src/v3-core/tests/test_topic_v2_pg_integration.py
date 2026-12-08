@@ -3444,3 +3444,201 @@ def test_pg16_phase4_shared_brain_and_configurable_dim(
         lease.connection.commit()
 
 
+def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
+    pg_pool: PgPool, tmp_path: Path
+):
+    """PG16 integration test for v4.8.0 + v4.9.0:
+    1) DM01/DM04 stay ok via Topic V2 freshness when last_observer_ts is stale;
+    2) explicit_memories backfill repairs NULL embeddings & clears MW05;
+    3) inspect_topic_hygiene reports bloat & effective_at_coverage;
+    4) claim-aware recall_pool surfaces active claims & 0 superseded + fast_lane telemetry;
+    5) Multi-version explicit_memories M04-2 [from_ts, to_ts] interval read;
+    6) M03 propagate_correction via topic_claim_evidence suppresses Topic V2 topic;
+    7) v3_topic_correct(correct_claim, effective_at) + topic_timeline(effective);
+    8) benchmark_v490.run_pg_ab_benchmark on disposable PG16.
+    """
+    import os
+    from datetime import datetime, timezone
+    from eval.locomo_recall_v2.benchmark_v490 import run_pg_ab_benchmark
+    from v3core import recall_pool as rp
+    from v3core.active_memory_store import (
+        ActiveMemoryReader,
+        ActiveMemoryWriter,
+        REQUIRED_CORRECTION_AUTHORITY,
+    )
+    from v3core.derived_invalidation import invalidated_ids, propagate_correction
+    from v3core.recall_telemetry import get_recall_telemetry
+    from v3core.reliability.health import HealthService, STATUS_OK, STATUS_WARN
+    from v3core.tools.embedding_backfill import backfill_table
+    from v3core.tools.topic_correct import handle_v3_topic_correct
+    from v3core.topic_v2 import inspect_topic_hygiene, query_topic_claims_timeline
+
+    # Seed QA row + bloated topic with active & superseded claims + NULL explicit_memory
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute(
+            "INSERT INTO public.qa_pairs (id, session_id, question, answer) "
+            "VALUES (9001, 's_v490', '旧方案是什么', '旧方案是直接重连') "
+            "ON CONFLICT (id) DO NOTHING"
+        )
+        cur.execute(
+            "INSERT INTO public.topics (topic_id, title, summary, body, status, last_observer_ts, updated_at) "
+            "VALUES ('t_v490_bloat', 'PgPool 连接池', '连接池治理', '旧正文：直接重连', 'active', '2020-01-01T00:00:00+00:00', NOW()) "
+            "ON CONFLICT (topic_id) DO UPDATE SET last_observer_ts='2020-01-01T00:00:00+00:00', updated_at=NOW(), status='active'"
+        )
+        cur.execute(
+            "INSERT INTO public.topic_v2_state (state_key, last_qa_id, topic_count, updated_at) "
+            "VALUES ('default', 9001, 1, NOW()) "
+            "ON CONFLICT (state_key) DO UPDATE SET last_qa_id=9001, updated_at=NOW()"
+        )
+        cur.execute(
+            "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status, effective_at) "
+            "VALUES "
+            "('cl_v490_old', 't_v490_bloat', '直接重连单连接', 'decision', 'superseded', '2026-10-01T00:00:00+00:00'), "
+            "('cl_v490_new', 't_v490_bloat', '先排空队列再重建连接池', 'decision', 'active', '2026-12-01T00:00:00+00:00') "
+            "ON CONFLICT (claim_id) DO UPDATE SET claim_text=EXCLUDED.claim_text, status=EXCLUDED.status, effective_at=EXCLUDED.effective_at"
+        )
+        cur.execute(
+            "INSERT INTO public.topic_claim_evidence (claim_id, topic_id, qa_id, relation) "
+            "VALUES ('cl_v490_new', 't_v490_bloat', 9001, 'supports') "
+            "ON CONFLICT DO NOTHING"
+        )
+        cur.execute(
+            "INSERT INTO public.explicit_memories (memory_id, category, title, content, tags, status, provenance) "
+            "VALUES ('mem_null_v480', 'fact', '缺失向量探针', 'PgPool 必须先排空队列', ARRAY['pg'], 'active', '{\"source_qa_id\": 9001}'::jsonb) "
+            "ON CONFLICT (memory_id) DO NOTHING"
+        )
+        lease.connection.commit()
+
+    # 1) DM01/DM04 stay OK via Topic V2 freshness + MW05 detects NULL explicit_memory
+    with pg_pool.lease() as lease:
+        svc = HealthService(base_path=tmp_path)
+        checks: list = []
+        sections: dict = {}
+        svc._collect_derived_memory(checks, sections, conn=lease.connection, allow_pg=True)
+        svc._collect_memory_write(checks, sections, conn=lease.connection, allow_pg=True)
+        by_id = {c.check_id: c for c in checks}
+        assert by_id["DM01_topics"].status == STATUS_OK
+        assert by_id["DM04_derived_last"].status == STATUS_OK
+        assert by_id["MW05_explicit_memory_embedding"].status == STATUS_WARN
+
+        # 2) explicit_memories backfill clears MW05
+        from v3core import embed_failures as ef_mod
+        from v3core.embed_failures import EmbedOutcome
+
+        orig_efw = ef_mod.embed_for_write
+        ef_mod.embed_for_write = lambda text, cfg, **kw: EmbedOutcome(
+            ok=True, vector=[0.01] * 1024, fingerprint="fp_pg16"
+        )
+        try:
+            st_bf = backfill_table(
+                lease.connection,
+                "explicit_memories",
+                embed_cfg={"endpoint": "http://mock", "model": "bge-m3", "_fingerprint": "fp_pg16", "dim": 1024},
+                apply=True,
+                limit=50,
+            )
+            assert st_bf.repaired >= 1
+        finally:
+            ef_mod.embed_for_write = orig_efw
+
+        checks2: list = []
+        svc._collect_memory_write(checks2, {}, conn=lease.connection, allow_pg=True)
+        assert {c.check_id: c for c in checks2}["MW05_explicit_memory_embedding"].status == STATUS_OK
+
+    # 3) inspect_topic_hygiene
+    hyg = inspect_topic_hygiene(pg_pool, bloat_claim_threshold=1)
+    assert hyg["available"] is True
+    assert hyg["bloated_topic_count"] >= 1
+    assert hyg["effective_at_count"] >= 2
+
+    # 4) Claim-aware recall_pool + fast_lane telemetry
+    class _FakeTopicRecall:
+        def match(self, query, top_k=5, query_embedding=None, deadline=None):
+            return [(0.92, {"id": "t_v490_bloat", "title": "PgPool 连接池", "summary": "治理", "body": "旧正文：直接重连"})]
+
+    get_recall_telemetry().reset()
+    hits, _ = rp.recall_pool(
+        "PgPool 排空队列",
+        pg=pg_pool,
+        q_emb=[0.1] * 1024,
+        include_keyword=False,
+        include_card_vector=True,
+        include_topic=True,
+        limit=3,
+        core=SimpleNamespace(_topic_recall=_FakeTopicRecall()),
+        fast_lane=True,
+        telemetry_source="crl",
+    )
+    t_hits = [h for h in hits if h.source_id == "topic_t_v490_bloat"]
+    assert len(t_hits) == 1
+    assert "先排空队列再重建连接池" in t_hits[0].content
+    assert "直接重连单连接" not in t_hits[0].content
+    assert get_recall_telemetry().snapshot()["fast_lane_count"] == 1
+
+    # 5) Multi-version explicit_memories + M04-2 [from_ts, to_ts] interval read
+    writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+    m0 = writer.create(
+        category="decision",
+        title="连接池策略",
+        content="初始策略 v1",
+        provenance={"source_qa_id": 9001},
+    )
+    assert m0.success is True
+    c1 = writer.correct(
+        m0.memory_id,
+        "修订策略 v2：先排空队列",
+        authority=REQUIRED_CORRECTION_AUTHORITY,
+        mode="replace",
+        effective_at="2026-12-02T00:00:00+00:00",
+    )
+    assert c1["success"] is True
+    reader = ActiveMemoryReader(pool=pg_pool)
+    iv = reader.read_version(
+        m0.memory_id,
+        from_ts="2026-01-01T00:00:00+00:00",
+        to_ts=datetime.now(timezone.utc).isoformat(),
+        basis="recorded",
+    )
+    assert iv["success"] is True
+    assert len(iv["segments"]) >= 2
+
+    # 6) M03 propagate_correction via topic_claim_evidence suppresses Topic V2 topic
+    prop = propagate_correction(pg_pool, c1["correction_id"])
+    assert prop["success"] is True
+    assert "t_v490_bloat" in invalidated_ids(pg_pool, "topic")
+
+    # 7) v3_topic_correct(correct_claim, effective_at) + topic_timeline(effective)
+    tc_res = json.loads(handle_v3_topic_correct(
+        {
+            "action": "correct_claim",
+            "topic_id": "t_v490_bloat",
+            "claim_id": "cl_v490_new",
+            "new_claim_text": "先排空队列并校验健康再重建连接池",
+            "reason": "补充健康校验",
+            "effective_at": "2026-12-08T00:00:00+00:00",
+        },
+        pool=pg_pool,
+        effective_config={"basePath": str(tmp_path)},
+    ))
+    assert tc_res["success"] is True
+    tl = query_topic_claims_timeline(
+        pg_pool,
+        "t_v490_bloat",
+        from_ts="2026-12-07T00:00:00+00:00",
+        to_ts="2026-12-09T00:00:00+00:00",
+        basis="effective",
+        state_dir=tmp_path,
+    )
+    assert tl["success"] is True
+    assert any("并校验健康" in c["claim_text"] for c in tl["claims"])
+
+    # 8) Disposable PG16 A/B benchmark
+    dsn = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "")
+    if dsn:
+        ab = run_pg_ab_benchmark(dsn)
+        assert ab["optimized"]["stale_claim_leak_rate"] == 0.0
+        assert ab["optimized"]["active_fact_recall"] >= ab["baseline"]["active_fact_recall"]
+
+
+
