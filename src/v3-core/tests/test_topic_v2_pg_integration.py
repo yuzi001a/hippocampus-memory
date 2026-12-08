@@ -4045,6 +4045,52 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
             param_rows = cur.fetchall()
         assert param_rows and all(r[0] is None for r in param_rows)
 
+        # v4.11.3 PG-authoritative load: stale local JSON effective_at MUST NOT resurrect into PG
+        dossiers_file = tmp_path / "v411_state" / "topic_v2_dossiers.json"
+        raw_dossiers = json.loads(dossiers_file.read_text(encoding="utf-8"))
+        for d_item in raw_dossiers:
+            if d_item.get("topic_id") == target_tid and d_item.get("current_claims"):
+                d_item["current_claims"][-1]["effective_at"] = "2027-01-06T00:00:00+00:00"
+        dossiers_file.write_text(json.dumps(raw_dossiers, ensure_ascii=False), encoding="utf-8")
+
+        _insert_qa(
+            pg_pool,
+            source_id=f"{_QA_PREFIX}v411_splitbrain",
+            session_id="sess_v411",
+            turn_id=4,
+            question="缓存主题再确认一次？",
+            answer="缓存主节点运行正常。",
+            ts=t_now,
+        )
+        consolidate_pg_incremental(
+            pg_store,
+            embed_fn=_EMBED_FN,
+            llm_fn=lambda _m: json.dumps(
+                {
+                    "action": "attach",
+                    "target_topic_id": target_tid,
+                    "topic_title": "缓存",
+                    "update_type": "add",
+                    "claim_text": "缓存主节点运行正常",
+                    "keywords": ["缓存"],
+                }
+            ),
+            state_dir=tmp_path / "v411_state",
+            dry_run=False,
+            embed_model="v411-fp",
+        )
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "SELECT c.effective_at FROM public.topic_claims c "
+                "JOIN public.topic_claim_evidence e ON e.claim_id = c.claim_id "
+                "WHERE e.qa_id = %s",
+                (qa_param,),
+            )
+            after_rows = cur.fetchall()
+        assert after_rows and all(r[0] is None for r in after_rows)
+        assert "2027-01-06" not in dossiers_file.read_text(encoding="utf-8")
+
         # 3) Real PG16 bloated-topic compaction (dry-run, apply, idempotency, numeric guard)
         with pg_pool.lease() as lease:
             cur = lease.connection.cursor()

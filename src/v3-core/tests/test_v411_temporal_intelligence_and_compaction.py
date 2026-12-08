@@ -733,3 +733,10 @@ def test_v4112_handle_v3_prefetch_aligns_temporal_and_superseded_fields(monkeypa
     assert card["temporal_intent"] == "historical"
     assert card["superseded_claims"][0]["supersede_reason"] == "并发连接风暴"
     assert "历史演变 (Superseded):" in card["content"]
+
+
+def test_v4113_historical_intent_allows_intervening_topic_nouns():
+    assert classify_temporal_intent("以前 stream-up 方案为什么被证伪").mode == "historical"
+    assert classify_temporal_intent("v2rayN stream-up 以前为什么被证伪").mode == "historical"
+    assert classify_temporal_intent("为什么 stream-up 会被证伪").mode == "historical"
+    assert classify_temporal_intent("今天天气怎么样").mode == "normal"

@@ -3062,7 +3062,7 @@ def _consolidate_pg_incremental_locked(
                     )
                     initialized_baseline = True
 
-                if not dossiers:
+                if has_pg_claims:
                     try:
                         try:
                             cur.execute(
@@ -3071,6 +3071,11 @@ def _consolidate_pg_incremental_locked(
                                 "FROM topics WHERE status='active'"
                             )
                         except Exception:
+                            if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                                try:
+                                    conn.rollback()
+                                except Exception:
+                                    pass
                             cur.execute(
                                 "SELECT topic_id, title, COALESCE(summary, ''), COALESCE(body, ''), "
                                 "keywords, status, embedding FROM topics WHERE status='active'"
@@ -3090,30 +3095,79 @@ def _consolidate_pg_incremental_locked(
                                 }
                             )
                         if topic_rows:
-                            if has_pg_claims:
-                                pg_dossiers, rem_legacy = _load_dossiers_from_pg_claims(cur, topic_rows)
-                                dossiers = list(pg_dossiers)
-                                if rem_legacy:
-                                    seeded = consolidator.seed_from_legacy_topics(rem_legacy)
-                                    dossiers.extend(seeded)
+                            pg_dossiers, rem_legacy = _load_dossiers_from_pg_claims(cur, topic_rows)
+                            pg_by_tid = {d.topic_id: d for d in pg_dossiers}
+                            if pg_by_tid:
+                                merged_dossiers = list(pg_by_tid.values())
+                                local_dossiers = list(dossiers)
+                                for ld in local_dossiers:
+                                    if ld.topic_id not in pg_by_tid:
+                                        merged_dossiers.append(ld)
+                                        if ld.current_claims or ld.superseded_claims:
+                                            claims_backfill_ids.add(ld.topic_id)
+                                merged_ids = {d.topic_id for d in merged_dossiers}
+                                rem_unmerged = [r for r in rem_legacy if str(r.get("topic_id") or "") not in merged_ids]
+                                if rem_unmerged:
+                                    seeded = consolidator.seed_from_legacy_topics(rem_unmerged)
+                                    merged_dossiers.extend(seeded)
                                     claims_backfill_ids.update(d.topic_id for d in seeded)
-                            else:
-                                dossiers = consolidator.seed_from_legacy_topics(topic_rows)
-                    except Exception:
-                        dossiers = []
-                elif has_pg_claims:
-                    # Lossless JSON -> PG migration: backfill any dossier whose claims are not yet in PG.
-                    try:
-                        tids = [d.topic_id for d in dossiers if d.current_claims or d.superseded_claims]
-                        if tids:
-                            cur.execute(
-                                "SELECT DISTINCT topic_id FROM public.topic_claims WHERE topic_id = ANY(%s)",
-                                (tids,),
-                            )
-                            present = {str(r[0]) for r in (cur.fetchall() or []) if r and r[0]}
-                            claims_backfill_ids.update(tid for tid in tids if tid not in present)
+                                dossiers = merged_dossiers
+                            elif not dossiers and rem_legacy:
+                                seeded = consolidator.seed_from_legacy_topics(rem_legacy)
+                                dossiers = list(seeded)
+                                claims_backfill_ids.update(d.topic_id for d in seeded)
                     except Exception:
                         pass
+
+                    if dossiers and not claims_backfill_ids:
+                        # Lossless JSON -> PG migration: backfill any dossier whose claims are not yet in PG.
+                        try:
+                            tids = [d.topic_id for d in dossiers if d.current_claims or d.superseded_claims]
+                            if tids:
+                                cur.execute(
+                                    "SELECT DISTINCT topic_id FROM public.topic_claims WHERE topic_id = ANY(%s)",
+                                    (tids,),
+                                )
+                                present = {str(r[0]) for r in (cur.fetchall() or []) if r and r[0]}
+                                claims_backfill_ids.update(tid for tid in tids if tid not in present)
+                        except Exception:
+                            pass
+                elif not dossiers:
+                    try:
+                        try:
+                            cur.execute(
+                                "SELECT topic_id, title, COALESCE(summary, ''), COALESCE(body, ''), "
+                                "keywords, status, embedding, COALESCE(embed_model, '') "
+                                "FROM topics WHERE status='active'"
+                            )
+                        except Exception:
+                            if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                                try:
+                                    conn.rollback()
+                                except Exception:
+                                    pass
+                            cur.execute(
+                                "SELECT topic_id, title, COALESCE(summary, ''), COALESCE(body, ''), "
+                                "keywords, status, embedding FROM topics WHERE status='active'"
+                            )
+                        topic_rows = []
+                        for row in cur.fetchall() or []:
+                            topic_rows.append(
+                                {
+                                    "topic_id": row[0],
+                                    "title": row[1] or "",
+                                    "summary": row[2] or "",
+                                    "body": row[3] or "",
+                                    "keywords": list(row[4] or []) if isinstance(row[4], (list, tuple)) else [],
+                                    "status": row[5] or "active",
+                                    "embedding": _parse_pg_emb(row[6]),
+                                    "embed_model": str(row[7] or "") if len(row) > 7 else "",
+                                }
+                            )
+                        if topic_rows:
+                            dossiers = consolidator.seed_from_legacy_topics(topic_rows)
+                    except Exception:
+                        dossiers = []
 
                 due_reprocess_ids = [rid for rid in reprocess_qa_ids if rid <= last_qa_id][: max(int(batch_limit), 1)]
                 if due_reprocess_ids:
