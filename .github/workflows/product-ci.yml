@@ -309,6 +309,7 @@ jobs:
               tests/test_backfill_canonical_input.py \
               tests/test_backfill_cli_entrypoint.py \
               tests/test_v480_recall_latency_and_health.py \
+              tests/test_v490_claim_recall_and_eval.py \
               tests/test_m04_temporal_read.py \
               tests/test_phase3b_crl_and_checkpoints.py \
               tests/test_phase4_shared_brain_and_dim.py

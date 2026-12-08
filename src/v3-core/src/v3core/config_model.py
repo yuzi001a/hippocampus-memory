@@ -187,6 +187,7 @@ class PrefetchConfig:
     internal_budget_seconds: float = INTERNAL_PREFETCH_BUDGET_SECONDS
     warmup_on_init: bool = True
     warmup_budget_seconds: float = DEFAULT_WARMUP_BUDGET_SECONDS
+    claim_aware_topic_recall: bool = True
 
 
 @dataclass
@@ -564,6 +565,7 @@ def from_legacy_dict(src: dict | None) -> V3Config:
                 DEFAULT_WARMUP_BUDGET_SECONDS,
             )
         ),
+        claim_aware_topic_recall=_coerce_bool(prefetch_raw.get("claim_aware_topic_recall"), True),
     )
 
     # -- Ingest --
