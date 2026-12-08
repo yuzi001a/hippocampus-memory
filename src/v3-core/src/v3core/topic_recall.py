@@ -521,8 +521,9 @@ class TopicRecall:
         *,
         max_claims_per_topic: int = 5,
         deadline=None,
+        now=None,
     ) -> list:
-        """Enrich matched ``(sim, topic_dict)`` pairs with active claims when PG is available."""
+        """Enrich matched ``(sim, topic_dict)`` pairs with temporal-intent-aware claims."""
         if not matches:
             return matches
         pool = getattr(self, "_pool", None)
@@ -530,32 +531,79 @@ class TopicRecall:
             return matches
         try:
             from .claim_recall import (
-                fetch_active_claims_for_topics,
+                classify_temporal_intent,
+                fetch_claims_for_topics,
                 format_claim_enriched_topic_content,
+                select_historical_superseded_claims,
                 select_relevant_claims,
             )
 
+            intent = classify_temporal_intent(query, now=now)
             tids = [str(t.get("id") or "") for _, t in matches if t.get("id") is not None]
-            claims_map = fetch_active_claims_for_topics(
-                pool, tids, max_claims_per_topic=max(25, max_claims_per_topic * 4), deadline=deadline
+            claims_map = fetch_claims_for_topics(
+                pool,
+                tids,
+                include_superseded=(intent.mode == "historical"),
+                max_claims_per_topic=max(25, max_claims_per_topic * 4),
+                deadline=deadline,
             )
             if not claims_map:
-                return matches
+                return [
+                    (sim, {**dict(topic), "temporal_intent": intent.mode})
+                    for sim, topic in matches
+                ]
             out = []
             for sim, topic in matches:
                 tcopy = dict(topic)
+                tcopy["temporal_intent"] = intent.mode
                 tid = str(tcopy.get("id") or "")
                 raw_claims = claims_map.get(tid) or []
-                selected = select_relevant_claims(query, raw_claims, max_claims=max_claims_per_topic) if raw_claims else []
-                if selected:
+                if intent.mode == "historical":
+                    selected = (
+                        select_relevant_claims(
+                            query,
+                            raw_claims,
+                            max_claims=min(max_claims_per_topic, 3),
+                            max_chars=560,
+                            temporal_intent=intent,
+                            now=now,
+                        )
+                        if raw_claims
+                        else []
+                    )
+                    superseded = (
+                        select_historical_superseded_claims(
+                            query, raw_claims, max_claims=3, max_chars=480
+                        )
+                        if raw_claims
+                        else []
+                    )
+                else:
+                    selected = (
+                        select_relevant_claims(
+                            query,
+                            raw_claims,
+                            max_claims=max_claims_per_topic,
+                            temporal_intent=intent,
+                            now=now,
+                        )
+                        if raw_claims
+                        else []
+                    )
+                    superseded = []
+                if selected or superseded:
                     orig_body = str(tcopy.get("body") or tcopy.get("summary") or "")
                     tcopy["body"] = format_claim_enriched_topic_content(
                         str(tcopy.get("title") or ""),
                         str(tcopy.get("summary") or ""),
                         selected,
                         fallback_body=orig_body,
+                        superseded_claims=superseded,
                     )
-                    tcopy["active_claims"] = selected
+                    if selected:
+                        tcopy["active_claims"] = selected
+                    if superseded:
+                        tcopy["superseded_claims"] = superseded
                 out.append((sim, tcopy))
             return out
         except PrefetchDeadlineExceeded:

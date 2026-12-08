@@ -185,7 +185,7 @@ def handle_v3_prefetch(args: dict, **kw) -> str:
                 "source": chain["source"],
             }, ensure_ascii=False)
 
-        # json / context / ids: 纯 topic 卡召回
+        # json / context / ids: 纯 topic 卡召回 (claim-enriched + temporal intent)
         recall = TopicRecall(embed_cfg, pool=pool)
         topic_matches = recall.match(query, top_k=limit)
         if not topic_matches:
@@ -193,17 +193,55 @@ def handle_v3_prefetch(args: dict, **kw) -> str:
                                "cards": [], "count": 0, "source": "v2_topic"},
                               ensure_ascii=False)
 
+        topic_matches = recall.enrich_matches_with_claims(query, topic_matches)
         if fmt == "context":
             text = recall.format_context(topic_matches)
             return json.dumps({"success": True, "format": "context",
                                "context": text, "count": len(topic_matches),
                                "source": "v2_topic"}, ensure_ascii=False)
-        cards = [{"source_id": f"topic_{t['id']}",
-                  "title": t['title'],
-                  "rrf_score": sim,
-                  "content_preview": t.get('body', '')[:200],
-                  "source": "v2_topic"}
-                 for sim, t in topic_matches]
+
+        from ..claim_recall import classify_temporal_intent
+
+        fallback_intent = classify_temporal_intent(query).mode
+        cards = []
+        for sim, t in topic_matches:
+            card: dict[str, Any] = {
+                "source_id": f"topic_{t['id']}",
+                "title": t["title"],
+                "rrf_score": sim,
+                "content_preview": str(t.get("body", "") or "")[:200],
+                "source": "v2_topic",
+                "temporal_intent": str(t.get("temporal_intent") or fallback_intent),
+            }
+            act_claims = t.get("active_claims")
+            if act_claims:
+                card["active_claims"] = [
+                    {
+                        "claim_id": str(c.get("claim_id") or ""),
+                        "claim_text": str(c.get("claim_text") or ""),
+                        "effective_at": c.get("effective_at"),
+                        "evidence_qa_ids": list(c.get("evidence_qa_ids") or ()),
+                    }
+                    for c in act_claims
+                    if isinstance(c, dict)
+                ]
+            sup_claims = t.get("superseded_claims")
+            if sup_claims:
+                card["superseded_claims"] = [
+                    {
+                        "claim_id": str(s.get("claim_id") or ""),
+                        "claim_text": str(s.get("claim_text") or ""),
+                        "supersede_reason": str(s.get("supersede_reason") or ""),
+                        "superseded_at": s.get("superseded_at"),
+                    }
+                    for s in sup_claims
+                    if isinstance(s, dict)
+                ]
+            if act_claims or sup_claims:
+                body_full = str(t.get("body") or "")
+                if body_full:
+                    card["content"] = body_full[:1200]
+            cards.append(card)
         if fmt == "ids":
             return json.dumps({"success": True, "format": "ids",
                                "ids": [c["source_id"] for c in cards],
