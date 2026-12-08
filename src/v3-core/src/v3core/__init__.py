@@ -28,7 +28,13 @@ from .embedding import (
     get_embed_fingerprint, get_embed_profile, EmbedProfile,
 )
 from .prefetch import prefetch_to_context_block
-from ._deadline import PrefetchDeadlineExceeded, bind_store_deadline, coerce_deadline
+from ._deadline import (
+    PREFETCH_CONNECT_TIMEOUT_SECONDS,
+    PrefetchDeadline,
+    PrefetchDeadlineExceeded,
+    bind_store_deadline,
+    coerce_deadline,
+)
 from .ingest import LiveBuffer
 from .types import CardResult
 from .llm import LLMClient
@@ -2795,7 +2801,172 @@ class V3Core:
 
     # ── 召回 ──
 
-    def prefetch(self, query: str, limit: int = 5, fmt: str = "list", *, deadline=None, fast_lane: bool = False):
+    def warmup_recall_paths(
+        self,
+        *,
+        budget_s: float = 15.0,
+        stop_event: threading.Event | None = None,
+        query: str = "__v3_warmup__",
+    ) -> dict[str, Any]:
+        """Warm PG pool, TopicRecallCache, QA snapshot, and embedding/rerank paths.
+
+        Safe to run in a background thread after ``initialize()``: uses a
+        dedicated budget, never touches ``MemoryInjector`` or ``_session_contexts``,
+        and records no user-facing ``recall_telemetry`` samples.
+        """
+        import time as _t
+
+        def _aborted() -> bool:
+            return bool(
+                getattr(self, "_core_closed", False)
+                or getattr(self, "_core_fenced", False)
+                or (stop_event is not None and stop_event.is_set())
+            )
+
+        t0 = _t.perf_counter()
+        eff_budget = max(0.5, float(budget_s))
+        deadline = PrefetchDeadline(budget_s=eff_budget)
+        report: dict[str, Any] = {
+            "ok": False,
+            "elapsed_ms": 0.0,
+            "budget_s": eff_budget,
+            "pool_warmed": 0,
+            "topic_recall_warmed": False,
+            "qa_snapshot_warmed": False,
+            "embed_warmed": False,
+            "prefetch_warmed": False,
+            "aborted": False,
+            "error": "",
+        }
+        try:
+            # Stage 1: concurrent PG pool warmup (eliminates 1.5s connect-admission cliff)
+            pool = getattr(self, "_pg_pool", None)
+            if not _aborted() and pool is not None and callable(getattr(pool, "lease", None)):
+                leases: list[Any] = []
+                try:
+                    pool_max = int(
+                        getattr(pool, "_max", 0)
+                        or getattr(pool, "max_connections", 0)
+                        or 2
+                    )
+                    target = min(2, max(1, pool_max))
+                    existing = 0
+                    stats_fn = getattr(pool, "stats", None)
+                    if callable(stats_fn):
+                        try:
+                            existing = int((stats_fn() or {}).get("total", 0))
+                        except Exception:
+                            existing = 0
+                    if existing >= target:
+                        report["pool_warmed"] = existing
+                    else:
+                        for _ in range(target):
+                            if _aborted() or deadline.is_exceeded():
+                                break
+                            rem = deadline.remaining()
+                            lease_timeout = min(2.0, max(0.2, rem))
+                            if rem > PREFETCH_CONNECT_TIMEOUT_SECONDS + 0.5:
+                                lease = pool.lease(timeout=lease_timeout, deadline=deadline)
+                            else:
+                                lease = pool.lease(timeout=lease_timeout)
+                            leases.append(lease)
+                        report["pool_warmed"] = len(leases)
+                except Exception as exc:
+                    logger.debug("warmup_recall_paths pool stage skipped: %s", _safe_err(exc)[:100])
+                finally:
+                    for lease in leases:
+                        try:
+                            lease.close()
+                        except Exception:
+                            pass
+
+            # Stage 2: TopicRecallCache / TopicRecall matrix load
+            if not _aborted() and not deadline.is_exceeded():
+                try:
+                    cache = getattr(self, "topic_recall_cache", None)
+                    getter = getattr(cache, "get_topic_recall", None)
+                    if callable(getter):
+                        getter()
+                        report["topic_recall_warmed"] = True
+                    else:
+                        tr = getattr(self, "_topic_recall", None)
+                        ensure = getattr(tr, "_ensure_loaded", None)
+                        if callable(ensure):
+                            ensure()
+                            report["topic_recall_warmed"] = True
+                except Exception as exc:
+                    logger.debug("warmup_recall_paths topic_recall skipped: %s", _safe_err(exc)[:100])
+
+            # Stage 3: QA snapshot cache pre-load
+            if not _aborted() and not deadline.is_exceeded() and self.pg is not None:
+                try:
+                    from .recall_pool import warm_qa_snapshot
+
+                    report["qa_snapshot_warmed"] = bool(
+                        warm_qa_snapshot(self.pg, self.config, deadline=deadline)
+                    )
+                except Exception as exc:
+                    logger.debug("warmup_recall_paths qa_snapshot skipped: %s", _safe_err(exc)[:100])
+
+            # Stage 4: Embedding cold-start HTTP/TLS & model warmup
+            if not _aborted() and not deadline.is_exceeded():
+                try:
+                    embed_cfg = safe_embed_cfg(self.config)
+                    if embed_cfg is not None:
+                        call_query_embedding(
+                            query,
+                            embed_cfg,
+                            cache=True,
+                            timeout=max(0.1, min(8.0, deadline.remaining())),
+                            retries=0,
+                        )
+                        report["embed_warmed"] = True
+                except Exception as exc:
+                    logger.debug("warmup_recall_paths embed skipped: %s", _safe_err(exc)[:100])
+
+            # Stage 5: Throwaway prefetch (warms full recall_pool + rerank path without telemetry/dedupe)
+            if not _aborted() and not deadline.is_exceeded():
+                try:
+                    self.prefetch(
+                        query,
+                        limit=1,
+                        deadline=deadline,
+                        record_telemetry=False,
+                    )
+                    report["prefetch_warmed"] = True
+                except Exception as exc:
+                    logger.debug("warmup_recall_paths prefetch skipped: %s", _safe_err(exc)[:100])
+
+            report["aborted"] = _aborted()
+            report["ok"] = not report["aborted"]
+        except Exception as exc:
+            report["error"] = _safe_err(exc)[:120]
+            logger.debug("warmup_recall_paths error: %s", report["error"])
+        finally:
+            report["elapsed_ms"] = round((_t.perf_counter() - t0) * 1000.0, 2)
+            self._last_warmup_report = report
+            logger.info(
+                "V3Core warmup_recall_paths elapsed=%.1fms pool=%s topic=%s qa_snap=%s embed=%s prefetch=%s aborted=%s",
+                report["elapsed_ms"],
+                report["pool_warmed"],
+                report["topic_recall_warmed"],
+                report["qa_snapshot_warmed"],
+                report["embed_warmed"],
+                report["prefetch_warmed"],
+                report["aborted"],
+            )
+        return report
+
+    def prefetch(
+        self,
+        query: str,
+        limit: int = 5,
+        fmt: str = "list",
+        *,
+        deadline=None,
+        fast_lane: bool = False,
+        record_telemetry: bool = True,
+    ):
         """Recall — topic 卡优先，不足时走印→topic→原始对话链式召回
 
         fmt:
@@ -2915,26 +3086,27 @@ class V3Core:
                 # P1.3 + A2: outer token released at the seam.  Idempotent.
                 if outer_token is not None:
                     outer_token.close()
-                try:
-                    get_recall_telemetry().record(
-                        RecallTimingRecord(
-                            total_ms=round((_t.perf_counter() - _t_total0) * 1000.0, 2),
-                            embed_ms=float(_stage_timings.get("embed_ms", 0.0)),
-                            keyword_ms=float(_stage_timings.get("keyword_ms", 0.0)),
-                            vector_ms=float(_stage_timings.get("vector_ms", 0.0)),
-                            topic_ms=float(_stage_timings.get("topic_ms", 0.0)),
-                            yin_notes_ms=float(_stage_timings.get("yin_notes_ms", 0.0)),
-                            fusion_ms=float(_stage_timings.get("fusion_ms", 0.0)),
-                            rerank_ms=float(_stage_timings.get("rerank_ms", 0.0)),
-                            fast_lane=bool(fast_lane),
-                            hit_count=len(ret) if not _timed_out and "ret" in locals() else 0,
-                            timed_out=_timed_out,
-                            rerank_skipped=bool(fast_lane or not _rerank_endpoint),
-                            source="crl" if fast_lane else "prefetch",
+                if record_telemetry:
+                    try:
+                        get_recall_telemetry().record(
+                            RecallTimingRecord(
+                                total_ms=round((_t.perf_counter() - _t_total0) * 1000.0, 2),
+                                embed_ms=float(_stage_timings.get("embed_ms", 0.0)),
+                                keyword_ms=float(_stage_timings.get("keyword_ms", 0.0)),
+                                vector_ms=float(_stage_timings.get("vector_ms", 0.0)),
+                                topic_ms=float(_stage_timings.get("topic_ms", 0.0)),
+                                yin_notes_ms=float(_stage_timings.get("yin_notes_ms", 0.0)),
+                                fusion_ms=float(_stage_timings.get("fusion_ms", 0.0)),
+                                rerank_ms=float(_stage_timings.get("rerank_ms", 0.0)),
+                                fast_lane=bool(fast_lane),
+                                hit_count=len(ret) if not _timed_out and "ret" in locals() else 0,
+                                timed_out=_timed_out,
+                                rerank_skipped=bool(fast_lane or not _rerank_endpoint),
+                                source="crl" if fast_lane else "prefetch",
+                            )
                         )
-                    )
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
             def _hit_dict(h):
                 return {

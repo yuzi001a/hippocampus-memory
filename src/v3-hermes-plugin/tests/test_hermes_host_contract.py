@@ -524,3 +524,114 @@ def test_hermes_provider_crl_active_session_sync(tmp_path: Path):
     assert pg_status["stats"]["triggered"] == 1
 
 
+def test_prefetch_honors_configurable_budget_and_logs_warning_with_session_context(caplog):
+    from v3core._deadline import PrefetchDeadlineExceeded
+    from v3core.config_model import PrefetchConfig, V3Config
+
+    seen_budgets: list[float] = []
+
+    class _RecordingCore:
+        def __init__(self, internal_budget: float):
+            self.config = V3Config(prefetch=PrefetchConfig(internal_budget_seconds=internal_budget))
+
+        def build_memory_context(self, query, session_id="", deadline=None):
+            seen_budgets.append(round(deadline.budget_s, 3))
+            return f"ok:{session_id}"
+
+    provider = _provider(core=_RecordingCore(9.5))
+    assert provider.prefetch("hello", session_id="s-cfg") == "ok:s-cfg"
+    assert provider.prefetch("hello", session_id="s-cap", timeout=4.0) == "ok:s-cap"
+    assert seen_budgets == [9.5, 4.0]
+
+    # Timeout logs at WARNING with session_id and exc.context
+    class _TimeoutCore:
+        config = V3Config(prefetch=PrefetchConfig(internal_budget_seconds=6.5))
+
+        def build_memory_context(self, query, session_id="", deadline=None):
+            raise PrefetchDeadlineExceeded(
+                "boom",
+                deadline=deadline,
+                context="physical connection admission",
+            )
+
+    provider_to = _provider(core=_TimeoutCore())
+    caplog.set_level(logging.WARNING, logger="v3hermes")
+    assert provider_to.prefetch("cold query", session_id="s-timeout") == ""
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "prefetch internal deadline exceeded" in r.getMessage()
+        and "session_id=s-timeout" in r.getMessage()
+        and "context=physical connection admission" in r.getMessage()
+        for r in warnings
+    )
+
+
+def test_initialize_spawns_context_bound_background_warmup_once_per_runtime(monkeypatch):
+    import contextvars
+    from v3core.config_model import PrefetchConfig, V3Config
+
+    marker: contextvars.ContextVar[str] = contextvars.ContextVar("v3-warmup-marker")
+    warmup_calls: list[tuple[str, float]] = []
+    warmup_done = threading.Event()
+
+    class _FakeCore:
+        def __init__(self, effective_config=None, **_kw):
+            self.config = effective_config or V3Config(prefetch=PrefetchConfig(warmup_budget_seconds=12.0))
+            self._active_session_id = ""
+            self._session_contexts = {}
+
+        def initialize(self):
+            return None
+
+        def get_session_context(self, sid, create=True):
+            return SimpleNamespace(summary_lifecycle={})
+
+        def warmup_recall_paths(self, *, budget_s=15.0, stop_event=None):
+            warmup_calls.append((marker.get("<unset>"), float(budget_s)))
+            warmup_done.set()
+            return {"ok": True}
+
+        def shutdown(self):
+            return None
+
+    fake_runtime = _runtime(config=V3Config(prefetch=PrefetchConfig(warmup_budget_seconds=12.0)))
+    monkeypatch.setattr(v3hermes, "_acquire_runtime", lambda profile, home: ("id", fake_runtime))
+    monkeypatch.setattr(v3hermes, "_release_runtime", lambda identity: None)
+    monkeypatch.setattr(v3hermes, "V3Core", _FakeCore)
+
+    provider = v3hermes.V3HermesProvider()
+    monkeypatch.setattr(provider, "_restore_pending_summaries", lambda: None)
+
+    token = marker.set("profile-warmup-home")
+    try:
+        provider.initialize("s-warm-1", agent_context="primary", platform="cli")
+    finally:
+        marker.reset(token)
+
+    assert warmup_done.wait(timeout=5.0), "background warmup did not run"
+    assert warmup_calls == [("profile-warmup-home", 12.0)]
+
+    # Second initialize sharing the SAME runtime deduplicates warmup
+    provider2 = v3hermes.V3HermesProvider()
+    monkeypatch.setattr(provider2, "_restore_pending_summaries", lambda: None)
+    provider2.initialize("s-warm-2", agent_context="primary", platform="cli")
+    time.sleep(0.05)
+    assert len(warmup_calls) == 1
+
+    # Shutdown signals stop cleanly
+    provider.shutdown()
+    provider2.shutdown()
+    assert provider._warmup_stop.is_set()
+
+    # warmup_on_init=False skips warmup
+    warmup_calls.clear()
+    rt_off = _runtime(config=V3Config(prefetch=PrefetchConfig(warmup_on_init=False)))
+    monkeypatch.setattr(v3hermes, "_acquire_runtime", lambda profile, home: ("id2", rt_off))
+    provider3 = v3hermes.V3HermesProvider()
+    monkeypatch.setattr(provider3, "_restore_pending_summaries", lambda: None)
+    provider3.initialize("s-warm-off", agent_context="primary", platform="cli")
+    time.sleep(0.05)
+    assert warmup_calls == []
+    provider3.shutdown()
+
+

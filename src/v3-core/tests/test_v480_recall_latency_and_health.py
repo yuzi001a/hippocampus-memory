@@ -278,3 +278,131 @@ def test_inspect_topic_hygiene_bloat_and_missing_table_fail_open():
     assert res["bloated_topics"][0]["topic_id"] == "t_big"
     assert res["max_active_claims_in_topic"] == 45
     assert res["effective_at_count"] == 22
+
+
+def test_internal_prefetch_budget_and_warmup_config_resolution():
+    from v3core._deadline import (
+        DEFAULT_WARMUP_BUDGET_SECONDS,
+        INTERNAL_PREFETCH_BUDGET_SECONDS,
+        resolve_internal_prefetch_budget,
+        resolve_warmup_settings,
+    )
+    from v3core.config_model import validate_config
+
+    assert resolve_internal_prefetch_budget(None) == INTERNAL_PREFETCH_BUDGET_SECONDS
+    assert resolve_warmup_settings(None) == (True, DEFAULT_WARMUP_BUDGET_SECONDS)
+
+    cfg = from_legacy_dict(
+        {
+            "prefetch": {
+                "internal_budget_seconds": 11.5,
+                "warmup_on_init": False,
+                "warmup_budget_seconds": 22.0,
+            }
+        }
+    )
+    assert cfg.prefetch.internal_budget_seconds == 11.5
+    assert cfg.prefetch.warmup_on_init is False
+    assert cfg.prefetch.warmup_budget_seconds == 22.0
+    assert resolve_internal_prefetch_budget(cfg) == 11.5
+    assert resolve_warmup_settings(cfg) == (False, 22.0)
+
+    # Bool / negative / NaN values fail closed back to defaults
+    bad_dict = {
+        "prefetch": {
+            "internal_budget_seconds": True,
+            "warmup_on_init": "false",
+            "warmup_budget_seconds": -5.0,
+        }
+    }
+    assert resolve_internal_prefetch_budget(bad_dict) == INTERNAL_PREFETCH_BUDGET_SECONDS
+    assert resolve_warmup_settings(bad_dict) == (False, DEFAULT_WARMUP_BUDGET_SECONDS)
+
+    bad_cfg = from_legacy_dict(
+        {"prefetch": {"internal_budget_seconds": -1, "warmup_budget_seconds": 0}}
+    )
+    warnings = validate_config(bad_cfg)
+    assert any("prefetch.internal_budget_seconds" in w for w in warnings)
+    assert any("prefetch.warmup_budget_seconds" in w for w in warnings)
+
+
+def test_core_warmup_recall_paths_prewarms_pg_pool_without_polluting_telemetry(tmp_path: Path):
+    import threading
+    from v3core import V3Core
+    from v3core._deadline import PrefetchDeadline
+    from v3core.config_model import V3Config
+    from v3core.pg_pool import PgPool
+
+    created_conns = []
+
+    class _FakeConn:
+        autocommit = True
+        closed = False
+
+        def cursor(self):
+            class _Cur:
+                def execute(self, sql, params=None):
+                    return None
+
+                def fetchone(self):
+                    return (0, 0)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            return _Cur()
+
+        def close(self):
+            self.closed = True
+
+    def _connect():
+        c = _FakeConn()
+        created_conns.append(c)
+        return c
+
+    pool = PgPool(connect=_connect, max_connections=4, min_connections=0, connect_timeout=5.0)
+    try:
+        assert pool.stats()["idle"] == 0
+        topic_cache_calls = []
+
+        class _FakeTopicCache:
+            def get_topic_recall(self):
+                topic_cache_calls.append(True)
+                return None
+
+        runtime = SimpleNamespace(topic_recall_cache=_FakeTopicCache())
+        cfg = V3Config(mode="local", base_path=str(tmp_path), pg=None)
+        core = V3Core(effective_config=cfg, pg_pool=pool, runtime=runtime)
+        core._pg = SimpleNamespace(pool=pool, lease=pool.lease, is_connected=lambda: True)
+
+        tracker = get_recall_telemetry()
+        tracker.reset()
+
+        report = core.warmup_recall_paths(budget_s=15.0)
+        assert report["ok"] is True
+        assert report["pool_warmed"] == 2
+        assert report["topic_recall_warmed"] is True
+        assert report["prefetch_warmed"] is True
+        assert pool.stats()["idle"] == 2
+        assert len(created_conns) == 2
+        assert topic_cache_calls == [True]
+
+        # Even with remaining <= connect_timeout (2.0 <= 5.0), idle connection succeeds immediately!
+        with pool.lease(deadline=PrefetchDeadline(budget_s=2.0)) as lease:
+            assert lease.connection is not None
+
+        # Warmup must NOT pollute telemetry or session injection dedupe
+        assert tracker.snapshot()["sample_count"] == 0
+        assert core._session_contexts == {}
+
+        # Stop event aborts cleanly
+        stop_ev = threading.Event()
+        stop_ev.set()
+        aborted = core.warmup_recall_paths(budget_s=15.0, stop_event=stop_ev)
+        assert aborted["aborted"] is True
+        assert aborted["ok"] is False
+    finally:
+        pool.shutdown(timeout=2.0)

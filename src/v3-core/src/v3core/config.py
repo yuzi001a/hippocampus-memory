@@ -438,7 +438,10 @@ _LEGACY_DEFAULT_CONFIG: dict[str, Any] = {
                      # 之后的下一批最多 T 条 eligible 行, id ASC). 默认 3 仅来自确定性
                      # 合成 B3 sweep; 生产全库 frequency/rank 分布未标定 → 可配置/临时值.
                      # 显式 0 关闭; 负数/非法值回落默认 3.
-                     "qa_tail_quota": 3},
+                     "qa_tail_quota": 3,
+                     "internal_budget_seconds": 6.5,
+                     "warmup_on_init": True,
+                     "warmup_budget_seconds": 15.0},
     "ingest": {"cron": "0 2 * * *",
                "live_buffer": {"batch": 8, "flush_sec": 30.0}},
     "prompts": {},  # 用户可覆盖内置 prompt: {"extract": "...", "e1_system": "...", ...}

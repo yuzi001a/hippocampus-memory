@@ -873,6 +873,47 @@ def _qa_snapshot_load(
         return cache
 
 
+def warm_qa_snapshot(pg, config, *, deadline=None) -> bool:
+    """Pre-load the versioned QA snapshot cache for long-query keyword recall.
+
+    Fail-open on missing pool/DB errors; propagates ``PrefetchDeadlineExceeded``.
+    """
+    if pg is None or _resolve_qa_snapshot_min_terms(config) <= 0:
+        return False
+    pool = getattr(pg, "pool", None)
+    while isinstance(pool, DeadlinePoolView):
+        pool = getattr(pool, "_pool", None)
+    if not isinstance(pool, PgPool):
+        return False
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context="warm_qa_snapshot")
+    try:
+        with _lease_pg_connection(pg, deadline=bound) as conn:
+            if not conn:
+                return False
+            with conn.cursor() as cur:
+                cur.execute("SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs")
+                row = cur.fetchone() or (0, 0)
+                total = int(row[0] or 0)
+                max_id = int(row[1] or 0) if len(row) > 1 else 0
+                version = (total, max_id)
+                snap = _qa_snapshot_load(
+                    pg,
+                    pool,
+                    cur,
+                    version,
+                    config,
+                    deadline=bound,
+                )
+                return bool(snap is not None and snap.get("rows") is not None)
+    except PrefetchDeadlineExceeded:
+        raise
+    except Exception as exc:
+        logger.debug("warm_qa_snapshot skipped (%s)", _safe_err(exc)[:120])
+        return False
+
+
 # 2026-09-04 P1.3.1 deadline-closure: low-frequency deadline probe inside
 # the per-row prep loop.  128 is a balance between overhead and SLO
 # granularity; the loop itself is O(N) string ops so checking every
