@@ -704,6 +704,10 @@ def test_v4112_handle_v3_prefetch_aligns_temporal_and_superseded_fields(monkeypa
         def lease(self, timeout=5.0):
             yield SimpleNamespace(connection=SimpleNamespace(cursor=lambda: _FakeCur()))
 
+    from v3core.topic_recall import TopicRecall as _RealTopicRecall
+
+    _real_enrich = _RealTopicRecall.enrich_matches_with_claims
+
     class _FakeTopicRecall:
         def __init__(self, embed_cfg=None, pool=None):
             self._pool = pool
@@ -712,9 +716,7 @@ def test_v4112_handle_v3_prefetch_aligns_temporal_and_superseded_fields(monkeypa
             return [(0.92, {"id": "t_align", "title": "连接池", "summary": "", "body": "raw"})]
 
         def enrich_matches_with_claims(self, query, matches, **kw):
-            from v3core.topic_recall import TopicRecall
-
-            return TopicRecall.enrich_matches_with_claims(self, query, matches, **kw)
+            return _real_enrich(self, query, matches, **kw)
 
     monkeypatch.setattr("v3core.topic_recall.TopicRecall", _FakeTopicRecall)
     monkeypatch.setattr("v3core.embedding.safe_embed_cfg", lambda cfg: {"endpoint": "http://e"})
