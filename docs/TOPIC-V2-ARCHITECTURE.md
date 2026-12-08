@@ -78,3 +78,42 @@ By default (`prefetch.topic_v2_mode: true`), `V3Core._on_live_flush` and `v3_top
    - **Single-writer boundary on `public.topics`**: Topic V2 exclusively owns writes to `public.topics` (and `topic_entries`). `observer.py` writes only `observation_notes` (strip-reading `topics` headers for candidate context and safely ignoring legacy `topic_updates`), and `e1.py` reads `topics` strictly read-only (`radar_scan` diagnostics only; `yin`, `yin_history`, `yin_paragraphs`, `identity_block.md`, `situation_overview.md` outputs).
    - **Multi-provider gateway**: `LLMClient` (`llm.py`) and `e1.py` route supported providers (`minimax-cn`, `deepseek`, `siliconflow`, `anthropic`, `openrouter`, `qwen`, `moonshot`, `zhipu`, `ollama`, `openai-compat`, `opencode*`, declared `providers:`, custom `base_url`) through `v3core.llm_gateway` with provider-agnostic API key resolution.
 3. **Isolated PostgreSQL + pgvector CI gate**: `.github/workflows/product-ci.yml` (`isolated-pg-topic-v2`) runs idempotent `bootstrap_alpha_db.py`, `tests/test_topic_v2_pg_integration.py`, and `tests/test_observer_e1_pg_integration.py` against a live `pgvector/pgvector:pg16` instance on every PR.
+
+
+## Relational topic writes, compaction, and older profiles
+
+For a structured topic, the committed `topic_claims` rows and
+`topic_claim_evidence` links decide which conclusions are active. A profile's
+`topic_v2_dossiers.json` does not vote against those rows. Incremental
+consolidation, claim compaction and manual topic maintenance serialize against
+the same PostgreSQL advisory lock, including when two profiles share one
+database. A competing manual writer returns a retryable busy result. A database
+error is not evidence that the tables are empty. This uses existing tables and
+does not add a schema migration or a public revision number.
+
+Compaction commits the status change, retained evidence and the displayed
+topic body/header together. It does not recalculate a vector or call an external
+model. A newly fetched relational dossier cannot re-activate the discarded
+claim simply because it still appears in a local file. Do not mix this writer
+with an *older* writer against the same shared DB during rollout; an older
+binary does not observe the new admin guard. Upgrade or stop all writer
+processes first. Tool-level consistency is not a lock on ad-hoc SQL.
+
+- **Relational database:** the optional local dossier may be stale or absent;
+  read canonical claims online for an authoritative answer. A manual mutation
+  need not create a cache in the caller's profile.
+- **Matching older topic:** if an active PG topic has no relational claims,
+  the next maintenance pass uses the matching, intact structured local history
+  when available, rather than dropping claim IDs and evidence to parse prose.
+  An untracked unstructured card alongside existing relational topics is not
+  automatically promoted to a claim.
+- **Unmatched local dossier:** ID absence is ambiguous (unmigrated legacy
+  record or a deleted topic). It is **not** automatically inserted; maintenance
+  reports `mirror_status=unmatched_legacy_mirror_preserved` and leaves the local
+  dossier file intact for explicit reconciliation. A malformed mirror is never
+  replaced silently. Both relational tables absent retains legacy mode;
+  a partial claims/evidence schema or failed schema probe stops the write.
+- **Do not delete the whole profile.** This concerns the *dossier cache*, not
+  unacknowledged ingest outboxes or a legacy-only copy of your history.
+  This change prevents new stale writes. It cannot infer which older active
+  claims were once compacted, and does not rewind or rewrite raw conversations.

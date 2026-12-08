@@ -1046,6 +1046,199 @@ def test_pg_maintain_cursor_dead_letter_does_not_skip_pending_qa(pg_pool: PgPool
     assert calls == [poison] * 3 + [good]
 
 
+def _receipt_qa(pool, turn, answer):
+    return _insert_qa(
+        pool, source_id=f"{_QA_PREFIX}receipt_{turn}", session_id="sess_travel", turn_id=turn,
+        question="What is the travel receipt policy?", answer=answer,
+        ts=datetime(2026, 11, 1, turn, tzinfo=timezone.utc),
+    )
+
+
+def _maintain_receipts(pool, state_dir):
+    def model(messages):
+        prompt = json.loads(messages[-1]["content"])
+        candidates = prompt["candidate_topics"]
+        return json.dumps({
+            "action": "attach" if candidates else "create",
+            "target_topic_id": candidates[0]["topic_id"] if candidates else "",
+            "topic_title": "Travel receipts", "update_type": "add", "claim_text": prompt["answer"],
+        })
+
+    return json.loads(handle_v3_topic_maintain(
+        {"dry_run": False, "backfill_history": True},
+        pool=pool, effective_config={"basePath": str(state_dir)},
+        embed_fn=_EMBED_FN, llm_fn=model, runtime_context=True,
+    ))
+
+
+def _receipt_claims(pool, topic_id):
+    from v3core.claim_recall import fetch_claims_for_topics
+
+    rows = fetch_claims_for_topics(pool, [topic_id], include_superseded=True)[topic_id]
+    by_text = {r["claim_text"]: r for r in rows}
+    assert len(by_text) == len(rows), "A fact was materialized more than once"
+    return by_text
+
+
+def _assert_receipt_card(pool, topic_id, active, last_qa):
+    with pool.lease() as lease, lease.connection.cursor() as cur:
+        cur.execute("SELECT body FROM public.topics WHERE topic_id = %s", (topic_id,))
+        body, = cur.fetchone()
+    current = strip_topic_v2_header(body).splitlines()
+    assert {s.split(" [证据:", 1)[0] for s in current} == {f"- 当前结论：{text}" for text in active}
+    header = parse_topic_v2_header(body)
+    assert header["last_qa"] == last_qa
+    assert header["active_qas"] == sorted({qid for ids in active.values() for qid in ids})
+    # In both histories the replacement inherits the old supporting evidence.
+    assert header["superseded_qas"] == []
+
+
+def _assert_receipt_history(pool, topic_id, old, new, reason, active):
+    claims = _receipt_claims(pool, topic_id)
+    assert {text: c["evidence_qa_ids"] for text, c in claims.items() if c["status"] == "active"} == active
+    assert {text for text, c in claims.items() if c["status"] == "superseded"} == {old}
+    assert claims[old]["replaced_by_claim_id"] == claims[new]["claim_id"]
+    assert claims[old]["supersede_reason"] == reason
+    return claims[old]["claim_id"], claims[new]["claim_id"]
+
+
+def test_pg_maintain_preserves_compacted_claims_after_append_and_restart(pg_pool, tmp_path):
+    from v3core.topic_v2 import compact_bloated_topics, load_dossiers
+
+    old = "File travel receipts with Finance"
+    winner = "File travel receipts with Finance weekly"
+    extra = "Keep a PDF copy for each trip"
+    first = _receipt_qa(pg_pool, 1, old)
+    second = _receipt_qa(pg_pool, 2, winner)
+    assert _maintain_receipts(pg_pool, tmp_path)["processed_qas"] == 2
+    dossier_path = tmp_path / "topic_v2_dossiers.json"
+    topic, = load_dossiers(dossier_path)
+    tid = topic.topic_id
+    ids_by_text = {c.text: c.claim_id for c in topic.current_claims}
+    original_ids = (ids_by_text[old], ids_by_text[winner])
+
+    def assert_history(active):
+        assert _assert_receipt_history(
+            pg_pool, tid, old, winner, "compacted_duplicate", active,
+        ) == original_ids
+
+    compacted = compact_bloated_topics(pg_pool, topic_id=tid, bloat_threshold=2, dry_run=False)
+    assert compacted["claims_superseded"] == 1
+    active = {winner: [first, second]}
+    assert_history(active)
+    _assert_receipt_card(pg_pool, tid, active, second)
+
+    third = _receipt_qa(pg_pool, 3, extra)
+    assert _maintain_receipts(pg_pool, tmp_path)["new_last_qa_id"] == third
+    active[extra] = [third]
+    assert_history(active)
+    _assert_receipt_card(pg_pool, tid, active, third)
+
+    # Simulate a cold restart with only rebuildable Topic V2 mirrors missing.
+    dossier_path.unlink()
+    (tmp_path / "topic_v2_state.json").unlink()
+    restart = _maintain_receipts(pg_pool, tmp_path)
+    assert restart["previous_last_qa_id"] == third and restart["processed_qas"] == 0
+    assert_history(active)
+    _assert_receipt_card(pg_pool, tid, active, third)
+    with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+        cur.execute("SELECT id, question, answer FROM public.qa_pairs WHERE id = ANY(%s) ORDER BY id",
+                    ([first, second, third],))
+        question = "What is the travel receipt policy?"
+        assert cur.fetchall() == [(first, question, old), (second, question, winner), (third, question, extra)]
+
+
+@pytest.mark.parametrize("hold_lock", [False, True], ids=["stale-mirror", "busy-then-retry"])
+def test_pg_maintain_stale_profile_preserves_other_profiles_correction(pg_pool, tmp_path, monkeypatch, hold_lock):
+    from v3core.memory_scope import pg_advisory_lock
+    from v3core.tools.topic_correct import handle_v3_topic_correct
+    from v3core.topic_v2 import load_dossiers
+
+    # This module's autouse fixture normally routes ALL profiles to tmp_path.
+    monkeypatch.setattr(v3_config, "_resolve_data_dir", lambda cfg: Path(cfg["basePath"]))
+    author, admin = tmp_path / "author", tmp_path / "admin"
+    old, corrected, extra = "Send receipts to Finance", "Submit receipts via the portal", "Retain the original"
+    first = _receipt_qa(pg_pool, 1, old)
+    assert _maintain_receipts(pg_pool, author)["new_last_qa_id"] == first
+    author_cache = author / "topic_v2_dossiers.json"
+    original_cache = author_cache.read_bytes()
+    topic, = load_dossiers(author_cache)
+    original, = topic.current_claims
+
+    def correct():
+        return json.loads(handle_v3_topic_correct(
+            {"action": "correct_claim", "topic_id": topic.topic_id, "claim_id": original.claim_id,
+             "new_claim_text": corrected, "reason": "Updated travel policy"},
+            pool=pg_pool, effective_config={"basePath": str(admin)}, embed_fn=_EMBED_FN, runtime_context=True,
+        ))
+
+    if hold_lock:
+        # Hold one real connection's writer lock while the admin uses another.
+        with pg_advisory_lock(pg_pool, "v3core:topic_v2:consolidate") as acquired:
+            assert acquired
+            busy = correct()
+            assert busy["success"] is False
+            assert busy.get("retryable") or busy.get("skipped_reason") == "pg_advisory_lock_busy"
+            assert set(_receipt_claims(pg_pool, topic.topic_id)) == {old}
+            assert not (admin / "topic_v2_dossiers.json").exists()
+
+    assert correct()["success"] is True
+    assert author_cache.read_bytes() == original_cache  # genuine, valid, but stale
+    _assert_receipt_history(pg_pool, topic.topic_id, old, corrected, "Updated travel policy", {corrected: [first]})
+    _assert_receipt_card(pg_pool, topic.topic_id, {corrected: [first]}, first)
+    second = _receipt_qa(pg_pool, 2, extra)
+    assert _maintain_receipts(pg_pool, author)["new_last_qa_id"] == second
+    active = {corrected: [first], extra: [second]}
+    _assert_receipt_history(pg_pool, topic.topic_id, old, corrected, "Updated travel policy", active)
+    _assert_receipt_card(pg_pool, topic.topic_id, active, second)
+
+
+def test_pg_maintain_only_migrates_matching_legacy_dossier(pg_pool, tmp_path):
+    from v3core.topic_v2 import SupersededClaim, TopicClaim, TopicDossier, save_dossiers
+
+    old, current = "Mail paper receipts", "Upload receipts"
+    first = _receipt_qa(pg_pool, 1, old)
+    second = _receipt_qa(pg_pool, 2, current)
+    tid, unknown = "tv2_legacy_receipts", "tv2_legacy_unmatched"
+    with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+        cur.execute("INSERT INTO public.topics (topic_id, title, body, status) VALUES (%s, %s, %s, 'active')",
+                    (tid, "Receipts", current))
+        lease.connection.commit()
+
+    # A pre-relational install: real QA and PG card, but IDs and history only in JSON.
+    mirror = tmp_path / "topic_v2_dossiers.json"
+    save_dossiers(mirror, [
+        TopicDossier(topic_id=tid, title="Receipts", last_evidence_qa_id=second,
+                     current_claims=[TopicClaim(claim_id="legacy_new", text=current, evidence_qa_ids=[second])],
+                     superseded_claims=[SupersededClaim(claim_id="legacy_old", text=old, evidence_qa_ids=[first],
+                                                        replaced_by_claim_id="legacy_new", reason="policy changed")]),
+        TopicDossier(topic_id=unknown, title="Local-only notes",
+                     current_claims=[TopicClaim(claim_id="unmatched_note", text="Do not guess its owner")]),
+    ])
+    (tmp_path / "topic_v2_state.json").write_text(json.dumps({"last_qa_id": second}), encoding="utf-8")
+    original_mirror = mirror.read_bytes()
+
+    for expected_migrations in (1, 0):
+        result = _maintain_receipts(pg_pool, tmp_path)
+        assert result["processed_qas"] == 0
+        assert result["migrated_claim_topics"] == expected_migrations
+        assert result["upserted_claims"] == 2 * expected_migrations
+        assert result["mirror_status"] == "unmatched_legacy_mirror_preserved"
+        assert mirror.read_bytes() == original_mirror
+        claims = _receipt_claims(pg_pool, tid)
+        assert set(claims) == {old, current}
+        assert (claims[current]["claim_id"], claims[current]["status"]) == ("legacy_new", "active")
+        assert (claims[old]["claim_id"], claims[old]["status"]) == ("legacy_old", "superseded")
+        assert (claims[old]["replaced_by_claim_id"], claims[old]["supersede_reason"]) == ("legacy_new", "policy changed")
+        with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+            cur.execute("SELECT claim_id, qa_id, relation FROM public.topic_claim_evidence WHERE topic_id = %s", (tid,))
+            assert set(cur.fetchall()) == {("legacy_new", second, "supports"), ("legacy_old", first, "supports"),
+                                          ("legacy_old", second, "supersedes")}
+            cur.execute("SELECT topic_id FROM public.topics WHERE topic_id = %s "
+                        "UNION ALL SELECT topic_id FROM public.topic_claims WHERE topic_id = %s", (unknown, unknown))
+            assert cur.fetchall() == []
+
+
 def test_pg_r3_newer_note_and_yin_preserved_via_real_prefetch(
     pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path
 ):

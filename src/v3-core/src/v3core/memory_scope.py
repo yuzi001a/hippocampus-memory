@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import threading
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -187,14 +189,134 @@ def filter_items_by_scope(
     return kept
 
 
+@dataclass
+class _HeldSession:
+    store: Any
+    connection: Any
+    thread_id: int
+    active: bool = True
+
+
+_HELD_SESSIONS: ContextVar[tuple[_HeldSession, ...]] = ContextVar(
+    "held_pg_advisory_sessions", default=()
+)
+# Session locks are reentrant in PG. Never issue a second try-lock on the
+# same physical connection for the same key, even in another local thread.
+_LOCAL_LOCK_GUARD = threading.Lock()
+_LOCAL_LOCKS: set[tuple[int, str]] = set()
+
+
+def _held_advisory_connection(pg: Any) -> Any:
+    """Borrow, never close, the strict writer's pinned connection in this context."""
+    for held in reversed(_HELD_SESSIONS.get()):
+        if held.active and held.store is pg and held.thread_id == threading.get_ident():
+            return held.connection
+    return None
+
+
+def _advisory_bool(conn: Any, sql: str, key: str) -> bool:
+    cur = conn.cursor()
+    try:
+        cur.execute(sql, (key,))
+        row = cur.fetchone()
+        if row is None or len(row) != 1 or not isinstance(row[0], bool):
+            raise RuntimeError("advisory lock query did not return a PostgreSQL boolean")
+        return row[0]
+    finally:
+        close = getattr(cur, "close", None)
+        if callable(close):
+            close()
+
+
 @contextlib.contextmanager
-def pg_advisory_lock(pg: Any, lock_key: str):
+def _strict_pg_advisory_lock(pg: Any, key: str):
+    from .pg_store import PgEmbedStore
+
+    with contextlib.ExitStack() as stack:
+        owned = False
+        conn = _held_advisory_connection(pg)
+        if conn is None:
+            try:
+                if isinstance(pg, PgEmbedStore) and pg.pool is None:
+                    # Legacy lease() returns a shared cached session (PG locks
+                    # are reentrant). Use a private backend for this writer.
+                    if getattr(pg, "_closed", False):
+                        raise RuntimeError("PG store is closed")
+                    conn = pg.open_side_connection()
+                    if conn is not None:
+                        stack.callback(conn.close)
+                        owned = True
+                elif callable(getattr(pg, "lease", None)):
+                    lease = stack.enter_context(pg.lease(timeout=5.0))
+                    conn = getattr(lease, "connection", lease)
+                elif callable(getattr(pg, "_connect", None)):
+                    conn = pg._connect()
+                elif callable(getattr(pg, "cursor", None)):
+                    conn = pg
+                if conn is None:
+                    raise RuntimeError("no PG session available")
+            except Exception as exc:
+                raise RuntimeError("could not obtain advisory lock session") from exc
+
+        local_key = (id(conn), key)
+        with _LOCAL_LOCK_GUARD:
+            busy = local_key in _LOCAL_LOCKS
+            if not busy:
+                _LOCAL_LOCKS.add(local_key)
+        if busy:
+            yield False
+            return
+
+        def discard():
+            # PgPool explicitly discards a physically closed connection at
+            # lease return. Rollback alone does NOT release a session lock.
+            if not owned:
+                conn.close()
+
+        try:
+            try:
+                acquired = _advisory_bool(conn, "SELECT pg_try_advisory_lock(hashtext(%s))", key)
+            except BaseException:
+                # The server may have acquired the lock before the client
+                # lost the result. Never return that session to a pool alive.
+                discard()
+                raise
+            if not acquired:
+                yield False
+                return
+
+            held = _HeldSession(pg, conn, threading.get_ident())
+            token = _HELD_SESSIONS.set((*_HELD_SESSIONS.get(), held))
+            try:
+                yield True
+            finally:
+                held.active = False  # invalidate already copied contexts too
+                _HELD_SESSIONS.reset(token)
+                try:
+                    if not _advisory_bool(conn, "SELECT pg_advisory_unlock(hashtext(%s))", key):
+                        raise RuntimeError("PostgreSQL did not confirm advisory unlock")
+                except BaseException:
+                    discard()
+                    raise
+        finally:
+            with _LOCAL_LOCK_GUARD:
+                _LOCAL_LOCKS.remove(local_key)
+
+
+@contextlib.contextmanager
+def pg_advisory_lock(pg: Any, lock_key: str, *, strict: bool = False):
     """Cross-body PostgreSQL advisory lock (``pg_try_advisory_lock(hashtext(%s))``).
 
-    Yields ``acquired: bool``. On mock/non-PG connections where
+    Strict writers require a proven boolean result: False means contention;
+    connection, probe and unlock errors propagate. Non-strict compatibility
+    mode yields ``acquired: bool``. On mock/non-PG connections where
     ``pg_try_advisory_lock`` is unmodeled, yields ``True`` cleanly so offline unit
     tests remain unaffected while real PG deployments serialize multi-body writers.
     """
+    if strict:
+        with _strict_pg_advisory_lock(pg, str(lock_key)) as acquired:
+            yield acquired
+        return
     if pg is None:
         yield True
         return
