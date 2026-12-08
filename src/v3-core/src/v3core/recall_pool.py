@@ -820,15 +820,67 @@ def _qa_snapshot_load(
     long prep does not silently overrun the 6.5/8s SLO.  ``PrefetchDeadlineExceeded``
     is propagated unchanged — never swallowed into ``None``.
     """
-    cache = _qa_snapshot_cache_for_pool(pool, version)
+    cache = _qa_snapshot_cache_for_pool(pool, version, preserve_on_mismatch=True)
     if cache is None:
         return None
     bound = coerce_deadline(deadline)
     lock = cache.get("lock") or threading.RLock()
     cache["lock"] = lock
     with lock:
-        if cache.get("version") == version and cache.get("rows") is not None:
+        cached_ver = cache.get("version")
+        cached_rows = cache.get("rows")
+        if cached_ver == version and cached_rows is not None:
             return cache
+
+        _check_every = _QA_SNAPSHOT_PREP_CHECK_EVERY
+        if (
+            isinstance(cached_rows, list)
+            and isinstance(cached_ver, tuple)
+            and len(cached_ver) == 2
+            and isinstance(version, tuple)
+            and len(version) == 2
+        ):
+            old_count, old_max_id = cached_ver
+            new_count, new_max_id = version
+            if new_count > old_count and new_max_id > old_max_id:
+                try:
+                    if bound is not None:
+                        bound.check(context="qa_snapshot_load delta SELECT")
+                    cursor.execute(
+                        "SELECT id, timestamp, question, answer, session_id "
+                        "FROM qa_pairs WHERE id > %s ORDER BY id",
+                        (old_max_id,),
+                    )
+                    delta_raw = list(cursor.fetchall())
+                except PrefetchDeadlineExceeded:
+                    raise
+                except Exception as delta_exc:
+                    logger.debug(
+                        "qa_snapshot: incremental load failed (%s); falling back to full reload",
+                        _safe_err(delta_exc)[:120],
+                    )
+                    delta_raw = None
+                    try:
+                        conn = getattr(cursor, "connection", None)
+                        if conn is not None:
+                            conn.rollback()
+                    except Exception:
+                        pass
+                if delta_raw is not None and len(delta_raw) == (new_count - old_count):
+                    delta_prepped = []
+                    for _i, row in enumerate(delta_raw):
+                        if bound is not None and _check_every and (_i % _check_every == 0):
+                            bound.check(context="qa_snapshot_load delta prep")
+                        rid = row[0]
+                        q = row[2] if row[2] is not None else ""
+                        a_raw = row[3]
+                        a_text = a_raw if a_raw is not None else ""
+                        s = row[4] if row[4] is not None else ""
+                        delta_prepped.append((rid, row[1], q, a_raw, s, q.lower(), a_text.lower()))
+                    cache["rows"] = list(cached_rows) + delta_prepped
+                    cache["version"] = version
+                    return cache
+
         rows = []
         try:
             cur = cursor
@@ -857,7 +909,6 @@ def _qa_snapshot_load(
         # past the budget.  PrefetchDeadlineExceeded propagates; we never
         # mask the signal into a partial cache.
         prepped = []
-        _check_every = _QA_SNAPSHOT_PREP_CHECK_EVERY
         for _i, row in enumerate(raw_rows):
             if bound is not None and _check_every and (_i % _check_every == 0):
                 bound.check(context="qa_snapshot_load prep")
@@ -914,6 +965,44 @@ def warm_qa_snapshot(pg, config, *, deadline=None) -> bool:
         return False
 
 
+def warm_topic_snapshot(pg, config, *, deadline=None) -> bool:
+    """Pre-load the versioned active-topics snapshot cache for keyword recall."""
+    if pg is None or _resolve_qa_snapshot_min_terms(config) <= 0:
+        return False
+    pool = getattr(pg, "pool", None)
+    while isinstance(pool, DeadlinePoolView):
+        pool = getattr(pool, "_pool", None)
+    if not isinstance(pool, PgPool):
+        return False
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context="warm_topic_snapshot")
+    try:
+        with _lease_pg_connection(pg, deadline=bound) as conn:
+            if not conn:
+                return False
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*), "
+                    "       COALESCE(MAX(topic_id), ''), "
+                    "       COALESCE(MAX(updated_at), 'epoch') "
+                    "FROM topics WHERE status='active'"
+                )
+                row = cur.fetchone() or (0, "", "epoch")
+                version = (
+                    int(row[0] or 0),
+                    str(row[1] or ""),
+                    str(row[2] or "epoch"),
+                )
+                snap = _topic_snapshot_load(pg, pool, cur, version, config)
+                return bool(snap is not None and snap.get("rows") is not None)
+    except PrefetchDeadlineExceeded:
+        raise
+    except Exception as exc:
+        logger.debug("warm_topic_snapshot skipped (%s)", _safe_err(exc)[:120])
+        return False
+
+
 # 2026-09-04 P1.3.1 deadline-closure: low-frequency deadline probe inside
 # the per-row prep loop.  128 is a balance between overhead and SLO
 # granularity; the loop itself is O(N) string ops so checking every
@@ -949,7 +1038,7 @@ _QA_SNAPSHOT_SCAN_CHECK_EVERY = 64
 _QA_SNAPSHOT_AUTOMATON_MIN_TERMS = 32
 
 
-def _qa_snapshot_cache_for_pool(pool, version):
+def _qa_snapshot_cache_for_pool(pool, version, *, preserve_on_mismatch: bool = False):
     """Return a pool-owner-scoped, versioned snapshot cache slot.
 
     Mirrors _qa_keyword_cache_for_pool: stores on the underlying pool object
@@ -972,13 +1061,29 @@ def _qa_snapshot_cache_for_pool(pool, version):
             setattr(owner, "_prefetch_qa_snapshot_cache", cache)
         if cache.get("lock") is None:
             cache["lock"] = threading.RLock()
-        if cache.get("version") != version:
+        if not preserve_on_mismatch and cache.get("version") != version:
             # Invalidate. Do not pre-write rows; the load function fills atomically.
             cache["version"] = version
             cache["rows"] = None
         return cache
     except Exception:
         return None
+
+
+def _qa_snapshot_is_warm(pool) -> bool:
+    """Return True when the pool already owns a populated QA snapshot cache."""
+    if pool is None:
+        return False
+    owner = pool
+    while isinstance(owner, DeadlinePoolView):
+        owner = getattr(owner, "_pool", None)
+    if owner is None:
+        return False
+    try:
+        cache = getattr(owner, "_prefetch_qa_snapshot_cache", None)
+        return bool(isinstance(cache, dict) and isinstance(cache.get("rows"), list))
+    except Exception:
+        return False
 
 
 def _qa_snapshot_lookup_nested(
@@ -2636,11 +2741,12 @@ def _recall_pool_impl(
             # so do not reserve three QA workers for _qa_prefill_parallel_cache
             # when snapshot eligibility is met (preserves the A2 writer slot).
             _qa_snapshot_min_terms = _resolve_qa_snapshot_min_terms(config)
+            _qa_snap_warm = _qa_snapshot_is_warm(_pg_pool)
             _snapshot_eligible = (
                 _pg_connected
                 and _use_combined_qa
                 and _qa_snapshot_min_terms > 0
-                and len(_terms) >= _qa_snapshot_min_terms
+                and (len(_terms) >= _qa_snapshot_min_terms or _qa_snap_warm)
             )
             # P1.3 + A2: track whether the prefill succeeded so the main
             # keyword cache lookup NEVER spins up an unreserved parallel

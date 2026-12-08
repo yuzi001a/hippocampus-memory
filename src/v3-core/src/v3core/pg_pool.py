@@ -709,9 +709,21 @@ class PgPool:
                     break
 
                 # 预留创建槽位后必须在锁外调 factory, 否则会阻塞整个池。
+                # 若剩余 deadline <= connect_timeout 且已有在用/在建连接，
+                # 宁可等待它们归还到 idle，也不要抢占创建槽位后在 physical connection admission 自杀。
+                connect_would_fail_admission = (
+                    deadline is not None
+                    and deadline.is_set()
+                    and self._connect_timeout is not None
+                    and deadline.remaining() <= self._connect_timeout
+                )
                 if (
                     len(self._idle) + len(self._in_use) + self._creating
                     < self._max_connections
+                    and not (
+                        connect_would_fail_admission
+                        and (len(self._in_use) > 0 or self._creating > 0)
+                    )
                 ):
                     self._creating += 1
                     break
