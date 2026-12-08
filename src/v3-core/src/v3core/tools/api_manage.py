@@ -43,11 +43,17 @@ V3_MANAGE_SCHEMA = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["extract", "import_seed", "import_full", "checkpoint", "crl_evaluate"],
+                "enum": [
+                    "extract", "import_seed", "import_full",
+                    "checkpoint", "checkpoint_delete", "checkpoint_prune",
+                    "crl_evaluate",
+                ],
                 "description": (
                     "维护动作: extract=从对话提取记忆 (默认 write=False, preview-only), "
                     "import_seed=导入记忆文件到印层, import_full=全量导入(碑层), "
-                    "checkpoint=保存任务检查点, crl_evaluate=评估一次 CRL 认知回忆事件"
+                    "checkpoint=保存任务检查点, checkpoint_delete=按ID删除检查点, "
+                    "checkpoint_prune=按保留条数/天数清理旧检查点(默认 dry_run=true), "
+                    "crl_evaluate=评估一次 CRL 认知回忆事件"
                 ),
             },
             "raw_text": {"type": "string", "description": "待提取的对话文本 (extract mode, 最少200字符)"},
@@ -86,6 +92,9 @@ V3_MANAGE_SCHEMA = {
             "active_entities": {"type": "array", "items": {"type": "string"}, "description": "checkpoint: 活跃实体列表"},
             "evidence_refs": {"type": "array", "items": {"type": "string"}, "description": "checkpoint: 证据引用列表"},
             "trigger": {"type": "string", "description": "checkpoint: 触发来源 (manual/pre_compress/session_switch)"},
+            "checkpoint_id": {"type": "string", "description": "checkpoint_delete: 要删除的 checkpoint_id"},
+            "keep_last_n": {"type": "integer", "description": "checkpoint_prune: 每个 session 保留最新 N 条 (默认 5)"},
+            "max_age_days": {"type": "integer", "description": "checkpoint_prune: 清理超过 N 天的旧检查点"},
             "event_type": {"type": "string", "description": "crl_evaluate: CRL 认知事件类型"},
             "query": {"type": "string", "description": "crl_evaluate: 触发回忆查询语句"},
             "turn_id": {"type": "string", "description": "crl_evaluate: 当前 turn_id"},
@@ -171,6 +180,52 @@ def handle_v3_manage(args: dict, **kw) -> str:
             cp_payload = {"session_id": sid, "parent_session_id": str(args.get("parent_session_id") or ""), "trigger": str(args.get("trigger") or "manual")}
             cp_payload.update(fields)
             res = save_checkpoint(SessionCheckpoint.from_dict(cp_payload), pg=pg_target, state_dir=state_dir)
+            return json.dumps(res, ensure_ascii=False)
+        elif action == "checkpoint_delete":
+            core = kw.get("core")
+            cid = str(args.get("checkpoint_id") or "").strip()
+            sid = str(args.get("session_id") or "").strip()
+            if core is not None and callable(getattr(core, "delete_session_checkpoint", None)):
+                res = core.delete_session_checkpoint(cid, session_id=sid)
+                return json.dumps(res, ensure_ascii=False)
+            from ..config import _resolve_data_dir
+            from ..session_checkpoint import delete_checkpoint
+            from .memory_correction import resolve_scope
+
+            pool, pg, cfg = resolve_scope(kw)
+            pg_target = pool if pool is not None else pg
+            state_dir = _resolve_data_dir(cfg) if cfg is not None else None
+            res = delete_checkpoint(cid, session_id=sid, pg=pg_target, state_dir=state_dir)
+            return json.dumps(res, ensure_ascii=False)
+        elif action == "checkpoint_prune":
+            core = kw.get("core")
+            sid = str(args.get("session_id") or "").strip()
+            keep_n = args.get("keep_last_n", 5)
+            max_days = args.get("max_age_days")
+            dry_run = bool(args.get("dry_run", True))
+            if core is not None and callable(getattr(core, "prune_session_checkpoints", None)):
+                res = core.prune_session_checkpoints(
+                    session_id=sid,
+                    keep_last_n=keep_n,
+                    max_age_days=max_days,
+                    dry_run=dry_run,
+                )
+                return json.dumps(res, ensure_ascii=False)
+            from ..config import _resolve_data_dir
+            from ..session_checkpoint import prune_checkpoints
+            from .memory_correction import resolve_scope
+
+            pool, pg, cfg = resolve_scope(kw)
+            pg_target = pool if pool is not None else pg
+            state_dir = _resolve_data_dir(cfg) if cfg is not None else None
+            res = prune_checkpoints(
+                session_id=sid,
+                keep_last_n=keep_n,
+                max_age_days=max_days,
+                dry_run=dry_run,
+                pg=pg_target,
+                state_dir=state_dir,
+            )
             return json.dumps(res, ensure_ascii=False)
         elif action == "crl_evaluate":
             core = kw.get("core")

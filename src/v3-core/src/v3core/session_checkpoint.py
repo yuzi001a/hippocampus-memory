@@ -20,7 +20,7 @@ import sys
 import threading
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -587,18 +587,38 @@ def load_latest_checkpoint(
     return None
 
 
+def _parse_cp_dt(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
 def list_checkpoints(
-    session_id: str,
+    session_id: str = "",
     *,
     pg: Any = None,
     state_dir: str | Path | None = None,
     limit: int = 5,
+    project_id: str = "",
+    agent_id: str = "",
+    scope: str = "",
 ) -> list[SessionCheckpoint]:
-    """List recent checkpoints for ``session_id`` newest-first."""
-    lim = max(1, min(50, int(limit or 5)))
+    """List recent checkpoints newest-first (supports ``session_id=''``/``'*'`` for all sessions)."""
+    lim = max(1, min(200, int(limit or 5)))
     sid = str(session_id or "").strip()
-    if not sid:
-        return []
+    all_sessions = sid in ("", "*")
+    proj = str(project_id or "").strip()
+    ag = str(agent_id or "").strip()
+    scp = str(scope or "").strip().lower()
 
     if pg is not None:
         try:
@@ -606,18 +626,35 @@ def list_checkpoints(
                 if conn is not None:
                     with conn.cursor() as cur:
                         if _has_pg_checkpoint_table(cur):
+                            has_scope = _has_pg_checkpoint_scope_cols(cur)
+                            cols = (
+                                "checkpoint_id, session_id, parent_session_id, host, trigger, "
+                                "goal, summary, decisions, completed_steps, open_questions, "
+                                "next_steps, active_entities, evidence_refs, "
+                                "turn_count, message_count, created_at"
+                                + (", agent_id, project_id, scope" if has_scope else "")
+                            )
+                            where: list[str] = []
+                            params: list[Any] = []
+                            if not all_sessions:
+                                where.append("session_id = %s")
+                                params.append(sid)
+                            if has_scope:
+                                if proj:
+                                    where.append("project_id = %s")
+                                    params.append(proj)
+                                if ag:
+                                    where.append("agent_id = %s")
+                                    params.append(ag)
+                                if scp:
+                                    where.append("scope = %s")
+                                    params.append(scp)
+                            where_sql = f"WHERE {' AND '.join(where)} " if where else ""
+                            params.append(lim)
                             cur.execute(
-                                """
-                                SELECT checkpoint_id, session_id, parent_session_id, host, trigger,
-                                       goal, summary, decisions, completed_steps, open_questions,
-                                       next_steps, active_entities, evidence_refs,
-                                       turn_count, message_count, created_at
-                                FROM public.session_checkpoints
-                                WHERE session_id = %s
-                                ORDER BY created_at DESC
-                                LIMIT %s
-                                """,
-                                (sid, lim),
+                                f"SELECT {cols} FROM public.session_checkpoints "
+                                f"{where_sql}ORDER BY created_at DESC LIMIT %s",
+                                tuple(params),
                             )
                             rows = cur.fetchall()
                             if rows:
@@ -627,20 +664,259 @@ def list_checkpoints(
 
     if state_dir is not None:
         with _LOCAL_LOCK:
-            items = _read_local_list(_local_path_for(state_dir, sid))
-            if items:
-                return [SessionCheckpoint.from_dict(d) for d in reversed(items[-lim:])]
+            if not all_sessions:
+                raw_items = _read_local_list(_local_path_for(state_dir, sid))
+            else:
+                cp_dir = Path(state_dir) / _CHECKPOINT_DIR_NAME
+                raw_items = []
+                if cp_dir.is_dir():
+                    for fp in sorted(cp_dir.glob("*.json")):
+                        raw_items.extend(_read_local_list(fp))
+            filtered: list[dict[str, Any]] = []
+            for item in raw_items:
+                if proj and str(item.get("project_id") or "") != proj:
+                    continue
+                if ag and str(item.get("agent_id") or "") != ag:
+                    continue
+                if scp and str(item.get("scope") or "").lower() != scp:
+                    continue
+                filtered.append(item)
+            if filtered:
+                filtered.sort(
+                    key=lambda d: (str(d.get("created_at") or ""), str(d.get("checkpoint_id") or "")),
+                    reverse=True,
+                )
+                return [SessionCheckpoint.from_dict(d) for d in filtered[:lim]]
     return []
+
+
+def delete_checkpoint(
+    checkpoint_id: str,
+    *,
+    session_id: str = "",
+    pg: Any = None,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Delete a single checkpoint by ``checkpoint_id`` from PG and local JSON."""
+    cid = str(checkpoint_id or "").strip()
+    sid = str(session_id or "").strip()
+    if not cid:
+        return {
+            "success": False,
+            "error": "checkpoint_id is required",
+            "deleted": False,
+            "pg_deleted": 0,
+            "local_deleted": 0,
+        }
+
+    pg_deleted = 0
+    if pg is not None:
+        try:
+            with _pg_conn_ctx(pg) as conn:
+                if conn is not None:
+                    with conn.cursor() as cur:
+                        if _has_pg_checkpoint_table(cur):
+                            if sid and sid != "*":
+                                cur.execute(
+                                    "DELETE FROM public.session_checkpoints "
+                                    "WHERE checkpoint_id = %s AND session_id = %s",
+                                    (cid, sid),
+                                )
+                            else:
+                                cur.execute(
+                                    "DELETE FROM public.session_checkpoints WHERE checkpoint_id = %s",
+                                    (cid,),
+                                )
+                            pg_deleted = int(getattr(cur, "rowcount", 0) or 0)
+                            if not getattr(conn, "autocommit", False):
+                                conn.commit()
+        except Exception as exc:
+            logger.warning("session_checkpoint PG delete failed: %s", exc)
+
+    local_deleted = 0
+    if state_dir is not None:
+        with _LOCAL_LOCK:
+            if sid and sid != "*":
+                paths = [_local_path_for(state_dir, sid)]
+            else:
+                cp_dir = Path(state_dir) / _CHECKPOINT_DIR_NAME
+                paths = sorted(cp_dir.glob("*.json")) if cp_dir.is_dir() else []
+            for fp in paths:
+                if not fp.is_file():
+                    continue
+                items = _read_local_list(fp)
+                kept = [d for d in items if str(d.get("checkpoint_id") or "") != cid]
+                removed = len(items) - len(kept)
+                if removed > 0:
+                    local_deleted += removed
+                    if kept:
+                        _write_local_list(fp, kept)
+                    else:
+                        try:
+                            fp.unlink()
+                        except OSError:
+                            _write_local_list(fp, [])
+
+    return {
+        "success": True,
+        "checkpoint_id": cid,
+        "session_id": sid,
+        "deleted": bool(pg_deleted or local_deleted),
+        "pg_deleted": pg_deleted,
+        "local_deleted": local_deleted,
+    }
+
+
+def prune_checkpoints(
+    *,
+    session_id: str = "",
+    keep_last_n: int | None = 5,
+    max_age_days: int | None = None,
+    dry_run: bool = True,
+    pg: Any = None,
+    state_dir: str | Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Prune old checkpoints per session by ``keep_last_n`` and/or ``max_age_days``."""
+    sid = str(session_id or "").strip()
+    all_sessions = sid in ("", "*")
+    keep_n = None if keep_last_n is None else max(0, int(keep_last_n))
+    age_days = None if max_age_days is None else max(0, int(max_age_days))
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    cutoff = (ref_now - timedelta(days=age_days)) if age_days is not None else None
+
+    records_by_cid: dict[str, tuple[str, str, str]] = {}
+    if pg is not None:
+        try:
+            with _pg_conn_ctx(pg) as conn:
+                if conn is not None:
+                    with conn.cursor() as cur:
+                        if _has_pg_checkpoint_table(cur):
+                            if all_sessions:
+                                cur.execute(
+                                    "SELECT checkpoint_id, session_id, created_at "
+                                    "FROM public.session_checkpoints"
+                                )
+                            else:
+                                cur.execute(
+                                    "SELECT checkpoint_id, session_id, created_at "
+                                    "FROM public.session_checkpoints WHERE session_id = %s",
+                                    (sid,),
+                                )
+                            for r_cid, r_sid, r_cat in (cur.fetchall() or []):
+                                cid_s = str(r_cid or "").strip()
+                                if not cid_s:
+                                    continue
+                                cat_s = r_cat.isoformat() if hasattr(r_cat, "isoformat") else str(r_cat or "")
+                                records_by_cid[cid_s] = (cid_s, str(r_sid or ""), cat_s)
+        except Exception as exc:
+            logger.warning("session_checkpoint PG prune scan failed: %s", exc)
+
+    if state_dir is not None:
+        with _LOCAL_LOCK:
+            if not all_sessions:
+                paths = [_local_path_for(state_dir, sid)]
+            else:
+                cp_dir = Path(state_dir) / _CHECKPOINT_DIR_NAME
+                paths = sorted(cp_dir.glob("*.json")) if cp_dir.is_dir() else []
+            for fp in paths:
+                if not fp.is_file():
+                    continue
+                for item in _read_local_list(fp):
+                    cid_s = str(item.get("checkpoint_id") or "").strip()
+                    if cid_s and cid_s not in records_by_cid:
+                        records_by_cid[cid_s] = (
+                            cid_s,
+                            str(item.get("session_id") or ""),
+                            str(item.get("created_at") or ""),
+                        )
+
+    by_session: dict[str, list[tuple[str, str, str]]] = {}
+    for rec in records_by_cid.values():
+        by_session.setdefault(rec[1], []).append(rec)
+
+    to_prune_ids: list[str] = []
+    for _s_key, items in sorted(by_session.items()):
+        items.sort(key=lambda r: (r[2], r[0]), reverse=True)
+        for idx, (cid_s, _r_sid, cat_s) in enumerate(items):
+            too_many = keep_n is not None and idx >= keep_n
+            dt = _parse_cp_dt(cat_s)
+            too_old = cutoff is not None and dt is not None and dt < cutoff
+            if too_many or too_old:
+                to_prune_ids.append(cid_s)
+
+    pg_deleted = 0
+    local_deleted = 0
+    if not dry_run and to_prune_ids:
+        prune_set = set(to_prune_ids)
+        if pg is not None:
+            try:
+                with _pg_conn_ctx(pg) as conn:
+                    if conn is not None:
+                        with conn.cursor() as cur:
+                            if _has_pg_checkpoint_table(cur):
+                                cur.execute(
+                                    "DELETE FROM public.session_checkpoints WHERE checkpoint_id = ANY(%s)",
+                                    (to_prune_ids,),
+                                )
+                                pg_deleted = int(getattr(cur, "rowcount", 0) or 0)
+                                if not getattr(conn, "autocommit", False):
+                                    conn.commit()
+            except Exception as exc:
+                logger.warning("session_checkpoint PG prune delete failed: %s", exc)
+
+        if state_dir is not None:
+            with _LOCAL_LOCK:
+                if not all_sessions:
+                    paths = [_local_path_for(state_dir, sid)]
+                else:
+                    cp_dir = Path(state_dir) / _CHECKPOINT_DIR_NAME
+                    paths = sorted(cp_dir.glob("*.json")) if cp_dir.is_dir() else []
+                for fp in paths:
+                    if not fp.is_file():
+                        continue
+                    items = _read_local_list(fp)
+                    kept = [d for d in items if str(d.get("checkpoint_id") or "") not in prune_set]
+                    removed = len(items) - len(kept)
+                    if removed > 0:
+                        local_deleted += removed
+                        if kept:
+                            _write_local_list(fp, kept)
+                        else:
+                            try:
+                                fp.unlink()
+                            except OSError:
+                                _write_local_list(fp, [])
+
+    return {
+        "success": True,
+        "dry_run": bool(dry_run),
+        "session_id": sid,
+        "keep_last_n": keep_n,
+        "max_age_days": age_days,
+        "matched_count": len(to_prune_ids),
+        "pruned_count": 0 if dry_run else max(pg_deleted, local_deleted),
+        "pg_deleted": pg_deleted,
+        "local_deleted": local_deleted,
+        "pruned_checkpoint_ids": to_prune_ids[:100],
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="v3core.session_checkpoint",
-        description="Inspect Phase 3B session checkpoints.",
+        description="Inspect and manage Phase 3B session checkpoints.",
     )
-    parser.add_argument("--session", required=True, help="Session ID to inspect.")
+    parser.add_argument("--session", default="", help="Session ID to inspect (or '*' / omit for all with --list/--prune).")
     parser.add_argument("--parent-session", default="", help="Optional parent session ID fallback.")
     parser.add_argument("--list", action="store_true", help="List recent checkpoints.")
+    parser.add_argument("--delete", default="", metavar="CHECKPOINT_ID", help="Delete a specific checkpoint by ID.")
+    parser.add_argument("--prune", action="store_true", help="Prune old checkpoints (dry-run unless --apply).")
+    parser.add_argument("--keep-last-n", type=int, default=5, help="Keep newest N checkpoints per session during --prune (default: 5).")
+    parser.add_argument("--max-age-days", type=int, default=None, help="Prune checkpoints older than N days during --prune.")
+    parser.add_argument("--apply", action="store_true", help="Apply --prune deletions (default is dry-run).")
     parser.add_argument("--limit", type=int, default=5, help="Max checkpoints to list.")
     parser.add_argument("--json", action="store_true", help="Output JSON.")
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -657,10 +933,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception:
         pg = None
 
-    if args.list:
-        cps = list_checkpoints(args.session, pg=pg, state_dir=state_dir, limit=args.limit)
-        payload: Any = [c.to_dict() for c in cps]
+    if args.delete:
+        payload: Any = delete_checkpoint(
+            args.delete, session_id=args.session, pg=pg, state_dir=state_dir
+        )
+    elif args.prune:
+        payload = prune_checkpoints(
+            session_id=args.session,
+            keep_last_n=args.keep_last_n,
+            max_age_days=args.max_age_days,
+            dry_run=not bool(args.apply),
+            pg=pg,
+            state_dir=state_dir,
+        )
+    elif args.list:
+        cps = list_checkpoints(args.session or "*", pg=pg, state_dir=state_dir, limit=args.limit)
+        payload = [c.to_dict() for c in cps]
     else:
+        if not str(args.session or "").strip():
+            print("session_checkpoint error: --session is required unless --list, --delete, or --prune is used.", file=sys.stderr)
+            return 2
         cp = load_latest_checkpoint(
             args.session,
             pg=pg,
@@ -673,10 +965,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         if payload is None or payload == []:
-            print(f"No checkpoints found for session={args.session}")
+            print(f"No checkpoints found for session={args.session or '*'}")
         elif isinstance(payload, list):
             for item in payload:
-                print(f"- {item['checkpoint_id']} [{item['trigger']}] {item['created_at']}: {item['goal'] or item['summary']}")
+                print(f"- {item['checkpoint_id']} [{item['trigger']}] ({item['session_id']}) {item['created_at']}: {item['goal'] or item['summary']}")
+        elif isinstance(payload, dict) and ("pruned_checkpoint_ids" in payload or "deleted" in payload):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(SessionCheckpoint.from_dict(payload).format_context_block())
     return 0
@@ -692,5 +986,7 @@ __all__ = [
     "save_checkpoint",
     "load_latest_checkpoint",
     "list_checkpoints",
+    "delete_checkpoint",
+    "prune_checkpoints",
     "main",
 ]

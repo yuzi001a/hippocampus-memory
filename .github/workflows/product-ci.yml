@@ -312,6 +312,7 @@ jobs:
               tests/test_v490_claim_recall_and_eval.py \
               tests/test_v491_keyword_snapshot_and_warmup.py \
               tests/test_v410_vector_keepalive_and_lease_fix.py \
+              tests/test_v411_temporal_intelligence_and_compaction.py \
               tests/test_m04_temporal_read.py \
               tests/test_phase3b_crl_and_checkpoints.py \
               tests/test_phase4_shared_brain_and_dim.py

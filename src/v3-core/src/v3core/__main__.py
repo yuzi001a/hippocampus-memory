@@ -261,7 +261,11 @@ def main():
     tv2_p.add_argument("--deterministic", action="store_true", help="强制使用离线规则整理，不调用 LLM")
     tv2_p.add_argument("--state-dir", default="", help="覆盖状态与档案目录")
     tv2_p.add_argument("--hygiene", action="store_true", help="只读巡检 Topic V2 claim 膨胀与 effective_at 覆盖率")
-    tv2_p.add_argument("--bloat-threshold", type=int, default=40, help="膨胀判定阈值（默认 40 条 active claims）")
+    tv2_p.add_argument("--backfill-effective-at", action="store_true", help="回填 topic_claims.effective_at（默认 dry-run，加 --apply 落库）")
+    tv2_p.add_argument("--compact", action="store_true", help="压缩膨胀主题内的重复 active claims（默认 dry-run，加 --apply 落库）")
+    tv2_p.add_argument("--apply", action="store_true", help="实际写入 --backfill-effective-at 或 --compact 的变更")
+    tv2_p.add_argument("--topic-id", default="", help="限定处理的 topic_id")
+    tv2_p.add_argument("--bloat-threshold", type=int, default=None, help="膨胀判定阈值（hygiene 默认 40 / compact 默认 25）")
     tv2_p.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
     # Thin config control plane (subcommands: show / validate /
@@ -331,7 +335,15 @@ def main():
             tv2_argv.extend(["--state-dir", args.state_dir])
         if getattr(args, "hygiene", False):
             tv2_argv.append("--hygiene")
-        if getattr(args, "bloat_threshold", 40) != 40:
+        if getattr(args, "backfill_effective_at", False):
+            tv2_argv.append("--backfill-effective-at")
+        if getattr(args, "compact", False):
+            tv2_argv.append("--compact")
+        if getattr(args, "apply", False):
+            tv2_argv.append("--apply")
+        if getattr(args, "topic_id", ""):
+            tv2_argv.extend(["--topic-id", args.topic_id])
+        if getattr(args, "bloat_threshold", None) is not None:
             tv2_argv.extend(["--bloat-threshold", str(args.bloat_threshold)])
         if args.json:
             tv2_argv.append("--json")

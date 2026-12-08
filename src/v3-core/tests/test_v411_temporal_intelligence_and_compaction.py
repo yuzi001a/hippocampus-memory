@@ -1,0 +1,454 @@
+"""Offline unit tests for v4.11.0 temporal intelligence, compaction & lifecycle."""
+from __future__ import annotations
+
+import contextlib
+import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+from v3core import __main__ as cli_main
+from v3core import _resolve_rerank_top_n
+from v3core.claim_recall import (
+    classify_temporal_intent,
+    enrich_topic_hits_with_claims,
+    format_claim_enriched_topic_content,
+    select_historical_superseded_claims,
+    select_relevant_claims,
+)
+from v3core.config_model import RerankConfig, from_legacy_dict, validate_config
+from v3core.session_checkpoint import (
+    SessionCheckpoint,
+    delete_checkpoint,
+    list_checkpoints,
+    main as cp_main,
+    prune_checkpoints,
+    save_checkpoint,
+)
+from v3core.tools.api_get import handle_v3_get
+from v3core.tools.api_manage import handle_v3_manage
+from v3core.tools.health import _prefetch_self_check, _select_probe_query
+from v3core.topic_v2 import (
+    TopicConsolidatorV2,
+    TopicDossier,
+    _plan_topic_compaction_clusters,
+    backfill_claims_effective_at,
+    compact_bloated_topics,
+    extract_explicit_effective_at,
+)
+
+
+# ── 1) Health probe honest query selection ─────────────────────────────────
+
+
+def test_select_probe_query_samples_topics_and_falls_back():
+    class _Cur:
+        def __init__(self, mode: str):
+            self.mode = mode
+            self.closed = False
+            self._row = None
+
+        def execute(self, sql, params=None):
+            s = str(sql).lower()
+            if self.mode == "topics" and "from public.topics" in s:
+                self._row = ("PostgreSQL 索引策略",)
+            elif self.mode == "explicit" and "from public.explicit_memories" in s:
+                self._row = ("记忆系统规则",)
+            elif self.mode == "int_row":
+                self._row = (1,)
+            else:
+                self._row = None
+
+        def fetchone(self):
+            return self._row
+
+        def close(self):
+            self.closed = True
+
+    class _Conn:
+        autocommit = True
+
+        def __init__(self, mode: str):
+            self.mode = mode
+
+        def cursor(self):
+            return _Cur(self.mode)
+
+    assert _select_probe_query(_Conn("topics")) == ("PostgreSQL", "topics")
+    assert _select_probe_query(_Conn("explicit")) == ("记忆系统规则", "explicit_memories")
+    assert _select_probe_query(_Conn("int_row")) == ("health check", "fallback")
+    assert _select_probe_query(_Conn("empty")) == ("health check", "fallback")
+
+
+def test_prefetch_self_check_reports_sampled_probe_and_lease_ok(monkeypatch):
+    class _Cur:
+        def execute(self, sql, params=None):
+            pass
+
+        def fetchone(self):
+            return ("Hippocampus",)
+
+        def close(self):
+            pass
+
+    class _Conn:
+        autocommit = True
+
+        def cursor(self):
+            return _Cur()
+
+    class _Store:
+        def __init__(self, conn):
+            self._conn = conn
+
+        @contextlib.contextmanager
+        def lease(self, timeout=None, *, deadline=None):
+            yield self._conn
+
+    seen_queries = []
+
+    def fake_prefetch(query, limit=1, pg=None):
+        seen_queries.append(query)
+        with pg.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("SELECT 1")
+        return [SimpleNamespace(source_id="t1")]
+
+    monkeypatch.setattr("v3core.prefetch.prefetch", fake_prefetch)
+    out = _prefetch_self_check(_Store(_Conn()), object(), pg_connected=True)
+    assert seen_queries == ["Hippocampus"]
+    assert out["working"] is True
+    assert out["hit_count"] == 1
+    assert out["probe_query"] == "Hippocampus"
+    assert out["probe_source"] == "topics"
+    assert out["lease_probe_ok"] is True
+    assert "lease_probe" not in out
+
+
+# ── 2) Configurable rerank.top_n ───────────────────────────────────────────
+
+
+def test_rerank_top_n_config_and_validation():
+    cfg_default = from_legacy_dict({"storage": {"rerank": {"endpoint": "http://r/v1"}}})
+    assert cfg_default.rerank is not None
+    assert cfg_default.rerank.top_n == 30
+    assert _resolve_rerank_top_n(cfg_default.rerank.to_legacy_dict()) == 30
+
+    cfg_custom = from_legacy_dict({"storage": {"rerank": {"endpoint": "http://r/v1", "top_n": 15}}})
+    assert cfg_custom.rerank is not None
+    assert cfg_custom.rerank.top_n == 15
+    assert _resolve_rerank_top_n(cfg_custom.rerank.to_legacy_dict()) == 15
+
+    assert _resolve_rerank_top_n({"endpoint": "http://r/v1", "top_n": True}, default=30) == 30
+    assert _resolve_rerank_top_n({"endpoint": "http://r/v1", "top_n": 0}, default=10) == 10
+    assert _resolve_rerank_top_n({"endpoint": ""}) is None
+
+    bad_cfg = from_legacy_dict({"storage": {"rerank": {"endpoint": "http://r/v1", "top_n": 0}}})
+    warns = validate_config(bad_cfg)
+    assert any("top_n" in w for w in warns)
+
+
+# ── 3) Session Checkpoints lifecycle (list / delete / prune) ───────────────
+
+
+def test_session_checkpoint_list_delete_prune_local_and_tools(tmp_path):
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    for i in range(4):
+        cp = SessionCheckpoint(
+            checkpoint_id=f"cp_a_{i}",
+            session_id="sess_a",
+            goal=f"goal a {i}",
+            created_at=(now - timedelta(days=10 - i * 3)).isoformat(),
+            scope="session",
+        )
+        save_checkpoint(cp, state_dir=tmp_path)
+    save_checkpoint(
+        SessionCheckpoint(
+            checkpoint_id="cp_b_0",
+            session_id="sess_b",
+            goal="goal b",
+            project_id="proj_x",
+            scope="project",
+            created_at=now.isoformat(),
+        ),
+        state_dir=tmp_path,
+    )
+
+    all_cps = list_checkpoints("*", state_dir=tmp_path, limit=20)
+    assert len(all_cps) == 5
+    proj_cps = list_checkpoints("*", state_dir=tmp_path, limit=20, project_id="proj_x", scope="project")
+    assert [c.checkpoint_id for c in proj_cps] == ["cp_b_0"]
+
+    dry_prune = prune_checkpoints(
+        session_id="sess_a",
+        keep_last_n=2,
+        max_age_days=5,
+        dry_run=True,
+        state_dir=tmp_path,
+        now=now,
+    )
+    assert dry_prune["dry_run"] is True
+    assert dry_prune["matched_count"] == 2
+    assert dry_prune["pruned_count"] == 0
+    assert len(list_checkpoints("sess_a", state_dir=tmp_path, limit=10)) == 4
+
+    apply_prune = prune_checkpoints(
+        session_id="sess_a",
+        keep_last_n=2,
+        max_age_days=5,
+        dry_run=False,
+        state_dir=tmp_path,
+        now=now,
+    )
+    assert apply_prune["dry_run"] is False
+    assert apply_prune["pruned_count"] == 2
+    assert [c.checkpoint_id for c in list_checkpoints("sess_a", state_dir=tmp_path, limit=10)] == ["cp_a_3", "cp_a_2"]
+
+    del_res = delete_checkpoint("cp_b_0", state_dir=tmp_path)
+    assert del_res["success"] is True and del_res["deleted"] is True
+    assert list_checkpoints("sess_b", state_dir=tmp_path, limit=10) == []
+
+    # Wire check through v3_get / v3_manage using a minimal core stub
+    class _CoreStub:
+        _active_session_id = "sess_a"
+
+        def list_session_checkpoints(self, session_id="", *, limit=5, all_sessions=False, **kw):
+            return [c.to_dict() for c in list_checkpoints("*" if all_sessions else session_id, state_dir=tmp_path, limit=limit)]
+
+        def delete_session_checkpoint(self, cid, *, session_id=""):
+            return delete_checkpoint(cid, session_id=session_id, state_dir=tmp_path)
+
+        def prune_session_checkpoints(self, **kw):
+            return prune_checkpoints(state_dir=tmp_path, now=now, **kw)
+
+    stub = _CoreStub()
+    got = json.loads(handle_v3_get({"target": "checkpoints", "limit": 10}, core=stub))
+    assert got["success"] is True and got["count"] == 2
+
+    managed_prune = json.loads(
+        handle_v3_manage({"action": "checkpoint_prune", "session_id": "sess_a", "keep_last_n": 1, "dry_run": False}, core=stub)
+    )
+    assert managed_prune["pruned_count"] == 1
+    managed_del = json.loads(
+        handle_v3_manage({"action": "checkpoint_delete", "checkpoint_id": "cp_a_3"}, core=stub)
+    )
+    assert managed_del["deleted"] is True
+
+
+def test_session_checkpoint_cli_list_delete_prune(tmp_path, monkeypatch, capsys):
+    save_checkpoint(
+        SessionCheckpoint(checkpoint_id="cp_cli_1", session_id="s_cli", goal="g1", created_at="2026-12-01T00:00:00+00:00"),
+        state_dir=tmp_path,
+    )
+    save_checkpoint(
+        SessionCheckpoint(checkpoint_id="cp_cli_2", session_id="s_cli", goal="g2", created_at="2026-12-08T00:00:00+00:00"),
+        state_dir=tmp_path,
+    )
+    monkeypatch.setattr("v3core.config.resolve_config", lambda: {"basePath": str(tmp_path)})
+    monkeypatch.setattr("v3core.config._resolve_data_dir", lambda cfg: tmp_path)
+
+    assert cp_main(["--list", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [x["checkpoint_id"] for x in listed] == ["cp_cli_2", "cp_cli_1"]
+
+    assert cp_main(["--prune", "--keep-last-n", "1", "--apply", "--json"]) == 0
+    pruned = json.loads(capsys.readouterr().out)
+    assert pruned["pruned_count"] == 1 and pruned["pruned_checkpoint_ids"] == ["cp_cli_1"]
+
+    assert cp_main(["--delete", "cp_cli_2", "--json"]) == 0
+    deleted = json.loads(capsys.readouterr().out)
+    assert deleted["deleted"] is True
+
+
+# ── 4) Topic V2 automatic effective_at extraction & backfill ───────────────
+
+
+def test_extract_explicit_effective_at_fail_closed():
+    anchor = "2026-12-08T10:30:00+08:00"
+    assert extract_explicit_effective_at("自 2026-11-15 起切换到 PgPool", anchor_ts=anchor) == "2026-11-15T00:00:00+08:00"
+    assert extract_explicit_effective_at("Effective from 2026-10-01 we use Redis", anchor_ts=anchor) == "2026-10-01T00:00:00+08:00"
+    assert extract_explicit_effective_at("从今天起改用 Dragonfly", anchor_ts=anchor) == anchor
+    assert extract_explicit_effective_at("Effective immediately we switch to v4", anchor_ts=anchor) == anchor
+    assert extract_explicit_effective_at("精确时间戳 2026-11-20T09:00:00Z 生效", anchor_ts=anchor) == "2026-11-20T09:00:00+00:00"
+    # Invalid calendar date or plain undated statement MUST fail-closed to ""
+    assert extract_explicit_effective_at("自 2026-02-30 起启用", anchor_ts=anchor) == ""
+    assert extract_explicit_effective_at("系统采用 PostgreSQL 16 存储向量", anchor_ts=anchor) == ""
+    assert extract_explicit_effective_at("从今天起改用 Dragonfly", anchor_ts="") == ""
+
+
+def test_phase1_propagates_effective_at_and_preserves_on_supersede():
+    consolidator = TopicConsolidatorV2(embed_fn=lambda text: [1.0, 0.0], llm_fn=None)
+    dossiers: list[TopicDossier] = []
+    n1 = consolidator.distill_qa(
+        101,
+        "缓存用什么？",
+        "自 2026-11-01 起系统采用 Redis-Cache。",
+        "2026-11-01T08:00:00+00:00",
+        dossiers,
+    )
+    assert n1.effective_at == "2026-11-01T00:00:00+00:00"
+    d1 = consolidator.apply_note(n1, dossiers)
+    assert d1 is not None and d1.current_claims[0].effective_at == "2026-11-01T00:00:00+00:00"
+
+    n2 = consolidator.distill_qa(
+        102,
+        "缓存改了吗？",
+        "从今天起废弃 Redis-Cache，改为 Dragonfly-Cluster。",
+        "2026-12-01T09:00:00+00:00",
+        dossiers,
+    )
+    assert n2.effective_at == "2026-12-01T09:00:00+00:00"
+    d2 = consolidator.apply_note(n2, dossiers)
+    assert d2 is not None
+    assert d2.current_claims[0].effective_at == "2026-12-01T09:00:00+00:00"
+    assert d2.superseded_claims[0].effective_at == "2026-11-01T00:00:00+00:00"
+
+
+# ── 5) Temporal intent routing in claim_recall ─────────────────────────────
+
+
+def test_classify_temporal_intent_and_claim_recall_routing():
+    ref = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    assert classify_temporal_intent("PostgreSQL 连接池怎么配？", now=ref).mode == "normal"
+    assert classify_temporal_intent("现在缓存方案采用什么？", now=ref).mode == "latest"
+    assert classify_temporal_intent("以前为什么放弃 Memcached？", now=ref).mode == "historical"
+
+    tr = classify_temporal_intent("上个月缓存做了什么变更？", now=ref)
+    assert tr.mode == "time_range"
+    assert tr.from_ts == "2026-11-01T00:00:00+00:00"
+    assert tr.to_ts == "2026-11-30T23:59:59+00:00"
+
+    claims = [
+        {
+            "claim_id": "c_old",
+            "topic_id": "t1",
+            "claim_text": "缓存采用 Valkey-Alpha",
+            "kind": "decision",
+            "status": "active",
+            "effective_at": "2026-10-05T00:00:00+00:00",
+            "updated_at": "2026-10-05T00:00:00+00:00",
+            "evidence_qa_ids": [1],
+        },
+        {
+            "claim_id": "c_nov",
+            "topic_id": "t1",
+            "claim_text": "缓存采用 Dragonfly-Nov",
+            "kind": "decision",
+            "status": "active",
+            "effective_at": "2026-11-15T00:00:00+00:00",
+            "updated_at": "2026-11-15T00:00:00+00:00",
+            "evidence_qa_ids": [2],
+        },
+        {
+            "claim_id": "c_sup",
+            "topic_id": "t1",
+            "claim_text": "早期采用 Memcached-Legacy",
+            "kind": "decision",
+            "status": "superseded",
+            "supersede_reason": "集群扩容受限",
+            "superseded_at": "2026-10-05T00:00:00+00:00",
+            "evidence_qa_ids": [0],
+        },
+    ]
+
+    # Normal / latest / time_range MUST NEVER leak superseded claims!
+    sel_latest = select_relevant_claims("现在缓存采用什么？", claims, now=ref)
+    assert [c["claim_id"] for c in sel_latest] == ["c_nov", "c_old"]
+    assert all(c["status"] == "active" for c in sel_latest)
+
+    sel_nov = select_relevant_claims("上个月缓存方案", claims, now=ref)
+    assert sel_nov[0]["claim_id"] == "c_nov"
+    assert all(c["status"] == "active" for c in sel_nov)
+
+    # Historical explicitly surfaces superseded claims in a separate section
+    sup_sel = select_historical_superseded_claims("以前为什么放弃 Memcached？", claims)
+    assert [s["claim_id"] for s in sup_sel] == ["c_sup"]
+    rendered = format_claim_enriched_topic_content("缓存", "", sel_latest, superseded_claims=sup_sel)
+    assert "核心结论 (Active Claims):" in rendered
+    assert "历史演变 (Superseded):" in rendered
+    assert "集群扩容受限" in rendered
+
+
+# ── 6) Bloated-topic compaction clustering & numeric guard ─────────────────
+
+
+def test_compaction_clustering_preserves_numeric_diffs_and_lineage():
+    claims = [
+        {
+            "claim_id": "c_seed",
+            "claim_text": "网关服务部署在本地节点并开启健康检查",
+            "kind": "legacy_seed",
+            "effective_at": "",
+            "updated_at": "2026-11-01T00:00:00+00:00",
+            "evidence_qa_ids": [],
+        },
+        {
+            "claim_id": "c_dup_1",
+            "claim_text": "网关服务部署在本地节点，并开启健康检查。",
+            "kind": "fact",
+            "effective_at": "2026-11-10T00:00:00+00:00",
+            "updated_at": "2026-11-10T00:00:00+00:00",
+            "evidence_qa_ids": [10, 11],
+        },
+        {
+            "claim_id": "c_dup_2",
+            "claim_text": "网关服务部署在本地节点并开启健康检查",
+            "kind": "fact",
+            "effective_at": "",
+            "updated_at": "2026-11-05T00:00:00+00:00",
+            "evidence_qa_ids": [9],
+        },
+        {
+            "claim_id": "c_port_8080",
+            "claim_text": "网关监听端口 8080 对外提供服务",
+            "kind": "fact",
+            "effective_at": "",
+            "updated_at": "2026-11-10T00:00:00+00:00",
+            "evidence_qa_ids": [12],
+        },
+        {
+            "claim_id": "c_port_9090",
+            "claim_text": "网关监听端口 9090 对外提供服务",
+            "kind": "fact",
+            "effective_at": "",
+            "updated_at": "2026-11-11T00:00:00+00:00",
+            "evidence_qa_ids": [13],
+        },
+    ]
+    plans = _plan_topic_compaction_clusters(claims)
+    assert len(plans) == 1
+    assert plans[0]["winner_claim_id"] == "c_dup_1"
+    assert set(plans[0]["loser_claim_ids"]) == {"c_seed", "c_dup_2"}
+
+
+def test_topics_v2_cli_forwards_backfill_and_compact_flags(monkeypatch):
+    seen: list[list[str]] = []
+
+    def fake_topic_v2_main(argv):
+        seen.append(list(argv))
+        return 0
+
+    monkeypatch.setattr("v3core.topic_v2.main", fake_topic_v2_main)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["v3-core", "topics-v2", "--compact", "--apply", "--bloat-threshold", "15", "--topic-id", "t_1", "--json"],
+    )
+    try:
+        cli_main.main()
+    except SystemExit as exc:
+        assert exc.code == 0
+    assert seen == [["--compact", "--apply", "--topic-id", "t_1", "--bloat-threshold", "15", "--json"]]
+
+    seen.clear()
+    monkeypatch.setattr("sys.argv", ["v3-core", "topics-v2", "--backfill-effective-at", "--limit", "50"])
+    try:
+        cli_main.main()
+    except SystemExit as exc:
+        assert exc.code == 0
+    assert seen == [["--limit", "50", "--backfill-effective-at"]]
+
+
+def test_backfill_and_compact_fail_open_without_pg():
+    bf = backfill_claims_effective_at(None)
+    assert bf["available"] is False and bf["reason"] == "pg_unavailable"
+    comp = compact_bloated_topics(None)
+    assert comp["available"] is False and comp["reason"] == "pg_unavailable"

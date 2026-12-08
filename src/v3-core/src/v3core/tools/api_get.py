@@ -34,7 +34,7 @@ V3_GET_SCHEMA = {
                 "enum": [
                     "status", "search", "overview", "hand帐", "prefetch",
                     "message", "handbook", "hm", "memory", "topic_timeline",
-                    "checkpoint", "crl_status",
+                    "checkpoint", "checkpoints", "crl_status",
                 ],
                 "description": (
                     "查询目标: status=系统状态, search=搜索卡库, overview=手帐总览, "
@@ -43,7 +43,8 @@ V3_GET_SCHEMA = {
                     "memory=按 memory_id 读显式记忆 (mode=current 默认跟随更正到当前版本; "
                     "mode=history 返回原始版本+完整版本/关系历史), "
                     "topic_timeline=按 topic_id 查询 Topic V2 claim 时序轨迹 (支持 as_of/from_ts/to_ts/basis), "
-                    "checkpoint=查询会话任务检查点, crl_status=查询当前 CRL 主动回忆状态与统计"
+                    "checkpoint=查询会话任务检查点, checkpoints=列出跨会话检查点, "
+                    "crl_status=查询当前 CRL 主动回忆状态与统计"
                 ),
             },
             "query": {"type": "string", "description": "搜索关键词 (search/prefetch mode)"},
@@ -173,6 +174,8 @@ def handle_v3_get(args: dict, **kw) -> str:
             return _handle_topic_timeline(args, **kw)
         elif target == "checkpoint":
             return _handle_checkpoint(args, **kw)
+        elif target == "checkpoints":
+            return _handle_checkpoints(args, **kw)
         elif target == "crl_status":
             return _handle_crl_status(args, **kw)
         else:
@@ -230,7 +233,10 @@ def _handle_checkpoint(args: dict, **kw) -> str:
     from .memory_correction import resolve_scope
 
     core = kw.get("core")
-    sid = str(args.get("session_id") or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
+    raw_sid = str(args.get("session_id") or "").strip()
+    if raw_sid == "*":
+        return _handle_checkpoints(args, **kw)
+    sid = str(raw_sid or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
     if not sid:
         return json.dumps({"success": False, "error": "session_id is required when no active session"}, ensure_ascii=False)
 
@@ -251,10 +257,37 @@ def _handle_checkpoint(args: dict, **kw) -> str:
     return json.dumps({"success": True, "session_id": sid, "checkpoint": cp_obj.to_dict() if cp_obj else None}, ensure_ascii=False)
 
 
+def _handle_checkpoints(args: dict, **kw) -> str:
+    """Handle ``v3_get(target='checkpoints')`` across all or filtered sessions."""
+    from ..config import _resolve_data_dir
+    from ..session_checkpoint import list_checkpoints
+    from .memory_correction import resolve_scope
+
+    core = kw.get("core")
+    sid = str(args.get("session_id") or "*").strip() or "*"
+    lim = int(args.get("limit") or 20)
+    if core is not None and callable(getattr(core, "list_session_checkpoints", None)):
+        items = core.list_session_checkpoints(
+            sid,
+            limit=lim,
+            all_sessions=(sid == "*"),
+        )
+        return json.dumps({"success": True, "session_id": sid, "checkpoints": items, "count": len(items)}, ensure_ascii=False)
+
+    pool, pg, cfg = resolve_scope(kw)
+    pg_target = pool if pool is not None else pg
+    state_dir = _resolve_data_dir(cfg) if cfg is not None else None
+    items = [c.to_dict() for c in list_checkpoints(sid, pg=pg_target, state_dir=state_dir, limit=lim)]
+    return json.dumps({"success": True, "session_id": sid, "checkpoints": items, "count": len(items)}, ensure_ascii=False)
+
+
 def _handle_crl_status(args: dict, **kw) -> str:
     """Handle ``v3_get(target='crl_status')``."""
     core = kw.get("core")
-    sid = str(args.get("session_id") or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
+    raw_sid = str(args.get("session_id") or "").strip()
+    if raw_sid == "*":
+        return _handle_checkpoints(args, **kw)
+    sid = str(raw_sid or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
     if core is not None and callable(getattr(core, "get_crl_status", None)):
         return json.dumps(core.get_crl_status(session_id=sid), ensure_ascii=False)
     from ..crl import new_crl_state, policy_from_config

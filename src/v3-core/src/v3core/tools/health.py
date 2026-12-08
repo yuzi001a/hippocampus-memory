@@ -1,6 +1,6 @@
 """v3_health - 三链路 + PG + embed + cron 健康检查"""
 from __future__ import annotations
-import contextlib, json, logging, time
+import contextlib, json, logging, re, time
 from pathlib import Path
 from typing import Any
 
@@ -191,6 +191,65 @@ def _prefetch_lease_probe(view: _PrefetchPgView) -> tuple[bool, str | None]:
         return False, _safe_err(e)[:200]
 
 
+_PROBE_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{2,24}|[\u4e00-\u9fff]{2,12}")
+
+
+def _extract_probe_token(raw: Any) -> str:
+    """Extract a short non-numeric probe token from a string row; ignore non-strings."""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if len(text) < 2:
+        return ""
+    for m in _PROBE_TOKEN_RE.finditer(text):
+        tok = m.group(0).strip("-_")
+        if len(tok) >= 2 and not tok.isdigit():
+            return tok
+    return ""
+
+
+def _select_probe_query(conn: Any) -> tuple[str, str]:
+    """Sample a real term from ``topics`` or ``explicit_memories`` when populated."""
+    if conn is None or not callable(getattr(conn, "cursor", None)):
+        return "health check", "fallback"
+    probes = (
+        (
+            "topics",
+            "SELECT title FROM public.topics "
+            "WHERE status = 'active' AND length(btrim(COALESCE(title, ''))) >= 2 "
+            "LIMIT 1",
+        ),
+        (
+            "explicit_memories",
+            "SELECT content FROM public.explicit_memories "
+            "WHERE status = 'active' AND length(btrim(COALESCE(content, ''))) >= 2 "
+            "LIMIT 1",
+        ),
+    )
+    for source, sql in probes:
+        cur = None
+        try:
+            cur = conn.cursor()
+            cur.execute(sql)
+            row = cur.fetchone()
+            tok = _extract_probe_token(row[0] if row else None)
+            if tok:
+                return tok, source
+        except Exception:
+            if getattr(conn, "autocommit", True) is False and callable(getattr(conn, "rollback", None)):
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        finally:
+            if cur is not None and callable(getattr(cur, "close", None)):
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+    return "health check", "fallback"
+
+
 def _prefetch_self_check(pg: Any, pool: Any, *, pg_connected: bool) -> dict:
     """Run prefetch once and report honestly whether it ever reached PG.
 
@@ -202,27 +261,39 @@ def _prefetch_self_check(pg: Any, pool: Any, *, pg_connected: bool) -> dict:
     """
     from ..prefetch import prefetch
 
+    probe_query, probe_source = "health check", "fallback"
     view = None
     if pool is not None and pg is not None:
         if pg_connected:
             with pg.lease() as pf_conn:
+                probe_query, probe_source = _select_probe_query(pf_conn)
                 view = _PrefetchPgView(pf_conn)
-                hits = prefetch("health check", limit=1, pg=view)
+                hits = prefetch(probe_query, limit=1, pg=view)
                 leases = int(getattr(view, "lease_acquisitions", 0) or 0)
         else:
-            hits = prefetch("health check", limit=1, pg=None)
+            hits = prefetch(probe_query, limit=1, pg=None)
             leases = None
     else:
         pg_conn = pg if pg_connected else None
-        hits = prefetch("health check", limit=1, pg=pg_conn)
+        if pg_conn is not None:
+            probe_query, probe_source = _select_probe_query(pg_conn)
+        hits = prefetch(probe_query, limit=1, pg=pg_conn)
         leases = None
 
-    out: dict = {"working": True, "hit_count": len(hits)}
+    out: dict = {
+        "working": True,
+        "hit_count": len(hits),
+        "probe_query": probe_query,
+        "probe_source": probe_source,
+    }
     if view is not None:
         out["leases_during_prefetch"] = leases
-        if leases == 0:
+        if leases > 0:
+            out["lease_probe_ok"] = True
+        else:
             ok, err = _prefetch_lease_probe(view)
             out["lease_probe"] = {"ok": ok}
+            out["lease_probe_ok"] = bool(ok)
             if not ok:
                 out["lease_probe"]["error"] = err
                 out["working"] = False
