@@ -2104,7 +2104,13 @@ def apply_topic_v2_ranking_guard(
 
 @contextlib.contextmanager
 def _pg_conn_ctx(pg: Any):
-    """Yield an active DB connection from either ``pg.lease()`` or ``pg._connect()``."""
+    """Use the session holding our writer lock; otherwise take a normal lease."""
+    from .memory_scope import _held_advisory_connection
+
+    held = _held_advisory_connection(pg)
+    if held is not None:
+        yield held
+        return
     if pg is None:
         yield None
         return
@@ -2249,15 +2255,39 @@ def _warn_missing_pg_claims_once(context: str) -> None:
         )
 
 
-def _has_pg_claims_tables(cur: Any) -> bool:
-    """Return True when both ``public.topic_claims`` and ``public.topic_claim_evidence`` exist."""
+class _TopicWriteBusy(RuntimeError):
+    """Another writer owns this database's topic mutation session."""
+
+
+@contextlib.contextmanager
+def _topic_write_guard(pg: Any, state_dir: str | Path | None = None, *, skip_if_busy: bool = False):
+    """Same lock order for all Topic V2 writers, including separate profiles."""
+    from .memory_scope import pg_advisory_lock
+
+    with contextlib.ExitStack() as stack:
+        if state_dir is not None:
+            root = Path(state_dir)
+            stack.enter_context(_get_state_dir_lock(root))
+            stack.enter_context(_state_dir_file_lock(root))
+        acquired = stack.enter_context(pg_advisory_lock(pg, "v3core:topic_v2:consolidate", strict=True))
+        if not acquired and not skip_if_busy:
+            raise _TopicWriteBusy("pg_advisory_lock_busy: another topic writer is active; retry")
+        yield acquired
+
+
+def _has_pg_claims_tables(cur: Any, *, strict: bool = False) -> bool:
+    """Missing both tables is legacy mode; a broken authority is not legacy."""
     try:
         cur.execute(
             "SELECT to_regclass('public.topic_claims'), to_regclass('public.topic_claim_evidence')"
         )
         row = cur.fetchone()
+        if strict and (row is None or len(row) != 2 or bool(row[0]) != bool(row[1])):
+            raise RuntimeError("Incomplete Topic V2 claims/evidence schema; refusing to write")
         return bool(row and len(row) >= 2 and row[0] and row[1])
     except Exception:
+        if strict:
+            raise
         return False
 
 
@@ -2394,6 +2424,83 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
                     (scid, tid, rep_qid),
                 )
     return upserted_claims
+
+
+def _load_writer_dossiers(
+    cur: Any, conn: Any, path: Path, consolidator: TopicConsolidatorV2, *, has_pg_claims: bool,
+) -> tuple[list[TopicDossier], set[str], str]:
+    """Select ONE owner per topic under the DB writer guard.
+
+    A legacy dossier is a migration input *only* for a matching active PG
+    topic with no relational claims. Neither a deleted topic nor an older
+    claim can reappear merely because another machine kept a JSON file.
+    """
+    mirror_status = "ok"
+    try:
+        local = load_dossiers(path)
+    except (OSError, ValueError, TypeError):
+        if not has_pg_claims:
+            raise  # This may be the only structured copy on a pre-claims install.
+        local = []
+        mirror_status = "unreadable_mirror_preserved"
+
+    if not has_pg_claims and local:
+        return local, set(), mirror_status
+
+    query = (
+        "SELECT topic_id, title, COALESCE(summary, ''), COALESCE(body, ''), "
+        "keywords, status, embedding"
+    )
+    try:
+        cur.execute(query + ", COALESCE(embed_model, '') FROM topics WHERE status='active'")
+    except Exception as exc:
+        if getattr(exc, "pgcode", "") != "42703":  # undefined_column, old DB only
+            raise
+        if getattr(conn, "autocommit", None) is not True:
+            conn.rollback()
+        cur.execute(query + " FROM topics WHERE status='active'")
+    rows = [
+        dict(topic_id=r[0], title=r[1] or "", summary=r[2] or "", body=r[3] or "",
+             keywords=list(r[4] or []), status=r[5] or "active",
+             embedding=_parse_pg_emb(r[6]), embed_model=(r[7] or "") if len(r) > 7 else "")
+        for r in cur.fetchall() or []
+    ]
+    if not has_pg_claims:
+        return consolidator.seed_from_legacy_topics(rows), set(), mirror_status
+
+    authoritative, legacy = _load_dossiers_from_pg_claims(cur, rows)
+    if legacy and mirror_status == "unreadable_mirror_preserved":
+        raise RuntimeError("Unreadable legacy dossier; repair the mirror before migrating unstructured topics")
+
+    # A local-only dossier might be an unmigrated legacy record OR a stale
+    # snapshot of a deleted topic. Neither insert it nor overwrite its only copy.
+    local_by_id = {d.topic_id: d for d in local}
+    if local_by_id.keys() - {r["topic_id"] for r in rows}:
+        mirror_status = "unmatched_legacy_mirror_preserved"
+
+    by_id = {d.topic_id: d for d in authoritative}
+    migrate: set[str] = set()
+    for row in legacy:
+        tid = row["topic_id"]
+        old = local_by_id.get(tid)
+        if not old and authoritative and parse_topic_v2_header(row["body"]) is None:
+            # Once relational topics exist, an unrelated unstructured card is
+            # not a new Topic V2 claim solely because it shares the topics table.
+            continue
+        if old and (old.current_claims or old.superseded_claims):
+            # Existing structured claims/links are richer than a rendered body.
+            # PG owns the topic's identity and editable metadata.
+            old.title, old.summary, old.keywords = row["title"], row["summary"], row["keywords"]
+            old.status, old.embedding, old.embed_model = row["status"], row["embedding"], row["embed_model"]
+            by_id[tid] = old
+        else:
+            seeds = consolidator.seed_from_legacy_topics([row])
+            if not seeds:
+                continue
+            by_id[tid] = seeds[0]
+        if by_id[tid].current_claims or by_id[tid].superseded_claims:
+            migrate.add(tid)
+    return [by_id[r["topic_id"]] for r in rows if r["topic_id"] in by_id], migrate, mirror_status
 
 
 def _load_dossiers_from_pg_claims(
@@ -2887,34 +2994,26 @@ def consolidate_pg_incremental(
     if pg is None:
         raise ValueError("consolidate_pg_incremental requires a non-None PG store")
 
-    root = Path(state_dir)
-    state_path = root / "topic_v2_state.json"
-    dossiers_path = root / "topic_v2_dossiers.json"
-    dir_lock = _get_state_dir_lock(root)
-
-    with dir_lock, _state_dir_file_lock(root):
-        from .memory_scope import pg_advisory_lock
-
-        with pg_advisory_lock(pg, "v3core:topic_v2:consolidate") as lock_acquired:
-            if not lock_acquired:
-                return {
-                    "processed_qas": 0,
-                    "topics_touched": 0,
-                    "skipped_reason": "pg_advisory_lock_busy",
-                }
-            return _consolidate_pg_incremental_locked(
-                pg,
-                embed_fn=embed_fn,
-                llm_fn=llm_fn,
-                state_dir=state_dir,
-                dry_run=dry_run,
-                batch_limit=batch_limit,
-                embed_model=embed_model,
-                backfill_history=backfill_history,
-                pending_answer_grace_s=pending_answer_grace_s,
-                max_qa_failures=max_qa_failures,
-                max_truncation_failures=max_truncation_failures,
-            )
+    with _topic_write_guard(pg, state_dir, skip_if_busy=True) as lock_acquired:
+        if not lock_acquired:
+            return {
+                "processed_qas": 0,
+                "topics_touched": 0,
+                "skipped_reason": "pg_advisory_lock_busy",
+            }
+        return _consolidate_pg_incremental_locked(
+            pg,
+            embed_fn=embed_fn,
+            llm_fn=llm_fn,
+            state_dir=state_dir,
+            dry_run=dry_run,
+            batch_limit=batch_limit,
+            embed_model=embed_model,
+            backfill_history=backfill_history,
+            pending_answer_grace_s=pending_answer_grace_s,
+            max_qa_failures=max_qa_failures,
+            max_truncation_failures=max_truncation_failures,
+        )
 
 
 def _consolidate_pg_incremental_locked(
@@ -2945,7 +3044,7 @@ def _consolidate_pg_incremental_locked(
             llm_fn=llm_fn,
             embed_model=eff_embed_model,
         )
-        dossiers = load_dossiers(dossiers_path)
+        mirror_status = "ok"
         reembedded_dossiers: set[str] = set()
         claims_backfill_ids: set[str] = set()
         has_pg_claims = False
@@ -2967,7 +3066,7 @@ def _consolidate_pg_incremental_locked(
             if conn is None:
                 raise RuntimeError("consolidate_pg_incremental: failed to obtain PG connection")
             with conn.cursor() as cur:
-                has_pg_claims = _has_pg_claims_tables(cur)
+                has_pg_claims = _has_pg_claims_tables(cur, strict=True)
                 has_pg_state = _has_pg_state_table(cur)
                 if not has_pg_claims or not has_pg_state:
                     _warn_missing_pg_claims_once("consolidate_pg_incremental")
@@ -3062,58 +3161,9 @@ def _consolidate_pg_incremental_locked(
                     )
                     initialized_baseline = True
 
-                if not dossiers:
-                    try:
-                        try:
-                            cur.execute(
-                                "SELECT topic_id, title, COALESCE(summary, ''), COALESCE(body, ''), "
-                                "keywords, status, embedding, COALESCE(embed_model, '') "
-                                "FROM topics WHERE status='active'"
-                            )
-                        except Exception:
-                            cur.execute(
-                                "SELECT topic_id, title, COALESCE(summary, ''), COALESCE(body, ''), "
-                                "keywords, status, embedding FROM topics WHERE status='active'"
-                            )
-                        topic_rows = []
-                        for row in cur.fetchall() or []:
-                            topic_rows.append(
-                                {
-                                    "topic_id": row[0],
-                                    "title": row[1] or "",
-                                    "summary": row[2] or "",
-                                    "body": row[3] or "",
-                                    "keywords": list(row[4] or []) if isinstance(row[4], (list, tuple)) else [],
-                                    "status": row[5] or "active",
-                                    "embedding": _parse_pg_emb(row[6]),
-                                    "embed_model": str(row[7] or "") if len(row) > 7 else "",
-                                }
-                            )
-                        if topic_rows:
-                            if has_pg_claims:
-                                pg_dossiers, rem_legacy = _load_dossiers_from_pg_claims(cur, topic_rows)
-                                dossiers = list(pg_dossiers)
-                                if rem_legacy:
-                                    seeded = consolidator.seed_from_legacy_topics(rem_legacy)
-                                    dossiers.extend(seeded)
-                                    claims_backfill_ids.update(d.topic_id for d in seeded)
-                            else:
-                                dossiers = consolidator.seed_from_legacy_topics(topic_rows)
-                    except Exception:
-                        dossiers = []
-                elif has_pg_claims:
-                    # Lossless JSON -> PG migration: backfill any dossier whose claims are not yet in PG.
-                    try:
-                        tids = [d.topic_id for d in dossiers if d.current_claims or d.superseded_claims]
-                        if tids:
-                            cur.execute(
-                                "SELECT DISTINCT topic_id FROM public.topic_claims WHERE topic_id = ANY(%s)",
-                                (tids,),
-                            )
-                            present = {str(r[0]) for r in (cur.fetchall() or []) if r and r[0]}
-                            claims_backfill_ids.update(tid for tid in tids if tid not in present)
-                    except Exception:
-                        pass
+                dossiers, claims_backfill_ids, mirror_status = _load_writer_dossiers(
+                    cur, conn, dossiers_path, consolidator, has_pg_claims=has_pg_claims
+                )
 
                 due_reprocess_ids = [rid for rid in reprocess_qa_ids if rid <= last_qa_id][: max(int(batch_limit), 1)]
                 if due_reprocess_ids:
@@ -3261,6 +3311,7 @@ def _consolidate_pg_incremental_locked(
                 "upserted_claims": 0,
                 "migrated_claim_topics": 0,
                 "claims_store": claims_store,
+                "mirror_status": mirror_status,
                 "initialized_baseline": initialized_baseline,
                 "pending_incomplete_qa_ids": pending_incomplete_qa_ids,
                 "failed_qa_ids": [],
@@ -3627,7 +3678,14 @@ def _consolidate_pg_incremental_locked(
                             raise
                     if not manual_tx and callable(getattr(conn, "commit", None)):
                         conn.commit()
-            save_dossiers(dossiers_path, updated_dossiers)
+            if mirror_status == "ok":
+                try:
+                    save_dossiers(dossiers_path, updated_dossiers)
+                except OSError:
+                    if not has_pg_claims:
+                        raise
+                    mirror_status = "committed_mirror_refresh_failed"
+                    logger.warning("Topic V2 claims committed; optional dossier mirror refresh failed")
             _atomic_write_json(
                 state_path,
                 {
@@ -3656,6 +3714,7 @@ def _consolidate_pg_incremental_locked(
             "upserted_claims": 0 if dry_run else upserted_claims,
             "migrated_claim_topics": 0 if dry_run else len(claims_backfill_ids),
             "claims_store": claims_store,
+            "mirror_status": mirror_status,
             "initialized_baseline": initialized_baseline,
             "pending_incomplete_qa_ids": pending_incomplete_qa_ids,
             "failed_qa_ids": list(report.failed_qa_ids),
@@ -4784,9 +4843,7 @@ def backfill_claims_effective_at(
         if dry_run:
             yield True
             return
-        from .memory_scope import pg_advisory_lock
-
-        with pg_advisory_lock(pg, "v3core:topic_v2:consolidate") as acquired:
+        with _topic_write_guard(pg, skip_if_busy=True) as acquired:
             yield acquired
 
     try:
@@ -4910,6 +4967,61 @@ def backfill_claims_effective_at(
         return {"available": False, "reason": str(exc)[:120], "dry_run": bool(dry_run)}
 
 
+@contextlib.contextmanager
+def _compaction_cursor(conn: Any, *, dry_run: bool):
+    """Commit or roll back the complete apply, including its public projections."""
+    with conn.cursor() as cur:
+        if dry_run:
+            yield cur
+            return
+        manual_tx = getattr(conn, "autocommit", False) is True
+        if manual_tx:
+            cur.execute("BEGIN")
+        try:
+            yield cur
+            if manual_tx:
+                cur.execute("COMMIT")
+            else:
+                conn.commit()
+        except BaseException:
+            if manual_tx:
+                cur.execute("ROLLBACK")
+            else:
+                conn.rollback()
+            raise
+
+
+def _refresh_compacted_topic_projection(cur: Any, tid: str) -> None:
+    """Render only an existing active parent; never recreate old/deleted topics."""
+    cur.execute(
+        "SELECT title, body FROM public.topics "
+        "WHERE topic_id = %s AND status = 'active' FOR UPDATE",
+        (tid,),
+    )
+    parent = cur.fetchone()
+    if parent is None:
+        return
+    title, old_body = parent
+    rows, _ = _load_dossiers_from_pg_claims(
+        cur, [{"topic_id": tid, "title": title, "body": old_body}]
+    )
+    if len(rows) != 1:
+        raise RuntimeError("Compacted topic has no relational dossier")
+    dossier = rows[0]
+    # Compaction is maintenance, not new evidence. The loser's superseded_at
+    # is the operation time; don't let it become the evidence watermark.
+    old_hdr = parse_topic_v2_header(old_body or "") or {}
+    dossier.last_evidence_at = str(old_hdr.get("last_at") or "") if old_hdr else max(
+        (c.updated_at for c in dossier.current_claims if c.updated_at), default=""
+    )
+    dossier.summary = "；".join(c.text for c in dossier.current_claims[-2:] if c.text)[:240]
+    cur.execute(
+        "UPDATE public.topics SET body = %s, summary = %s, updated_at = NOW() "
+        "WHERE topic_id = %s AND status = 'active'",
+        (dossier.render_current_body(include_header=True), dossier.summary, tid),
+    )
+
+
 def compact_bloated_topics(
     pg: Any,
     *,
@@ -4926,18 +5038,9 @@ def compact_bloated_topics(
     max_t = max(1, min(500, int(max_topics or 50)))
     tid_filter = str(topic_id or "").strip()
 
-    @contextlib.contextmanager
-    def _maybe_lock():
-        if dry_run:
-            yield True
-            return
-        from .memory_scope import pg_advisory_lock
-
-        with pg_advisory_lock(pg, "v3core:topic_v2:consolidate") as acquired:
-            yield acquired
-
     try:
-        with _maybe_lock() as lock_acquired:
+        guard = contextlib.nullcontext(True) if dry_run else _topic_write_guard(pg, skip_if_busy=True)
+        with guard as lock_acquired:
             if not dry_run and not lock_acquired:
                 return {
                     "available": True,
@@ -4954,15 +5057,18 @@ def compact_bloated_topics(
             with _pg_conn_ctx(pg) as conn:
                 if conn is None:
                     return {"available": False, "reason": "pg_unavailable", "dry_run": bool(dry_run)}
-                with conn.cursor() as cur:
+                with _compaction_cursor(conn, dry_run=dry_run) as cur:
                     cur.execute(
                         "SELECT to_regclass('public.topic_claims'), "
-                        "to_regclass('public.topic_claim_evidence')"
+                        "to_regclass('public.topic_claim_evidence'), to_regclass('public.topics')"
                     )
                     reg = cur.fetchone()
                     if not reg or reg[0] is None:
                         return {"available": False, "reason": "topic_claims_missing", "dry_run": bool(dry_run)}
                     has_evidence = reg[1] is not None
+                    has_topics = reg[2] is not None
+                    if not dry_run and not has_evidence:
+                        return {"available": False, "reason": "topic_claim_evidence_missing", "dry_run": False}
 
                     if tid_filter:
                         target_tids = [tid_filter]
@@ -5046,8 +5152,8 @@ def compact_bloated_topics(
                                         "    supersede_reason = 'compacted_duplicate', "
                                         "    superseded_at = NOW(), "
                                         "    updated_at = NOW() "
-                                        "WHERE claim_id = %s AND status = 'active'",
-                                        (winner_id, loser_id),
+                                        "WHERE claim_id = %s AND topic_id = %s AND status = 'active'",
+                                        (winner_id, loser_id, tid),
                                     )
                                     claims_superseded += int(getattr(cur, "rowcount", 0) or 0)
                                     if has_evidence:
@@ -5056,14 +5162,13 @@ def compact_bloated_topics(
                                             "(claim_id, topic_id, qa_id, relation) "
                                             "SELECT %s, topic_id, qa_id, relation "
                                             "FROM public.topic_claim_evidence "
-                                            "WHERE claim_id = %s "
+                                            "WHERE claim_id = %s AND topic_id = %s "
                                             "ON CONFLICT (claim_id, qa_id, relation) DO NOTHING",
-                                            (winner_id, loser_id),
+                                            (winner_id, loser_id, tid),
                                         )
                                         evidence_migrated += int(getattr(cur, "rowcount", 0) or 0)
-
-                    if not dry_run and claims_superseded > 0 and not getattr(conn, "autocommit", False):
-                        conn.commit()
+                            if has_topics:
+                                _refresh_compacted_topic_projection(cur, tid)
 
                     return {
                         "available": True,

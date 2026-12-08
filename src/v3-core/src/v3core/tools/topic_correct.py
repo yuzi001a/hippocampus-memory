@@ -430,13 +430,12 @@ def _upsert_pg_topic(
     emb,
     fp: str,
     status: str = "active",
-) -> None:
+    create_only: bool = False,
+) -> bool:
     emb_str = "[" + ",".join(str(float(x)) for x in emb) + "]" if emb else None
     kw_list = [str(k) for k in (keywords or []) if str(k).strip()]
-    cur.execute(
-        "INSERT INTO public.topics "
-        "(topic_id, title, summary, body, keywords, status, embed_model, embedding, updated_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s::vector, NOW()) "
+    # A manual create uses a short, deterministic ID. A collision is never an edit.
+    conflict = "ON CONFLICT (topic_id) DO NOTHING" if create_only else (
         "ON CONFLICT (topic_id) DO UPDATE SET "
         "title = EXCLUDED.title, "
         "summary = EXCLUDED.summary, "
@@ -445,18 +444,96 @@ def _upsert_pg_topic(
         "status = EXCLUDED.status, "
         "embed_model = COALESCE(NULLIF(EXCLUDED.embed_model, ''), public.topics.embed_model), "
         "embedding = COALESCE(EXCLUDED.embedding, public.topics.embedding), "
-        "updated_at = NOW()",
+        "updated_at = NOW()"
+    )
+    cur.execute(
+        "INSERT INTO public.topics "
+        "(topic_id, title, summary, body, keywords, status, embed_model, embedding, updated_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s::vector, NOW()) " + conflict,
         (topic_id, title, summary, body, kw_list, status, str(fp or ""), emb_str),
     )
+    return not create_only or cur.rowcount == 1
 
 
 def _pg_table_exists(cur, qualified_name: str) -> bool:
-    try:
-        cur.execute("SELECT to_regclass(%s)", (qualified_name,))
+    cur.execute("SELECT to_regclass(%s)", (qualified_name,))
+    row = cur.fetchone()
+    if not row:
+        raise RuntimeError(f"could not inspect {qualified_name}")
+    return bool(row[0])
+
+
+def _read_admin_topics(cur, topic_ids, path, *, migrate_legacy=True):
+    """Hydrate requested rows, never relational claims from a filesystem mirror.
+
+    JSON is writable only on installations without claim tables. With those tables
+    present a legacy dossier is a migration input only for an existing PG topic
+    positively found to have zero claim rows. SQL errors are not empty results.
+    """
+    from ..topic_v2 import (
+        TopicConsolidatorV2, _has_pg_claims_tables, _load_dossiers_from_pg_claims, load_dossiers,
+    )
+
+    relational = _has_pg_claims_tables(cur, strict=True)
+    rows = {}
+    for tid in topic_ids:
+        cur.execute(
+            "SELECT topic_id, title, summary, body, keywords, status FROM public.topics WHERE topic_id = %s",
+            (tid,),
+        )
         row = cur.fetchone()
-        return bool(row and row[0])
-    except Exception:
-        return False
+        if row is not None:
+            rows[tid] = row
+    if not relational:
+        legacy = load_dossiers(path)
+        return rows, {d.topic_id: d for d in legacy}, legacy
+    values = [dict(zip(("topic_id", "title", "summary", "body", "keywords", "status"), row))
+              for row in rows.values()]
+    hydrated, pending = _load_dossiers_from_pg_claims(cur, values)
+    by_id = {d.topic_id: d for d in hydrated}
+    if pending and migrate_legacy:
+        local = {d.topic_id: d for d in load_dossiers(path)}
+        unseeded = []
+        for row in pending:
+            tid = row["topic_id"]
+            d = local.get(tid)
+            if d is not None and (d.current_claims or d.superseded_claims):
+                # Claim/evidence history exists only here; ordinary fields belong to PG.
+                d.title = str(row["title"] or tid)
+                d.summary = str(row["summary"] or "")
+                d.keywords = list(row["keywords"] or [])
+                d.status = str(row["status"] or "active")
+                by_id[tid] = d
+            else:
+                unseeded.append(row)
+        for d in TopicConsolidatorV2(embed_fn=lambda _: []).seed_from_legacy_topics(unseeded):
+            by_id[d.topic_id] = d
+    return rows, by_id, None
+
+
+def _sync_admin_dossier(cur, dossier, *, creating=False):
+    """A normal claim upsert may not implicitly take an ID owned by another topic.
+
+    A merge explicitly reparents its source rows first. In particular, recreating
+    its old source must not take those deterministic claim IDs back. This preflight
+    and the upserts run in the same transaction under the database writer guard.
+    """
+    from ..topic_v2 import _stable_claim_id, _sync_dossiers_to_pg_claims
+
+    ids = [
+        _stable_claim_id(dossier.topic_id, c.claim_id, c.text, status, c.evidence_qa_ids)
+        for status, claims in (("active", dossier.current_claims), ("superseded", dossier.superseded_claims))
+        for c in claims
+    ]
+    if creating:
+        cur.execute("SELECT 1 FROM public.topic_claims WHERE claim_id = ANY(%s) OR topic_id = %s LIMIT 1",
+                    (ids, dossier.topic_id))
+    else:
+        cur.execute("SELECT 1 FROM public.topic_claims WHERE claim_id = ANY(%s) AND topic_id <> %s LIMIT 1",
+                    (ids, dossier.topic_id))
+    if cur.fetchone() is not None:
+        raise RuntimeError("Topic V2 claim ID is already in use; refusing to overwrite existing history")
+    _sync_dossiers_to_pg_claims(cur, [dossier])
 
 
 def _pg_tx_exec(pg, fn):
@@ -487,10 +564,8 @@ def _pg_tx_exec(pg, fn):
 
 def _pg_edit(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_model: str = "") -> dict:
     from ..topic_v2 import (
-        _get_state_dir_lock,
-        _state_dir_file_lock,
+        _topic_write_guard,
         encode_topic_v2_header,
-        load_dossiers,
         parse_topic_v2_header,
         save_dossiers,
         strip_topic_v2_header,
@@ -502,41 +577,36 @@ def _pg_edit(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_model
     if not topic_id or field not in ("title", "summary", "body") or not new_content.strip():
         return {"success": False, "error": "缺少或无效参数 topic_id / field / new_content"}
 
-    with _get_state_dir_lock(state_dir), _state_dir_file_lock(state_dir):
+    with _topic_write_guard(pg, state_dir):
         dossiers_path = state_dir / "topic_v2_dossiers.json"
-        dossiers = load_dossiers(dossiers_path)
-        by_id = {d.topic_id: d for d in dossiers}
-
-        def _read_existing(cur):
-            cur.execute(
-                "SELECT title, summary, body, keywords, status FROM public.topics WHERE topic_id = %s",
-                (topic_id,),
-            )
-            return cur.fetchone()
-
-        row = _pg_tx_exec(pg, _read_existing)
+        rows, by_id, legacy = _pg_tx_exec(
+            pg, lambda cur: _read_admin_topics(cur, [topic_id], dossiers_path, migrate_legacy=False)
+        )
+        row = rows.get(topic_id)
         if not row:
             return {"success": False, "error": f"主题 {topic_id} 不存在"}
 
-        title = str(row[0] or "")
-        summary = str(row[1] or "")
-        body = str(row[2] or "")
-        keywords = [str(k) for k in (row[3] or [])]
-        status = str(row[4] or "active")
+        _, row_title, row_summary, row_body, row_keywords, row_status = row
+        title = str(row_title or "")
+        summary = str(row_summary or "")
+        body = str(row_body or "")
+        keywords = list(row_keywords or [])
+        status = str(row_status or "active")
 
         if field == "title":
             title = new_content.strip()[:200]
         elif field == "summary":
             summary = new_content.strip()[:1000]
         else:
+            # The operator edits prose, not the evidence lineage in a v2 header.
+            # Prefer the relational projection; on a legacy row retain its PG header.
+            dossier = by_id.get(topic_id) if legacy is None else None
             existing_hdr = parse_topic_v2_header(body)
-            clean_new = new_content[:8000]
-            if existing_hdr is not None and not clean_new.lstrip().startswith("<!-- topic_v2:"):
-                dossier = by_id.get(topic_id)
-                if dossier is not None:
-                    hdr = encode_topic_v2_header(dossier)
-                else:
-                    hdr = f"<!-- topic_v2:{json.dumps(existing_hdr, separators=(',', ':'), ensure_ascii=False)} -->"
+            clean_new = strip_topic_v2_header(new_content.lstrip())[:8000]
+            if dossier is not None:
+                body = f"{encode_topic_v2_header(dossier)}\n{clean_new}"
+            elif existing_hdr is not None:
+                hdr = f"<!-- topic_v2:{json.dumps(existing_hdr, separators=(',', ':'), ensure_ascii=False)} -->"
                 body = f"{hdr}\n{clean_new}"
             else:
                 body = clean_new
@@ -560,13 +630,13 @@ def _pg_edit(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_model
         _pg_tx_exec(pg, _apply)
 
         dossier = by_id.get(topic_id)
-        if dossier is not None:
+        if legacy is not None and dossier is not None:
             dossier.title = title
             dossier.summary = summary
             if emb is not None:
                 dossier.embedding = emb
                 dossier.embed_model = fp
-            save_dossiers(dossiers_path, dossiers)
+            save_dossiers(dossiers_path, legacy)
 
         return {
             "success": True,
@@ -594,14 +664,8 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
     from ..topic_v2 import (
         SupersededClaim,
         TopicClaim,
-        TopicDossier,
-        _get_state_dir_lock,
-        _has_pg_claims_tables,
-        _load_dossiers_from_pg_claims,
+        _topic_write_guard,
         _stable_claim_id,
-        _state_dir_file_lock,
-        _sync_dossiers_to_pg_claims,
-        load_dossiers,
         save_dossiers,
     )
 
@@ -620,51 +684,15 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
     if eff_err is not None:
         return {"success": False, "error": eff_err}
 
-    with _get_state_dir_lock(state_dir), _state_dir_file_lock(state_dir):
+    with _topic_write_guard(pg, state_dir):
         dossiers_path = state_dir / "topic_v2_dossiers.json"
-        dossiers = load_dossiers(dossiers_path)
-        by_id = {d.topic_id: d for d in dossiers}
-
-        def _load_target(cur):
-            cur.execute(
-                "SELECT topic_id, title, summary, body, keywords, status FROM public.topics WHERE topic_id = %s",
-                (topic_id,),
-            )
-            trow = cur.fetchone()
-            if not trow:
-                return None, False
-            has_claims = _has_pg_claims_tables(cur)
-            reconstructed = None
-            if has_claims:
-                rec_list, _ = _load_dossiers_from_pg_claims(
-                    cur,
-                    [{
-                        "topic_id": trow[0],
-                        "title": trow[1],
-                        "summary": trow[2],
-                        "body": trow[3],
-                        "keywords": trow[4] or [],
-                        "status": trow[5] or "active",
-                    }],
-                )
-                if rec_list:
-                    reconstructed = rec_list[0]
-            return (trow, reconstructed), has_claims
-
-        loaded, _has_claims = _pg_tx_exec(pg, _load_target)
-        if loaded is None:
+        rows, by_id, legacy = _pg_tx_exec(pg, lambda cur: _read_admin_topics(cur, [topic_id], dossiers_path))
+        trow = rows.get(topic_id)
+        if trow is None:
             return {"success": False, "error": f"主题 {topic_id} 不存在"}
-        trow, reconstructed = loaded
-        dossier = reconstructed or by_id.get(topic_id)
+        dossier = by_id.get(topic_id)
         if dossier is None:
             return {"success": False, "error": f"主题 {topic_id} 尚未结构化为 Topic V2 dossier"}
-        if dossier.topic_id not in by_id:
-            dossiers.append(dossier)
-            by_id[dossier.topic_id] = dossier
-        else:
-            idx = dossiers.index(by_id[dossier.topic_id])
-            dossiers[idx] = dossier
-            by_id[dossier.topic_id] = dossier
 
         target_claim = None
         if claim_id:
@@ -757,11 +785,12 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
                 fp=fp,
                 status=dossier.status or "active",
             )
-            if _has_pg_claims_tables(cur):
-                _sync_dossiers_to_pg_claims(cur, [dossier])
+            if legacy is None:
+                _sync_admin_dossier(cur, dossier)
 
         _pg_tx_exec(pg, _commit_claim_fix)
-        save_dossiers(dossiers_path, dossiers)
+        if legacy is not None:
+            save_dossiers(dossiers_path, legacy)
 
         return {
             "success": True,
@@ -775,12 +804,7 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
 
 def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_model: str = "") -> dict:
     from ..topic_v2 import (
-        _get_state_dir_lock,
-        _has_pg_claims_tables,
-        _load_dossiers_from_pg_claims,
-        _state_dir_file_lock,
-        _sync_dossiers_to_pg_claims,
-        load_dossiers,
+        _topic_write_guard,
         save_dossiers,
         strip_topic_v2_header,
     )
@@ -792,49 +816,16 @@ def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mode
     if source == target:
         return {"success": False, "error": "源和目标不能是同一主题"}
 
-    with _get_state_dir_lock(state_dir), _state_dir_file_lock(state_dir):
+    with _topic_write_guard(pg, state_dir):
         dossiers_path = state_dir / "topic_v2_dossiers.json"
-        dossiers = load_dossiers(dossiers_path)
-        by_id = {d.topic_id: d for d in dossiers}
-
-        def _read_pair(cur):
-            cur.execute("SELECT topic_id, title, summary, body, keywords, status FROM public.topics WHERE topic_id = %s", (target,))
-            t_row = cur.fetchone()
-            cur.execute("SELECT topic_id, title, summary, body, keywords, status FROM public.topics WHERE topic_id = %s", (source,))
-            s_row = cur.fetchone()
-            rec_map = {}
-            if t_row and s_row and _has_pg_claims_tables(cur):
-                rec_list, _ = _load_dossiers_from_pg_claims(
-                    cur,
-                    [
-                        {
-                            "topic_id": r[0],
-                            "title": r[1],
-                            "summary": r[2],
-                            "body": r[3],
-                            "keywords": r[4] or [],
-                            "status": r[5] or "active",
-                        }
-                        for r in (t_row, s_row)
-                    ],
-                )
-                rec_map = {d.topic_id: d for d in rec_list}
-            return t_row, s_row, rec_map
-
-        t_row, s_row, rec_map = _pg_tx_exec(pg, _read_pair)
+        rows, by_id, legacy = _pg_tx_exec(pg, lambda cur: _read_admin_topics(cur, [target, source], dossiers_path))
+        t_row, s_row = rows.get(target), rows.get(source)
         if not t_row:
             return {"success": False, "error": f"目标主题 {target} 不存在"}
         if not s_row:
             return {"success": False, "error": f"源主题 {source} 不存在"}
 
-        t_dossier = rec_map.get(target) or by_id.get(target)
-        s_dossier = rec_map.get(source) or by_id.get(source)
-        if t_dossier is not None:
-            if target in by_id:
-                dossiers[dossiers.index(by_id[target])] = t_dossier
-            else:
-                dossiers.append(t_dossier)
-            by_id[target] = t_dossier
+        t_dossier, s_dossier = by_id.get(target), by_id.get(source)
         t_title = str(t_row[1] or "")
         t_summary = str(t_row[2] or "")
         t_body_clean = strip_topic_v2_header(str(t_row[3] or "")).strip()
@@ -880,7 +871,7 @@ def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mode
                 entry_cnt = int((cur.fetchone() or (0,))[0] or 0)
             else:
                 entry_cnt = 0
-            if _has_pg_claims_tables(cur):
+            if legacy is None:
                 cur.execute("UPDATE public.topic_claims SET topic_id = %s WHERE topic_id = %s", (target, source))
                 cur.execute(
                     "DELETE FROM public.topic_claim_evidence e "
@@ -892,7 +883,7 @@ def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mode
                 )
                 cur.execute("UPDATE public.topic_claim_evidence SET topic_id = %s WHERE topic_id = %s", (target, source))
                 if t_dossier is not None:
-                    _sync_dossiers_to_pg_claims(cur, [t_dossier])
+                    _sync_admin_dossier(cur, t_dossier)
             _upsert_pg_topic(
                 cur,
                 topic_id=target,
@@ -902,14 +893,14 @@ def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mode
                 keywords=merged_keywords,
                 emb=emb,
                 fp=fp,
-                status="active",
+                status=t_dossier.status if t_dossier is not None else str(t_row[5] or "active"),
             )
             cur.execute("DELETE FROM public.topics WHERE topic_id = %s", (source,))
             return entry_cnt
 
         total_entries = _pg_tx_exec(pg, _commit_merge)
-        next_dossiers = [d for d in dossiers if d.topic_id != source]
-        save_dossiers(dossiers_path, next_dossiers)
+        if legacy is not None:
+            save_dossiers(dossiers_path, [d for d in legacy if d.topic_id != source])
 
         return {
             "success": True,
@@ -927,12 +918,8 @@ def _pg_create(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mod
     from ..topic_v2 import (
         TopicClaim,
         TopicDossier,
-        _get_state_dir_lock,
-        _has_pg_claims_tables,
+        _topic_write_guard,
         _stable_claim_id,
-        _state_dir_file_lock,
-        _sync_dossiers_to_pg_claims,
-        load_dossiers,
         save_dossiers,
     )
 
@@ -951,9 +938,8 @@ def _pg_create(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mod
     claim_txt = body_in or summary
     cid = _stable_claim_id(topic_id, "", claim_txt, "active", ())
 
-    with _get_state_dir_lock(state_dir), _state_dir_file_lock(state_dir):
+    with _topic_write_guard(pg, state_dir):
         dossiers_path = state_dir / "topic_v2_dossiers.json"
-        dossiers = load_dossiers(dossiers_path)
         dossier = TopicDossier(
             topic_id=topic_id,
             title=title,
@@ -970,7 +956,11 @@ def _pg_create(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mod
             dossier.embed_model = fp
 
         def _commit_create(cur):
-            _upsert_pg_topic(
+            from ..topic_v2 import _has_pg_claims_tables, load_dossiers
+            legacy = None if _has_pg_claims_tables(cur, strict=True) else load_dossiers(dossiers_path)
+            if legacy is not None and any(d.topic_id == topic_id for d in legacy):
+                return False, None
+            inserted = _upsert_pg_topic(
                 cur,
                 topic_id=topic_id,
                 title=title,
@@ -980,14 +970,19 @@ def _pg_create(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mod
                 emb=emb,
                 fp=fp,
                 status="active",
+                create_only=True,
             )
-            if _has_pg_claims_tables(cur):
-                _sync_dossiers_to_pg_claims(cur, [dossier])
+            if not inserted:
+                return False, None
+            if legacy is None:
+                _sync_admin_dossier(cur, dossier, creating=True)
+            return True, legacy
 
-        _pg_tx_exec(pg, _commit_create)
-        dossiers = [d for d in dossiers if d.topic_id != topic_id]
-        dossiers.append(dossier)
-        save_dossiers(dossiers_path, dossiers)
+        created, legacy = _pg_tx_exec(pg, _commit_create)
+        if not created:
+            return {"success": False, "error": f"主题 {topic_id} 已存在"}
+        if legacy is not None:
+            save_dossiers(dossiers_path, [*legacy, dossier])
 
         return {
             "success": True,
@@ -1003,12 +998,8 @@ def _pg_add_entry(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_
     from datetime import timezone
     from ..topic_v2 import (
         TopicClaim,
-        _get_state_dir_lock,
-        _has_pg_claims_tables,
+        _topic_write_guard,
         _stable_claim_id,
-        _state_dir_file_lock,
-        _sync_dossiers_to_pg_claims,
-        load_dossiers,
         save_dossiers,
     )
 
@@ -1022,16 +1013,15 @@ def _pg_add_entry(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_
     source = str(entry.get("source") or "") or "manual_correction"
     entry_id = hashlib.md5(f"{topic_id}{q}{a}".encode("utf-8")).hexdigest()[:16]
 
-    with _get_state_dir_lock(state_dir), _state_dir_file_lock(state_dir):
+    with _topic_write_guard(pg, state_dir):
         dossiers_path = state_dir / "topic_v2_dossiers.json"
-        dossiers = load_dossiers(dossiers_path)
-        dossier = next((d for d in dossiers if d.topic_id == topic_id), None)
 
         def _commit_entry(cur):
-            cur.execute("SELECT title, summary, body, keywords FROM public.topics WHERE topic_id = %s", (topic_id,))
-            trow = cur.fetchone()
+            rows, by_id, legacy = _read_admin_topics(cur, [topic_id], dossiers_path)
+            trow = rows.get(topic_id)
             if not trow:
                 return None
+            dossier = by_id.get(topic_id)
             next_seq = 1
             if _pg_table_exists(cur, "public.topic_entries"):
                 cur.execute("SELECT COALESCE(MAX(seq), 0) FROM public.topic_entries WHERE topic_id = %s", (topic_id,))
@@ -1056,23 +1046,23 @@ def _pg_add_entry(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_
                 _upsert_pg_topic(
                     cur,
                     topic_id=topic_id,
-                    title=dossier.title or str(trow[0] or ""),
+                    title=dossier.title or str(trow[1] or ""),
                     summary=dossier.summary,
                     body=dossier.render_current_body(include_header=True),
-                    keywords=list(dossier.keywords or trow[3] or []),
+                    keywords=list(dossier.keywords or trow[4] or []),
                     emb=emb,
                     fp=fp,
-                    status="active",
+                    status=str(trow[5] or "active"),
                 )
-                if _has_pg_claims_tables(cur):
-                    _sync_dossiers_to_pg_claims(cur, [dossier])
-            return (str(trow[0] or ""), next_seq)
+                if legacy is None:
+                    _sync_admin_dossier(cur, dossier)
+            return (str(trow[1] or ""), next_seq, legacy if dossier is not None else None)
 
         res = _pg_tx_exec(pg, _commit_entry)
         if res is None:
             return {"success": False, "error": f"主题 {topic_id} 不存在"}
-        if dossier is not None:
-            save_dossiers(dossiers_path, dossiers)
+        if res[2] is not None:
+            save_dossiers(dossiers_path, res[2])
         return {
             "success": True,
             "engine": "pg_topic_v2",
@@ -1085,10 +1075,7 @@ def _pg_add_entry(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_
 
 def _pg_delete(args: dict, *, pg, state_dir) -> dict:
     from ..topic_v2 import (
-        _get_state_dir_lock,
-        _has_pg_claims_tables,
-        _state_dir_file_lock,
-        load_dossiers,
+        _topic_write_guard,
         save_dossiers,
     )
 
@@ -1096,11 +1083,12 @@ def _pg_delete(args: dict, *, pg, state_dir) -> dict:
     if not topic_id:
         return {"success": False, "error": "缺少 topic_id"}
 
-    with _get_state_dir_lock(state_dir), _state_dir_file_lock(state_dir):
+    with _topic_write_guard(pg, state_dir):
         dossiers_path = state_dir / "topic_v2_dossiers.json"
-        dossiers = load_dossiers(dossiers_path)
 
         def _commit_delete(cur):
+            from ..topic_v2 import _has_pg_claims_tables, load_dossiers
+            legacy = None if _has_pg_claims_tables(cur, strict=True) else load_dossiers(dossiers_path)
             cur.execute("SELECT title FROM public.topics WHERE topic_id = %s", (topic_id,))
             trow = cur.fetchone()
             if not trow:
@@ -1111,18 +1099,18 @@ def _pg_delete(args: dict, *, pg, state_dir) -> dict:
                 cur.execute("SELECT COUNT(*) FROM public.topic_entries WHERE topic_id = %s", (topic_id,))
                 entry_count = int((cur.fetchone() or (0,))[0] or 0)
                 cur.execute("DELETE FROM public.topic_entries WHERE topic_id = %s", (topic_id,))
-            if _has_pg_claims_tables(cur):
+            if legacy is None:
                 cur.execute("DELETE FROM public.topic_claim_evidence WHERE topic_id = %s", (topic_id,))
                 cur.execute("DELETE FROM public.topic_claims WHERE topic_id = %s", (topic_id,))
             cur.execute("DELETE FROM public.topics WHERE topic_id = %s", (topic_id,))
-            return title, entry_count
+            return title, entry_count, legacy
 
         deleted = _pg_tx_exec(pg, _commit_delete)
         if deleted is None:
             return {"success": False, "error": f"主题 {topic_id} 不存在"}
-        next_dossiers = [d for d in dossiers if d.topic_id != topic_id]
-        if len(next_dossiers) != len(dossiers):
-            save_dossiers(dossiers_path, next_dossiers)
+        legacy = deleted[2]
+        if legacy is not None and any(d.topic_id == topic_id for d in legacy):
+            save_dossiers(dossiers_path, [d for d in legacy if d.topic_id != topic_id])
         return {
             "success": True,
             "engine": "pg_topic_v2",
@@ -1168,6 +1156,7 @@ def handle_v3_topic_correct(args: dict, **kw) -> str:
     if pg is not None:
         from ..config import _resolve_data_dir
         from ..embedding import safe_embed_cfg
+        from ..topic_v2 import _TopicWriteBusy
 
         state_dir = _resolve_data_dir(cfg)
         embed_cfg = safe_embed_cfg(cfg) if cfg is not None else None
@@ -1189,6 +1178,10 @@ def handle_v3_topic_correct(args: dict, **kw) -> str:
             if result.get("success"):
                 _notify_recall_invalidation(core)
             return json.dumps(result, ensure_ascii=False)
+        except _TopicWriteBusy as e:
+            return json.dumps({
+                "success": False, "retryable": True, "skipped_reason": "pg_advisory_lock_busy", "error": _safe_err(e),
+            }, ensure_ascii=False)
         except Exception as e:
             return json.dumps({"success": False, "error": f"{action} 失败: {_safe_err(e)}"}, ensure_ascii=False)
 
