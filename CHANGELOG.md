@@ -7,6 +7,17 @@
 
 ---
 
+## [4.12.2] - 2026-12-10
+
+### 行为收敛：巩固路径默认关闭自动 `effective_at` 抽取（`topic_v2.auto_effective_at: false`，零 DDL）
+
+- **新增布尔开关 `topic_v2.auto_effective_at`（默认 `False`，`v3core.config_model` / `topic_v2` / `__init__` / `topic_maintain_tool`）**：
+  - 严格限定为布尔值（非法或枚举字符串 fail-closed 回落 `False`），覆盖 `V3Core.consolidate_topics_v2()`、`handle_v3_topic_maintain()` 与 `v3core.topic_v2` CLI 全入口；
+  - 默认 `off` 时，巩固写入路径（`_distill_with_llm()` 与 `_distill_deterministic()`）完全跳过 `extract_explicit_effective_at()` 全文/Q+A 扫描与 LLM `effective_at` 字段解析，结论 `effective_at` 恒为 `NULL`（`""`）。
+- **人工通道保持不变**：`v3_topic_correct(effective_at=...)` 与 `python -m v3core.topic_v2 --backfill-effective-at`（依然依赖 `extract_explicit_effective_at()`，**必须先 `--dry-run` 人工审核再 `--apply`**）继续按原契约工作。
+- **21 条对抗样本与默认关闭行为冻结进 CI（`test_v411_temporal_intelligence_and_compaction.py` / `test_topic_v2_pg_integration.py`）**：用 `xfail(strict=True)` 钉住开着模式下已暴露的 7 类自然语言漏网与 9 组已拦截负样本 + 5 组正样本，并新增默认 `off` 下写入 `0` 条 `effective_at` 的端到端断言。
+- **后续若需复活自动写入**：仅限显式配置开关 + `extract_explicit_effective_at` 引入原文逐字引用锚定与仅限 `claim_text`（禁用 Q+A 全文扫描）两项硬约束后再评估开启。
+
 ## [4.12.1] - 2026-12-10
 
 ### 修复：屏蔽标识符、否定提示词与代码段内的 `effective_at` 误抽取（零 DDL）

@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from v3core import __main__ as cli_main
 from v3core import _resolve_rerank_top_n
 from v3core.claim_recall import (
@@ -15,7 +17,13 @@ from v3core.claim_recall import (
     select_historical_superseded_claims,
     select_relevant_claims,
 )
-from v3core.config_model import RerankConfig, from_legacy_dict, validate_config
+from v3core.config_model import (
+    PrefetchConfig,
+    RerankConfig,
+    from_legacy_dict,
+    resolve_topic_v2_auto_effective_at,
+    validate_config,
+)
 from v3core.session_checkpoint import (
     SessionCheckpoint,
     delete_checkpoint,
@@ -276,7 +284,11 @@ def test_extract_explicit_effective_at_fail_closed():
 
 
 def test_phase1_propagates_effective_at_and_preserves_on_supersede():
-    consolidator = TopicConsolidatorV2(embed_fn=lambda text: [1.0, 0.0], llm_fn=None)
+    consolidator = TopicConsolidatorV2(
+        embed_fn=lambda text: [1.0, 0.0],
+        llm_fn=None,
+        auto_effective_at=True,
+    )
     dossiers: list[TopicDossier] = []
     n1 = consolidator.distill_qa(
         {
@@ -612,7 +624,11 @@ def test_v4112_effective_at_rejects_query_params_and_ungrounded_llm_dates():
             }
         )
 
-    c_bad = TopicConsolidatorV2(embed_fn=lambda _t: [1.0, 0.0], llm_fn=bad_llm)
+    c_bad = TopicConsolidatorV2(
+        embed_fn=lambda _t: [1.0, 0.0],
+        llm_fn=bad_llm,
+        auto_effective_at=True,
+    )
     n_bad = c_bad.distill_qa(
         {
             "id": 901,
@@ -636,7 +652,11 @@ def test_v4112_effective_at_rejects_query_params_and_ungrounded_llm_dates():
             }
         )
 
-    c_good = TopicConsolidatorV2(embed_fn=lambda _t: [1.0, 0.0], llm_fn=good_llm)
+    c_good = TopicConsolidatorV2(
+        embed_fn=lambda _t: [1.0, 0.0],
+        llm_fn=good_llm,
+        auto_effective_at=True,
+    )
     n_good = c_good.distill_qa(
         {
             "id": 902,
@@ -766,4 +786,215 @@ def test_v4121_effective_at_ignores_identifiers_negation_and_code_spans():
     assert (
         extract_explicit_effective_at("Effective from 2026-10-01 we use Redis", anchor_ts=anchor, now=ref)
         == "2026-10-01T00:00:00+00:00"
+    )
+
+
+# ── 9) v4.12.2: auto_effective_at default off + 21-case freeze suite ──────
+
+
+def test_v4122_auto_effective_at_config_defaults_and_boolean_only(monkeypatch, tmp_path):
+    from v3core import V3Core
+    from v3core.tools.topic_maintain_tool import handle_v3_topic_maintain
+
+    assert PrefetchConfig().topic_v2_auto_effective_at is False
+    cfg_default = from_legacy_dict({})
+    assert cfg_default.prefetch.topic_v2_auto_effective_at is False
+    assert cfg_default.topic_v2 == {}
+    assert resolve_topic_v2_auto_effective_at(None) is False
+    assert resolve_topic_v2_auto_effective_at(cfg_default) is False
+
+    cfg_on = from_legacy_dict({"topic_v2": {"auto_effective_at": "on"}})
+    assert cfg_on.topic_v2["auto_effective_at"] is True
+    assert cfg_on.prefetch.topic_v2_auto_effective_at is True
+    assert resolve_topic_v2_auto_effective_at(cfg_on) is True
+    assert cfg_on.to_legacy_dict()["topic_v2"]["auto_effective_at"] is True
+
+    # Non-boolean enum strings fail closed to False (strict boolean surface only)
+    cfg_invalid = from_legacy_dict({"topic_v2": {"auto_effective_at": "strict"}})
+    assert cfg_invalid.topic_v2["auto_effective_at"] is False
+    assert cfg_invalid.prefetch.topic_v2_auto_effective_at is False
+    assert resolve_topic_v2_auto_effective_at(cfg_invalid) is False
+    assert resolve_topic_v2_auto_effective_at({"topic_v2": {"auto_effective_at": "llm_quoted"}}) is False
+
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        "v3core.topic_v2.consolidate_pg_incremental",
+        lambda *a, **kw: seen.append(bool(kw.get("auto_effective_at"))) or {"processed_qas": 0},
+    )
+
+    core = V3Core.__new__(V3Core)
+    core._config = from_legacy_dict({"basePath": str(tmp_path)})
+    core._pg = object()
+    core.consolidate_topics_v2(embed_fn=lambda _t: [1.0, 0.0], llm_fn=lambda _m: '{"action":"skip"}')
+    handle_v3_topic_maintain(
+        {"dry_run": False},
+        pool=object(),
+        effective_config=core._config,
+        embed_fn=lambda _t: [1.0, 0.0],
+        llm_fn=lambda _m: '{"action":"skip"}',
+    )
+
+    core._config = from_legacy_dict({"basePath": str(tmp_path), "topic_v2": {"auto_effective_at": True}})
+    core.consolidate_topics_v2(embed_fn=lambda _t: [1.0, 0.0], llm_fn=lambda _m: '{"action":"skip"}')
+    handle_v3_topic_maintain(
+        {"dry_run": False},
+        pool=object(),
+        effective_config=core._config,
+        embed_fn=lambda _t: [1.0, 0.0],
+        llm_fn=lambda _m: '{"action":"skip"}',
+    )
+    assert seen == [False, False, True, True]
+
+
+def test_v4122_default_off_bypasses_extractor_and_writes_no_effective_at(monkeypatch):
+    import v3core.topic_v2 as tv2
+
+    calls: list[str] = []
+
+    def _forbid_extract(*args, **kwargs):
+        calls.append(str(args[0] if args else ""))
+        raise AssertionError("extract_explicit_effective_at must not run when auto_effective_at=False")
+
+    monkeypatch.setattr(tv2, "extract_explicit_effective_at", _forbid_extract)
+
+    anchor = "2026-12-09T15:00:00+00:00"
+    det_consolidator = TopicConsolidatorV2(embed_fn=lambda _t: [1.0, 0.0], llm_fn=None)
+    assert det_consolidator.auto_effective_at is False
+    det_note = det_consolidator.distill_qa(
+        {
+            "id": 1001,
+            "question": "缓存用什么？",
+            "answer": "自 2026-11-01 起系统采用 Redis-Cache。",
+            "timestamp": anchor,
+        },
+        [],
+    )
+    assert det_note is not None and det_note.effective_at == ""
+    det_dossier = det_consolidator.apply_note(det_note, [])
+    assert det_dossier is not None and det_dossier.current_claims[0].effective_at == ""
+
+    llm_consolidator = TopicConsolidatorV2(
+        embed_fn=lambda _t: [1.0, 0.0],
+        llm_fn=lambda _m: json.dumps(
+            {
+                "action": "create",
+                "topic_title": "验收记录",
+                "update_type": "add",
+                "claim_text": "如果 2026-12-08 生效了，那么清理就该在之后",
+                "effective_at": "2026-12-08T00:00:00+00:00",
+                "keywords": ["验收"],
+            }
+        ),
+    )
+    llm_note = llm_consolidator.distill_qa(
+        {
+            "id": 1002,
+            "question": "如果 2026-12-08 生效了怎么处理？",
+            "answer": "（2026-12-08 16:00，updated 2026-12-09 16:11Z），系 4.12.0 掩码上线前写入。",
+            "timestamp": anchor,
+        },
+        [],
+    )
+    assert llm_note is not None and llm_note.effective_at == ""
+    llm_dossier = llm_consolidator.apply_note(llm_note, [])
+    assert llm_dossier is not None and llm_dossier.current_claims[0].effective_at == ""
+    assert calls == []
+
+
+_V4122_ADVERSARIAL_ANCHOR = "2026-12-09T15:00:00+00:00"
+_V4122_ADVERSARIAL_NOW = datetime(2026, 12, 9, 16, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "updated_at=2026-12-08T00:00:00Z 升级检查",
+        "created_at: 2026-12-08 已记录",
+        "timestamp=2026-12-08 16:00:00Z 执行上线",
+        "区间 2026-12-01 到 2026-12-08 共 7 天",
+        "`2026-12-08 生效` 只是示例",
+        "```\n2026-12-08 生效\n```",
+        "该规则尚未生效，日期 2026-12-08",
+        "not yet effective, review 2026-12-08",
+        'c_19871_54 basis="effective" effective_at_count=5 (2026-12-08)',
+        pytest.param(
+            "（2026-12-08 16:00，updated 2026-12-09 16:11Z），系 4.12.0 掩码上线前写入",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="Frozen adversarial gap: non-prefix metadata label + nearby cue; guarded by auto_effective_at=False",
+            ),
+        ),
+        pytest.param(
+            "这不是 2026-12-08 生效的，是更早",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="Frozen adversarial gap: split-token negation across date; guarded by auto_effective_at=False",
+            ),
+        ),
+        pytest.param(
+            "2026-12-08 生效了吗？我查一下",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="Frozen adversarial gap: interrogative sentence; guarded by auto_effective_at=False",
+            ),
+        ),
+        pytest.param(
+            "如果 2026-12-08 生效了，那么清理就该在之后",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="Frozen adversarial gap: hypothetical clause; guarded by auto_effective_at=False",
+            ),
+        ),
+        pytest.param(
+            "``2026-12-08 生效`` 只是样例",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="Frozen adversarial gap: double-backtick span; guarded by auto_effective_at=False",
+            ),
+        ),
+        pytest.param(
+            "| 2026-12-08 | 生效 | 已清理 |",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="Frozen adversarial gap: markdown table cells; guarded by auto_effective_at=False",
+            ),
+        ),
+        pytest.param(
+            "not yet effective as of 2026-12-08, cleanup pending",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="Frozen adversarial gap: 'as of' cue after negation; guarded by auto_effective_at=False",
+            ),
+        ),
+    ],
+)
+def test_v4122_adversarial_negative_suite_frozen(text):
+    assert (
+        extract_explicit_effective_at(
+            text,
+            anchor_ts=_V4122_ADVERSARIAL_ANCHOR,
+            now=_V4122_ADVERSARIAL_NOW,
+        )
+        == ""
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("商务部第 48 号公告技术出口前登记要求 2026-10-16 生效", "2026-10-16T00:00:00+00:00"),
+        ("自 2026-11-15 起切换到 PgPool", "2026-11-15T00:00:00+00:00"),
+        ("该方案 2026-11-15 起实施", "2026-11-15T00:00:00+00:00"),
+        ("Effective from 2026-10-01 we use Redis", "2026-10-01T00:00:00+00:00"),
+        ("精确时间戳 2026-11-20T09:00:00Z 生效", "2026-11-20T09:00:00+00:00"),
+    ],
+)
+def test_v4122_adversarial_positive_suite_frozen(text, expected):
+    assert (
+        extract_explicit_effective_at(
+            text,
+            anchor_ts=_V4122_ADVERSARIAL_ANCHOR,
+            now=_V4122_ADVERSARIAL_NOW,
+        )
+        == expected
     )

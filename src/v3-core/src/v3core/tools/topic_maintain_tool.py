@@ -46,6 +46,7 @@ def handle_v3_topic_maintain(args: dict, **kw) -> str:
     reset_worker = bool((args or {}).get("reset_worker", False))
     try:
         from ..config import _resolve_data_dir, resolve_config
+        from ..config_model import resolve_topic_v2_auto_effective_at
         from ..embedding import safe_embed_cfg
         from ..pg_store import PgEmbedStore
         from ..topic_v2 import (
@@ -103,6 +104,7 @@ def handle_v3_topic_maintain(args: dict, **kw) -> str:
 
         state_dir = _resolve_data_dir(cfg)
         backfill_history = bool((args or {}).get("backfill_history", False))
+        auto_effective_at = resolve_topic_v2_auto_effective_at(cfg)
         result = consolidate_pg_incremental(
             pg,
             embed_fn=eff_embed_fn,
@@ -111,6 +113,7 @@ def handle_v3_topic_maintain(args: dict, **kw) -> str:
             dry_run=dry_run,
             embed_model=eff_embed_model,
             backfill_history=backfill_history,
+            auto_effective_at=auto_effective_at,
         )
         result["engine"] = "topic_v2"
         if not dry_run:
