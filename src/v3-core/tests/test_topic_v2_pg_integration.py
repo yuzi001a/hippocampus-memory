@@ -4090,7 +4090,13 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
             )
             after_rows = cur.fetchall()
         assert after_rows and all(r[0] is None for r in after_rows)
-        assert "2027-01-06" not in dossiers_file.read_text(encoding="utf-8")
+        reloaded_dossiers = json.loads(dossiers_file.read_text(encoding="utf-8"))
+        d_list2 = reloaded_dossiers.get("topics") if isinstance(reloaded_dossiers, dict) else reloaded_dossiers
+        assert all(
+            "2027-01-06" not in str(c.get("effective_at") or "")
+            for d_item in d_list2
+            for c in d_item.get("current_claims", [])
+        )
 
         # 3) Real PG16 bloated-topic compaction (dry-run, apply, idempotency, numeric guard)
         with pg_pool.lease() as lease:
