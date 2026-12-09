@@ -7,6 +7,12 @@
 
 ---
 
+## [4.12.1] - 2026-12-10
+
+### 修复：屏蔽标识符、否定提示词与代码段内的 `effective_at` 误抽取（零 DDL）
+
+- **`extract_explicit_effective_at` 防误触加固（`v3core.topic_v2`）**：在定位时间戳与生效提示词前，通过 `_mask_non_effective_spans()` 等长遮罩围栏/行内代码块、snake_case 标识符（如 `effective_at`、`effective_at_count`）与 `basis="effective"` 键值、以及否定提示词（`未生效`、`尚未启用`、`not effective` 等），防止验收报告与元文本中的日期被误判为事实生效时间；正样本提取不受影响，同时作用于 Phase 1 LLM 写入、确定性提炼与 `backfill`。
+
 ## [4.12.0] - 2026-12-09
 
 ### 架构升级：PG `topic_claims` 单一权威、跨端严格写锁与记录时间线分离（含 PR #98、PR #99）

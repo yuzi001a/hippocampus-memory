@@ -414,6 +414,26 @@ _EFF_NOW_EN_RE = re.compile(
     r"\b(?:effective\s+immediately|starting\s+today|as\s+of\s+today|from\s+today\s+on(?:wards?)?|effective\s+now)\b",
     re.I,
 )
+_EFF_CODE_SPAN_RE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
+_EFF_IDENTIFIER_RE = re.compile(
+    r"[A-Za-z0-9]*_[A-Za-z0-9_]*|\bbasis\s*=\s*[\"']?[A-Za-z]+[\"']?",
+    re.I,
+)
+_EFF_NEGATED_CUE_RE = re.compile(
+    r"(?:尚未|并未|还未|仍未|没有|未能|未|没|不会|不再|无法|不)\s*(?:正式)?"
+    r"(?:生效|启用|上线|切换|实施|采用|改用|改为|迁移|发布|废弃|停止)"
+    r"|\b(?:not|never|no\s+longer|didn't|did\s+not|isn't|wasn't|is\s+not|was\s+not)\s+(?:yet\s+)?"
+    r"(?:effective|in\s+effect|switch\w*|migrat\w*|adopt\w*|launch\w*|deprecat\w*)",
+    re.I,
+)
+
+
+def _mask_non_effective_spans(src: str) -> str:
+    """Blank (same length) code spans, identifiers and negated cues so they never ground effective_at."""
+    out = src
+    for pat in (_EFF_CODE_SPAN_RE, _EFF_IDENTIFIER_RE, _EFF_NEGATED_CUE_RE):
+        out = pat.sub(lambda m: " " * len(m.group(0)), out)
+    return out
 
 
 def _has_non_effective_prefix(src: str, start_idx: int) -> bool:
@@ -473,6 +493,7 @@ def extract_explicit_effective_at(
     src = str(text or "").strip()
     if not src:
         return ""
+    scan = _mask_non_effective_spans(src)
     anchor_dt = _parse_iso_ts(anchor_ts)
     tz = anchor_dt.tzinfo if (anchor_dt is not None and anchor_dt.tzinfo is not None) else timezone.utc
     ref_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
@@ -490,10 +511,10 @@ def extract_explicit_effective_at(
             return ""
         return dt_utc.isoformat()
 
-    for m_iso in _EFF_ISO_TS_RE.finditer(src):
+    for m_iso in _EFF_ISO_TS_RE.finditer(scan):
         if _has_non_effective_prefix(src, m_iso.start()):
             continue
-        ctx = src[max(0, m_iso.start() - 24) : min(len(src), m_iso.end() + 24)]
+        ctx = scan[max(0, m_iso.start() - 24) : min(len(scan), m_iso.end() + 24)]
         if not _EFF_LOCAL_CUE_RE.search(ctx):
             continue
         norm = _normalize_effective_at(
@@ -502,12 +523,12 @@ def extract_explicit_effective_at(
         if norm:
             return norm
 
-    for m_cue in _EFF_ZH_DATE_CUE_RE.finditer(src):
+    for m_cue in _EFF_ZH_DATE_CUE_RE.finditer(scan):
         if _has_non_effective_prefix(src, m_cue.start()):
             continue
         cue_kw = str(m_cue.group("cue") or "")
         if not any(k in cue_kw for k in ("生效", "起自", "将于")):
-            ctx = src[max(0, m_cue.start() - 12) : min(len(src), m_cue.end() + 24)]
+            ctx = scan[max(0, m_cue.start() - 12) : min(len(scan), m_cue.end() + 24)]
             if not _EFF_LOCAL_CUE_RE.search(ctx):
                 continue
         try:
@@ -519,7 +540,7 @@ def extract_explicit_effective_at(
         except ValueError:
             pass
 
-    for m_cue in _EFF_EN_DATE_CUE_RE.finditer(src):
+    for m_cue in _EFF_EN_DATE_CUE_RE.finditer(scan):
         if _has_non_effective_prefix(src, m_cue.start()):
             continue
         try:
@@ -532,10 +553,10 @@ def extract_explicit_effective_at(
             pass
 
     for pat in (_EFF_STANDALONE_ISO_DATE_RE, _EFF_STANDALONE_ZH_DATE_RE):
-        for m_sd in pat.finditer(src):
+        for m_sd in pat.finditer(scan):
             if _has_non_effective_prefix(src, m_sd.start()):
                 continue
-            ctx = src[max(0, m_sd.start() - 24) : min(len(src), m_sd.end() + 24)]
+            ctx = scan[max(0, m_sd.start() - 24) : min(len(scan), m_sd.end() + 24)]
             if not _EFF_LOCAL_CUE_RE.search(ctx):
                 continue
             try:
@@ -548,7 +569,7 @@ def extract_explicit_effective_at(
                 pass
 
     if anchor_dt is not None and anchor_dt.tzinfo is not None:
-        if _EFF_NOW_ZH_RE.search(src) or _EFF_NOW_EN_RE.search(src):
+        if _EFF_NOW_ZH_RE.search(scan) or _EFF_NOW_EN_RE.search(scan):
             accepted = _accept_dt(anchor_dt)
             if accepted:
                 return accepted

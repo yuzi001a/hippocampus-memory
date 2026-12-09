@@ -740,3 +740,30 @@ def test_v4113_historical_intent_allows_intervening_topic_nouns():
     assert classify_temporal_intent("v2rayN stream-up 以前为什么被证伪").mode == "historical"
     assert classify_temporal_intent("为什么 stream-up 会被证伪").mode == "historical"
     assert classify_temporal_intent("今天天气怎么样").mode == "normal"
+
+
+def test_v4121_effective_at_ignores_identifiers_negation_and_code_spans():
+    ref = datetime(2026, 12, 9, 16, 0, tzinfo=timezone.utc)
+    anchor = "2026-12-09T15:00:00+00:00"
+    neg = [
+        "c_19866_51 的 effective_at 2026-12-08 16:00 已清理",
+        "effective_at_count 从 0 变成 6，2026-12-08 新写入一条",
+        "4.12.0 重启未生效，包 2026-12-08 已就绪",
+        "新网关尚未启用，计划日期 2026-11-20",
+        'timeline basis="effective" 查询 2026-12-08 的结果',
+        "结果：`'2026-12-08T00:00:00+00:00' <- 升级于 2026-12-08 生效`",
+        "```\n2026-12-08 生效\n```",
+        "The new policy is not effective yet, drafted 2026-11-01",
+    ]
+    for text in neg:
+        assert extract_explicit_effective_at(text, anchor_ts=anchor, now=ref) == "", text
+    assert (
+        extract_explicit_effective_at("商务部第 48 号公告技术出口前登记要求 2026-10-16 生效", anchor_ts=anchor, now=ref)
+        == "2026-10-16T00:00:00+00:00"
+    )
+    assert extract_explicit_effective_at("自 2026-11-15 起切换到 PgPool", anchor_ts=anchor, now=ref) == "2026-11-15T00:00:00+00:00"
+    assert extract_explicit_effective_at("该方案 2026-11-15 起实施", anchor_ts=anchor, now=ref) == "2026-11-15T00:00:00+00:00"
+    assert (
+        extract_explicit_effective_at("Effective from 2026-10-01 we use Redis", anchor_ts=anchor, now=ref)
+        == "2026-10-01T00:00:00+00:00"
+    )
