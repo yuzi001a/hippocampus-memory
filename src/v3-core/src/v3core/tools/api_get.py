@@ -94,6 +94,10 @@ V3_GET_SCHEMA = {
                     "不回落 recorded。不给时间参数却给 basis 会被拒绝。"
                 ),
             },
+            "known_at": {
+                "type": "string",
+                "description": "topic_timeline: with as_of + basis=effective, use only the facts known at this timezone-aware ISO-8601 cutoff.",
+            },
             "from_ts": {
                 "type": "string",
                 "description": (
@@ -125,6 +129,9 @@ V3_GET_SCHEMA = {
 def handle_v3_get(args: dict, **kw) -> str:
     """Unified read: delegate to various tools based on target"""
     target = args.get("target", "status")
+    if "known_at" in args and (target != "topic_timeline" or args["known_at"] is None):
+        return json.dumps({"success": False, "error_code": "INVALID_REQUEST",
+                           "error": "known_at requires a non-null topic_timeline cutoff"})
     try:
         if target == "status":
             from .status import handle_v3_status
@@ -218,6 +225,7 @@ def _handle_topic_timeline(args: dict, **kw) -> str:
         pg_target,
         topic_id,
         as_of=args.get("as_of"),
+        known_at=args.get("known_at"),
         from_ts=args.get("from_ts"),
         to_ts=args.get("to_ts"),
         basis=str(args.get("basis") or "recorded"),

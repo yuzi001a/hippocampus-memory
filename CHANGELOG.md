@@ -7,6 +7,16 @@
 
 ---
 
+## [4.12.0] - 2026-12-09
+
+### 架构升级：PG `topic_claims` 单一权威、跨端严格写锁与记录时间线分离（含 PR #98、PR #99）
+
+- **PG 已提交 claim 为每个主题的唯一权威（`v3core.topic_v2`）**：由 `_load_writer_dossiers()` 取代 4.11.3 的合并逻辑。本地 `topic_v2_dossiers.json` 不再对已有 PG 结构化结论的主题投票，也不会自动插回 PG 中不存在的孤立档案（保留原文件并上报 `mirror_status=unmatched_legacy_mirror_preserved`）；数据库探测/读取异常直接 fail-closed，不再静默视为空表。
+- **跨端写入严格串行化（`v3core.memory_scope` / `topic_v2` / `topic_correct`）**：新增 `pg_advisory_lock(..., strict=True)`，将增量巩固、膨胀压缩与手动 `v3_topic_correct` 串行在同一 PostgreSQL advisory lock 上（并发冲突直接返回可重试的 busy 结果，不落半截状态）。
+- **事实生效时间与系统记录时间分离（`schema/topic_claims.sql` / `v3core.topic_v2` / `api_get`）**：
+  - **含增量 DDL**：为 `public.topic_claims` 新增可空列 `recorded_superseded_at` 与 `recorded_payload_at`（运行期带列探测与 `42703` 兼容，但请先跑 `upgrade --apply` 并同步升级共享同一数据库的所有写入进程）；
+  - `v3_get(target="topic_timeline")` 在 `as_of + basis="effective"` 下支持 `known_at` 知识截止时间参数，严格按当时已记录状态评估；非 `topic_timeline` 或空值传入 `known_at` 返回 `INVALID_REQUEST`。
+
 ## [4.11.3] - 2026-12-09
 
 ### 修复：PG 权威档案加载（消除本地 JSON 脑裂）、`historical` 词距放宽与连续 QA 游标收敛（含 PR #96）
