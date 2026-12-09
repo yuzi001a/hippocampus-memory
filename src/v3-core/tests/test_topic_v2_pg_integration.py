@@ -4314,3 +4314,114 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
 
 
 
+
+
+def test_pg_public_topic_timeline_backdated_correction_and_knowledge_cutoff(pg_pool, tmp_path):
+    """Public write/read chain; the later correction is invisible, not just ranked lower."""
+    from v3core.tools.api_get import handle_v3_get
+    from v3core.tools.topic_correct import handle_v3_topic_correct
+
+    cfg = _default_pg_dict_config(tmp_path)
+    scope = dict(pool=pg_pool, effective_config=cfg, runtime_context=True)
+
+    def write(**args):
+        result = json.loads(handle_v3_topic_correct(args, **scope, embed_fn=_EMBED_FN, embed_model="test"))
+        assert result["success"], result
+        return result
+
+    def read(**args):
+        return json.loads(handle_v3_get(dict(target="topic_timeline", topic_id=tid, **args), **scope))
+
+    def active(result):
+        assert result["success"], result
+        return [x["claim_id"] for x in result["active_at_as_of"]]
+
+    tid = write(action="create", title="clock-receipt-regression", summary="Original",
+                effective_at="2000-01-01T00:00:00Z")["topic_id"]
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("SELECT clock_timestamp()")
+        before_correction = cur.fetchone()[0].isoformat()
+        lease.connection.commit()
+    changed = write(action="correct_claim", topic_id=tid, old_claim_text="Original",
+                    new_claim_text="Revised", reason="late correction",
+                    effective_at="2000-02-01T00:00:00.123456Z")
+    old, new = changed["superseded_claim_id"], changed["new_claim_id"]
+    jan, feb = "2000-01-15T00:00:00Z", "2000-02-15T00:00:00Z"
+    assert active(read(as_of=jan, basis="effective")) == [old]
+    assert active(read(as_of=feb, basis="effective")) == [new]
+    then = read(as_of=feb, basis="effective", known_at=before_correction)
+    assert active(then) == [old]
+    assert all(s not in json.dumps(then) for s in ("Revised", "late correction", new, "evidence_qa_ids", "title"))
+    assert then["claims"][0]["replaced_by_claim_id"] == ""
+    now = read()
+    entries = {c["claim_id"]: c for c in now["claims"]}
+    switch = entries[old]["recorded_until"]
+    assert entries[new]["recorded_from"] == switch
+    assert switch and entries[old]["recorded_from"] < switch
+    assert active(read(as_of=before_correction, basis="recorded")) == [old]
+    assert active(read(as_of=switch, basis="recorded")) == [new]
+    assert active(read(as_of=feb, basis="effective", known_at=switch)) == [new]
+    assert active(read(as_of="2000-02-01T00:00:00.123455Z", basis="effective")) == [old]
+    assert active(read(as_of="2000-02-01T00:00:00.123456Z", basis="effective")) == [new]
+    assert {c["claim_id"] for c in read(from_ts=entries[old]["recorded_from"], to_ts=switch,
+                                       basis="recorded")["claims_in_interval"]} == {old, new}
+    # New connection/read without the local dossier. Returning to the same
+    # value must allocate a third revision; do not resurrect/overwrite A.
+    mirror = tmp_path / "topic_v2_dossiers.json"
+    if mirror.exists():
+        mirror.unlink()
+    revert = write(action="correct_claim", topic_id=tid, claim_id=new, new_claim_text="Original",
+                   effective_at="2099-01-01T00:00:00Z")
+    third = revert["new_claim_id"]
+    assert third not in (old, new)
+    assert active(read(as_of=feb, basis="effective")) == [new]
+    assert active(read(as_of="2099-01-01T00:00:00Z", basis="effective")) == [third]
+    assert active(read(as_of=feb, basis="effective", known_at=before_correction)) == [old]
+    assert next(c for c in read()["claims"] if c["claim_id"] == old)["recorded_until"] == switch
+    # Missing declarations are not reconstructed from any database/source clock.
+    write(action="correct_claim", topic_id=tid, claim_id=third, new_claim_text="Time unknown")
+    after = read(as_of="2100-01-01T00:00:00Z", basis="effective")
+    assert set(c["text"] for c in after["indeterminate_claims"]) == {"Original", "Time unknown"}
+    # A legacy retirement has no observation receipt. A no-op replay must not
+    # assign today's date to that historic retirement.
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("UPDATE public.topic_claims SET recorded_superseded_at = NULL WHERE claim_id = %s", (old,))
+        lease.connection.commit()
+    write(action="correct_claim", topic_id=tid, old_claim_text="Time unknown", new_claim_text="Another")
+    assert next(c for c in read()["claims"] if c["claim_id"] == old)["recorded_until"] is None
+    assert old in {c["claim_id"] for c in read(as_of=before_correction)["indeterminate_claims"]}
+    assert read(as_of=feb, basis="effective", known_at=before_correction)["error_code"] == "TOPIC_HISTORY_INDETERMINATE"
+    assert read(as_of=feb, known_at=switch)["error_code"] == "INVALID_REQUEST"
+    assert read(as_of=feb, basis="effective", known_at="2000-02-15")["error_code"] == "INVALID_REQUEST"
+
+
+def test_pg_topic_in_place_declaration_does_not_leak_into_old_cutoff(pg_pool, tmp_path):
+    """Late recovery of an effective date is new knowledge, not an earlier recorded fact."""
+    from v3core.tools.api_get import handle_v3_get
+    from v3core.tools.topic_correct import handle_v3_topic_correct
+    from v3core.topic_v2 import backfill_claims_effective_at
+
+    scope = dict(pool=pg_pool, effective_config=_default_pg_dict_config(tmp_path), runtime_context=True)
+    created = json.loads(handle_v3_topic_correct(
+        {"action": "create", "title": "late-declaration-regression",
+         "summary": "从 2000-02-01 起正式启用归档系统"},
+        **scope, embed_fn=_EMBED_FN, embed_model="test",
+    ))
+    assert created["success"], created
+    tid = created["topic_id"]
+
+    def read(**kw):
+        return json.loads(handle_v3_get(dict(target="topic_timeline", topic_id=tid, **kw), **scope))
+
+    args = dict(as_of="2000-02-15T00:00:00Z", basis="effective")
+    before = read()["claims"][0]["recorded_from"]
+    assert read(**args, known_at=before)["indeterminate_claims"]
+    result = backfill_claims_effective_at(pg_pool, topic_id=tid, dry_run=False)
+    assert result["updated"] == 1, result
+    assert read(**args)["active_at_as_of"]
+    withheld = read(**args, known_at=before)
+    assert withheld["error_code"] == "TOPIC_HISTORY_INDETERMINATE"
+    assert "归档系统" not in str(withheld)
+    assert "claims" not in withheld
