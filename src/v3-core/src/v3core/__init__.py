@@ -4287,6 +4287,12 @@ class V3Core:
             return bool(getattr(pf, "topic_v2_backfill_history", False))
         return False
 
+    @staticmethod
+    def _is_topic_v2_auto_effective_at_enabled(cfg: Any) -> bool:
+        from .config_model import resolve_topic_v2_auto_effective_at
+
+        return resolve_topic_v2_auto_effective_at(cfg)
+
     def consolidate_topics_v2(
         self,
         *,
@@ -4333,6 +4339,7 @@ class V3Core:
 
         state_dir = _resolve_data_dir(cfg)
         backfill_history = self._is_topic_v2_backfill_enabled(cfg)
+        auto_effective_at = self._is_topic_v2_auto_effective_at_enabled(cfg)
         with lock:
             result = consolidate_pg_incremental(
                 pg,
@@ -4343,6 +4350,7 @@ class V3Core:
                 batch_limit=max(int(batch_limit or 100), 1),
                 embed_model=eff_embed_model,
                 backfill_history=backfill_history,
+                auto_effective_at=auto_effective_at,
             )
         if not dry_run and not (result.get("failed_qa_ids") or []):
             self._topic_v2_paused_reason = ""

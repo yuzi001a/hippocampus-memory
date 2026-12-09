@@ -1127,11 +1127,13 @@ class TopicConsolidatorV2:
         llm_fn: Callable[[list[dict[str, str]]], str] | None = None,
         top_k_candidates: int = 5,
         embed_model: str = "",
+        auto_effective_at: bool = False,
     ) -> None:
         self.embed_fn = embed_fn
         self.llm_fn = llm_fn
         self.top_k_candidates = max(int(top_k_candidates), 1)
         self.embed_model = str(embed_model or "").strip()
+        self.auto_effective_at = bool(auto_effective_at)
 
     def seed_from_legacy_topics(self, legacy_topics: Sequence[Mapping[str, Any]]) -> list[TopicDossier]:
         """Convert legacy ``topics`` rows into initial ``TopicDossier`` instances.
@@ -1466,7 +1468,7 @@ class TopicConsolidatorV2:
                     return None
 
         eff_at = ""
-        if action != "skip":
+        if self.auto_effective_at and action != "skip":
             grounded_eff = extract_explicit_effective_at(f"{question}\n{answer}", anchor_ts=ts)
             if not grounded_eff and claim_text:
                 grounded_eff = extract_explicit_effective_at(claim_text, anchor_ts=ts)
@@ -1499,7 +1501,11 @@ class TopicConsolidatorV2:
         candidates: list[tuple[float, TopicDossier]],
     ) -> Phase1Note:
         title_hint = _derive_topic_title(question, answer)
-        det_eff = extract_explicit_effective_at(f"{question}\n{answer}", anchor_ts=ts)
+        det_eff = (
+            extract_explicit_effective_at(f"{question}\n{answer}", anchor_ts=ts)
+            if self.auto_effective_at
+            else ""
+        )
 
         # 1. Explicit bilingual user correction / rule override (checked before evolve).
         m_corr = _CORRECT_ZH_RE.search(answer) or _CORRECT_EN_RE.search(answer)
@@ -3046,6 +3052,7 @@ def consolidate_pg_incremental(
     pending_answer_grace_s: float = 900.0,
     max_qa_failures: int = 3,
     max_truncation_failures: int = 6,
+    auto_effective_at: bool = False,
 ) -> dict[str, Any]:
     """Incrementally consolidate new PG ``qa_pairs`` into ``TopicDossier``s and PG tables.
 
@@ -3078,6 +3085,7 @@ def consolidate_pg_incremental(
             pending_answer_grace_s=pending_answer_grace_s,
             max_qa_failures=max_qa_failures,
             max_truncation_failures=max_truncation_failures,
+            auto_effective_at=auto_effective_at,
         )
 
 
@@ -3094,6 +3102,7 @@ def _consolidate_pg_incremental_locked(
     pending_answer_grace_s: float = 900.0,
     max_qa_failures: int = 3,
     max_truncation_failures: int = 6,
+    auto_effective_at: bool = False,
 ) -> dict[str, Any]:
     root = Path(state_dir)
     state_path = root / "topic_v2_state.json"
@@ -3108,6 +3117,7 @@ def _consolidate_pg_incremental_locked(
             embed_fn=embed_fn,
             llm_fn=llm_fn,
             embed_model=eff_embed_model,
+            auto_effective_at=bool(auto_effective_at),
         )
         mirror_status = "ok"
         reembedded_dossiers: set[str] = set()
@@ -5517,6 +5527,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.run_now and not args.dry_run and receipt.get("retried_qa_ids"):
             if cfg is None:
                 cfg = resolve_config()
+            from .config_model import resolve_topic_v2_auto_effective_at
             from .embedding import safe_embed_cfg
             from .pg_store import PgEmbedStore
 
@@ -5538,6 +5549,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=False,
                 batch_limit=max(int(args.limit or 100), 1),
                 embed_model=str(embed_cfg.get("_fingerprint") or ""),
+                auto_effective_at=resolve_topic_v2_auto_effective_at(cfg),
             )
         if args.json:
             print(json.dumps(receipt, ensure_ascii=False, indent=2))
@@ -5553,6 +5565,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cfg is None:
         cfg = resolve_config()
 
+    from .config_model import resolve_topic_v2_auto_effective_at
     from .embedding import safe_embed_cfg
     from .pg_store import PgEmbedStore
 
@@ -5578,6 +5591,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run=bool(args.dry_run),
         batch_limit=max(int(args.limit or 100), 1),
         embed_model=str(embed_cfg.get("_fingerprint") or ""),
+        auto_effective_at=resolve_topic_v2_auto_effective_at(cfg),
     )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))

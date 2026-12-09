@@ -4125,6 +4125,7 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
             dry_run=False,
             embed_model="v411-fp",
             backfill_history=True,
+            auto_effective_at=True,
         )
 
         # Verify dated claim got effective_at, undated claim stayed NULL, and health probe hits real topic
@@ -4354,6 +4355,53 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
         del_res = delete_checkpoint("cp_pg_1", session_id="sess_pg_v411", pg=pg_store, state_dir=cp_dir)
         assert del_res["deleted"] is True and del_res["pg_deleted"] == 1
         assert [c.checkpoint_id for c in list_checkpoints("sess_pg_v411", pg=pg_store, state_dir=cp_dir, limit=10)] == ["cp_pg_2"]
+
+        # 5) v4.12.2 default-off: consolidation with auto_effective_at omitted MUST write 0 effective_at values
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("SELECT COUNT(*) FROM public.topic_claims WHERE effective_at IS NOT NULL")
+            eff_count_before = int(cur.fetchone()[0])
+
+        qa_off = _insert_qa(
+            pg_pool,
+            source_id=f"{_QA_PREFIX}v411_v4122_off",
+            session_id="sess_v411",
+            turn_id=5,
+            question="如果 2026-12-08 生效了怎么办？",
+            answer="自 2026-11-12 起切换新节点配置，待验证。",
+            ts=t_now,
+        )
+        consolidate_pg_incremental(
+            pg_store,
+            embed_fn=_EMBED_FN,
+            llm_fn=lambda _m: json.dumps(
+                {
+                    "action": "attach",
+                    "target_topic_id": target_tid,
+                    "topic_title": "缓存",
+                    "update_type": "add",
+                    "claim_text": "新节点配置自 2026-11-12 起切换（v4122 默认关闭自动生效时间）",
+                    "effective_at": "2026-11-12T00:00:00+00:00",
+                    "keywords": ["缓存", "v4122"],
+                }
+            ),
+            state_dir=tmp_path / "v411_state",
+            dry_run=False,
+            embed_model="v411-fp",
+        )
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "SELECT c.effective_at FROM public.topic_claims c "
+                "JOIN public.topic_claim_evidence e ON e.claim_id = c.claim_id "
+                "WHERE e.qa_id = %s",
+                (qa_off,),
+            )
+            off_rows = cur.fetchall()
+            cur.execute("SELECT COUNT(*) FROM public.topic_claims WHERE effective_at IS NOT NULL")
+            eff_count_after = int(cur.fetchone()[0])
+        assert off_rows and all(r[0] is None for r in off_rows)
+        assert eff_count_after == eff_count_before
     finally:
         with pg_pool.lease() as lease:
             cur = lease.connection.cursor()

@@ -15,6 +15,7 @@ needed.
 The ``half_life`` field controls the time-decay weighting in ``recall_pool``.
 """
 from __future__ import annotations
+from collections.abc import Mapping
 import copy
 import logging
 from dataclasses import dataclass, field, fields, asdict
@@ -178,6 +179,8 @@ class PrefetchConfig:
     topic_v2_mode: bool = True
     # Opt-in full-history QA backfill on first Topic V2 boot (default False: start from MAX completed QA ID).
     topic_v2_backfill_history: bool = False
+    # Opt-in automatic effective_at extraction during Topic V2 consolidation (default False: manual only).
+    topic_v2_auto_effective_at: bool = False
     # Phase 3B: Session Checkpoint continuity injection + Cognitive Recall Loop (CRL).
     include_session_checkpoint: bool = True
     crl_enabled: bool = True
@@ -392,6 +395,31 @@ def _coerce_bool(v: Any, default: bool) -> bool:
     return default
 
 
+def resolve_topic_v2_auto_effective_at(cfg: Any = None) -> bool:
+    """Resolve boolean ``topic_v2.auto_effective_at`` flag (default ``False``).
+
+    Unrecognized non-boolean strings or missing values fail closed to ``False``
+    so consolidation never heuristically stamps ``effective_at`` unless enabled.
+    """
+    if cfg is None:
+        return False
+    tv2 = cfg.get("topic_v2") if isinstance(cfg, Mapping) else getattr(cfg, "topic_v2", None)
+    if isinstance(tv2, Mapping) and "auto_effective_at" in tv2 and tv2.get("auto_effective_at") is not None:
+        return _coerce_bool(tv2.get("auto_effective_at"), False)
+    if tv2 is not None and not isinstance(tv2, Mapping) and hasattr(tv2, "auto_effective_at"):
+        raw = getattr(tv2, "auto_effective_at", None)
+        if raw is not None:
+            return _coerce_bool(raw, False)
+    pf = cfg.get("prefetch") if isinstance(cfg, Mapping) else getattr(cfg, "prefetch", None)
+    if isinstance(pf, Mapping) and "topic_v2_auto_effective_at" in pf and pf.get("topic_v2_auto_effective_at") is not None:
+        return _coerce_bool(pf.get("topic_v2_auto_effective_at"), False)
+    if pf is not None and not isinstance(pf, Mapping) and hasattr(pf, "topic_v2_auto_effective_at"):
+        raw = getattr(pf, "topic_v2_auto_effective_at", None)
+        if raw is not None:
+            return _coerce_bool(raw, False)
+    return False
+
+
 def from_legacy_dict(src: dict | None) -> V3Config:
     """从历史 raw dict (config.yaml + defaults merged) 构造 V3Config.
 
@@ -536,6 +564,12 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             else topic_v2_raw.get("backfill_history"),
             False,
         ),
+        topic_v2_auto_effective_at=_coerce_bool(
+            topic_v2_raw.get("auto_effective_at")
+            if "auto_effective_at" in topic_v2_raw
+            else prefetch_raw.get("topic_v2_auto_effective_at"),
+            False,
+        ),
         include_session_checkpoint=_coerce_bool(prefetch_raw.get("include_session_checkpoint"), True),
         crl_enabled=_coerce_bool(prefetch_raw.get("crl_enabled"), True),
         crl_max_auto_recalls_per_turn=_coerce_int(prefetch_raw.get("crl_max_auto_recalls_per_turn"), 2),
@@ -616,7 +650,14 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         providers={
             str(k): copy.deepcopy(v) for k, v in providers_raw.items() if isinstance(v, dict)
         },
-        topic_v2={str(k): copy.deepcopy(v) for k, v in topic_v2_raw.items()},
+        topic_v2={
+            str(k): (
+                _coerce_bool(v, False)
+                if str(k) == "auto_effective_at"
+                else copy.deepcopy(v)
+            )
+            for k, v in topic_v2_raw.items()
+        },
     )
 
 
@@ -781,6 +822,7 @@ __all__ = [
     "IngestConfig",
     "V3Config",
     "from_legacy_dict",
+    "resolve_topic_v2_auto_effective_at",
     "validate_config",
     "format_status",
 ]
