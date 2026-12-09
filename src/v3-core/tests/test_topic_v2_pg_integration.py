@@ -4357,13 +4357,18 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
         assert [c.checkpoint_id for c in list_checkpoints("sess_pg_v411", pg=pg_store, state_dir=cp_dir, limit=10)] == ["cp_pg_2"]
 
         # 5) v4.12.2 default-off: consolidation with auto_effective_at omitted MUST write 0 effective_at values
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("SELECT COUNT(*) FROM public.topic_claims WHERE effective_at IS NOT NULL")
+            eff_count_before = int(cur.fetchone()[0])
+
         qa_off = _insert_qa(
             pg_pool,
             source_id=f"{_QA_PREFIX}v411_v4122_off",
             session_id="sess_v411",
             turn_id=5,
             question="如果 2026-12-08 生效了怎么办？",
-            answer="自 2026-11-10 起我们采用 Redis-V411 作为主缓存。",
+            answer="自 2026-11-12 起切换新节点配置，待验证。",
             ts=t_now,
         )
         consolidate_pg_incremental(
@@ -4375,9 +4380,9 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
                     "target_topic_id": target_tid,
                     "topic_title": "缓存",
                     "update_type": "add",
-                    "claim_text": "自 2026-11-10 起我们采用 Redis-V411",
-                    "effective_at": "2026-11-10T00:00:00+00:00",
-                    "keywords": ["缓存"],
+                    "claim_text": "新节点配置自 2026-11-12 起切换（v4122 默认关闭自动生效时间）",
+                    "effective_at": "2026-11-12T00:00:00+00:00",
+                    "keywords": ["缓存", "v4122"],
                 }
             ),
             state_dir=tmp_path / "v411_state",
@@ -4393,7 +4398,10 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
                 (qa_off,),
             )
             off_rows = cur.fetchall()
+            cur.execute("SELECT COUNT(*) FROM public.topic_claims WHERE effective_at IS NOT NULL")
+            eff_count_after = int(cur.fetchone()[0])
         assert off_rows and all(r[0] is None for r in off_rows)
+        assert eff_count_after == eff_count_before
     finally:
         with pg_pool.lease() as lease:
             cur = lease.connection.cursor()
