@@ -30,8 +30,9 @@ _TEMPORAL_QUERY_RE = re.compile(
 )
 
 _HISTORICAL_INTENT_RE = re.compile(
-    r"(?:为什么(?:放弃|废弃|弃用|替换|下线|改掉|不再用)|以前(?:用过什么|为什么|的方案|是用)|"
-    r"曾经(?:用过|使用)|历史(?:版本|演变|原因|方案)|之前(?:为什么|用什么|的旧方案)|"
+    r"(?:(?:以前|之前|当初|曾经|早期|早先).{0,16}(?:为什么|为何|用过什么|用什么|的旧方案|被证伪|被放弃|被废弃|废弃|淘汰|下线)|"
+    r"为什么.{0,12}(?:放弃|废弃|弃用|替换|下线|改掉|不再用|被?证伪|淘汰)|"
+    r"以前(?:的方案|是用)|曾经(?:用过|使用)|历史(?:版本|演变|原因|方案)|"
     r"旧方案|废弃原因|演变过程|"
     r"\b(?:why\s+(?:did\s+we\s+|was\s+)?(?:drop|abandon|deprecate|replace|stop\s+using|migrate\s+away)|"
     r"previously\s+used|used\s+to\s+use|historical|supersede(?:d)?|"

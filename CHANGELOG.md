@@ -7,6 +7,14 @@
 
 ---
 
+## [4.11.3] - 2026-12-09
+
+### 修复：PG 权威档案加载（消除本地 JSON 脑裂）、`historical` 词距放宽与连续 QA 游标收敛（含 PR #96）
+
+- **根治 `topic_v2_dossiers.json` 与 PG `public.topic_claims` 脑裂（`v3core.topic_v2`）**：`_consolidate_pg_incremental_locked()` 在 `topic_claims` 表可用时始终优先以 PG 为唯一真相源重建活跃主题档案，本地 `topic_v2_dossiers.json` 仅作纯镜像及未迁移主题的增量兜底，彻底杜绝 PG 中已清理的 `effective_at` 或已压缩的 claim 被旧本地 JSON 覆写复活。
+- **放宽 `historical` 意图正则词距（`v3core.claim_recall`）**：`_HISTORICAL_INTENT_RE` 支持 `以前/之前/曾经…为什么/被证伪/放弃` 之间夹带 0–16 字主题定语（如「以前 stream-up 方案为什么被证伪」），不再误判为 `normal`。
+- **增量巩固 QA 游标严格按已收敛前缀推进（`v3core.topic_v2`，PR #96）**：按 `source_id` 升序处理增量批次并仅推进连续已收敛前缀，修复倒填时间戳或毒丸进死信后跳过未尝试 QA 的边界缺陷。
+
 ## [4.11.2] - 2026-12-09
 
 ### 修复：封死 LLM 写入侧 `effective_at` 误抽取，并对齐 `v3_get(target="prefetch")` 与 `v3_prefetch` 车道
