@@ -17,6 +17,9 @@ REPO_SRC = Path(__file__).resolve().parents[1] / "src"
 if str(REPO_SRC) not in sys.path:
     sys.path.insert(0, str(REPO_SRC))
 
+import pytest
+
+from _topic_writer_fake import CLAIM_TABLE_PROBE, CLAIMS_SCHEMA, LEGACY_SCHEMA, topic_writer_probe  # noqa: E402
 from v3core import recall_pool as rp_mod  # noqa: E402
 from v3core.topic_v2 import (  # noqa: E402
     TopicClaim,
@@ -416,6 +419,9 @@ def test_p2_null_session_id_embed_model_updated_at_and_replay_idempotency(tmp_pa
         def execute(self, sql, params=None):
             executed_sqls.append((" ".join(str(sql).split()), params))
             q = " ".join(str(sql).split()).lower()
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self._rows = [probe]
+                return
             if q.startswith("select topic_id, title"):
                 self._rows = []
             elif "from qa_pairs" in q:
@@ -427,6 +433,9 @@ def test_p2_null_session_id_embed_model_updated_at_and_replay_idempotency(tmp_pa
                 ]
             else:
                 self._rows = []
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
 
         def fetchall(self):
             return list(self._rows)
@@ -779,6 +788,9 @@ def test_p1_3_first_time_legacy_migration_reembeds_before_stamping_fingerprint(t
 
         def execute(self, sql, params=None):
             q = " ".join(str(sql).split()).lower()
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self._rows = [probe]
+                return
             if q.startswith("select topic_id, title"):
                 self._rows = [
                     (
@@ -797,6 +809,9 @@ def test_p1_3_first_time_legacy_migration_reembeds_before_stamping_fingerprint(t
             elif q.startswith("insert into topics"):
                 tid, _t, _s, _b, _k, _st, fp, emb_str = params
                 pg_rows[tid] = (fp, json.loads(emb_str))
+
+        def fetchone(self):
+            return self._rows[0] if self._rows else None
 
         def fetchall(self):
             return list(self._rows)
@@ -1813,10 +1828,22 @@ def test_pr70_pg_claims_transactional_sync_and_lossless_json_migration(tmp_path:
 
         def execute(self, sql, params=None):
             q = " ".join(str(sql).split()).lower()
-            if "to_regclass('public.topic_claims')" in q:
-                self._rows = [("public.topic_claims", "public.topic_claim_evidence")]
-            elif "select distinct topic_id from public.topic_claims" in q:
-                self._rows = [(c["topic_id"],) for c in claims_tbl.values()]
+            if (probe := topic_writer_probe(q, params, CLAIMS_SCHEMA)) is not None:
+                self._rows = [probe]
+                return
+            if q.startswith("select topic_id, title") and "from topics" in q:
+                # The legacy JSON belongs to a still-live parent with no claims yet.
+                self._rows = [(pre_dossier.topic_id, pre_dossier.title, pre_dossier.summary,
+                               "", pre_dossier.keywords, "active", pre_dossier.embedding, "fp-1")]
+            elif q.startswith("select claim_id, topic_id, claim_text"):
+                self._rows = [
+                    (cid, c["topic_id"], c["text"], c["kind"], c["status"],
+                     c["replaced_by"], c.get("reason", ""), c["updated"], c.get("superseded"))
+                    for cid, c in claims_tbl.items() if c["topic_id"] in params[0]
+                ]
+            elif q.startswith("select claim_id, qa_id, relation"):
+                self._rows = [(cid, qid, rel) for cid, tid, qid, rel in evidence_tbl
+                              if tid in params[0] and rel == "supports"]
             elif "from qa_pairs" in q:
                 self._rows = []
             elif q == "begin":
@@ -1832,18 +1859,19 @@ def test_pr70_pg_claims_transactional_sync_and_lossless_json_migration(tmp_path:
                         "kind": ckind,
                         "status": "active",
                         "replaced_by": "",
+                        "updated": _upd,
                     }
                 else:
-                    if len(params) == 8:
-                        scid, tid, ctext, _ckind, rep_by, sreason, _upd, _sup = params
-                    else:
-                        scid, tid, ctext, rep_by, sreason, _upd, _sup = params
+                    scid, tid, ctext, ckind, rep_by, sreason, _upd, _sup = params
                     claims_tbl[scid] = {
                         "topic_id": tid,
                         "text": ctext,
                         "status": "superseded",
                         "replaced_by": rep_by,
+                        "kind": ckind,
                         "reason": sreason,
+                        "updated": _upd,
+                        "superseded": _sup,
                     }
             elif "insert into public.topic_claim_evidence" in q:
                 cid, tid, qid = params
@@ -2087,7 +2115,10 @@ def test_pr71_first_boot_defaults_to_max_qa_without_backfill_and_degrades_observ
 
         def execute(self, sql, params=None):
             q = " ".join(str(sql).split()).lower()
-            if "to_regclass('public.topic_claims')" in q or "to_regclass('public.topic_v2_state')" in q:
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self._rows = [probe]
+                return
+            if "to_regclass('public.topic_v2_state')" in q:
                 self._rows = [(None,)]
             elif "coalesce(max(id), 0) from qa_pairs" in q:
                 self._rows = [(max(r[0] for r in hist_qas),)]
@@ -2263,6 +2294,9 @@ def test_pr71_config_backfill_wiring_doctor_warning_and_incomplete_qa_guard(
 
         def execute(self, sql, params=None):
             q = " ".join(str(sql).split()).lower()
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self._rows = [probe]
+                return
             if "to_regclass" in q:
                 self._rows = [(None,)]
             elif "from qa_pairs" in q and "where id > %s" in q:
@@ -2447,6 +2481,9 @@ def test_pr71_r2_baseline_retry_after_pg_outage_and_zero_state_file(tmp_path: Pa
 
         def execute(self, sql, params=None):
             q = " ".join(str(sql).split()).lower()
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self._rows = [probe]
+                return
             if "to_regclass" in q:
                 self._rows = [(None,)]
             elif "coalesce(max(id), 0)" in q:
@@ -2932,6 +2969,9 @@ def test_pr72_poison_qa_dead_letter_unblocks_queue_while_transient_never_dead_le
 
         def execute(self, sql, params=None):
             q = " ".join(str(sql).split()).lower()
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self._rows = [probe]
+                return
             if "to_regclass" in q:
                 self._rows = [(None,)]
             elif "from qa_pairs" in q and "where id > %s" in q:
@@ -3335,6 +3375,9 @@ def test_phase1_persistent_truncation_dead_letters_after_bounded_retries(tmp_pat
         def execute(self, sql, params=None):
             q = " ".join(str(sql).split()).lower()
             p = list(params or ())
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self._res = [probe]
+                return
             if "from information_schema.tables" in q or "to_regclass" in q:
                 self._res = [(0,)]
             elif "from qa_pairs" in q and "where id >" in q:
@@ -3639,13 +3682,17 @@ def test_v3_topic_maintain_resets_paused_worker_on_success(tmp_path: Path):
             return False
 
         def execute(self, sql, params=None):
+            q = " ".join(str(sql).split()).lower()
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self._rows = [probe]
+                return
             self._rows = []
 
         def fetchall(self):
             return []
 
         def fetchone(self):
-            return None
+            return self._rows[0] if self._rows else None
 
     class _MinConn:
         def cursor(self):
@@ -3990,10 +4037,10 @@ def test_v3_topic_correct_pg_edit_correct_claim_merge_create_delete(tmp_path: Pa
             self._one = None
             self._many = []
             self.rowcount = 0
-            if s in ("BEGIN", "COMMIT", "ROLLBACK"):
+            if (probe := topic_writer_probe(sl, params, CLAIMS_SCHEMA)) is not None:
+                self._one = probe
                 return
-            if "select to_regclass('public.topic_claims')" in sl:
-                self._one = ("topic_claims", "topic_claim_evidence")
+            if s in ("BEGIN", "COMMIT", "ROLLBACK"):
                 return
             if "select to_regclass(%s)" in sl:
                 self._one = (p[0],)
@@ -4615,3 +4662,56 @@ def test_source_cursor_uses_only_this_batch_not_event_time_or_dossier_max():
         [q for q in rows if q["id"] > first.max_qa_id], existing, source_cursor=first.max_qa_id
     )
     assert (calls, second.max_qa_id, second.failed_qa_ids) == ([12, 20, 20, 31], 31, ())
+
+
+@pytest.mark.parametrize(
+    "catalog,failed_read",
+    [
+        ((None, None), None),
+        (("topic_claims", None), "incomplete"),
+        ((None, "topic_claim_evidence"), "incomplete"),
+        (None, "catalog read failed"),
+        (CLAIMS_SCHEMA, "claim read failed"),
+    ],
+    ids=["legacy-schema", "missing-evidence", "missing-claims", "catalog-error", "claim-error"],
+)
+def test_admin_legacy_dossier_requires_confirmed_catalog_state(tmp_path, catalog, failed_read):
+    """An actually pre-claims DB may use its only JSON copy; SQL faults are not migrations."""
+    from v3core.tools.topic_correct import _read_admin_topics
+
+    path = tmp_path / "topic_v2_dossiers.json"
+    dossier = TopicDossier(
+        topic_id="old", title="Legacy", current_claims=[
+            TopicClaim(claim_id="old-1", text="Original deployment decision", evidence_qa_ids=[17])
+        ],
+    )
+    save = json.dumps([dossier.to_dict()]).encode()
+    path.write_bytes(save)
+
+    class Cursor:
+        def execute(self, sql, params=None):
+            query = " ".join(sql.lower().split())
+            if query == CLAIM_TABLE_PROBE:
+                if catalog is None:
+                    raise RuntimeError("catalog read failed")
+                self.row = catalog
+            elif query.startswith("select topic_id, title") and "from public.topics" in query:
+                self.row = ("old", "Legacy", "", "", [], "active")
+            elif "information_schema.columns" in query:
+                self.row = None
+            elif "from public.topic_claims" in query:
+                raise RuntimeError("claim read failed")
+            else:
+                raise AssertionError(f"unexpected query: {query}")
+
+        def fetchone(self):
+            return self.row
+
+    if failed_read:
+        with pytest.raises(RuntimeError, match=f"(?i){failed_read}"):
+            _read_admin_topics(Cursor(), ["old"], path)
+    else:
+        rows, loaded, legacy = _read_admin_topics(Cursor(), ["old"], path)
+        assert rows["old"][0] == "old"
+        assert legacy is not None and loaded["old"].current_claims[0].evidence_qa_ids == [17]
+    assert path.read_bytes() == save

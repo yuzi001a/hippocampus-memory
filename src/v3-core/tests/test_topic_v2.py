@@ -14,6 +14,7 @@ for p in (str(V3CORE_SRC), str(V3CORE_PKG)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from _topic_writer_fake import LEGACY_SCHEMA, topic_writer_probe  # noqa: E402
 from eval.topic_ablation_bench import _AblationFakePg, embed_text, prefetch_with_trace  # noqa: E402
 from v3core.topic_v2 import (  # noqa: E402
     TopicConsolidatorV2,
@@ -311,6 +312,9 @@ def test_consolidate_pg_incremental_dry_run_upsert_and_idempotent_cursor(tmp_pat
         def execute(self, sql, params=None):
             q = " ".join(str(sql).split()).lower()
             p = list(params or ())
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self.rows = [probe]
+                return
             if q.startswith("select topic_id, title"):
                 self.rows = [
                     (
@@ -346,6 +350,9 @@ def test_consolidate_pg_incremental_dry_run_upsert_and_idempotent_cursor(tmp_pat
                 }
                 self.store.upserts += 1
                 self.rows = []
+
+        def fetchone(self):
+            return self.rows[0] if self.rows else None
 
         def fetchall(self):
             return list(self.rows)
@@ -567,6 +574,9 @@ def test_v3core_on_live_flush_routes_topic_v2_and_respects_toggle(tmp_path, monk
         def execute(self, sql, params=None):
             q = " ".join(str(sql).split()).lower()
             p = list(params or ())
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self.rows = [probe]
+                return
             if q.startswith("select topic_id, title"):
                 self.rows = []
             elif "from qa_pairs" in q and "where id >" in q:
@@ -580,6 +590,9 @@ def test_v3core_on_live_flush_routes_topic_v2_and_respects_toggle(tmp_path, monk
                 tid = p[0]
                 self.store.topics[tid] = p[3]
                 self.rows = []
+
+        def fetchone(self):
+            return self.rows[0] if self.rows else None
 
         def fetchall(self):
             return list(self.rows)
@@ -657,6 +670,9 @@ def test_v3_topic_maintain_tool_routes_to_topic_v2_and_respects_runtime_guard(tm
         def execute(self, sql, params=None):
             q = " ".join(str(sql).split()).lower()
             p = list(params or ())
+            if (probe := topic_writer_probe(q, params, LEGACY_SCHEMA)) is not None:
+                self.rows = [probe]
+                return
             if q.startswith("select topic_id, title"):
                 self.rows = []
             elif "from qa_pairs" in q and "where id >" in q:
@@ -669,6 +685,9 @@ def test_v3_topic_maintain_tool_routes_to_topic_v2_and_respects_runtime_guard(tm
             elif q.startswith("insert into topics"):
                 self.store.topics[p[0]] = p[3]
                 self.rows = []
+
+        def fetchone(self):
+            return self.rows[0] if self.rows else None
 
         def fetchall(self):
             return list(self.rows)

@@ -78,3 +78,87 @@ By default (`prefetch.topic_v2_mode: true`), `V3Core._on_live_flush` and `v3_top
    - **Single-writer boundary on `public.topics`**: Topic V2 exclusively owns writes to `public.topics` (and `topic_entries`). `observer.py` writes only `observation_notes` (strip-reading `topics` headers for candidate context and safely ignoring legacy `topic_updates`), and `e1.py` reads `topics` strictly read-only (`radar_scan` diagnostics only; `yin`, `yin_history`, `yin_paragraphs`, `identity_block.md`, `situation_overview.md` outputs).
    - **Multi-provider gateway**: `LLMClient` (`llm.py`) and `e1.py` route supported providers (`minimax-cn`, `deepseek`, `siliconflow`, `anthropic`, `openrouter`, `qwen`, `moonshot`, `zhipu`, `ollama`, `openai-compat`, `opencode*`, declared `providers:`, custom `base_url`) through `v3core.llm_gateway` with provider-agnostic API key resolution.
 3. **Isolated PostgreSQL + pgvector CI gate**: `.github/workflows/product-ci.yml` (`isolated-pg-topic-v2`) runs idempotent `bootstrap_alpha_db.py`, `tests/test_topic_v2_pg_integration.py`, and `tests/test_observer_e1_pg_integration.py` against a live `pgvector/pgvector:pg16` instance on every PR.
+
+
+## Relational topic writes, compaction, and older profiles
+
+For a structured topic, the committed `topic_claims` rows and
+`topic_claim_evidence` links decide which conclusions are active. A profile's
+`topic_v2_dossiers.json` does not vote against those rows. Incremental
+consolidation, claim compaction and manual topic maintenance serialize against
+the same PostgreSQL advisory lock, including when two profiles share one
+database. A competing manual writer returns a retryable busy result. A database
+error is not evidence that the tables are empty. This uses existing tables and
+does not add a schema migration or a public revision number.
+
+Compaction commits the status change, retained evidence and the displayed
+topic body/header together. It does not recalculate a vector or call an external
+model. A newly fetched relational dossier cannot re-activate the discarded
+claim simply because it still appears in a local file. Do not mix this writer
+with an *older* writer against the same shared DB during rollout; an older
+binary does not observe the new admin guard. Upgrade or stop all writer
+processes first. Tool-level consistency is not a lock on ad-hoc SQL.
+
+- **Relational database:** the optional local dossier may be stale or absent;
+  read canonical claims online for an authoritative answer. A manual mutation
+  need not create a cache in the caller's profile.
+- **Matching older topic:** if an active PG topic has no relational claims,
+  the next maintenance pass uses the matching, intact structured local history
+  when available, rather than dropping claim IDs and evidence to parse prose.
+  An untracked unstructured card alongside existing relational topics is not
+  automatically promoted to a claim.
+- **Unmatched local dossier:** ID absence is ambiguous (unmigrated legacy
+  record or a deleted topic). It is **not** automatically inserted; maintenance
+  reports `mirror_status=unmatched_legacy_mirror_preserved` and leaves the local
+  dossier file intact for explicit reconciliation. A malformed mirror is never
+  replaced silently. Both relational tables absent retains legacy mode;
+  a partial claims/evidence schema or failed schema probe stops the write.
+- **Do not delete the whole profile.** This concerns the *dossier cache*, not
+  unacknowledged ingest outboxes or a legacy-only copy of your history.
+  This change prevents new stale writes. It cannot infer which older active
+  claims were once compacted, and does not rewind or rewrite raw conversations.
+
+### Which fact was in effect, and what was known then?
+
+Use the normal `v3_topic_correct` create/correct operations with an optional
+timezone-aware `effective_at`. A replacement is a new claim, even when a
+decision returns to an earlier value (A → B → A). A future effective date
+does not schedule an update: writes remain immediately visible in the
+ordinary current view.
+
+The existing `v3_get(target="topic_timeline", topic_id=...)` supports:
+
+- `as_of=T, basis="recorded"` (default basis): membership of a claim in the
+  recorded active set at T. The interval is half-open, from the first database
+  insert up to, but not including, the transaction recording its retirement.
+  These are PostgreSQL transaction timestamps (not commit/WAL timestamps).
+  Evidence/QA time, last edit time and user-declared dates are not substitutes.
+  This ordinary timeline is an audit view: it also lists current claim metadata
+  and the separate future/superseded buckets; it is not a knowledge filter.
+- `as_of=T, basis="effective"`: evaluate the declared dates using today's
+  available evidence. Unknown starts or required ends remain indeterminate.
+- Add `known_at=K` to that effective-time point query to use **only the claim
+  state provably known at K**. Example: a change effective February 1 was
+  recorded March 1. Querying February 15 with a February 20 knowledge cutoff
+  returns the old claim; querying the same date with a March 2 cutoff returns
+  the correction. The cutoff is inclusive. Later claims and their IDs are
+  excluded from all buckets. Unversioned titles, reasons, evidence links and
+  update timestamps are omitted. Status in these buckets describes recorded
+  status at K; membership of `active_at_as_of` describes declared status at T.
+
+Both parameters require timezone offsets. `known_at` is only supported for
+topic effective-time point queries, not interval queries, search, or automatic
+prefetch. The ordinary interval API also uses the corrected recorded windows.
+These are claim timelines for a *surviving* topic, not snapshots of the entire
+database or a way to recover deleted topics or pre-merge topic membership.
+
+**Upgrade:** apply the packaged additive topic-claims DDL and upgrade all
+writers sharing the database. No rewrite or automatic backfill is performed.
+Older retired rows without a retirement receipt and JSON-only mirrors cannot
+prove recorded windows. A combined query without sufficient receipts returns
+`TOPIC_HISTORY_INDETERMINATE`; a known claim without a declared effective
+time appears in `indeterminate_claims`. Newly written claims carry a receipt
+for their displayed fact payload; if it was edited in place (including a late
+effective-date backfill) its earlier wording/date isn't reconstructed or
+silently substituted. No API, trigger or WAL capture for arbitrary external
+SQL edits is implied.
