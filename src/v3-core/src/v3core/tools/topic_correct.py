@@ -731,6 +731,12 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
                 "active",
                 target_claim.evidence_qa_ids,
             )
+            # A -> B -> A is a third revision, not permission to overwrite
+            # the first A. Keep existing IDs unchanged in the ordinary case.
+            used_ids = {c.claim_id for c in (*dossier.current_claims, *dossier.superseded_claims, target_claim)}
+            if new_cid in used_ids:
+                from uuid import uuid4
+                new_cid = f"c_{topic_id}_{uuid4().hex}"
             new_claim = TopicClaim(
                 claim_id=new_cid,
                 text=new_claim_text,
@@ -872,7 +878,9 @@ def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mode
             else:
                 entry_cnt = 0
             if legacy is None:
-                cur.execute("UPDATE public.topic_claims SET topic_id = %s WHERE topic_id = %s", (target, source))
+                from ..topic_v2 import _topic_claims_has_recording_clocks
+                stamp = ", recorded_payload_at = NOW()" if _topic_claims_has_recording_clocks(cur) else ""
+                cur.execute(f"UPDATE public.topic_claims SET topic_id = %s{stamp} WHERE topic_id = %s", (target, source))
                 cur.execute(
                     "DELETE FROM public.topic_claim_evidence e "
                     "WHERE e.topic_id = %s AND EXISTS ("

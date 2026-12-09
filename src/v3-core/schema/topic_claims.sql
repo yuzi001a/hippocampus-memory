@@ -72,3 +72,11 @@ ALTER TABLE public.topic_v2_state
 
 ALTER TABLE public.topic_claims
     ADD COLUMN IF NOT EXISTS effective_at TIMESTAMPTZ;
+
+-- System transaction time of retirement, distinct from the source event's
+-- superseded_at and the declared effective_at. Do not invent legacy receipts.
+ALTER TABLE public.topic_claims
+    ADD COLUMN IF NOT EXISTS recorded_superseded_at TIMESTAMPTZ;
+-- Last observation of a change in the claim's displayed fact payload.
+ALTER TABLE public.topic_claims
+    ADD COLUMN IF NOT EXISTS recorded_payload_at TIMESTAMPTZ;

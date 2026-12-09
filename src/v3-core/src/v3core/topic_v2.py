@@ -2314,9 +2314,51 @@ def _topic_claims_has_effective_at(cur: Any) -> bool:
         return False
 
 
+def _topic_claims_has_recording_clocks(cur: Any) -> bool:
+    # An un-upgraded schema remains usable; an unavailable historical end is
+    # unknown, never a reason to substitute an evidence/event timestamp.
+    cur.execute(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name = 'topic_claims' "
+        "AND column_name = 'recorded_superseded_at'"
+    )
+    row = cur.fetchone()
+    return bool(row and row[0])
+
+
+def _claim_clock_iso(value: Any) -> str:
+    # Adjacent transactions (and declared transitions) can share a second.
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return str(value or "")
+
+
 def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> int:
     """Transactionally upsert ``topic_claims`` and ``topic_claim_evidence`` for ``dossiers``."""
     has_eff = _topic_claims_has_effective_at(cur)
+    has_end = has_eff and _topic_claims_has_recording_clocks(cur)
+    # NOW() is the transaction clock, shared with the successor's created_at.
+    # Replaying a superseded projection must never stamp it with today's time;
+    # a historical loser with no receipt must retain its unknown end.
+    payload_col = ", recorded_payload_at" if has_end else ""
+    payload_value = ", NOW()" if has_end else ""
+    # Repeated projection writes preserve the receipt. If a payload is changed
+    # in-place instead of by creating a successor, do not show that later
+    # payload to an earlier knowledge-cutoff read.
+    payload_update = (
+        ", recorded_payload_at = CASE WHEN "
+        "(public.topic_claims.topic_id, public.topic_claims.claim_text, public.topic_claims.kind, "
+        " public.topic_claims.effective_at) IS DISTINCT FROM "
+        "(EXCLUDED.topic_id, EXCLUDED.claim_text, EXCLUDED.kind, "
+        " COALESCE(EXCLUDED.effective_at, public.topic_claims.effective_at)) "
+        "THEN NOW() ELSE public.topic_claims.recorded_payload_at END"
+    ) if has_end else ""
+    end_col = ", recorded_superseded_at" if has_end else ""
+    end_value = ", NOW()" if has_end else ""
+    end_update = (
+        ", recorded_superseded_at = CASE WHEN public.topic_claims.status = 'active' "
+        "THEN NOW() ELSE public.topic_claims.recorded_superseded_at END"
+    ) if has_end else ""
     upserted_claims = 0
     for dossier in dossiers:
         tid = dossier.topic_id
@@ -2334,13 +2376,14 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
                 cur.execute(
                     "INSERT INTO public.topic_claims "
                     "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
-                    " supersede_reason, updated_at, superseded_at, effective_at) "
-                    "VALUES (%s, %s, %s, %s, 'active', '', '', COALESCE(%s, NOW()), NULL, %s) "
+                    f" supersede_reason, updated_at, superseded_at, effective_at{payload_col}) "
+                    f"VALUES (%s, %s, %s, %s, 'active', '', '', COALESCE(%s, NOW()), NULL, %s{payload_value}) "
                     "ON CONFLICT (claim_id) DO UPDATE SET "
                     "topic_id = EXCLUDED.topic_id, claim_text = EXCLUDED.claim_text, "
                     "kind = EXCLUDED.kind, status = 'active', replaced_by_claim_id = '', "
                     "supersede_reason = '', updated_at = EXCLUDED.updated_at, superseded_at = NULL, "
-                    "effective_at = COALESCE(EXCLUDED.effective_at, public.topic_claims.effective_at)",
+                    "effective_at = COALESCE(EXCLUDED.effective_at, public.topic_claims.effective_at)"
+                    f"{payload_update}",
                     (cid, tid, claim.text, claim.kind or "fact", updated_dt, eff_dt),
                 )
             else:
@@ -2381,15 +2424,16 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
                 cur.execute(
                     "INSERT INTO public.topic_claims "
                     "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
-                    " supersede_reason, updated_at, superseded_at, effective_at) "
-                    "VALUES (%s, %s, %s, %s, 'superseded', %s, %s, COALESCE(%s, NOW()), COALESCE(%s, NOW()), %s) "
+                    f" supersede_reason, updated_at, superseded_at, effective_at{end_col}{payload_col}) "
+                    f"VALUES (%s, %s, %s, %s, 'superseded', %s, %s, COALESCE(%s, NOW()), COALESCE(%s, NOW()), %s{end_value}{payload_value}) "
                     "ON CONFLICT (claim_id) DO UPDATE SET "
                     "topic_id = EXCLUDED.topic_id, claim_text = EXCLUDED.claim_text, "
                     "kind = EXCLUDED.kind, "
                     "status = 'superseded', replaced_by_claim_id = EXCLUDED.replaced_by_claim_id, "
                     "supersede_reason = EXCLUDED.supersede_reason, "
                     "updated_at = EXCLUDED.updated_at, superseded_at = EXCLUDED.superseded_at, "
-                    "effective_at = COALESCE(EXCLUDED.effective_at, public.topic_claims.effective_at)",
+                    "effective_at = COALESCE(EXCLUDED.effective_at, public.topic_claims.effective_at)"
+                    f"{end_update}{payload_update}",
                     (scid, tid, sup.text, sup_kind, sup.replaced_by_claim_id or "", sup.reason or "", sup_dt, sup_dt, sup_eff_dt),
                 )
             else:
@@ -2506,6 +2550,8 @@ def _load_writer_dossiers(
 def _load_dossiers_from_pg_claims(
     cur: Any,
     topic_rows: Sequence[Mapping[str, Any]],
+    *,
+    recorded_windows: dict[str, tuple[str, str, str]] | None = None,
 ) -> tuple[list[TopicDossier], list[Mapping[str, Any]]]:
     """Reconstruct TopicDossiers directly from PG ``topic_claims`` + ``topic_claim_evidence``.
 
@@ -2518,24 +2564,20 @@ def _load_dossiers_from_pg_claims(
     if not tids:
         return [], list(topic_rows)
     has_eff = _topic_claims_has_effective_at(cur)
-    if has_eff:
-        cur.execute(
-            "SELECT claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
-            " supersede_reason, updated_at, superseded_at, effective_at "
-            "FROM public.topic_claims "
-            "WHERE topic_id = ANY(%s) "
-            "ORDER BY created_at ASC, claim_id ASC",
-            (tids,),
-        )
-    else:
-        cur.execute(
-            "SELECT claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
-            " supersede_reason, updated_at, superseded_at "
-            "FROM public.topic_claims "
-            "WHERE topic_id = ANY(%s) "
-            "ORDER BY created_at ASC, claim_id ASC",
-            (tids,),
-        )
+    clocks = ""
+    if recorded_windows is not None:
+        # Read status, start and retirement from the SAME row snapshot. These
+        # receipts never come from a JSON mirror or a caller-supplied clock.
+        has_clocks = _topic_claims_has_recording_clocks(cur)
+        clocks = ", created_at, " + ("recorded_superseded_at, recorded_payload_at" if has_clocks else "NULL, NULL")
+    cur.execute(
+        "SELECT claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id, "
+        " supersede_reason, updated_at, superseded_at, "
+        f"{'effective_at' if has_eff else 'NULL'}{clocks} "
+        "FROM public.topic_claims WHERE topic_id = ANY(%s) "
+        "ORDER BY created_at ASC, claim_id ASC",
+        (tids,),
+    )
     claim_rows = list(cur.fetchall() or [])
     if not claim_rows:
         return [], list(topic_rows)
@@ -2574,7 +2616,9 @@ def _load_dossiers_from_pg_claims(
                 max_qid = max(max_qid, max(qids))
             upd_str = _format_iso_ts(upd_at)
             sup_str = _format_iso_ts(sup_at)
-            eff_str = _format_iso_ts(eff_at)
+            eff_str = _claim_clock_iso(eff_at)
+            if recorded_windows is not None and len(raw_row) == 13:
+                recorded_windows[str(cid)] = tuple(_claim_clock_iso(v) for v in raw_row[10:13])
             if upd_str and upd_str > latest_ts:
                 latest_ts = upd_str
             if sup_str and sup_str > latest_ts:
@@ -4526,6 +4570,7 @@ def query_topic_claims_timeline(
     from_ts: str | None = None,
     to_ts: str | None = None,
     basis: str = "recorded",
+    known_at: str | None = None,
     state_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Query Topic V2 claims temporally by ``as_of`` or ``[from_ts, to_ts]``."""
@@ -4559,6 +4604,14 @@ def query_topic_claims_timeline(
         if from_dt > to_dt:
             return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": "from_ts 不能晚于 to_ts"}
 
+    recorded_windows: dict[str, tuple[str, str, str]] = {}
+    known_dt = None
+    if known_at is not None:
+        if basis != "effective" or as_of_dt is None:
+            return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": "known_at requires as_of and basis='effective'"}
+        known_dt, err = _parse_as_of(known_at)
+        if err is not None:
+            return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": f"known_at: {err}"}
     dossier: TopicDossier | None = None
     if pg is not None:
         try:
@@ -4582,6 +4635,7 @@ def query_topic_claims_timeline(
                                     "keywords": trow[4] or [],
                                     "status": trow[5] or "active",
                                 }],
+                                recorded_windows=recorded_windows,
                             )
                             if rec:
                                 dossier = rec[0]
@@ -4635,11 +4689,53 @@ def query_topic_claims_timeline(
         if s.claim_id:
             by_cid[s.claim_id] = entry
 
+    for entry in entries:
+        start_clock, end_clock, _ = recorded_windows.get(entry["claim_id"], ("", "", ""))
+        entry["recorded_from"] = start_clock or None
+        entry["recorded_until"] = end_clock or None
+
+    if known_dt is not None:
+        if not recorded_windows:
+            return {"success": False, "error_code": "TOPIC_HISTORY_INDETERMINATE",
+                    "error": "No authoritative PostgreSQL receipts for this topic."}
+        visible = []
+        for entry in entries:
+            cid = entry["claim_id"]
+            born, retired, payload = (
+                _parse_iso_ts(v) for v in recorded_windows.get(cid, ("", "", ""))
+            )
+            if born is not None and born > known_dt:
+                continue  # even the id/text of a later correction is not known
+            if (born is None or payload is None or payload > known_dt
+                    or (entry["status"] == "superseded" and retired is None)
+                    or (entry["status"] == "active" and retired is not None)):
+                return {
+                    "success": False, "error_code": "TOPIC_HISTORY_INDETERMINATE",
+                    "error": "No authoritative receipt for the claim state at the requested knowledge cutoff.",
+                }
+            was_retired = retired is not None and retired <= known_dt
+            # Current evidence links, reason, topic title, update times, and
+            # other mutable presentation metadata are not versioned. Exclude
+            # them rather than pretending they were visible at known_dt.
+            visible.append({
+                "claim_id": cid, "text": entry["text"], "kind": entry["kind"],
+                "effective_at": entry["effective_at"],
+                "status": "superseded" if was_retired else "active",
+                "replaced_by_claim_id": entry["replaced_by_claim_id"] if was_retired else "",
+            })
+        entries = visible
+        by_cid = {entry["claim_id"]: entry for entry in visible}
+        # A successor may not be in this topic (merge/retirement). Do not
+        # disclose an unproven link or infer an effective end from it.
+        for entry in entries:
+            if entry["replaced_by_claim_id"] not in by_cid:
+                entry["replaced_by_claim_id"] = ""
+
     def _window_for(e: dict[str, Any]) -> tuple[datetime | None, datetime | None, bool]:
         if basis == "recorded":
-            start = _parse_iso_ts(e["updated_at"])
-            end = _parse_iso_ts(e["superseded_at"]) if e["status"] == "superseded" else None
-            return start, end, (start is None)
+            start = _parse_iso_ts(e["recorded_from"])
+            end = _parse_iso_ts(e["recorded_until"]) if e["status"] == "superseded" else None
+            return start, end, start is None or (e["status"] == "superseded" and end is None)
         start = _parse_iso_ts(e["effective_at"])
         if start is None:
             return None, None, True
@@ -4659,6 +4755,9 @@ def query_topic_claims_timeline(
         "claims": entries,
     }
 
+    if known_dt is not None:
+        out.pop("title", None)
+        out["known_at"] = known_dt.isoformat()
     if as_of_dt is not None:
         active_at: list[dict[str, Any]] = []
         sup_before: list[dict[str, Any]] = []
@@ -4666,10 +4765,10 @@ def query_topic_claims_timeline(
         indet: list[dict[str, Any]] = []
         for e in entries:
             start, end, is_indet = _window_for(e)
-            if is_indet or start is None:
-                indet.append(e)
-            elif start > as_of_dt:
+            if start is not None and start > as_of_dt:
                 future.append(e)
+            elif is_indet or start is None:
+                indet.append(e)
             elif end is not None and end <= as_of_dt:
                 sup_before.append(e)
             else:
@@ -4687,12 +4786,14 @@ def query_topic_claims_timeline(
         indet_iv: list[dict[str, Any]] = []
         for e in entries:
             start, end, is_indet = _window_for(e)
+            if start is not None and start > to_dt:
+                continue
             if is_indet or start is None:
                 indet_iv.append(e)
                 continue
-            if start <= to_dt and (end is None or end > from_dt):
+            if (end is None or start < end) and (end is None or end > from_dt):
                 in_iv.append(e)
-            if from_dt <= start <= to_dt:
+            if (end is None or start < end) and from_dt <= start <= to_dt:
                 events.append({
                     "event": "claim_started",
                     "at": start.isoformat(),
@@ -4944,9 +5045,10 @@ def backfill_claims_effective_at(
 
                     updated = 0
                     if not dry_run and updates:
+                        stamp = ", recorded_payload_at = NOW()" if _topic_claims_has_recording_clocks(cur) else ""
                         for eff_iso, cid_s in updates:
                             cur.execute(
-                                "UPDATE public.topic_claims SET effective_at = %s::timestamptz "
+                                f"UPDATE public.topic_claims SET effective_at = %s::timestamptz{stamp} "
                                 "WHERE claim_id = %s AND effective_at IS NULL",
                                 (eff_iso, cid_s),
                             )
@@ -5070,6 +5172,7 @@ def compact_bloated_topics(
                     if not dry_run and not has_evidence:
                         return {"available": False, "reason": "topic_claim_evidence_missing", "dry_run": False}
 
+                    stamp_end = (not dry_run) and _topic_claims_has_recording_clocks(cur)
                     if tid_filter:
                         target_tids = [tid_filter]
                     else:
@@ -5151,7 +5254,8 @@ def compact_bloated_topics(
                                         "    replaced_by_claim_id = %s, "
                                         "    supersede_reason = 'compacted_duplicate', "
                                         "    superseded_at = NOW(), "
-                                        "    updated_at = NOW() "
+                                        + ("recorded_superseded_at = NOW(), " if stamp_end else "")
+                                        + "updated_at = NOW() "
                                         "WHERE claim_id = %s AND topic_id = %s AND status = 'active'",
                                         (winner_id, loser_id, tid),
                                     )
