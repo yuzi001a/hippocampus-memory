@@ -4048,7 +4048,8 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
         # v4.11.3 PG-authoritative load: stale local JSON effective_at MUST NOT resurrect into PG
         dossiers_file = tmp_path / "v411_state" / "topic_v2_dossiers.json"
         raw_dossiers = json.loads(dossiers_file.read_text(encoding="utf-8"))
-        for d_item in raw_dossiers:
+        d_list = raw_dossiers.get("topics") if isinstance(raw_dossiers, dict) else raw_dossiers
+        for d_item in d_list:
             if d_item.get("topic_id") == target_tid and d_item.get("current_claims"):
                 d_item["current_claims"][-1]["effective_at"] = "2027-01-06T00:00:00+00:00"
         dossiers_file.write_text(json.dumps(raw_dossiers, ensure_ascii=False), encoding="utf-8")

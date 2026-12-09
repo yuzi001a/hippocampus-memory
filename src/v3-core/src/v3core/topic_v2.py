@@ -3105,12 +3105,13 @@ def _consolidate_pg_incremental_locked(
                                         merged_dossiers.append(ld)
                                         if ld.current_claims or ld.superseded_claims:
                                             claims_backfill_ids.add(ld.topic_id)
-                                merged_ids = {d.topic_id for d in merged_dossiers}
-                                rem_unmerged = [r for r in rem_legacy if str(r.get("topic_id") or "") not in merged_ids]
-                                if rem_unmerged:
-                                    seeded = consolidator.seed_from_legacy_topics(rem_unmerged)
-                                    merged_dossiers.extend(seeded)
-                                    claims_backfill_ids.update(d.topic_id for d in seeded)
+                                if not local_dossiers:
+                                    merged_ids = {d.topic_id for d in merged_dossiers}
+                                    rem_unmerged = [r for r in rem_legacy if str(r.get("topic_id") or "") not in merged_ids]
+                                    if rem_unmerged:
+                                        seeded = consolidator.seed_from_legacy_topics(rem_unmerged)
+                                        merged_dossiers.extend(seeded)
+                                        claims_backfill_ids.update(d.topic_id for d in seeded)
                                 dossiers = merged_dossiers
                             elif not dossiers and rem_legacy:
                                 seeded = consolidator.seed_from_legacy_topics(rem_legacy)
