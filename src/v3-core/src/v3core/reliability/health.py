@@ -39,6 +39,7 @@ from .failure_reader import (
     STATUS_UNRESOLVED,
 )
 from .. import schema_contract as _schema_contract
+from ..pipeline_progress import collect_pipeline_progress
 from .models import (
     CheckResult,
     HealthReport,
@@ -251,6 +252,7 @@ class HealthService:
         allow_pg = (not is_prod) or self.allow_production_read
 
         conn = None
+        read_conn = None
         conn_err: str | None = None
         if self.pg:
             if not allow_pg:
@@ -263,14 +265,13 @@ class HealthService:
                 try:
                     kwargs = dict(self.pg)
                     kwargs["connect_timeout"] = 5
-                    conn = self.pg_connect(**kwargs)
+                    read_conn = self.pg_connect(**kwargs)
                 except Exception as exc:
-                    conn = None
                     conn_err = sanitize_text(str(exc))
-                if conn is not None:
+                if read_conn is not None:
                     # One failing query must never poison later queries on
                     # the same connection (aborted-transaction cascade).
-                    conn = _RollbackSafeConn(conn)
+                    conn = _RollbackSafeConn(read_conn)
 
         try:
             checks: list[CheckResult] = []
@@ -305,6 +306,10 @@ class HealthService:
 
             overall = aggregate_overall(checks)
             generated_at = _iso_from_epoch(self.now)
+            try:
+                progress_config = self.config_loader()
+            except Exception:
+                progress_config = None
 
             report = HealthReport(
                 schema_version=REPORT_SCHEMA_VERSION,
@@ -329,6 +334,9 @@ class HealthService:
                 checks=checks,
                 window_hours=self.window_hours,
                 deep=self.deep,
+                pipeline_progress=collect_pipeline_progress(
+                    self.base_path, read_conn, config=progress_config,
+                ),
             )
             report.collection_seconds = time.time() - t0  # type: ignore[attr-defined]
             return report

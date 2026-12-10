@@ -3822,6 +3822,8 @@ def _read_pg_topic_v2_state_summary(
                 failed_qa_ids: list[int] = []
                 reprocess_qa_ids: list[int] = []
                 dead_letter_qa_ids: list[int] = []
+                reprocess_count: int | None = None
+                dead_letter_count: int | None = None
                 updated_at = ""
 
                 if has_state:
@@ -3839,6 +3841,8 @@ def _read_pg_topic_v2_state_summary(
                             failed_qa_ids = _parse_reprocess_qa_ids(srow[1] if len(srow) > 1 else [])
                             reprocess_qa_ids = _parse_reprocess_qa_ids(srow[2] if len(srow) > 2 else [])
                             dead_letter_qa_ids = _parse_reprocess_qa_ids(srow[3] if len(srow) > 3 else [])
+                            reprocess_count = len(reprocess_qa_ids)
+                            dead_letter_count = len(dead_letter_qa_ids)
                             updated_at = _format_iso_ts(srow[4]) if len(srow) > 4 and srow[4] is not None else ""
                             pg_state_present = True
                     except Exception:
@@ -3859,6 +3863,7 @@ def _read_pg_topic_v2_state_summary(
                                 pg_last_qa = int(srow[0])
                                 failed_qa_ids = _parse_reprocess_qa_ids(srow[1] if len(srow) > 1 else [])
                                 reprocess_qa_ids = _parse_reprocess_qa_ids(srow[2] if len(srow) > 2 else [])
+                                reprocess_count = len(reprocess_qa_ids)
                                 updated_at = _format_iso_ts(srow[3]) if len(srow) > 3 and srow[3] is not None else ""
                                 pg_state_present = True
                         except Exception:
@@ -3970,6 +3975,8 @@ def _read_pg_topic_v2_state_summary(
                     "failed_qa_ids": failed_qa_ids,
                     "reprocess_qa_ids": reprocess_qa_ids,
                     "dead_letter_qa_ids": dead_letter_qa_ids,
+                    "reprocess_count": reprocess_count,
+                    "dead_letter_count": dead_letter_count,
                     "updated_at": updated_at,
                     "qa_head_id": qa_head_id,
                     "backlog": backlog,

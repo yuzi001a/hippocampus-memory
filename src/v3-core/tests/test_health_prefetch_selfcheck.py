@@ -149,6 +149,7 @@ def test_v3_health_exposes_additive_topic_v2_observability(tmp_path, monkeypatch
 
     state_dir = tmp_path / "profile"
     state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "observer_state.json").write_text('{"last_qa_id": 78}', encoding="utf-8")
     (state_dir / "topic_v2_state.json").write_text(
         json.dumps(
             {
@@ -224,6 +225,10 @@ def test_v3_health_exposes_additive_topic_v2_observability(tmp_path, monkeypatch
         core=core,
     )
     payload = json.loads(raw)
+    progress = payload["pipeline_progress"]
+    assert progress["durably_stored"]["conversation_stream"] == 0
+    assert progress["processed"]["observer"]["last_qa_id"] == 78
+    assert progress["processed"]["topic_v2"]["last_qa_id"] is None
     tv2 = payload["checks"]["topic_v2"]
     assert tv2["enabled"] is True
     assert tv2["status"] == "paused"

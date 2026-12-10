@@ -94,6 +94,7 @@ class HealthReport:
     checks: list[CheckResult] = field(default_factory=list)
     window_hours: int = 24
     deep: bool = False
+    pipeline_progress: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)

@@ -38,6 +38,8 @@ at/after the last successful embedding (fallback: the rolling window). See ADR-0
   "failure_accounting": { "by_status": {...}, "current_poisoned": n,
                           "effective_since": "<ISO8601>", ... },
   "derived_memory":   { "topics_total": n, "observer_backlog": n, ... },
+  "pipeline_progress": { "received": {...}, "durably_stored": {...},
+                         "processed": {...}, "searchable": {...} },
   "providers":        { "embed_configured": true, ... },
   "metrics":          { ... },
   "checks": [ { "check_id": "ST01_pg_reachable", "section": "storage",
@@ -48,6 +50,32 @@ at/after the last successful embedding (fallback: the rolling window). See ADR-0
 
 Field policy (ADR-004): timestamps ISO8601, durations seconds (`duration_ms` the sole
 ms exception), counts int, unknown = `null` or explicit enum — never mixed types.
+
+## Pipeline progress
+
+Use `pipeline_progress` in `hippocampus health --json`, `v3_health`, or the
+bridge's `GET /status` for an on-demand snapshot of the configured data directory
+and PostgreSQL database. The snapshot reads marker counts, watermarks, and
+aggregates. It makes no provider calls. Use `GET /health` for the bridge
+readiness check.
+
+| Stage | Signal |
+|---|---|
+| `received` | Local live-ingest outbox markers awaiting acknowledgement |
+| `durably_stored` | PostgreSQL rows in the conversation stream, explicit memories (including archived rows), and assistant deliveries |
+| `processed` | Pending QA markers, stored QA and note counts, the persisted Observer cursor and latest note timestamp, and the PostgreSQL Topic V2 watermark, backlog, retry and dead-letter counts |
+| `searchable` | Rows considered, rows with an embedding, and rows missing an embedding in each vector lane |
+
+Vector coverage counts a QA once if its parent row or any of its chunks has a
+vector. The QA denominator follows the vector lane's non-null answer and
+non-trajectory session filter. Topics and explicit memories use active rows.
+Deliveries use nonempty content. Coverage measures stored vectors. Recall also
+depends on the query and current retrieval policy.
+
+Each count has its own unit and sampling point. An outbox marker can coexist
+with a database row during acknowledgement. An unavailable measurement is
+`null`. The CLI continues to require `--allow-production-read` for production
+database measurements. The Observer cursor and note time survive restarts.
 
 ## Check catalog (27)
 
@@ -69,6 +97,6 @@ not" (e.g. corrupt observer state).
 
 ## Performance budget
 
-Default `health` issues ≤ 15 SELECTs against one reused connection, never scans source
-rows row-by-row, and completes in well under a second on a warm runtime. Marker scan is
-a bounded directory read (~hundreds of files). Remote probes happen only under `--deep`.
+Default `health` reuses a single PostgreSQL connection. The on-demand progress
+queries aggregate rows in PostgreSQL and count local marker filenames.
+CLI remote probes happen only under `--deep`.

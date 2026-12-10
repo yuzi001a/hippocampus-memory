@@ -288,14 +288,14 @@ def test_no_unbounded_row_scans():
     )
     svc.collect()
 
-    # Reachability probes — by design a constant result, no row scan.
+    # Reachability and catalog lookups have no application row scan.
     reachability = {"SELECT 1", "SELECT VERSION()"}
     # Aggregate / filter guards the dispatch explicitly lists.
     guard_tokens = ("COUNT(", "MAX(", "MIN(", "LIMIT", "WHERE ",
                     "EXISTS(")
     for stmt in pg.executed:
         s = stmt.lower()
-        if stmt in reachability or s in (s_r.lower() for s_r in reachability):
+        if stmt.upper() in reachability or s.startswith("select to_regclass("):
             continue
         assert any(tok.lower() in s for tok in guard_tokens), (
             f"statement lacks guard predicate (unbounded scan risk): {stmt[:120]!r}"

@@ -834,6 +834,17 @@ def handle_v3_health(args: dict, **kw) -> str:
             "sample_count": 0,
             "error": _safe_err(e)[:160],
         }
+    from ..pipeline_progress import collect_pipeline_progress
+
+    try:
+        if pool is not None or (cfg is not None and cfg.get("storage", {}).get("pg")):
+            with _stage_conn() as conn:
+                result["pipeline_progress"] = collect_pipeline_progress(base, conn, config=cfg)
+    except Exception:
+        pass
+    if "pipeline_progress" not in result:
+        result["pipeline_progress"] = collect_pipeline_progress(base, config=cfg)
+
     observer_stalled = bool(result["checks"].get("observer", {}).get("stalled", True))
     result["healthy"] = bool(pg_ok and prefetch_ok and topic_ok
                              and fingerprint_ok and e1_ok and not observer_stalled and llm_ok)

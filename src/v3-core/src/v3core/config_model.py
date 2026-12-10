@@ -309,6 +309,7 @@ class V3Config:
     # 兼容老字段 cfg.get("prompts", {}).get("extract") — 仍可单值配置到 prompts_extract
     prompts_extract: str = ""
     half_life: int = 30  # P3 — 时间衰减半衰期 (recall_pool)
+    observer_state_path: str = ""
 
     # -- Backward-compat: legacy dict access -------------------------------
     def to_legacy_dict(self) -> dict:
@@ -444,6 +445,7 @@ def from_legacy_dict(src: dict | None) -> V3Config:
     tkg_raw = src.get("tkg") or {}
     prefetch_raw = src.get("prefetch") or {}
     ingest_raw = src.get("ingest") or {}
+    observer_raw = src.get("observer")
     prompts = src.get("prompts") or {}
     models_raw = src.get("models") or {}
     if not isinstance(models_raw, dict):
@@ -668,6 +670,9 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             )
             for k, v in topic_v2_raw.items()
         },
+        observer_state_path=(
+            str(observer_raw.get("state_path") or "") if isinstance(observer_raw, dict) else ""
+        ),
     )
 
 
