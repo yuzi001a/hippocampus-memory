@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from .memory_scope import MemoryScope
+
 # 7 标准类别
 DEFAULT_CATEGORIES = [
     {"id": "memory", "label": "感情/关系"},
@@ -75,6 +77,7 @@ class RecallHit:
     content: str = ""
     # Optional explicit QA provenance range (e.g. PG INT8RANGE from observation_notes.source_qa_range)
     source_qa_range: Any = None
+    memory_scope: MemoryScope | None = None
 
     def to_dict(self) -> dict:
         return {

@@ -881,7 +881,7 @@ def test_recall_pool_records_explicit_lane_without_inventing_rrf_contribution(
     _disable_optional_lanes(monkeypatch)
 
     class _Reader:
-        def search_keyword(self, query: str, limit: int) -> list[dict[str, Any]]:
+        def search_keyword(self, query: str, limit: int, *, read_context=None) -> list[dict[str, Any]]:
             return [
                 {"memory_id": "mem-a", "title": "A", "content": "needle A"},
                 {"memory_id": "mem-b", "title": "B", "content": "needle B"},

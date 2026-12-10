@@ -158,6 +158,29 @@ def handle_v3_prefetch(args: dict, **kw) -> str:
                 "success": False,
                 "error": "Runtime-backed prefetch requires its PgPool owner",
             }, ensure_ascii=False)
+        from ..memory_scope import recall_read_context
+
+        read_context = recall_read_context(cfg, session_id=(args or {}).get("session_id", ""))
+        if read_context is not None:
+            from ..prefetch import format_scoped_recall
+
+            core = kw.get("core")
+            if core is None:
+                return json.dumps({
+                    "success": False, "error": "Scoped prefetch requires its profile's V3Core",
+                }, ensure_ascii=False)
+            cards = core.prefetch(query, limit=limit, read_context=read_context)
+            result = {"success": True, "source": "recall_pool", "count": len(cards)}
+            if fmt == "ids":
+                result.update(format="ids", ids=[card["source_id"] for card in cards])
+            elif fmt == "context":
+                result.update(format="context", context=format_scoped_recall(cards))
+            elif fmt == "chain":
+                result.update(format="chain", cards=cards, yin_context="", entries=[])
+            else:
+                result.update(format="json", cards=cards)
+            return json.dumps(result, ensure_ascii=False)
+
         embed_cfg = safe_embed_cfg(cfg)
 
         if embed_cfg is None:

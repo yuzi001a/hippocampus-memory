@@ -1623,6 +1623,14 @@ class ActiveMemoryWriter:
                             if request["replacement_tags"] is not None
                             else list(target_row[_MEMORY_COLUMNS.index("tags")] or [])
                         )
+                        from .memory_scope import MemoryScope
+
+                        inherited_scope = {}
+                        if isinstance(old_provenance, dict) and (
+                            str(old_provenance.get("scope") or "").strip()
+                            or "corrected_from" not in old_provenance
+                        ):
+                            inherited_scope = MemoryScope.from_mapping(old_provenance).to_provenance_dict()
                         new_provenance = _jsonb({
                             "corrected_from": target,
                             "correction_id": correction_id,
@@ -1631,6 +1639,7 @@ class ActiveMemoryWriter:
                             "correction_source_id": source_id,
                             "provenance": EXPLICIT_TOOL_REQUEST_PROVENANCE,
                             **resolved_source,
+                            **inherited_scope,
                         })
 
                         # deterministic, target-bound replacement id
@@ -2680,6 +2689,34 @@ def _relation_row_to_dict(row: Any) -> dict[str, Any]:
 # ── reader ─────────────────────────────────────────────────────────────────
 
 
+def _read_scope_filter(reader: Any) -> tuple[str, list[Any]]:
+    """SQL visibility for explicit memories, before applying a candidate limit."""
+    if reader is None:
+        return "", []
+
+    # Legacy corrections could lose the source scope. Keep them out of a
+    # scoped query unless their ownership has already been recorded.
+    scope = ("COALESCE(NULLIF(LOWER(BTRIM(provenance->>'scope')), ''), "
+             "CASE WHEN provenance ? 'corrected_from' THEN NULL ELSE 'global' END)")
+    clauses = []
+    params = []
+    if reader.include_scopes is not None:
+        clauses.append(f"{scope} = ANY(%s::text[])")
+        params.append(list(reader.include_scopes))
+    if not reader.unrestricted:
+        allowed = [f"{scope} = 'global'"]
+        for kind, value in (("project", reader.project_id), ("agent", reader.agent_id),
+                            ("session", reader.session_id)):
+            if value:
+                owner = f"NULLIF(BTRIM(provenance->>'{kind}_id'), '')"
+                if kind != "session":
+                    owner = f"COALESCE({owner}, NULLIF(BTRIM(provenance->>'{kind}'), ''))"
+                allowed.append(f"({scope} = '{kind}' AND {owner} = %s)")
+                params.append(value)
+        clauses.append("(" + " OR ".join(allowed) + ")")
+    return "".join(f" AND {clause}" for clause in clauses), params
+
+
 class ActiveMemoryReader:
     """Read-side counterpart. Filters ``status='active'`` only."""
 
@@ -2705,6 +2742,7 @@ class ActiveMemoryReader:
             return []
         limit = max(1, min(int(limit), 200))
         like = f"%{query}%"
+        scope_filter, scope_params = _read_scope_filter(read_context)
         try:
             lease = _acquire_lease(self._pool, self._pg, deadline=self._deadline)
         except PrefetchDeadlineExceeded:
@@ -2727,11 +2765,11 @@ class ActiveMemoryReader:
                             OR EXISTS (
                                 SELECT 1 FROM unnest(COALESCE(tags, ARRAY[]::text[])) AS t
                                  WHERE t ILIKE %s
-                            ))
+                            )){scope_filter}
                      ORDER BY created_at DESC
                      LIMIT %s
                     """,
-                    (like, like, like, limit),
+                    (like, like, like, *scope_params, limit),
                 )
                 rows = cur.fetchall()
             finally:
@@ -2741,11 +2779,7 @@ class ActiveMemoryReader:
         except Exception as exc:
             logger.warning("search_keyword SQL failed: %s", exc)
             return []
-        items = [_row_to_dict(r) for r in rows]
-        if read_context is not None:
-            from .memory_scope import filter_items_by_scope
-            items = filter_items_by_scope(items, read_context)
-        return items
+        return [_row_to_dict(r) for r in rows]
 
     def search_vector(
         self, q_emb: Iterable[float], limit: int = 20, *, read_context: Any = None,
@@ -2756,6 +2790,19 @@ class ActiveMemoryReader:
             return []
         limit = max(1, min(int(limit), 200))
         emb = _emb_str(vec)
+        scope_filter, scope_params = _read_scope_filter(read_context)
+        source = _TABLE
+        visible = ""
+        if scope_filter:
+            # ivfflat can underfill a selective scope because it filters after
+            # probing. Rank the already-visible candidate set for scoped reads.
+            visible = f"""
+                WITH visible_explicit AS MATERIALIZED (
+                    SELECT * FROM {_TABLE}
+                     WHERE status = 'active' AND embedding IS NOT NULL{scope_filter}
+                )
+            """
+            source = "visible_explicit"
         try:
             lease = _acquire_lease(self._pool, self._pg, deadline=self._deadline)
         except PrefetchDeadlineExceeded:
@@ -2768,17 +2815,18 @@ class ActiveMemoryReader:
                 cur = lease.connection.cursor()
                 cur.execute(
                     f"""
+                    {visible}
                     SELECT memory_id, category, title, content, tags,
                            provenance, status, created_at, updated_at,
                            embedding, embed_model,
                            1 - (embedding <=> %s::vector) AS cosine
-                      FROM {_TABLE}
+                      FROM {source}
                      WHERE status = 'active'
                        AND embedding IS NOT NULL
                      ORDER BY embedding <=> %s::vector
                      LIMIT %s
                     """,
-                    (emb, emb, limit),
+                    (*scope_params, emb, emb, limit),
                 )
                 rows = cur.fetchall()
             finally:
@@ -2796,9 +2844,6 @@ class ActiveMemoryReader:
             except (TypeError, ValueError):
                 row["cosine"] = 0.0
             out.append(row)
-        if read_context is not None:
-            from .memory_scope import filter_items_by_scope
-            out = filter_items_by_scope(out, read_context)
         return out
 
     def get_by_memory_id(self, memory_id: str) -> Optional[dict[str, Any]]:

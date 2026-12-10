@@ -4,6 +4,7 @@ import json
 import logging
 from typing import Any
 from .types import DEFAULT_CATEGORIES
+from .memory_scope import ReadContext, recall_read_context
 from ._deadline import PrefetchDeadlineExceeded, bind_store_deadline, coerce_deadline
 from .recall_v2.contracts import DropReasonCode, CandidateEventType
 
@@ -193,7 +194,7 @@ def prefetch(query: str, limit: int = 5, config=None,
              pg_was_connected: bool = False, fmt: str = "list",
              core=None, *, deadline=None, trace=None,
              max_chars: int | None = None, trace_out: list | None = None,
-             read_context=None):
+             read_context: ReadContext | None = None):
     """Recall related memories.
 
     fmt controls output shape:
@@ -236,7 +237,9 @@ def prefetch(query: str, limit: int = 5, config=None,
             return {"query": query or "", "type": "fallback", "error": "empty query", "cards": []}
         return []
 
-    if fmt == "chain":
+    if read_context is None:
+        read_context = recall_read_context(config if config is not None else getattr(core, "config", None))
+    if fmt == "chain" and read_context is None:
         # Path A three-layer chain -- falls back to B / file keyword internally
         from .recall_pool import chain_recall
         return chain_recall(query, pg=pg, q_emb=q_emb, config=config, core=core, deadline=deadline)
@@ -309,6 +312,8 @@ def prefetch(query: str, limit: int = 5, config=None,
         "include_yin": bool(include_yin),
         "include_notes": bool(include_notes),
     }
+    if read_context is not None:
+        engine_kwargs["read_context"] = read_context
     if max_chars is not None:
         engine_kwargs["max_chars"] = max_chars
     # PART 4 (G6B Slice I) — forward the trace sink + the trace_out
@@ -325,9 +330,8 @@ def prefetch(query: str, limit: int = 5, config=None,
     engine = RecallV2Engine()
     result = engine.recall(query, **engine_kwargs)
     hits = [h.to_dict() for h in result.hits]
-    if read_context is not None:
-        from .memory_scope import filter_items_by_scope
-        hits = filter_items_by_scope(hits, read_context)
+    if fmt == "chain":
+        return {"type": "recall_pool", "cards": hits, "count": len(hits)}
     return hits
 
 
@@ -493,6 +497,8 @@ def prefetch_to_context_block(query: str, limit: int = 5, config: dict | None = 
     prefetch_kwargs["trace_out"] = trace_holder
     results = prefetch(query, limit, config, card_index, pg, q_emb,
                        **prefetch_kwargs)
+    if recall_read_context(config if config is not None else getattr(core, "config", None)) is not None:
+        return format_scoped_recall(results, max_chars)
     # Resolve the trace instance that the engine published (if any).
     # ``trace_holder`` is populated by the engine on the success
     # path; if the engine used the pre-supplied ``trace=`` instead,
@@ -661,6 +667,22 @@ def _format_unit_lines(r: dict, expand: bool) -> list[str]:
             # 3500-16000 字，召回价值所在）— 预算由调用方控。
             lines.append(f"  {full}")
     return lines
+
+def format_scoped_recall(results: list[dict], max_chars: int | None = None) -> str:
+    """Render verified hits without appending unscoped identity or session tails."""
+    remaining = 10_000 if max_chars is None else max_chars
+    lines = []
+    for hit in results:
+        content = hit.get("content") or hit.get("content_preview")
+        if not content:
+            continue
+        line = f"- [{hit.get('title', '')}] {content}"
+        cost = len(line) + bool(lines)
+        if cost <= remaining:
+            lines.append(line)
+            remaining -= cost
+    return "\n".join(lines)
+
 
 def format_prefetch(results, fmt: str = "json") -> str:
     """Format output: json / context / ids / chain

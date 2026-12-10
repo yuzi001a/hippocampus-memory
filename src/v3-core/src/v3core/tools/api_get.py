@@ -158,6 +158,7 @@ def handle_v3_get(args: dict, **kw) -> str:
                 "query": args.get("query", ""),
                 "limit": args.get("limit", 5),
                 "format": args.get("format", "json"),
+                "session_id": args.get("session_id", ""),
             }, **kw)
         elif target == "message":
             from . import handle_v3_get_message_context

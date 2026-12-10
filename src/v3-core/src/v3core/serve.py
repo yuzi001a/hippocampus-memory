@@ -379,21 +379,32 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             read_ctx = None
             if any(k in body for k in ("agent_id", "project_id", "include_scopes")):
-                from .memory_scope import ReadContext
+                from .memory_scope import VALID_SCOPES, ReadContext
+
                 inc = body.get("include_scopes")
+                if inc is not None and (
+                    not isinstance(inc, (list, tuple)) or any(scope not in VALID_SCOPES for scope in inc)
+                ):
+                    self._send_json(400, {"ok": False, "error": "invalid include_scopes"})
+                    return
+                configured = ReadContext.from_config(getattr(self.core, "config", None), session_id=session_id)
+                agent_id = str(body.get("agent_id") or "").strip()
+                project_id = str(body.get("project_id") or "").strip()
+                if ((agent_id and agent_id != configured.agent_id)
+                        or (project_id and project_id != configured.project_id)):
+                    self._send_json(403, {"ok": False, "error": "scope conflicts with the bridge profile"})
+                    return
                 read_ctx = ReadContext(
-                    agent_id=str(body.get("agent_id") or "").strip(),
-                    project_id=str(body.get("project_id") or "").strip(),
-                    session_id=str(session_id or "").strip(),
-                    include_scopes=tuple(inc) if isinstance(inc, (list, tuple)) else None,
+                    agent_id=configured.agent_id,
+                    project_id=configured.project_id,
+                    session_id=configured.session_id,
+                    host=configured.host,
+                    include_scopes=None if inc is None else tuple(inc),
                 )
-            if read_ctx is not None and callable(getattr(self.core, "prefetch", None)):
+            if read_ctx is not None:
                 hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx)
-                block = "\n".join(
-                    f"- [{h.get('title', '')}] {h.get('content', '')}".strip()
-                    for h in (hits or [])
-                    if isinstance(h, dict)
-                )
+                from .prefetch import format_scoped_recall
+                block = format_scoped_recall(hits)
             else:
                 block = self.core.prefetch_to_context_block(query, session_id)
             self._send_json(200, {"ok": True, "block": block})
