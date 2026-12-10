@@ -127,7 +127,7 @@ class FakeCursor:
             return
         # topics — DM01/DM04.
         if "from public.topics" in s:
-            self._result = self.pg.topics_row
+            self._result = (0, 0) if "count(embedding)" in s else self.pg.topics_row
             return
         # assistant_deliveries — DM06.
         if "from public.assistant_deliveries" in s and "filter" in s:
@@ -478,10 +478,11 @@ def test_aggregate_all_ok_to_healthy():
 # ── production-boundary skip / opt-in ──
 
 
-def test_production_target_no_opt_in_skips_storage_and_mw(empty_pg: FakePg):
+def test_production_target_no_opt_in_skips_storage_and_mw(empty_pg: FakePg, tmp_path):
     """No opt-in flag, production DSN -> every ST/MW/DM check is skip,
     FA still runs (it's local IO). pg_connect is never called."""
     svc = HealthService(
+        base_path=tmp_path,
         pg={"host": "localhost", "port": 5433, "database": "v3embeddings",
             "user": "v3user", "password": "prodpass"},
         pg_connect=empty_pg.connect,
@@ -500,6 +501,11 @@ def test_production_target_no_opt_in_skips_storage_and_mw(empty_pg: FakePg):
         assert cid in skip_ids, f"expected {cid} to be skipped"
     # No PG connection was opened.
     assert empty_pg.connect_kwargs is None
+    progress = report.to_dict()["pipeline_progress"]
+    assert progress["received"]["pending_live_markers"] == 0
+    assert progress["durably_stored"]["conversation_stream"] is None
+    assert progress["processed"]["topic_v2"]["backlog"] is None
+    assert progress["searchable"]["qa_pairs"]["rows_missing_embedding"] is None
 
 
 def test_production_target_with_opt_in_runs_against_fake(full_pg: FakePg):

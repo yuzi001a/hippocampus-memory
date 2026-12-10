@@ -288,6 +288,56 @@ def _insert_qa(
     return qa_id
 
 
+def test_pg_pipeline_progress_counts_parent_and_chunk_vectors_once(pg_pool: PgPool, tmp_path: Path):
+    from v3core.pipeline_progress import collect_pipeline_progress
+
+    with pg_pool.lease() as lease:
+        conn = lease.connection
+        before = collect_pipeline_progress(tmp_path, conn)
+        now = datetime.now(timezone.utc)
+        parent, chunk_only, missing, trajectory = [
+            _insert_qa(
+                pg_pool, source_id=f"{_QA_PREFIX}progress_{turn}", session_id=session_id,
+                turn_id=turn, question="Question", answer="Answer", ts=now,
+            )
+            for turn, session_id in enumerate(["s", "s", "s", "s.trajectory"], start=1)
+        ]
+        (tmp_path / "observer_state.json").write_text(
+            json.dumps({"last_qa_id": parent, "updated_at": now.isoformat()}), encoding="utf-8",
+        )
+        with conn.cursor() as cur:
+            cur.execute("UPDATE public.qa_pairs SET embedding = NULL WHERE id IN (%s, %s)", (chunk_only, missing))
+            cur.execute(
+                "INSERT INTO public.qa_embedding_chunks "
+                "(qa_id, chunk_index, source_field, source_start, source_end, source_sha256, "
+                "token_count, representation_version, embedding, content) "
+                "SELECT id, chunk_index, 'answer', 0, 6, 'test', 1, 'test', %s::vector, 'Answer' "
+                "FROM public.qa_pairs CROSS JOIN generate_series(0, 1) AS chunk_index "
+                "WHERE id IN (%s, %s)",
+                (_vec_literal(_EMBED_FN("Answer")), parent, chunk_only),
+            )
+            cur.execute(
+                "INSERT INTO public.topic_v2_state "
+                "(state_key, last_qa_id, reprocess_qa_ids, dead_letter_qa_ids) "
+                "VALUES ('default', %s, %s::jsonb, %s::jsonb)",
+                (parent, json.dumps([chunk_only]), json.dumps([missing])),
+            )
+        after = collect_pipeline_progress(tmp_path, conn)
+
+    qa_before = before["searchable"]["qa_pairs"]
+    qa_after = after["searchable"]["qa_pairs"]
+    assert qa_after["rows_considered"] - qa_before["rows_considered"] == 3
+    assert qa_after["rows_with_embedding"] - qa_before["rows_with_embedding"] == 2
+    assert qa_after["rows_missing_embedding"] - qa_before["rows_missing_embedding"] == 1
+    assert after["processed"]["observer"]["qa_rows_after_cursor"] == 3
+    topic = after["processed"]["topic_v2"]
+    assert topic["last_qa_id"] == parent
+    assert topic["qa_head_id"] == missing
+    assert topic["backlog"] == 2
+    assert topic["reprocess_count"] == topic["dead_letter_count"] == 1
+    assert trajectory > topic["qa_head_id"]
+
+
 def test_pg_default_config_and_dry_run_makes_zero_writes(pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path):
     assert PrefetchConfig().topic_v2_mode is True
     assert from_legacy_dict({}).prefetch.topic_v2_mode is True

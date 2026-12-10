@@ -68,7 +68,8 @@ def _resolve_base_path(profile_dir: str | None) -> Path:
     try:
         from v3core import config as _cfg
         try:
-            return Path(_cfg._resolve_data_dir()).expanduser().resolve()
+            config = _cfg.resolve_config(return_legacy=True)
+            return Path(_cfg._resolve_data_dir(config)).expanduser().resolve()
         except Exception:
             pass
     except Exception:

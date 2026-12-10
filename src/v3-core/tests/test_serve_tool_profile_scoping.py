@@ -19,10 +19,12 @@ Observable consequence before the fix: an MCP server started with
 """
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from v3core import serve
+from v3core.config_model import from_legacy_dict
 
 
 class FakeCore:
@@ -65,6 +67,60 @@ def test_dispatcher_forwards_core_scoped_config(captured):
     assert kw.get("pool") is pool
     assert kw.get("pg_pool") is pool
     assert kw.get("core") is core
+
+
+@pytest.mark.parametrize("pg_configured", [True, False])
+def test_status_uses_bound_profile_with_unavailable_pg(tmp_path, pg_configured):
+    base = tmp_path / "profile"
+    outbox = base / "j" / "pending_live_buffer"
+    outbox.mkdir(parents=True)
+    (outbox / "queued.json").write_text("private message", encoding="utf-8")
+    (outbox / "uncommitted.tmp").write_text("", encoding="utf-8")
+    (outbox / "directory.json").mkdir()
+    cursor_file = base / "custom_cursor.json"
+    cursor_file.write_text(
+        '{"last_qa_id": "81", "updated_at": "2026-12-10T01:00:00Z", "known_sessions": ["private"]}',
+        encoding="utf-8",
+    )
+    storage = {"pg": {"database": "status_target"}} if pg_configured else {}
+    config = from_legacy_dict({
+        "basePath": str(base),
+        "observer": {"state_path": str(cursor_file)},
+        "storage": storage,
+    })
+    connections = []
+
+    def open_side_connection():
+        connections.append("attempted")
+        return None
+
+    core = SimpleNamespace(
+        _get_base_path=lambda: base,
+        config=config,
+        pg_pool=None,
+        pg=SimpleNamespace(open_side_connection=open_side_connection),
+    )
+    handler_cls = serve.build_handler(core)
+    handler = object.__new__(handler_cls)
+    handler.path = "/status"
+    responses = []
+    handler._send_json = lambda code, payload: responses.append((code, payload))
+
+    handler.do_GET()
+
+    [(code, payload)] = responses
+    assert code == 200
+    assert len(connections) == int(pg_configured)
+    progress = payload["pipeline_progress"]
+    assert progress["received"]["pending_live_markers"] == 1
+    assert progress["durably_stored"]["conversation_stream"] is None
+    assert progress["processed"]["observer"] == {
+        "last_qa_id": 81,
+        "cursor_updated_at": "2026-12-10T01:00:00+00:00",
+        "qa_rows_after_cursor": None,
+        "last_note_at": None,
+    }
+    assert "private" not in json.dumps(payload)
 
 
 def test_dispatcher_marks_runtime_backed_calls(captured):

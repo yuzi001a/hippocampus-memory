@@ -182,12 +182,16 @@ class _Handler(BaseHTTPRequestHandler):
                     logger.warning("/health capability 注入失败: %s", _safe_err(e))
                 self._send_json(200, payload)
                 return
+            if self.path == "/status" or self.path.startswith("/status?"):
+                self._handle_status()
+                return
             if self.path == "/" or self.path.startswith("/?"):
                 self._send_json(200, {
                     "ok": True,
                     "service": "v3core-serve",
                     "endpoints": [
                         "GET /health",
+                        "GET /status",
                         "GET /checkpoints",
                         "POST /events",
                         "POST /prefetch",
@@ -204,6 +208,26 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as e:
             logger.exception("GET %s 异常", self.path)
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
+
+    def _handle_status(self) -> None:
+        from .pipeline_progress import collect_pipeline_progress
+
+        base = self.core._get_base_path() if self.core is not None else None
+        cfg = self.core.config if self.core is not None else None
+        try:
+            with contextlib.ExitStack() as stack:
+                conn = None
+                if self.core is not None:
+                    if self.core.pg_pool is not None:
+                        conn = stack.enter_context(self.core.pg.lease(timeout=1.0))
+                    elif cfg is not None and cfg.get("storage", {}).get("pg"):
+                        conn = self.core.pg.open_side_connection()
+                        if conn is not None:
+                            stack.callback(conn.close)
+                progress = collect_pipeline_progress(base, conn, config=cfg)
+        except Exception:
+            progress = collect_pipeline_progress(base, config=cfg)
+        self._send_json(200, {"ok": True, "pipeline_progress": progress})
 
     def do_POST(self) -> None:  # noqa: N802
         try:
@@ -598,12 +622,13 @@ def serve(host: str = "127.0.0.1", port: int = 39090, profile: str = "default",
             "port": bound_port,
             "pid": os.getpid(),
             "profile": profile,
-            "endpoints": ["GET /health", "POST /events", "POST /prefetch", "POST /tool"],
+            "endpoints": ["GET /health", "GET /status", "POST /events", "POST /prefetch", "POST /tool"],
             **_handshake,
         }, ensure_ascii=False), flush=True)
     logger.info("HTTP 服务已启动: http://%s:%d  (Ctrl+C 退出)", host, bound_port)
     print(f"v3core-serve listening on http://{host}:{bound_port}", flush=True)
     print(f"  GET  /health  → 健康检查", flush=True)
+    print("  GET  /status  → 记忆处理进度", flush=True)
     print(f"  POST /events  → 写消息 + 触发 QA 配对 (sync_turn)", flush=True)
     print(f"  POST /prefetch → 召回上下文块", flush=True)
     print(f"  POST /tool    → 转发到 v3 工具 dispatch", flush=True)
