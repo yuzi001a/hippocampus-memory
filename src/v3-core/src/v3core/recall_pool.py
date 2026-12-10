@@ -14,6 +14,9 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 from .types import RecallHit
+from .memory_scope import (
+    MemoryScope, ReadContext, limits_recall, normalize_rerank_scopes, recall_read_context,
+)
 from ._deadline import (
     PrefetchDeadline,
     PrefetchDeadlineExceeded,
@@ -340,6 +343,29 @@ def _cjk_bigram_score(meta, bigrams):
         return 0.0
     return min(0.15 * matched, 0.9)
 
+def _rerank_allowed(candidates: list[RecallHit], cfg: dict, reader: ReadContext | None) -> bool:
+    """Authorize both the query and the selected documents at the HTTP boundary."""
+    if reader is None and "allowed_scopes" not in cfg:
+        # Existing single-profile endpoints were configured for unscoped recall.
+        # Explicit private or ambiguous corrections still need an allowlist.
+        return all(
+            hit.memory_scope.scope == "global" if hit.memory_scope is not None
+            else hit.kind != "active_memory"
+            for hit in candidates
+        )
+
+    allowed = normalize_rerank_scopes(cfg.get("allowed_scopes", ("global",)))
+    query_scopes = set()
+    if reader is not None:
+        for scope, identity in (("project", reader.project_id), ("agent", reader.agent_id),
+                                ("session", reader.session_id)):
+            if identity:
+                query_scopes.add(scope)
+    return (query_scopes or {"global"}).issubset(allowed) and all(
+        hit.memory_scope is not None and hit.memory_scope.scope in allowed for hit in candidates
+    )
+
+
 def _rerank(
     query,
     hits,
@@ -551,6 +577,11 @@ def _add_active_memory_to_hits(rows, *, hits: dict, target_ids: set, with_cosine
             cosine = float(row.get("cosine") or 0.0)
         except (TypeError, ValueError):
             cosine = 0.0
+        provenance = row.get("provenance") or {}
+        scope = MemoryScope.from_mapping(row)
+        if (isinstance(provenance, dict) and "corrected_from" in provenance
+                and not str(provenance.get("scope") or "").strip()):
+            scope = None
         hits[sid] = RecallHit(
             source_id=sid,
             title=title,
@@ -562,6 +593,7 @@ def _add_active_memory_to_hits(rows, *, hits: dict, target_ids: set, with_cosine
             rrf_score=0.0,
             kind="active_memory",
             created_at=created_at,
+            memory_scope=scope,
         )
         target_ids.add(sid)
 
@@ -2394,6 +2426,7 @@ def recall_pool(
     fast_lane: bool = False,
     stage_timings: Optional[dict[str, float]] = None,
     telemetry_source: str = "recall_pool",
+    read_context: ReadContext | None = None,
 ):
     """Multi-path recall + RRF + optional rerank + facts enrichment."""
     _t0 = time.perf_counter()
@@ -2431,6 +2464,7 @@ def recall_pool(
             trace=trace,
             _timings=_timings,
             _meta=_meta,
+            read_context=read_context if read_context is not None else recall_read_context(config),
         )
         _meta["hit_count"] = len(final)
         return final, pg_fail
@@ -2489,6 +2523,7 @@ def _recall_pool_impl(
     trace=None,
     _timings: Optional[dict[str, float]] = None,
     _meta: Optional[dict[str, Any]] = None,
+    read_context: ReadContext | None = None,
 ):
     """Multi-path recall + RRF + optional rerank + facts enrichment.
 
@@ -2582,7 +2617,16 @@ def _recall_pool_impl(
     if not isinstance(_pg_pool, (PgPool, DeadlinePoolView)):
         _pg_pool = None
     _use_combined_qa = _pg_pool is not None
-    if deadline is None:
+    scoped = limits_recall(read_context)
+    explicit_reader = read_context if read_context is not None else ReadContext()
+    if scoped:
+        # Other lanes, including cached and legacy variants, do not carry
+        # authoritative project ownership. Admit only explicit memories.
+        include_topic = include_yin = include_notes = False
+        include_message_vector = include_effective = False
+        expanded = query
+        _probe(trace, 'warn', 'scoped recall: candidates without scope provenance excluded')
+    elif deadline is None:
         expanded = (
             _maybe_expand_query(query, pool=_pg_pool)
             if _pg_pool is not None
@@ -2670,7 +2714,7 @@ def _recall_pool_impl(
                 if _am_reader is not None:
                     try:
                         _am_kw_rows = _am_reader.search_keyword(
-                            query, limit=max(rerank_top_n or 0, limit * 3)
+                            query, limit=max(rerank_top_n or 0, limit * 3), read_context=explicit_reader
                         )
                     except PrefetchDeadlineExceeded:
                         # A8 (G6B Slice B): record the lane timeout
@@ -2736,7 +2780,7 @@ def _recall_pool_impl(
             if not _terms and query.strip():
                 _terms = [query.strip().lower()]
 
-            _pg_connected = bool(_terms and _pg_is_connected(pg, deadline))
+            _pg_connected = not scoped and bool(_terms and _pg_is_connected(pg, deadline))
             # 2026-09-02 P1.3.1: snapshot serves the long-query path itself,
             # so do not reserve three QA workers for _qa_prefill_parallel_cache
             # when snapshot eligibility is met (preserves the A2 writer slot).
@@ -3523,7 +3567,7 @@ def _recall_pool_impl(
                         _am_vec_reader_present = True
                         try:
                             _am_vec_rows = _am_reader_v.search_vector(
-                                q_emb, limit=max(rerank_top_n or 0, limit * 3)
+                                q_emb, limit=max(rerank_top_n or 0, limit * 3), read_context=explicit_reader
                             )
                         except PrefetchDeadlineExceeded:
                             # A8 (G6B Slice B): record the lane timeout
@@ -3634,7 +3678,7 @@ def _recall_pool_impl(
             # 2026-08-09: QA 原文向量检索 (措辞不同时兜底: speech vs event)
             # 关键词匹配对措辞敏感 (school event ≠ speech), 向量语义匹配兜住
             # qa_pairs 有 embedding 时, 用 query 向量查 hnsw
-            if q_emb and pg is not None and _pg_is_connected(pg, deadline):
+            if not scoped and q_emb and pg is not None and _pg_is_connected(pg, deadline):
                 try:
                     with _lease_pg_connection(pg) as _qa_conn:
                         if _qa_conn:
@@ -4595,7 +4639,9 @@ def _recall_pool_impl(
         _timings["fusion_ms"] = round((time.perf_counter() - _t_fus0) * 1000.0, 2)
     _t_rr0 = time.perf_counter()
     ranked = scored
-    if rerank_top_n and len(ranked) > rerank_top_n and rerank_cfg:
+    wants_rerank = bool(rerank_top_n and len(ranked) > rerank_top_n and rerank_cfg)
+    rerank_allowed = wants_rerank and _rerank_allowed(ranked[:rerank_top_n], rerank_cfg, read_context)
+    if rerank_allowed:
         if trace is not None:
             # Match the exact candidate sequence passed to _rerank. This map
             # is diagnostic only and is not built on the untraced path.
@@ -4694,6 +4740,9 @@ def _recall_pool_impl(
                 _skip_reason = 'no_rerank_cfg'
             elif not rerank_top_n:
                 _skip_reason = 'rerank_top_n_disabled'
+            elif wants_rerank:
+                _skip_reason = 'scope_policy'
+                logger.debug("rerank skipped by scope policy")
             else:
                 # len(ranked) <= rerank_top_n
                 _skip_reason = 'len_le_rerank_top_n'

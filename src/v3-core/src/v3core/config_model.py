@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, fields, asdict
 from typing import Any
 
 from ._deadline import DEFAULT_WARMUP_BUDGET_SECONDS, INTERNAL_PREFETCH_BUDGET_SECONDS
+from .memory_scope import normalize_rerank_scopes
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,7 @@ class RerankConfig:
     # 间隙一致; 不存在 / 非正数 / 类型异常均回落 1.5.
     min_remaining_s: float = 1.5
     top_n: int = 30
+    allowed_scopes: tuple[str, ...] | None = None
 
     @property
     def configured(self) -> bool:
@@ -105,6 +107,10 @@ class RerankConfig:
         api_key = d.pop("api_key", "")
         d["apiKey"] = api_key
         d["api_key"] = api_key
+        if self.allowed_scopes is None:
+            d.pop("allowed_scopes")
+        else:
+            d["allowed_scopes"] = list(self.allowed_scopes)
         return d
 
     def __repr__(self):
@@ -528,6 +534,10 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             # 2026-09-02 P1.3.1: 缺默 1.5; 字段缺失 / 非正数 / 类型异常回落 1.5.
             min_remaining_s=_coerce_float(rerank_raw.get("min_remaining_s"), 1.5),
             top_n=_coerce_int(rerank_raw.get("top_n"), 30),
+            allowed_scopes=(
+                normalize_rerank_scopes(rerank_raw["allowed_scopes"])
+                if "allowed_scopes" in rerank_raw else None
+            ),
         )
     else:
         rerank = None

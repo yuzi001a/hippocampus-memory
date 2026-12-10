@@ -3708,6 +3708,13 @@ def test_pg16_phase4_shared_brain_and_configurable_dim(
     hits_b = reader.search_keyword("路径", read_context=ReadContext(agent_id="agent-b"))
     assert any(h["memory_id"] == m_agent.memory_id for h in hits_a)
     assert not any(h["memory_id"] == m_agent.memory_id for h in hits_b)
+    accepted = writer.correct(
+        m_agent.memory_id, "修订后的私有工作路径", authority=REQUIRED_CORRECTION_AUTHORITY,
+        actor_agent_id="agent-a",
+    )
+    assert accepted["success"], accepted
+    assert reader.search_keyword("修订后的私有工作路径", read_context=ReadContext(agent_id="agent-a"))
+    assert not reader.search_keyword("修订后的私有工作路径", read_context=ReadContext(agent_id="agent-b"))
 
     # 3) Project-scoped checkpoint cross-body handoff on real PG16
     cp = SessionCheckpoint(
@@ -3744,6 +3751,164 @@ def test_pg16_phase4_shared_brain_and_configurable_dim(
         assert cur.fetchone()[0] == "vector(768)"
         cur.execute("DROP SCHEMA phase4_dim768 CASCADE")
         lease.connection.commit()
+
+
+def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
+    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path, monkeypatch,
+):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    from v3core.active_memory_store import ActiveMemoryReader
+    from v3core.memory_scope import ReadContext
+    from v3core.serve import build_handler
+
+    query = "scoperecalltoken"
+    prefix = "tv2_recall_scope_"
+    target_vector = [1.0] + [0.0] * 1023
+    project_a_vector = _vec_literal([0.8, 0.6] + [0.0] * 1022)
+    ts = datetime.now(timezone.utc)
+    requests_seen = []
+
+    class Reranker(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests_seen.append(request)
+            response = {"results": [
+                {"index": i, "relevance_score": 0.9}
+                for i in range(len(request["documents"]))
+            ]}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(response).encode())
+
+    def post(port, path, body):
+        req = Request(f"http://127.0.0.1:{port}/{path}", data=json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=5) as reply:
+            return json.load(reply)
+
+    with pg_pool.lease() as lease:
+        with lease.connection.cursor() as cur:
+            for project, count, vector, created_at in (
+                ("project_a", 6, project_a_vector, ts - timedelta(days=1)),
+                ("project_b", 45, _vec_literal(target_vector), ts),
+            ):
+                cur.executemany(
+                    """
+                    INSERT INTO public.explicit_memories
+                        (memory_id, category, title, content, provenance, embedding, embed_model, created_at)
+                    VALUES (%s, 'note', %s, %s, %s::jsonb, %s::vector, 'test', %s)
+                    """,
+                    [(f"{prefix}{project}_{i}", f"{query} {project} {i}", f"source {project} {i}",
+                      json.dumps({"scope": "project", "project_id": project}), vector, created_at)
+                     for i in range(count)],
+                )
+            cur.execute(
+                """
+                INSERT INTO public.explicit_memories (memory_id, category, title, content, provenance)
+                VALUES (%s, 'note', %s, 'ambiguous old correction', %s::jsonb)
+                """,
+                (f"{prefix}legacy", query, json.dumps({"corrected_from": f"{prefix}project_b_0"})),
+            )
+            cur.execute(
+                "INSERT INTO public.topics (topic_id, title, body) VALUES (%s, %s, %s)",
+                (f"{prefix}mixed_topic", query, f"{query} mixed project_a and project_b topic"),
+            )
+        lease.connection.commit()
+    qa_ids = [
+        _insert_qa(pg_pool, source_id=f"{_QA_PREFIX}scoped_{project}", session_id=project,
+                   turn_id=1, question=query, answer=f"old QA attributed to {project}", ts=ts)
+        for project in ("project_a", "project_b")
+    ]
+    with pg_pool.lease() as lease:
+        with lease.connection.cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.topic_claims (topic_id, claim_id, claim_text) VALUES (%s, %s, %s)",
+                (f"{prefix}mixed_topic", f"{prefix}mixed_claim", "mixed project evidence"),
+            )
+            cur.executemany(
+                "INSERT INTO public.topic_claim_evidence (topic_id, claim_id, qa_id) VALUES (%s, %s, %s)",
+                [(f"{prefix}mixed_topic", f"{prefix}mixed_claim", qa_id) for qa_id in qa_ids],
+            )
+        lease.connection.commit()
+
+    try:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Reranker) as reranker:
+            rerank_thread = Thread(target=reranker.serve_forever, daemon=True)
+            rerank_thread.start()
+            try:
+                cfg = _default_pg_dict_config(tmp_path)
+                cfg["body"] = {"project_id": "project_a"}
+                cfg["storage"]["rerank"] = {
+                    "endpoint": f"http://127.0.0.1:{reranker.server_port}/rerank",
+                    "allowed_scopes": ["project"],
+                    "top_n": 3,
+                }
+                config = from_legacy_dict(cfg)
+                core = v3core.V3Core.__new__(v3core.V3Core)
+                core.config = config
+                core._pg = pg_store
+                core._pg_pool = pg_pool
+                core._pg_was_connected = True
+                monkeypatch.setattr(v3core, "call_query_embedding", lambda *a, **kw: target_vector)
+
+                scope = ReadContext(project_id="project_a", include_scopes=("project",))
+                reader = ActiveMemoryReader(pool=pg_pool)
+                assert len(reader.search_keyword(query, limit=5, read_context=scope)) == 5
+                vector_hits = reader.search_vector(target_vector, limit=5, read_context=scope)
+                assert len(vector_hits) == 5
+                assert all(row["memory_id"].startswith(f"{prefix}project_a_") for row in vector_hits)
+                assert config.rerank.to_legacy_dict()["allowed_scopes"] == ["project"]
+
+                with ThreadingHTTPServer(("127.0.0.1", 0), build_handler(core)) as bridge:
+                    bridge_thread = Thread(target=bridge.serve_forever, daemon=True)
+                    bridge_thread.start()
+                    try:
+                        args = {"query": query, "project_id": "project_a", "limit": 2,
+                                "include_scopes": ["project"]}
+                        result = post(bridge.server_port, "prefetch", args)
+                        assert result["ok"] and "source project_a" in result["block"]
+                        assert "project_b" not in result["block"]
+                        assert len(requests_seen) == 1
+                        assert all(doc.startswith("source project_a ") for doc in requests_seen[0]["documents"])
+
+                        config.rerank.allowed_scopes = ("global",)
+                        local = post(bridge.server_port, "prefetch", args)
+                        assert "source project_a" in local["block"]
+                        assert len(requests_seen) == 1
+                        with pytest.raises(HTTPError) as denied:
+                            post(bridge.server_port, "prefetch", {**args, "project_id": "project_b"})
+                        assert denied.value.code == 403
+
+                        restored = post(bridge.server_port, "tool", {"name": "v3_get", "args": {
+                            "target": "prefetch", "query": query, "format": "ids", "limit": 2,
+                        }})
+                        scoped_ids = json.loads(restored["result"])["ids"]
+                        assert len(scoped_ids) == 2
+                        assert all(mid.startswith(f"{prefix}project_a_") for mid in scoped_ids)
+                    finally:
+                        bridge.shutdown()
+                        bridge_thread.join(timeout=5)
+
+                chain = prefetch(query, 2, config, pg=pg_store, q_emb=target_vector,
+                                 fmt="chain", read_context=scope)
+                assert len(chain["cards"]) == 2
+                assert all(card["source_id"].startswith(f"{prefix}project_a_") for card in chain["cards"])
+                compact = core.build_memory_context(query, session_id="test_scoped_recall_session")
+                assert "source project_a" in compact and "project_b" not in compact
+                assert "ambiguous old correction" not in compact and "old QA" not in compact
+            finally:
+                reranker.shutdown()
+                rerank_thread.join(timeout=5)
+    finally:
+        with pg_pool.lease() as lease:
+            with lease.connection.cursor() as cur:
+                cur.execute("DELETE FROM public.explicit_memories WHERE left(memory_id, %s) = %s",
+                            (len(prefix), prefix))
+            lease.connection.commit()
 
 
 def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(

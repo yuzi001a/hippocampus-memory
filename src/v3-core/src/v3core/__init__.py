@@ -27,7 +27,8 @@ from .embedding import (
     build_embed_cfg, safe_embed_cfg,
     get_embed_fingerprint, get_embed_profile, EmbedProfile,
 )
-from .prefetch import prefetch_to_context_block
+from .prefetch import format_scoped_recall, prefetch_to_context_block
+from .memory_scope import ReadContext, recall_read_context
 from ._deadline import (
     DEFAULT_WARMUP_BUDGET_SECONDS,
     PREFETCH_CONNECT_TIMEOUT_SECONDS,
@@ -3121,6 +3122,7 @@ class V3Core:
         deadline=None,
         fast_lane: bool = False,
         record_telemetry: bool = True,
+        read_context: ReadContext | None = None,
     ):
         """Recall — topic 卡优先，不足时走印→topic→原始对话链式召回"""
         deadline = coerce_deadline(deadline)
@@ -3135,6 +3137,7 @@ class V3Core:
                 deadline=deadline,
                 fast_lane=fast_lane,
                 record_telemetry=record_telemetry,
+                read_context=read_context,
             )
 
     def _prefetch_impl(
@@ -3146,7 +3149,11 @@ class V3Core:
         deadline=None,
         fast_lane: bool = False,
         record_telemetry: bool = True,
+        read_context: ReadContext | None = None,
     ):
+        if read_context is None:
+            read_context = recall_read_context(getattr(self, "config", None))
+        scope_args = {} if read_context is None else {"read_context": read_context}
         # P1.3 + A2 outer admission — minimal local seam: acquire just
         # before the recall_pool call below and release in a finally
         # scoped to that single call.  Rejection returns a controlled
@@ -3239,6 +3246,7 @@ class V3Core:
                     fast_lane=fast_lane,
                     stage_timings=_stage_timings,
                     telemetry_source="",
+                    **scope_args,
                 )
             except PrefetchDeadlineExceeded:
                 _timed_out = True
@@ -3304,7 +3312,7 @@ class V3Core:
                         for s in sup_claims
                         if isinstance(s, dict)
                     ]
-                if act_claims or sup_claims:
+                if act_claims or sup_claims or (read_context is not None and h.kind == "active_memory"):
                     full_content = str(getattr(h, "content", "") or "")
                     if full_content:
                         d["content"] = full_content[:1200]
@@ -3352,11 +3360,12 @@ class V3Core:
             return _prefetch(
                 query, limit, self.config, index.get("files", {}), self.pg, q_emb,
                 pg_was_connected=self._pg_was_connected, fmt=fmt, core=self,
-                deadline=deadline,
+                deadline=deadline, **scope_args,
             )
 
     def prefetch_to_context_block(self, query: str, session_id: str = "",
-                                    max_chars: int | None = None, *, deadline=None) -> str:
+                                    max_chars: int | None = None, *, deadline=None,
+                                    read_context: ReadContext | None = None) -> str:
         """格式化召回为上下文块 — topic 卡优先
 
         session_id 传进来时自动判断是否新 session，新 session 追加尾巴原文补漏。
@@ -3375,6 +3384,16 @@ class V3Core:
         deadline = coerce_deadline(deadline)
         if deadline is not None:
             deadline.check(context="core context")
+        config = getattr(self, "config", None)
+        if read_context is None:
+            read_context = recall_read_context(
+                config, session_id=session_id or getattr(self, "_active_session_id", "")
+            )
+        if read_context is not None:
+            if max_chars is None and config is not None:
+                max_chars = int((config.get("inject") or {}).get("max_chars", 10_000))
+            hits = self.prefetch(query, limit=8, deadline=deadline, read_context=read_context)
+            return format_scoped_recall(hits, max_chars)
         dedupe_context = None
         dedupe_snapshot = None
         legacy_given = None
@@ -4217,7 +4236,12 @@ class V3Core:
         if deadline is not None:
             deadline.check(context="build_memory_context")
         session_id = session_id or getattr(self, "_active_session_id", "")
+        read_context = recall_read_context(getattr(self, "config", None), session_id=session_id)
         with self._user_recall_priority():
+            if read_context is not None:
+                return self.prefetch_to_context_block(
+                    query, session_id, deadline=deadline, read_context=read_context
+                )
             if strategy is not None:
                 # 临时策略, 不影响 injector 内部缓存
                 inj = MemoryInjector(self, strategy=strategy)

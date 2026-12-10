@@ -156,6 +156,24 @@ def is_visible(record_scope: MemoryScope, reader: ReadContext | None) -> bool:
     return False
 
 
+def recall_read_context(config: Any, *, session_id: str = "") -> ReadContext | None:
+    """Activate scoped recall for a profile with a configured Local Body."""
+    reader = ReadContext.from_config(config, session_id=session_id)
+    return reader if reader.agent_id or reader.project_id else None
+
+
+def limits_recall(reader: ReadContext | None) -> bool:
+    return reader is not None and (not reader.unrestricted or reader.include_scopes is not None)
+
+
+def normalize_rerank_scopes(value: Any) -> tuple[str, ...]:
+    """Resolve an explicit outbound allowlist. Invalid policies permit nothing."""
+    if not isinstance(value, (list, tuple)):
+        return ()
+    scopes = tuple(str(scope).strip().lower() for scope in value)
+    return scopes if all(scope in VALID_SCOPES for scope in scopes) else ()
+
+
 def can_mutate(record_scope: MemoryScope, actor: ReadContext | None) -> tuple[bool, str]:
     """Check whether ``actor`` may correct or archive a record with ``record_scope``."""
     if actor is None or actor.unrestricted:
