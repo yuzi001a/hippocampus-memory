@@ -90,6 +90,13 @@ def test_help_never_reports_the_missing_pgstore_symbol(tmp_path):
     assert "cannot import name" not in r.stderr
 
 
+@pytest.mark.parametrize(("flag", "value"), [("--batch-size", "0"), ("--max-seconds", "nan")])
+def test_invalid_budget_is_rejected_before_postgres(tmp_path, flag, value):
+    r = _run_cli(_write_config(tmp_path, _base_config()), "--table", "qa_pairs", flag, value)
+    assert r.returncode == 2
+    assert f"{flag} must be" in r.stderr
+
+
 def test_invalid_table_is_rejected_by_argparse(tmp_path):
     r = _run_cli(_write_config(tmp_path, _base_config()), "--table", "nosuchtable")
     assert r.returncode == 2

@@ -338,6 +338,132 @@ def test_pg_pipeline_progress_counts_parent_and_chunk_vectors_once(pg_pool: PgPo
     assert trajectory > topic["qa_head_id"]
 
 
+def test_pg_embedding_backfill_pages_pause_and_resume(pg_pool: PgPool, monkeypatch):
+    from requests import Timeout
+    from v3core import embed_failures
+    from v3core.tools import embedding_backfill as backfill
+
+    ids = [f"mem_0000_tv2_budget_{i}" for i in range(4)]
+    texts = [f"budget source {i}" for i in range(4)]
+    cfg = {"model": "test", "_fingerprint": "tv2-budget", "dim": 1024}
+    now = [0.0]
+    seen = []
+    monkeypatch.setattr(backfill, "monotonic", lambda: now[0])
+
+    def embed(text, _cfg, **kwargs):
+        seen.append(text)
+        now[0] += 1
+        if seen == [texts[0]]:
+            raise Timeout("test provider unavailable")
+        if text == texts[2]:
+            # A live writer can change the source while vector generation is in flight.
+            with pg_pool.lease() as live, live.connection.cursor() as cur:
+                cur.execute("SET lock_timeout = '1s'")
+                cur.execute("UPDATE public.explicit_memories SET content = %s WHERE memory_id = %s",
+                            ("revised source", ids[2]))
+        return _EMBED_FN(text)
+
+    monkeypatch.setattr(embed_failures, "call_embedding", embed)
+    with pg_pool.lease() as lease:
+        conn = lease.connection
+        try:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO public.explicit_memories (memory_id, category, title, content) "
+                    "VALUES (%s, 'fact', 'Budget test', %s)",
+                    list(zip(ids, texts)),
+                )
+            preview = backfill.backfill_table(
+                conn, "explicit_memories", embed_cfg=cfg, apply=False, limit=3, batch_size=1,
+            )
+            assert preview.selected == 3 and preview.attempted == 0 and seen == []
+
+            first = backfill.backfill_table(
+                conn, "explicit_memories", embed_cfg=cfg, apply=True, limit=4,
+                batch_size=3, max_seconds=2,
+            )
+            assert first.stopped_for_time_budget and first.selected == 3 and first.attempted == 2
+            assert first.repaired == first.failed_retryable == 1
+            assert seen == texts[:2]
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT error_class, resolved_at FROM public.embedding_failures "
+                    "WHERE entity_table = 'explicit_memories' AND entity_id = %s",
+                    (ids[0],),
+                )
+                assert cur.fetchone() == ("EMBEDDING_TIMEOUT", None)
+
+            second = backfill.backfill_table(
+                conn, "explicit_memories", embed_cfg=cfg, apply=True, limit=4, batch_size=1,
+            )
+            assert second.repaired == 2 and second.skipped_concurrent == 1
+            assert seen == texts[:2] + [texts[0], texts[2], texts[3]]
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT content, embedding IS NULL FROM public.explicit_memories WHERE memory_id = %s",
+                    (ids[2],),
+                )
+                assert cur.fetchone() == ("revised source", True)
+                cur.execute(
+                    "SELECT resolved_at IS NOT NULL FROM public.embedding_failures "
+                    "WHERE entity_table = 'explicit_memories' AND entity_id = %s",
+                    (ids[0],),
+                )
+                assert cur.fetchone() == (True,)
+
+            last = backfill.backfill_table(conn, "explicit_memories", embed_cfg=cfg, apply=True, limit=4)
+            assert last.repaired == 1 and seen[-1] == "revised source"
+        finally:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM public.explicit_memories WHERE memory_id = ANY(%s)", (ids,))
+                cur.execute(
+                    "DELETE FROM public.embedding_failures "
+                    "WHERE entity_table = 'explicit_memories' AND entity_id = ANY(%s)",
+                    (ids,),
+                )
+
+
+def test_pg_backfill_rolls_back_parent_vector_when_a_qa_chunk_fails(pg_pool: PgPool, monkeypatch):
+    from dataclasses import replace
+    from psycopg2.errors import CheckViolation
+    from v3core import embed_chunks, embedding
+    from v3core.tools.embedding_backfill import backfill_table
+
+    cfg = {"model": "test", "_fingerprint": "tv2-budget", "dim": 1024}
+    qa_id = _insert_qa(
+        pg_pool, source_id=f"{_QA_PREFIX}budget_atomic", session_id="budget-test",
+        turn_id=1, question="Question", answer="Answer", ts=datetime.now(timezone.utc),
+    )
+    digest = hashlib.sha256(b"Answer").hexdigest()
+    head = embed_chunks.EmbedChunk(0, "answer", 0, 3, digest, 1, "Ans", "Ans")
+    tail = embed_chunks.EmbedChunk(1, "answer", -1, 6, digest, 1, "wer", "wer")
+    chunks = [head, tail]
+    monkeypatch.setattr(
+        embed_chunks, "build_qa_embedding_representation",
+        lambda *args, **kwargs: embed_chunks.LongQARepresentation(True, [], chunks),
+    )
+    monkeypatch.setattr(
+        embedding, "embed_batch",
+        lambda texts, _cfg, **kwargs: [_EMBED_FN(text) for text in texts],
+    )
+
+    with pg_pool.lease() as lease:
+        conn = lease.connection
+        with conn.cursor() as cur:
+            cur.execute("UPDATE public.qa_pairs SET embedding = NULL WHERE id = %s", (qa_id,))
+        with pytest.raises(CheckViolation):
+            backfill_table(conn, "qa_pairs", embed_cfg=cfg, apply=True, limit=1)
+        with conn.cursor() as cur:
+            cur.execute("SELECT embedding IS NULL FROM public.qa_pairs WHERE id = %s", (qa_id,))
+            assert cur.fetchone() == (True,)
+            cur.execute("SELECT COUNT(*) FROM public.qa_embedding_chunks WHERE qa_id = %s", (qa_id,))
+            assert cur.fetchone() == (0,)
+
+        chunks[1] = replace(tail, source_start=3)
+        stats = backfill_table(conn, "qa_pairs", embed_cfg=cfg, apply=True, limit=1)
+        assert stats.repaired == 1 and stats.sidecar_written == 2
+
+
 def test_pg_default_config_and_dry_run_makes_zero_writes(pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path):
     assert PrefetchConfig().topic_v2_mode is True
     assert from_legacy_dict({}).prefetch.topic_v2_mode is True

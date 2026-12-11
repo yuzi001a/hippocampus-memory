@@ -134,6 +134,25 @@ sessions imports only the new part.
   credential. The normal recall rebuild/indexing flow fills embeddings
   later, when you have an embedding endpoint configured.
 
+## Embedding backfill
+
+Preview a bounded repair pass after import.
+
+```bash
+python -m v3core.tools.embedding_backfill --table qa_pairs --limit 50 --batch-size 10 --max-seconds 60
+```
+
+Add `--apply` to store embeddings. `--limit` caps the candidates for the
+whole pass, and `--batch-size` sets the number read per page (100 by default).
+`--max-seconds` stops admitting work when the time runs out. The current row
+can finish, so the command may run past that time. The JSON summary flags this
+case with `stopped_for_time_budget` and reports `selected` and `attempted`
+separately.
+
+Each completed vector and its chunks commit together. Rerun the command to
+pick up eligible rows after a stop. A row that a live writer changes or locks
+during the repair is counted under `skipped_concurrent`.
+
 ## Troubleshooting
 
 **`dsh` not found.** DSH stores sessions under `~/.dsh/sessions/`. If

@@ -20,8 +20,8 @@ DESIGN CONSTRAINTS (these are the contract, not preferences)
 6. **Per-row failure markers.** A row that cannot be repaired gets a durable marker via
    `embed_for_write`, so it leaves the "unexplained NULL" set honestly instead of being
    silently skipped.
-7. **Bounded batches.** One batch at a time, committed as it goes, so a failure does not
-   roll back hours of work and memory stays flat.
+7. **Bounded passes.** Read candidates in primary-key pages. An optional time budget
+   stops admitting work between rows. Each repair commits its vector and sidecar together.
 
 This module deliberately does NOT import the ingest daemon: a repair pass must not start
 writers or touch cursors.
@@ -30,9 +30,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
-import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from time import monotonic
+
+DEFAULT_BATCH_SIZE = 100
+DEFAULT_ROW_LIMIT = 100_000
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Canonical representations. A table appears here only when we can reproduce the EXACT
@@ -45,14 +50,16 @@ CANONICAL_TABLES: dict[str, dict] = {
         "vec_col": "embedding",
         "model_col": "embed_model",
         "text_col": "question",
+        "source_fields": ("question", "answer"),
         "mode": "qa_chunked",
         "note": "long-QA chunked pipeline + qa_embedding_chunks sidecar",
     },
     "topics": {
-        "pk": "id",
+        "pk": "topic_id",
         "vec_col": "embedding",
         "model_col": "embed_model",
         "text_col": "title",
+        "source_fields": ("title", "summary", "body", "keywords", "status"),
         "mode": "plain",
         "note": "topic card text (title/summary/body/keywords)",
     },
@@ -72,6 +79,7 @@ CANONICAL_TABLES: dict[str, dict] = {
         "vec_col": "embedding",
         "model_col": "embed_model",
         "text_col": "content",
+        "source_fields": ("version", "content"),
         "mode": "observation_chunked",
         "note": "full source; short parent vector or v1-long-observation sidecar",
     },
@@ -80,6 +88,7 @@ CANONICAL_TABLES: dict[str, dict] = {
         "vec_col": "embedding",
         "model_col": "embed_model",
         "text_col": "content",
+        "source_fields": ("yin_version", "section", "content"),
         "mode": "plain",
         # PK is a SERIAL assigned at INSERT, so the failure marker is keyed on the natural
         # composite key instead.
@@ -103,6 +112,7 @@ CANONICAL_TABLES: dict[str, dict] = {
         "vec_col": "embedding",
         "model_col": "embed_model",
         "text_col": "content",
+        "source_fields": ("content", "status"),
         "mode": "plain",
         "note": "canonical active-memory content — matches ActiveMemoryWriter._embed_and_persist",
     },
@@ -123,6 +133,9 @@ class BackfillStats:
     plans: list[dict] = field(default_factory=list)
     elapsed_s: float = 0.0
     errors: list = field(default_factory=list)
+    attempted: int = 0
+    skipped_concurrent: int = 0
+    stopped_for_time_budget: bool = False
 
     def as_dict(self) -> dict:
         d = dict(self.__dict__)
@@ -228,9 +241,16 @@ def _row_text(table: str, row: dict) -> str:
     raise KeyError(table)
 
 
+def _vector_filter(spec: dict, reembed_mismatched: bool) -> str:
+    needs_vector = f"t.{spec['vec_col']} IS NULL"
+    if reembed_mismatched and spec.get("model_col"):
+        return f"({needs_vector} OR COALESCE(t.{spec['model_col']}, '') <> %(expected_model)s)"
+    return needs_vector
+
+
 def _select_sql(spec: dict, include_nonretryable: bool, table: str,
                 max_chars: int | None = None,
-                reembed_mismatched: bool = False) -> str:
+                reembed_mismatched: bool = False, *, after_key: bool = False) -> str:
     """Rows that still need a vector and are worth attempting.
 
     A row whose previous attempt failed permanently (bad config, unsupported input) is
@@ -246,13 +266,7 @@ def _select_sql(spec: dict, include_nonretryable: bool, table: str,
                 AND f2.retryable = FALSE
                 AND f2.resolved_at IS NULL)
     """.format(marker_expr=marker_expr)
-    if reembed_mismatched and spec.get("model_col"):
-        vec_filter = (
-            f"(t.{spec['vec_col']} IS NULL OR "
-            f"COALESCE(t.{spec['model_col']}, '') <> %(expected_model)s)"
-        )
-    else:
-        vec_filter = f"t.{spec['vec_col']} IS NULL"
+    after = f"AND t.{spec['pk']} > %(after_key)s" if after_key else ""
     # max_chars defers rows whose canonical text exceeds the budget for THIS pass.
     # They stay NULL (visible, countable) instead of silently getting a truncated
     # vector that disagrees with the live writer.
@@ -265,15 +279,49 @@ def _select_sql(spec: dict, include_nonretryable: bool, table: str,
                     else "length(COALESCE(t.{txt}, ''))".format(txt=spec["text_col"]))
         too_long = "AND {expr} <= %(max_chars)s".format(expr=len_expr)
     return """
-        SELECT t.* FROM public.{table} t
+        SELECT t.*, ({marker_expr})::text AS _marker_id FROM public.{table} t
          WHERE {vec_filter}
            AND COALESCE(btrim(t.{txt}), '') <> ''
            {skip}
            {too_long}
+           {after}
          ORDER BY t.{pk}
          LIMIT %(limit)s
-    """.format(table=table, vec_filter=vec_filter, txt=spec["text_col"],
-               pk=spec["pk"], skip=skip, too_long=too_long)
+    """.format(table=table, vec_filter=_vector_filter(spec, reembed_mismatched),
+               txt=spec["text_col"], pk=spec["pk"], marker_expr=marker_expr,
+               skip=skip, too_long=too_long, after=after)
+
+
+@contextmanager
+def _lock_current_row(conn, table, spec, row, *, reembed_mismatched, expected_model):
+    """Hold a row lock only while persisting a repair of the same source."""
+    manual_tx = getattr(conn, "autocommit", False)
+    marker_expr = spec.get("marker_key_sql") or f"t.{spec['pk']}"
+    fields = spec.get("source_fields", (spec["text_col"],))
+    with conn.cursor() as cur:
+        if manual_tx:
+            cur.execute("BEGIN")
+        try:
+            cur.execute(
+                f"SELECT {', '.join(f't.{column}' for column in fields)}, ({marker_expr})::text "
+                f"FROM public.{table} t WHERE t.{spec['pk']} = %(pk)s "
+                f"AND {_vector_filter(spec, reembed_mismatched)} FOR UPDATE SKIP LOCKED",
+                {"pk": row[spec["pk"]], "expected_model": expected_model},
+            )
+            current = cur.fetchone()
+            expected = tuple(row[column] for column in fields) + (row["_marker_id"],)
+            yield cur if current is not None and tuple(current) == expected else None
+            if manual_tx:
+                cur.execute("COMMIT")
+            else:
+                conn.commit()
+        except BaseException:
+            with suppress(Exception):
+                if manual_tx:
+                    cur.execute("ROLLBACK")
+                else:
+                    conn.rollback()
+            raise
 
 
 def _observation_ledger_state(conn, entity_id: object) -> dict:
@@ -340,11 +388,44 @@ def _observation_plan_metadata(conn, row: dict, embed_cfg: dict) -> dict:
     }
 
 
+def _validate_budget(batch_size: int, max_seconds: float | None) -> None:
+    if batch_size < 1:
+        raise ValueError("--batch-size must be positive")
+    if max_seconds is not None and (not math.isfinite(max_seconds) or max_seconds <= 0):
+        raise ValueError("--max-seconds must be a positive, finite duration")
+
+
+def _preview_row(conn, table, spec, row, st, embed_cfg, index) -> None:
+    if table != "observation_notes":
+        if index < 5:
+            txt = _row_text(table, row)
+            print(f"    [dry-run] {spec['pk']}={row[spec['pk']]} text_len={len(txt)} head={txt[:60]!r}")
+        return
+
+    try:
+        plan = _observation_plan_metadata(conn, row, embed_cfg)
+    except Exception as exc:
+        st.failed_retryable += 1
+        detail = f"{type(exc).__name__}: {str(exc)[:160]}"
+        st.errors.append(f"observation_notes:{row[spec['pk']]} plan {detail}")
+        print(f"    [dry-run] id={row[spec['pk']]} PLAN_ERROR={detail}")
+        return
+
+    st.plans.append(plan)
+    print(
+        f"    [dry-run] id={plan['id']} tokens={plan['tokens']} "
+        f"is_long={plan['is_long']} chunks={plan['chunk_count']} "
+        f"calls={plan['estimated_calls']} source_sha={plan['source_sha256']}"
+    )
+
+
 def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
                    limit: int | None, include_nonretryable: bool = False,
                    max_chars: int | None = None,
-                   reembed_mismatched: bool = False) -> BackfillStats:
-    from v3core.embed_failures import embed_for_write, resolve_embedding_failures_for_entity
+                   reembed_mismatched: bool = False,
+                   batch_size: int = DEFAULT_BATCH_SIZE,
+                   max_seconds: float | None = None) -> BackfillStats:
+    from v3core.embed_failures import resolve_embedding_failures_for_entity
 
     if table not in CANONICAL_TABLES:
         raise SystemExit(
@@ -352,118 +433,97 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
             f"Known: {sorted(CANONICAL_TABLES)}. "
             "Add one deliberately rather than guessing at the text to embed."
         )
+    _validate_budget(batch_size, max_seconds)
     spec = CANONICAL_TABLES[table]
     st = BackfillStats(table=table)
-    t0 = time.time()
-
+    started = monotonic()
+    deadline = started + max_seconds if max_seconds is not None else None
     expected_model = str((embed_cfg or {}).get("_fingerprint") or "")
-    sql = _select_sql(
-        spec, include_nonretryable, table,
-        max_chars=max_chars, reembed_mismatched=reembed_mismatched,
-    )
-    params: dict = {
+    row_limit = limit or DEFAULT_ROW_LIMIT
+    if row_limit < 0:
+        raise ValueError("--limit must be nonnegative")
+    end_read_transaction = apply and not getattr(conn, "autocommit", False)
+    params = {
         "table_literal": table,
-        "limit": limit or 100000,
-        "max_chars": max_chars if max_chars is not None else 0,
+        "max_chars": max_chars,
         "expected_model": expected_model,
     }
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
-        cols = [d[0] for d in cur.description]
-        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-    st.selected = len(rows)
-    print(f"  selected {st.selected} NULL row(s) in {table} (mode={spec['mode']})")
+
     if max_chars is not None:
+        len_expr = ("length(COALESCE(t.question, '')) + length(COALESCE(t.answer, ''))"
+                    if table == "qa_pairs"
+                    else f"length(COALESCE(t.{spec['text_col']}, ''))")
         with conn.cursor() as cur:
-            len_expr = ("length(COALESCE(question, '')) + length(COALESCE(answer, ''))"
-                        if table == "qa_pairs"
-                        else f"length(COALESCE({spec['text_col']}, ''))")
-            if reembed_mismatched and spec.get("model_col"):
-                vec_cond = (
-                    f"({spec['vec_col']} IS NULL OR "
-                    f"COALESCE({spec['model_col']}, '') <> %s)"
-                )
-                cur.execute(
-                    f"SELECT count(*) FROM public.{table} "
-                    f"WHERE {vec_cond} AND {len_expr} > %s",
-                    (expected_model, max_chars),
-                )
-            else:
-                cur.execute(
-                    f"SELECT count(*) FROM public.{table} "
-                    f"WHERE {spec['vec_col']} IS NULL AND {len_expr} > %s",
-                    (max_chars,),
-                )
+            cur.execute(
+                f"SELECT COUNT(*) FROM public.{table} t "
+                f"WHERE {_vector_filter(spec, reembed_mismatched)} AND {len_expr} > %(max_chars)s",
+                params,
+            )
             st.deferred_oversized = int(cur.fetchone()[0])
-        print(f"  deferred {st.deferred_oversized} row(s) longer than {max_chars} chars "
-              f"(left NULL on purpose, not truncated)")
-    if not rows:
-        st.elapsed_s = time.time() - t0
-        return st
+        if end_read_transaction:
+            conn.commit()
+        print(f"  deferred {st.deferred_oversized} row(s) longer than {max_chars} chars")
 
-    if not apply:
-        if table == "observation_notes":
-            for r in rows:
-                try:
-                    st.plans.append(_observation_plan_metadata(conn, r, embed_cfg))
-                except Exception as exc:
-                    st.failed_retryable += 1
-                    st.errors.append(
-                        f"observation_notes:{r.get(spec['pk'])} plan {type(exc).__name__}: {str(exc)[:160]}"
-                    )
-                    print(
-                        f"    [dry-run] id={r.get(spec['pk'])} PLAN_ERROR="
-                        f"{type(exc).__name__}: {str(exc)[:160]}"
-                    )
-            for plan in st.plans:
-                print(
-                    f"    [dry-run] id={plan['id']} tokens={plan['tokens']} "
-                    f"is_long={plan['is_long']} chunks={plan['chunk_count']} "
-                    f"calls={plan['estimated_calls']} source_sha={plan['source_sha256']}"
+    after_key = None
+    while st.selected < row_limit:
+        if deadline is not None and monotonic() >= deadline:
+            st.stopped_for_time_budget = True
+            break
+        page_size = min(batch_size, row_limit - st.selected)
+        sql = _select_sql(
+            spec, include_nonretryable, table, max_chars, reembed_mismatched,
+            after_key=after_key is not None,
+        )
+        with conn.cursor() as cur:
+            cur.execute(sql, {**params, "limit": page_size, "after_key": after_key})
+            columns = [col[0] for col in cur.description]
+            rows = [dict(zip(columns, values)) for values in cur.fetchall()]
+        if end_read_transaction:
+            # Do not keep the page's read transaction open during provider work.
+            conn.commit()
+        if not rows:
+            break
+
+        page_start = st.selected
+        st.selected += len(rows)
+        for index, row in enumerate(rows, start=page_start):
+            if deadline is not None and monotonic() >= deadline:
+                st.stopped_for_time_budget = True
+                break
+            if not apply:
+                _preview_row(conn, table, spec, row, st, embed_cfg, index)
+                continue
+
+            st.attempted += 1
+            marker_id = row["_marker_id"]
+            write_cursor = _lock_current_row(
+                conn, table, spec, row, reembed_mismatched=reembed_mismatched,
+                expected_model=expected_model,
+            )
+            if spec["mode"] == "qa_chunked":
+                ok = _repair_qa_row(conn, row, spec, embed_cfg, st, marker_id, write_cursor)
+            elif spec["mode"] == "observation_chunked":
+                ok = _repair_observation_row(conn, row, spec, embed_cfg, st, marker_id, write_cursor)
+            else:
+                ok = _repair_plain_row(conn, row, spec, table, embed_cfg, st, marker_id, write_cursor)
+
+            if ok:
+                resolve_embedding_failures_for_entity(
+                    conn, entity_table=table, entity_id=str(marker_id),
                 )
-        else:
-            for r in rows[:5]:
-                txt = _row_text(table, r)
-                print(f"    [dry-run] {spec['pk']}={r.get(spec['pk'])} "
-                      f"text_len={len(txt)} head={txt[:60]!r}")
-            if len(rows) > 5:
-                print(f"    [dry-run] ... and {len(rows) - 5} more")
-        st.elapsed_s = time.time() - t0
-        return st
 
-    for r in rows:
-        pk_val = r.get(spec["pk"])
-        marker_id = pk_val
-        if spec.get("marker_key_sql"):
-            # natural/composite key: resolve it for the marker
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT {spec['marker_key_sql']} FROM public.{table} t "
-                    f"WHERE t.{spec['pk']} = %s", (pk_val,))
-                got = cur.fetchone()
-            marker_id = got[0] if got else pk_val
+        if st.stopped_for_time_budget or len(rows) < page_size:
+            break
+        # A failed row is still eligible. Move past its key for this pass so it
+        # can be retried on a later run without blocking every page after it.
+        after_key = rows[-1][spec["pk"]]
 
-        if spec["mode"] == "qa_chunked":
-            ok = _repair_qa_row(conn, r, spec, embed_cfg, st, marker_id)
-        elif spec["mode"] == "observation_chunked":
-            ok = _repair_observation_row(conn, r, spec, embed_cfg, st, marker_id)
-        else:
-            ok = _repair_plain_row(conn, r, spec, table, embed_cfg, st, marker_id)
-
-        if ok:
-            # 关闭该实体**全部** unresolved phase，而不只是 backfill。
-            # 向量已恢复 → 该实体不再处于派生失败状态；只关 backfill 会留下
-            # live_ingest / j_import 的悬空 marker，在 operator 账面上制造假 backlog。
-            # 作用域严格限定在 (entity_table, entity_id)，不误伤其它实体/表/历史。
-            resolve_embedding_failures_for_entity(
-                conn, entity_table=table, entity_id=str(marker_id))
-
-    conn.commit()
-    st.elapsed_s = time.time() - t0
+    print(f"  selected {st.selected} candidate row(s) in {table} (mode={spec['mode']})")
+    st.elapsed_s = monotonic() - started
     return st
 
 
-def _repair_plain_row(conn, row, spec, table, embed_cfg, st, marker_id) -> bool:
+def _repair_plain_row(conn, row, spec, table, embed_cfg, st, marker_id, write_cursor) -> bool:
     from v3core.embedding import BATCH_EMBED_POLICY
     from v3core.embed_failures import embed_for_write
 
@@ -471,7 +531,8 @@ def _repair_plain_row(conn, row, spec, table, embed_cfg, st, marker_id) -> bool:
     out = embed_for_write(
         txt, embed_cfg,
         entity_table=table, entity_id=str(marker_id),
-        phase="backfill", policy=BATCH_EMBED_POLICY, cache=False,
+        phase="backfill", conn=conn, policy=BATCH_EMBED_POLICY, cache=False,
+        resolve_on_success=False,
     )
     if not out.ok:
         if out.retryable:
@@ -480,7 +541,10 @@ def _repair_plain_row(conn, row, spec, table, embed_cfg, st, marker_id) -> bool:
             st.failed_permanent += 1
         st.errors.append(f"{table}:{row.get(spec['pk'])} {out.status.value} {out.error_class}")
         return False
-    with conn.cursor() as cur:
+    with write_cursor as cur:
+        if cur is None:
+            st.skipped_concurrent += 1
+            return False
         if spec.get("model_col"):
             fp = out.model_fingerprint or str((embed_cfg or {}).get("_fingerprint") or "")
             cur.execute(
@@ -499,7 +563,7 @@ def _repair_plain_row(conn, row, spec, table, embed_cfg, st, marker_id) -> bool:
     return True
 
 
-def _repair_qa_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
+def _repair_qa_row(conn, row, spec, embed_cfg, st, marker_id, write_cursor) -> bool:
     """The chunked long-QA repair. Mirrors `_flush_pending_qa` exactly."""
     from v3core.embedding import BATCH_EMBED_POLICY, embed_batch
     from v3core.embed_chunks import (
@@ -521,7 +585,9 @@ def _repair_qa_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
         if rep.is_long:
             phase = "chunk_embedding"
             chunk_texts = [c.embed_text for c in rep.chunks]
-            child_vecs = embed_batch(chunk_texts, embed_cfg, collision_safe_key=True)
+            child_vecs = embed_batch(
+                chunk_texts, embed_cfg, collision_safe_key=True, policy=BATCH_EMBED_POLICY,
+            )
             if len(child_vecs) != len(rep.chunks):
                 raise RuntimeError(
                     f"chunk vector count mismatch: {len(child_vecs)}/{len(rep.chunks)}")
@@ -530,7 +596,7 @@ def _repair_qa_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
             parent_vec = aggregate_parent_embedding(child_vecs)
             pending_chunks = list(zip(rep.chunks, child_vecs))
         else:
-            vecs = embed_batch([short_text], embed_cfg)
+            vecs = embed_batch([short_text], embed_cfg, policy=BATCH_EMBED_POLICY)
             parent_vec = vecs[0] if vecs else None
         if not parent_vec or not any(x != 0.0 for x in parent_vec):
             raise RuntimeError("embedding API returned an empty vector")
@@ -548,7 +614,10 @@ def _repair_qa_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
     # Persist: parent vector first, then the sidecar replace (canonical semantics).
     from v3core.pg_store import _resolve_embed_cfg
     fp, _ = _resolve_embed_cfg(embed_cfg)
-    with conn.cursor() as cur:
+    with write_cursor as cur:
+        if cur is None:
+            st.skipped_concurrent += 1
+            return False
         cur.execute(
             "UPDATE public.qa_pairs SET embedding=%s::vector, embed_model=%s WHERE id=%s",
             (_vec_literal(parent_vec), fp, qa_id),
@@ -582,14 +651,14 @@ def _repair_qa_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
                      chunk.token_count, chunk.representation_version,
                      _vec_literal(child_vec), fp, chunk.text),
                 )
-                st.sidecar_written += 1
+    st.sidecar_written += len(pending_chunks)
     st.repaired += 1
     return True
 
 
-def _repair_observation_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
+def _repair_observation_row(conn, row, spec, embed_cfg, st, marker_id, write_cursor) -> bool:
     """Repair one observation with the live short/long representation contract."""
-    from v3core.embedding import embed_batch
+    from v3core.embedding import BATCH_EMBED_POLICY, embed_batch
     from v3core.embed_chunks import TokenizerUnavailableError, aggregate_parent_embedding
     from v3core.observation_chunks import (
         plan_observation_chunks,
@@ -613,6 +682,8 @@ def _repair_observation_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
                     raise RuntimeError(
                         "observation_embedding_chunks schema is absent; refusing long parent-only repair"
                     )
+            if not getattr(conn, "autocommit", False):
+                conn.commit()
             child_vecs = []
             for child_index, chunk in enumerate(plan.chunks):
                 try:
@@ -620,6 +691,7 @@ def _repair_observation_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
                         [chunk.embed_text],
                         embed_cfg,
                         collision_safe_key=True,
+                        policy=BATCH_EMBED_POLICY,
                     )
                     if len(one) != 1 or not one[0]:
                         raise RuntimeError(
@@ -638,7 +710,7 @@ def _repair_observation_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
             parent_vec = aggregate_parent_embedding(child_vecs)
             pending_chunks = list(zip(plan.chunks, child_vecs))
         else:
-            vecs = embed_batch([plan.embed_text], embed_cfg)
+            vecs = embed_batch([plan.embed_text], embed_cfg, policy=BATCH_EMBED_POLICY)
             parent_vec = vecs[0] if vecs else None
         if not parent_vec or not any(float(x) != 0.0 for x in parent_vec):
             raise RuntimeError("embedding API returned an empty observation vector")
@@ -657,7 +729,10 @@ def _repair_observation_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
 
     try:
         fingerprint, _ = _resolve_embed_cfg(embed_cfg)
-        with conn.cursor() as cur:
+        with write_cursor as cur:
+            if cur is None:
+                st.skipped_concurrent += 1
+                return False
             cur.execute("SELECT to_regclass('public.observation_embedding_chunks')")
             sidecar_present = cur.fetchone()[0] is not None
             if pending_chunks and not sidecar_present:
@@ -710,14 +785,10 @@ def _repair_observation_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
                         chunk.text,
                     ),
                 )
-                st.sidecar_written += 1
+        st.sidecar_written += len(pending_chunks)
         st.repaired += 1
         return True
     except Exception as exc:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
         st.failed_retryable += 1
         st.errors.append(
             f"observation_notes:{observation_id} sidecar {type(exc).__name__}: {str(exc)[:160]}"
@@ -729,9 +800,10 @@ def _repair_observation_row(conn, row, spec, embed_cfg, st, marker_id) -> bool:
 def _mark(conn, table, entity_id, exc, phase) -> None:
     """Record a durable failure marker so the row leaves the 'unexplained' set."""
     try:
+        from v3core.embedding import BATCH_EMBED_POLICY
         from v3core.embed_failures import record_embedding_failure
         record_embedding_failure(conn, entity_table=table, entity_id=str(entity_id),
-                                 error=exc, phase=phase)
+                                 error=exc, phase=phase, policy=BATCH_EMBED_POLICY)
     except Exception as e:  # never let accounting break the repair run
         print(f"    WARN could not record marker for {table}:{entity_id}: {e}")
 
@@ -742,6 +814,10 @@ def main(argv=None) -> int:
     ap.add_argument("--apply", action="store_true",
                     help="actually write. Without it this is a dry run.")
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
+                    help="maximum candidate rows read per page (default: %(default)s)")
+    ap.add_argument("--max-seconds", type=float, default=None,
+                    help="stop admitting rows after this many seconds, finishing any in-flight row")
     ap.add_argument("--max-chars", type=int, default=None,
                     help="defer rows whose canonical text is longer than this instead of "
                          "chunking them in this pass (they stay NULL and are counted)")
@@ -751,6 +827,12 @@ def main(argv=None) -> int:
                     help="also re-embed rows whose embed_model differs from the configured embedding fingerprint")
     ap.add_argument("--out", default=None, help="write stats JSON here")
     args = ap.parse_args(argv)
+    try:
+        _validate_budget(args.batch_size, args.max_seconds)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.limit is not None and args.limit < 0:
+        ap.error("--limit must be nonnegative")
 
     from v3core.config import resolve_config
     from v3core.embedding import safe_embed_cfg
@@ -791,7 +873,8 @@ def main(argv=None) -> int:
                                 limit=args.limit,
                                 include_nonretryable=args.include_nonretryable,
                                 max_chars=args.max_chars,
-                                reembed_mismatched=args.reembed_mismatched)
+                                reembed_mismatched=args.reembed_mismatched,
+                                batch_size=args.batch_size, max_seconds=args.max_seconds)
     finally:
         try:
             pg.close()
@@ -804,7 +887,10 @@ def main(argv=None) -> int:
     if st.failed_permanent:
         print(f"VERDICT: BACKFILL_COMPLETED_WITH_PERMANENT_FAILURES ({st.failed_permanent})")
         return 1
-    print("VERDICT: BACKFILL_OK" if args.apply else "VERDICT: DRY_RUN_OK")
+    if st.stopped_for_time_budget:
+        print("VERDICT: TIME_BUDGET_REACHED")
+    else:
+        print("VERDICT: BACKFILL_OK" if args.apply else "VERDICT: DRY_RUN_OK")
     return 0
 
 
