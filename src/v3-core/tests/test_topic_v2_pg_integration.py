@@ -464,6 +464,112 @@ def test_pg_backfill_rolls_back_parent_vector_when_a_qa_chunk_fails(pg_pool: PgP
         assert stats.repaired == 1 and stats.sidecar_written == 2
 
 
+def test_pg_explicit_chunks_keep_parent_identity_and_scope(pg_pool: PgPool, monkeypatch):
+    from requests import ConnectionError
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from v3core import embed_chunks, embedding
+    from v3core.active_memory_store import ActiveMemoryReader, ActiveMemoryWriter
+    from v3core.memory_scope import ReadContext
+    from v3core.recall_pool import _add_active_memory_to_hits
+    from v3core.tools.embedding_backfill import backfill_table
+
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    monkeypatch.setattr(embed_chunks, "_load_or_get_tokenizer", lambda name: tokenizer)
+    cfg = {
+        "model": "mock", "_fingerprint": "explicit-pg-test",
+        "dim": 1024, "max_input_tokens": 4, "chunk_safety_margin": 0,
+    }
+    long_id, other_id, neighbor_id = (f"tv2_chunks_{suffix}" for suffix in ("long", "other", "neighbor"))
+    distractor_id = "tv2_chunks_distractor"
+    ids = [long_id, other_id, neighbor_id, distractor_id]
+    long_text = "opening " * 16 + "chapter " * 4 + "passage " * 4
+    other_text = "outside " * 4 + "other " * 4
+    neighbor_text = "quiet " * 12 + "neighbor " * 4
+
+    def embed(text, _cfg, **kwargs):
+        if "chapter" in text or "passage" in text:
+            return [0.8, 0.6] + [0.0] * 1022
+        if "outside" in text:
+            return [1.0, 0.0] + [0.0] * 1022
+        if "neighbor" in text:
+            return [0.6, 0.8] + [0.0] * 1022
+        if "distractor" in text:
+            return [0.5, math.sqrt(0.75)] + [0.0] * 1022
+        return [0.0, 1.0] + [0.0] * 1022
+
+    def create(writer, memory_id, text, project):
+        return writer.create(
+            "fact", "Test memory", text, memory_id=memory_id,
+            provenance={"scope": "project", "project_id": project},
+        )
+
+    writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=cfg, embedder=embed)
+    canonical_only = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+    monkeypatch.setattr(embedding, "call_embedding", embed)
+    try:
+        assert create(writer, long_id, long_text, "alpha").status == "DURABLE_COMMITTED"
+        assert create(writer, neighbor_id, neighbor_text, "alpha").status == "DURABLE_COMMITTED"
+        assert create(writer, distractor_id, "distractor", "alpha").status == "DURABLE_COMMITTED"
+        assert create(canonical_only, other_id, other_text, "beta").durable
+
+        with pg_pool.lease() as lease:
+            conn = lease.connection
+            preview = backfill_table(conn, "explicit_memories", embed_cfg=cfg, apply=False, limit=1)
+            assert preview.attempted == 0 and preview.plans[0]["id"] == other_id
+            assert preview.plans[0]["chunk_tokens"] == [4, 4]
+
+            def fail_on_second_chunk(text, config, **kwargs):
+                if text.strip().startswith("other"):
+                    raise ConnectionError("provider interrupted after one chunk")
+                return embed(text, config, **kwargs)
+
+            monkeypatch.setattr(embedding, "call_embedding", fail_on_second_chunk)
+            failed = backfill_table(conn, "explicit_memories", embed_cfg=cfg, apply=True, limit=1)
+            assert failed.failed_retryable == 1 and failed.sidecar_written == failed.repaired == 0
+            with conn.cursor() as cur:
+                cur.execute("SELECT embedding IS NULL FROM public.explicit_memories WHERE memory_id = %s", (other_id,))
+                assert cur.fetchone() == (True,)
+
+            monkeypatch.setattr(embedding, "call_embedding", embed)
+            stats = backfill_table(conn, "explicit_memories", embed_cfg=cfg, apply=True, limit=1)
+            assert stats.repaired == 1 and stats.sidecar_written == 2
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*), MAX(token_count) FROM public.explicit_memory_embedding_chunks "
+                    "WHERE memory_id = %s",
+                    (long_id,),
+                )
+                assert cur.fetchone() == (6, 4)
+
+        reader = ActiveMemoryReader(pool=pg_pool)
+        query = [1.0, 0.0] + [0.0] * 1022
+        context = ReadContext(project_id="alpha", include_scopes=("project",))
+        assert reader.search_vector(query, limit=1)[0]["memory_id"] == other_id
+        result = reader.search_vector(query, limit=2, read_context=context)
+        assert [row["memory_id"] for row in result] == [long_id, neighbor_id]
+        assert result[0]["content"] == long_text
+        assert "chapter" in result[0]["matched_content"]
+        assert result[0]["provenance"]["project_id"] == "alpha"
+        hits, ids_seen = {}, set()
+        _add_active_memory_to_hits(reader.search_keyword("opening", read_context=context),
+                                   hits=hits, target_ids=ids_seen, with_cosine=False)
+        _add_active_memory_to_hits(result, hits=hits, target_ids=ids_seen, with_cosine=True)
+        assert "opening" not in hits[long_id].content and "chapter" in hits[long_id].content
+
+        assert writer.archive(long_id, actor_project_id="alpha").archived
+        assert [row["memory_id"] for row in reader.search_vector(query, read_context=context)] == [
+            neighbor_id, distractor_id,
+        ]
+    finally:
+        with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+            cur.execute("DELETE FROM public.explicit_memories WHERE memory_id = ANY(%s)", (ids,))
+            cur.execute(
+                "DELETE FROM public.embedding_failures WHERE entity_table = 'explicit_memories' AND entity_id = %s",
+                (other_id,),
+            )
+
+
 def test_pg_default_config_and_dry_run_makes_zero_writes(pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path):
     assert PrefetchConfig().topic_v2_mode is True
     assert from_legacy_dict({}).prefetch.topic_v2_mode is True

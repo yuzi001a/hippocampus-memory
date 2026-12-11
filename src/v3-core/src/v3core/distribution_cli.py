@@ -1293,6 +1293,7 @@ _UPGRADE_REQUIRED_TABLES: tuple[str, ...] = _UPGRADE_CONTRACT.required_tables()
 _UPGRADE_OPTIONAL_TABLES: tuple[str, ...] = (
     "qa_embedding_chunks",
     "observation_embedding_chunks",
+    "explicit_memory_embedding_chunks",
 )
 # Column-level requirements the dry-run diff emits so the operator can
 # see exactly what `bootstrap` would (re-)add via the same ALTER ADD
@@ -1818,6 +1819,9 @@ def _upgrade_build_plan(
         "observation_embedding_chunks_table_present": bool(
             table_presence.get("observation_embedding_chunks")
         ),
+        "explicit_memory_embedding_chunks_table_present": bool(
+            table_presence.get("explicit_memory_embedding_chunks")
+        ),
         "memory_relations_table_present": bool(
             table_presence.get("memory_relations")
         ),
@@ -1914,6 +1918,9 @@ def _upgrade_dry_run(args: argparse.Namespace) -> int:
         table_presence["observation_embedding_chunks"] = bool(
             pre["observation_embedding_chunks_table_present"]
         )
+        table_presence["explicit_memory_embedding_chunks"] = bool(
+            pre["explicit_memory_embedding_chunks_table_present"]
+        )
         chunk_present = bool(plan["artifacts"].get("qa_embedding_chunks.sql"))
         chunk_sha = plan["artifacts"].get("qa_embedding_chunks.sql")
         observation_artifact_present = bool(
@@ -1999,6 +2006,7 @@ def _upgrade_dry_run(args: argparse.Namespace) -> int:
             missing_required
             or missing_columns_total > 0
             or not schema_version.get("present")
+            or not table_presence.get("explicit_memory_embedding_chunks")
             # A missing required relation schema is itself an addition the
             # upgrade would make; keep it in the would_apply signal.
             or not relation_artifact_present
