@@ -593,6 +593,28 @@ def test_rt01_classifies_module_file(module_file, expected_kind):
     assert rt01.evidence["kind"] == expected_kind
 
 
+@pytest.mark.parametrize(
+    ("config", "parsed"),
+    [
+        ({"basePath": "profile"}, True),
+        ({}, False),
+        ({"_load_error": "invalid config"}, False),
+    ],
+)
+def test_profile_config_parsed_matches_runtime_check(tmp_path, config, parsed):
+    report = HealthService(
+        base_path=tmp_path,
+        config_loader=lambda: config,
+        runtime_integrity_enabled=False,
+    ).collect().to_dict()
+    check = next(item for item in report["checks"] if item["check_id"] == "RT04_profile")
+
+    assert report["profile"]["config_parsed"] is parsed
+    assert report["runtime"]["profile"]["parsed"] is parsed
+    assert check["evidence"]["config_parsed"] is parsed
+    assert check["status"] == (STATUS_OK if parsed else STATUS_WARN)
+
+
 # ── check-id coverage ──
 
 

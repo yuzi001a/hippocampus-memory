@@ -320,7 +320,7 @@ class HealthService:
                         self.profile_dir or (self.base_path or "."), "profile",
                         debug_paths=self.debug_paths,
                     ),
-                    "config_parsed": False,
+                    "config_parsed": sections["runtime"]["profile"]["parsed"],
                 },
                 runtime=sections["runtime"],
                 runtime_integrity=sections["runtime_integrity"],
