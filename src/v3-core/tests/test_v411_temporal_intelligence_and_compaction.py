@@ -155,6 +155,115 @@ def test_rerank_top_n_config_and_validation():
     assert any("top_n" in w for w in warns)
 
 
+@pytest.mark.parametrize(
+    "case", ["strong", "weak", "parent_match", "disallowed_passage", "disallowed_window", "provider_error"],
+)
+def test_explicit_passage_can_use_the_last_rerank_slot(monkeypatch, case):
+    from v3core import recall_pool, rerank
+
+    top_n = 30
+    passage = "Relevant passage from an explicit memory"
+    first = {
+        "memory_id": "mem_best",
+        "content": "Full parent memory with unrelated sections\n" + passage,
+        "created_at": "2020-01-01T00:00:00Z",
+        "cosine": 0.49 if case == "weak" else 0.64,
+    }
+    if case != "parent_match":
+        first["matched_content"] = passage
+    second = {
+        "memory_id": "mem_other",
+        "content": "Another parent memory",
+        "matched_content": "Another passage",
+        "cosine": 0.48 if case == "weak" else 0.59,
+    }
+    if case == "disallowed_passage":
+        first["provenance"] = {"scope": "agent", "agent_id": "local"}
+    if case == "disallowed_window":
+        second["provenance"] = {"scope": "agent", "agent_id": "local"}
+
+    reader = SimpleNamespace(search_vector=lambda *a, **k: [first, second])
+    monkeypatch.setattr(recall_pool, "_active_memory_reader_for", lambda *a, **k: reader)
+
+    # In the disallowed-window case the second memory is just inside the
+    # original window, and replacing it would make the batch permissible.
+    topic_count = top_n - 1 if case == "disallowed_window" else top_n + 1
+    topics = [
+        (0.90 - index / 200, {"id": index, "title": f"Topic {index}", "body": f"Topic body {index}"})
+        for index in range(topic_count)
+    ]
+    core = SimpleNamespace(_topic_recall=SimpleNamespace(match=lambda *a, **k: topics))
+
+    payloads = []
+
+    def _mock_post(url, *, json, **kwargs):
+        payloads.append(json)
+        results = [] if case == "provider_error" else [
+            {"index": index, "relevance_score": 0.98 if doc == passage else 0.40}
+            for index, doc in reversed(list(enumerate(json["documents"])))
+        ]
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"results": results})
+
+    monkeypatch.setattr(rerank.requests, "post", _mock_post)
+    fusion = {}
+    evidence = {}
+
+    def _record_fusion(source_id, *, post_fusion_position, **kwargs):
+        fusion[source_id] = post_fusion_position
+
+    def _record_rerank(source_id, **kwargs):
+        evidence.setdefault(source_id, {}).update(kwargs)
+
+    hits, _ = recall_pool.recall_pool(
+        "Find the relevant passage",
+        core=core,
+        q_emb=[1.0],
+        include_keyword=False,
+        include_card_vector=True,
+        include_yin=False,
+        include_notes=False,
+        rerank_top_n=top_n,
+        rerank_cfg={"endpoint": "https://rerank.invalid"},
+        limit=topic_count + 2,
+        telemetry_source="",
+        trace=SimpleNamespace(fusion_position=_record_fusion, rerank_evidence=_record_rerank),
+    )
+    assert fusion["mem_best"] > top_n
+    fused_ids = sorted(fusion, key=fusion.get)
+    result_ids = [hit.source_id for hit in hits]
+    assert sorted(result_ids) == sorted(fused_ids)
+
+    if case == "disallowed_window":
+        assert fused_ids[top_n - 1] == "mem_other"
+        assert not payloads
+        assert result_ids == fused_ids
+        return
+
+    assert len(payloads) == 1
+    assert payloads[0]["top_n"] == top_n
+    documents = payloads[0]["documents"]
+    assert len(documents) == top_n
+    assert first["content"] not in documents
+    assert second["matched_content"] not in documents
+    if case == "strong":
+        assert documents[-1] == passage
+        assert evidence["mem_best"] == {
+            "input_position": top_n,
+            "provider_index": top_n - 1,
+            "score": 0.98,
+        }
+        assert hits[0].source_id == "mem_best"
+        assert hits[0].content == passage
+        assert result_ids[top_n] == fused_ids[top_n - 1]
+    elif case == "provider_error":
+        assert documents[-1] == passage
+        assert evidence["mem_best"] == {"input_position": top_n}
+        assert result_ids == fused_ids
+    else:
+        assert passage not in documents
+        assert "mem_best" not in evidence
+
+
 # ── 3) Session Checkpoints lifecycle (list / delete / prune) ───────────────
 
 

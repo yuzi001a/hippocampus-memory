@@ -133,6 +133,7 @@ def _is_real_pg_cursor(cursor: Any) -> bool:
 
 # RRF k 常数 (Reciprocal Rank Fusion, 行业标准 = 60)
 K = 60
+_EXPLICIT_PASSAGE_RERANK_MIN_COSINE = 0.50
 
 # Premise 注释解析 — E1 印层写入的 HTML 注释形如
 #   <!-- premise: decisions/b_d1.md, lessons/b_l1.md -->
@@ -375,9 +376,11 @@ def _rerank(
     deadline=None,
     on_input=None,
     on_result=None,
+    candidates: list[RecallHit] | None = None,
 ):
-    """Re-rank top-N hits via cross-encoder. Failures degrade silently.
+    """Re-rank a bounded candidate list via cross-encoder.
 
+    ``hits`` remains the original RRF order for fallback on skips or errors.
     Optional callbacks expose the prepared input candidates and validated
     provider ``(index, score)`` results for diagnostics; observer failures are
     swallowed and the normal ranking/fallback contract is unchanged.
@@ -414,18 +417,18 @@ def _rerank(
         except (TypeError, ValueError):
             configured_timeout = 30.0
         cfg["timeout"] = max(0.001, min(configured_timeout, deadline.remaining()))
-    candidates = hits[:top_n] if top_n else hits
-    if not candidates:
+    shortlist = candidates if candidates is not None else (hits[:top_n] if top_n else hits)
+    if not shortlist:
         return hits
     try:
         from .rerank import rerank as _rerank_api
         # 2026-08-08: rerank 输入用全文 (content 优先), 不再截 200 字 —
         # rerank 只看 200 字会导致长文档相关性误判 (主体被忽略)
-        documents = [(h.content or h.content_preview or h.title) for h in candidates]
+        documents = [(h.content or h.content_preview or h.title) for h in shortlist]
         # rerank API 单文档长度限制保护 (一般 512-2048 token), 超长截到 2000 字符
         documents = [d[:2000] for d in documents]
         if callable(on_input):
-            for position, candidate in enumerate(candidates, start=1):
+            for position, candidate in enumerate(shortlist, start=1):
                 try:
                     on_input(position, candidate)
                 except Exception:
@@ -452,10 +455,10 @@ def _rerank(
             deadline.check(context="rerank result")
         if scores is None:
             return hits
-        if len(scores) != len(candidates):
-            logger.warning("rerank returned %d scores for %d candidates, fallback to RRF", len(scores), len(candidates))
+        if len(scores) != len(shortlist):
+            logger.warning("rerank returned %d scores for %d candidates, fallback to RRF", len(scores), len(shortlist))
             return hits
-        for h, s in zip(candidates, scores):
+        for h, s in zip(shortlist, scores):
             try:
                 h.cosine = float(s)
             except (TypeError, ValueError):
@@ -465,8 +468,11 @@ def _rerank(
         # inherit the caller's collection order for ties.  The canonical
         # (kind, source_id) identity decides only exact ties; the primary
         # cosine ordering is unchanged.
-        reranked = sorted(candidates, key=lambda h: (-h.cosine, _stable_identity_key(h)))
-        if top_n and len(hits) > top_n:
+        reranked = sorted(shortlist, key=lambda h: (-h.cosine, _stable_identity_key(h)))
+        if candidates is not None:
+            admitted_ids = {h.source_id for h in shortlist}
+            reranked.extend(h for h in hits if h.source_id not in admitted_ids)
+        elif top_n and len(hits) > top_n:
             reranked.extend(hits[top_n:])
         return reranked
     except PrefetchDeadlineExceeded:
@@ -2689,6 +2695,7 @@ def _recall_pool_impl(
     _am_kw_rank_for_trace: dict[str, int] | None = {} if trace is not None else None
     _am_vec_rank_for_trace: dict[str, int] | None = {} if trace is not None else None
     _am_vec_score_for_trace: dict[str, float] | None = {} if trace is not None else None
+    _top_explicit_passage_id: str | None = None
     _am_kw_reader_seen = False  # reader resolver ran for kw seam
     _am_vec_reader_seen = False  # reader resolver ran for vec seam
     _am_kw_reader_present = False  # kw reader resolved to non-None
@@ -3600,6 +3607,8 @@ def _recall_pool_impl(
                                 _mid = None
                             if isinstance(_mid, str) and _mid:
                                 _am_vec_ids_for_probe.append(_mid)
+                                if _row_rank == 1 and _row.get("matched_content"):
+                                    _top_explicit_passage_id = _mid
                                 if _am_vec_rank_for_trace is not None:
                                     _am_vec_rank_for_trace.setdefault(_mid, _row_rank)
                                     try:
@@ -3633,6 +3642,7 @@ def _recall_pool_impl(
                     _safe_err(_am_vec_outer)[:200],
                 )
                 _am_vec_ids_for_probe = []
+                _top_explicit_passage_id = None
             # G6B Slice D (D2): the explicit lane now always finishes below,
             # outside the ``if include_card_vector:`` branch.
             _vec_mult = int((config.get("recall") or {}).get("vector_top_mult", 4)) if isinstance(config, dict) else 4
@@ -4643,16 +4653,25 @@ def _recall_pool_impl(
     _t_rr0 = time.perf_counter()
     ranked = scored
     wants_rerank = bool(rerank_top_n and len(ranked) > rerank_top_n and rerank_cfg)
-    rerank_allowed = wants_rerank and _rerank_allowed(ranked[:rerank_top_n], rerank_cfg, read_context)
+    rerank_candidates = ranked[:rerank_top_n] if wants_rerank else []
+    rerank_allowed = wants_rerank and _rerank_allowed(rerank_candidates, rerank_cfg, read_context)
     if rerank_allowed:
+        _rerank_kwargs = {}
+        passage = hits.get(_top_explicit_passage_id)
+        if (
+            rerank_top_n > 1
+            and passage is not None
+            and passage.kind == "active_memory"
+            and _EXPLICIT_PASSAGE_RERANK_MIN_COSINE <= passage.cosine <= 1.0
+            and all(h is not passage for h in rerank_candidates)
+        ):
+            # Give the best explicit passage one chance to compete for its
+            # final position. Keep the fused ranking available for fallback.
+            proposed = rerank_candidates[:-1] + [passage]
+            if _rerank_allowed(proposed, rerank_cfg, read_context):
+                rerank_candidates = proposed
+                _rerank_kwargs["candidates"] = rerank_candidates
         if trace is not None:
-            # Match the exact candidate sequence passed to _rerank. This map
-            # is diagnostic only and is not built on the untraced path.
-            try:
-                _rerank_input_hits = list(ranked[:int(rerank_top_n)])
-            except Exception:
-                _rerank_input_hits = []
-
             def _trace_rerank_input(position, candidate):
                 _probe(
                     trace,
@@ -4662,9 +4681,9 @@ def _recall_pool_impl(
                 )
 
             def _trace_rerank_result(provider_index, score):
-                if type(provider_index) is not int or not 0 <= provider_index < len(_rerank_input_hits):
+                if type(provider_index) is not int or not 0 <= provider_index < len(rerank_candidates):
                     return
-                _candidate = _rerank_input_hits[provider_index]
+                _candidate = rerank_candidates[provider_index]
                 _probe(
                     trace,
                     "rerank_evidence",
@@ -4674,7 +4693,6 @@ def _recall_pool_impl(
                     score=score,
                 )
 
-            _rerank_kwargs = {}
             try:
                 _rerank_parameters = inspect.signature(_rerank).parameters
                 _supports_trace_callbacks = (
@@ -4691,25 +4709,15 @@ def _recall_pool_impl(
                     on_input=_trace_rerank_input,
                     on_result=_trace_rerank_result,
                 )
-            if deadline is not None:
-                _rerank_kwargs["deadline"] = deadline
-            ranked = _rerank(
-                query,
-                ranked,
-                top_n=rerank_top_n,
-                rerank_cfg=rerank_cfg,
-                **_rerank_kwargs,
-            )
-        elif deadline is None:
-            ranked = _rerank(query, ranked, top_n=rerank_top_n, rerank_cfg=rerank_cfg)
-        else:
-            ranked = _rerank(
-                query,
-                ranked,
-                top_n=rerank_top_n,
-                rerank_cfg=rerank_cfg,
-                deadline=deadline,
-            )
+        if deadline is not None:
+            _rerank_kwargs["deadline"] = deadline
+        ranked = _rerank(
+            query,
+            ranked,
+            top_n=rerank_top_n,
+            rerank_cfg=rerank_cfg,
+            **_rerank_kwargs,
+        )
         if _tv2_guard_info and _tv2_guard_info.get("demoted_sids") and not _tv2_guard_info.get("is_historical"):
             try:
                 from .topic_v2 import enforce_topic_v2_post_rerank_order
