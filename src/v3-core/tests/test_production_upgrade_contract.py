@@ -419,6 +419,7 @@ def test_upgrade_preview_reports_missing_explicit_chunk_index(monkeypatch):
     assert rc == 1
     assert before["tables_present"]["explicit_memory_embedding_chunks"] is False
     assert before["missing_required_tables"] == []
+    assert "public.explicit_memory_embedding_chunks" in before["plan"]["expected_objects_after_apply"]["tables"]
     assert not _executed_has_ddl(pg.executed)
 
     pg.tables.add("explicit_memory_embedding_chunks")

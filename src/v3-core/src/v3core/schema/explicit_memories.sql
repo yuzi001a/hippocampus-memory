@@ -106,7 +106,7 @@ CREATE INDEX IF NOT EXISTS explicit_memories_tags_gin
 -- scope. Offsets refer to its original text. Match the embedding dimension
 -- of the parent's configured model at write time, including custom installs.
 CREATE TABLE IF NOT EXISTS public.explicit_memory_embedding_chunks (
-    memory_id              TEXT        NOT NULL REFERENCES public.explicit_memories(memory_id) ON DELETE CASCADE,
+    memory_id              TEXT        NOT NULL REFERENCES public.explicit_memories(memory_id),
     chunk_index            INTEGER     NOT NULL CHECK (chunk_index >= 0),
     source_start           INTEGER     NOT NULL CHECK (source_start >= 0),
     source_end             INTEGER     NOT NULL CHECK (source_end > source_start),

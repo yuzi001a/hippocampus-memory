@@ -563,6 +563,7 @@ def test_pg_explicit_chunks_keep_parent_identity_and_scope(pg_pool: PgPool, monk
         ]
     finally:
         with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+            cur.execute("DELETE FROM public.explicit_memory_embedding_chunks WHERE memory_id = ANY(%s)", (ids,))
             cur.execute("DELETE FROM public.explicit_memories WHERE memory_id = ANY(%s)", (ids,))
             cur.execute(
                 "DELETE FROM public.embedding_failures WHERE entity_table = 'explicit_memories' AND entity_id = %s",
