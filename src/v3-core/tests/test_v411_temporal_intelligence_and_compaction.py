@@ -171,6 +171,10 @@ def test_explicit_passage_can_use_the_last_rerank_slot(monkeypatch, case):
     }
     if case != "parent_match":
         first["matched_content"] = passage
+        first["matched_span"] = {
+            "start": len(first["content"]) - len(passage),
+            "end": len(first["content"]),
+        }
     second = {
         "memory_id": "mem_other",
         "content": "Another parent memory",
@@ -254,6 +258,7 @@ def test_explicit_passage_can_use_the_last_rerank_slot(monkeypatch, case):
         }
         assert hits[0].source_id == "mem_best"
         assert hits[0].content == passage
+        assert hits[0].matched_span == first["matched_span"]
         assert result_ids[top_n] == fused_ids[top_n - 1]
     elif case == "provider_error":
         assert documents[-1] == passage
@@ -262,6 +267,78 @@ def test_explicit_passage_can_use_the_last_rerank_slot(monkeypatch, case):
     else:
         assert passage not in documents
         assert "mem_best" not in evidence
+
+
+@pytest.mark.parametrize(
+    ("case", "max_chars"), [("overflow", 10_000), ("insufficient", 6_000), ("already_fits", 7_000)],
+)
+def test_selected_explicit_passage_uses_remaining_hermes_injection_budget(monkeypatch, caplog, case, max_chars):
+    import v3core
+    from v3core import V3Core, recall_pool
+    from v3core.injector import MemoryInjector
+    from v3core.types import RecallHit
+
+    identity = "Identity\n" + "I" * 900
+    situation = "Situation\n" + "S" * 700
+    checkpoint = "Checkpoint\n" + "C" * 800
+    yin = "Yin\n" + "Y" * 400
+    large_anchor = "Large anchor\n" + "A" * 5_000
+    small_anchor = "Small anchor\n" + "a" * 400
+    passage = "Passage begin\n" + "m" * 3_300 + "\nPassage end"
+    second_passage = "Second passage\n" + "n" * 1_500
+    qa_contents = [f"QA {i} " + "q" * size for i, size in enumerate((1_000, 460, 250, 250))]
+
+    hits = [
+        RecallHit(f"qa_{i}", "", text[:200], kind="qa", content=text)
+        for i, text in enumerate(qa_contents)
+    ]
+    hits.extend([
+        RecallHit("topic_1", "Topic one", "", kind="topic", content="T" * 1_000),
+        RecallHit("topic_2", "Topic two", "", kind="topic", content="t" * 800),
+        RecallHit(
+            "mem_best", "Selected memory", passage[:200], kind="active_memory",
+            content=passage, matched_span={"start": 0, "end": len(passage)},
+        ),
+        RecallHit(
+            "mem_other", "Another memory", second_passage[:200], kind="active_memory",
+            content=second_passage, matched_span={"start": 0, "end": len(second_passage)},
+        ),
+    ])
+    if case == "already_fits":
+        hits.insert(0, hits.pop(6))
+
+    core = V3Core.__new__(V3Core)
+    core.config = {"inject": {"max_chars": max_chars, "qa": 4}}
+    core._topic_recall = object()
+    core._pg = object()
+    core._injector = MemoryInjector(core)
+    monkeypatch.setattr(core._injector, "_get_session_checkpoint", lambda *a: ("checkpoint-fixture", checkpoint))
+    monkeypatch.setattr(core, "_compress_yin_to_identity", lambda: identity)
+    monkeypatch.setattr(core, "_read_situation_overview", lambda: situation)
+    monkeypatch.setattr(core, "_anchor_expand", lambda *a, **k: [large_anchor, small_anchor])
+    monkeypatch.setattr(core, "_attach_qa_timestamps", lambda text, **k: text)
+    monkeypatch.setattr(core, "_recall_yin_segments", lambda *a, **k: yin)
+    monkeypatch.setattr(v3core, "safe_embed_cfg", lambda config: {"model": "fixture"})
+    monkeypatch.setattr(v3core, "call_query_embedding", lambda *a, **k: [1.0])
+    monkeypatch.setattr(recall_pool, "recall_pool", lambda *a, **k: (hits, False))
+
+    with caplog.at_level("DEBUG", logger="v3core"):
+        block = core.build_memory_context("Find a passage")
+
+    assert len(block) <= max_chars
+    for unit in [identity, situation, checkpoint, yin]:
+        assert unit in block
+    if case != "already_fits":
+        for unit in [small_anchor, *qa_contents]:
+            assert unit in block
+    assert large_anchor not in block
+    assert second_passage not in block
+    if case == "insufficient":
+        assert "[主动记忆]" not in block
+        assert "source_id=mem_best needed_chars=" in caplog.text
+    else:
+        assert f"[主动记忆] Selected memory\n{passage}" in block
+        assert block.count("[主动记忆]") == 1
 
 
 # ── 3) Session Checkpoints lifecycle (list / delete / prune) ───────────────

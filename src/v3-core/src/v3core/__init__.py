@@ -3524,24 +3524,13 @@ class V3Core:
                         # 必须作用于此 embed/recall_pool 主路径 (不止 fallback)。
                         # 设计: 完整单元走"放过就放过, 放不下整体跳过"。
                         MAX_INJECT_CHARS = max_chars if max_chars is not None else config_max
-                        # v1.5 维度保底预算 (2026-08-15 用户设计): 每路独立保底配额,
-                        # 互不挤占 — QA 精确匹配永远有空间 (museum 案例: 证据 rank1
-                        # 被 anchor 预算吃掉的根因 = 全局顺序填充, 先到先得)。
-                        # 保底: qa 1500 / anchor 2000 / topic 1000 / yin 500 (合计 5000 ≤ 6000)
-                        # 弹性: 剩余按优先级 qa > anchor > topic > yin
-                        #
-                        # 2026-08-18 follow-up FU1 修正: 当 caller 用了 max_chars override
-                        # (例如 500), 跳过数量/floor 软预算 — 直接走硬上限，避免吐超预算
-                        # 仍以"floor=2000"为先制造伪合规。floor 仍适用旧行为 (无 override)。
-                        if max_chars is not None:
-                            QA_QUOTA = ANCHOR_QUOTA = TOPIC_QUOTA = YIN_QUOTA = MAX_INJECT_CHARS
-                            QA_FLOOR = ANCHOR_FLOOR = TOPIC_FLOOR = 0
-                        else:
-                            QA_QUOTA, ANCHOR_QUOTA, TOPIC_QUOTA, YIN_QUOTA = 2000, 2000, 2000, 500
-                            QA_FLOOR = ANCHOR_FLOOR = TOPIC_FLOOR = 2000
+                        # 直接调用时每路初选用软配额，余量交给弹性填充。
+                        # 调用方传入 max_chars 时，初选使用已预扣前置块的实际预算。
+                        QA_FLOOR = ANCHOR_FLOOR = TOPIC_FLOOR = 0 if max_chars is not None else 2000
                         anchor_parts: list[str] = []
                         qa_parts: list[str] = []
                         topic_parts: list[str] = []
+                        passage_ids_by_index: dict[int, str] = {}
                         try:
                             anchor_parts = self._anchor_expand(query, embed_cfg, q_emb, deadline=deadline)
                         except ValueError:
@@ -3563,14 +3552,8 @@ class V3Core:
                                 # 最终是否放入由下方完整 unit 预算统一决定，绝不切片。
                                 continue
                             elif h.kind == 'active_memory':
-                                # P2a (2026-09-09) clean-boundary 注入格式:
-                                # 主动记忆召回以 ``[主动记忆] <title>`` + 完整
-                                # content 进入预算, **不**走 topic / QA 通道,
-                                # **不**额外申请预算. 仍由下方完整 unit /
-                                # MAX_INJECT_CHARS 统一约束 — 完整 unit 贪心
-                                # 放入, 放不下整段跳过 (不切片). caller 期望
-                                # 完整正文, 所以这里不复用 ``_attach_qa_timestamps``
-                                # 或 topic 头/尾格式.
+                                if getattr(h, "matched_span", None) is not None:
+                                    passage_ids_by_index[len(qa_parts)] = h.source_id
                                 qa_parts.append(
                                     f"[主动记忆] {h.title}\n{content}")
                             else:
@@ -3634,6 +3617,26 @@ class V3Core:
                             seen_content_parts.add(p)
                             sel_qa.add(i)
                             budget -= len(p) + unit_sep_cost
+                        # Offer one passage the remaining space before anchors
+                        # and topics when the primary pass selected no passage.
+                        if sel_qa.isdisjoint(passage_ids_by_index):
+                            for i, source_id in passage_ids_by_index.items():
+                                p = qa_parts[i]
+                                if p in seen_content_parts:
+                                    continue
+                                cost = len(p) + unit_sep_cost
+                                if cost > budget:
+                                    logger.debug(
+                                        "explicit memory passage exceeds remaining injection budget "
+                                        "source_id=%s needed_chars=%d remaining_chars=%d",
+                                        source_id, cost, max(0, budget),
+                                    )
+                                    continue
+                                c_qa.append(p)
+                                seen_content_parts.add(p)
+                                sel_qa.add(i)
+                                budget -= cost
+                                break
                         for i, p in enumerate(anchor_parts):
                             if len(c_anchor) >= N_ANCHOR:
                                 break
