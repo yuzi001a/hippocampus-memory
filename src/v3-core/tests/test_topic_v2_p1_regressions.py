@@ -4357,20 +4357,25 @@ def test_v441_delivery_backfill_and_v3_health_visibility(tmp_path, monkeypatch):
             self._one = None
             self._many = []
             self.description = []
-            if "from public.assistant_deliveries t" in sl and "select t.*" in sl:
-                cols = ("id", "source_id", "content", "embedding", "embed_model")
-                self.description = [(c,) for c in cols]
-                exp = p.get("expected_model", "") if isinstance(p, dict) else ""
+            if "from public.assistant_deliveries t" in sl:
+                exp = p["expected_model"]
                 if "embed_model" in sl and "<>" in sl:
                     matched = [r for r in rows if r["embedding"] is None or (r["embed_model"] or "") != exp]
                 else:
                     matched = [r for r in rows if r["embedding"] is None]
-                self._many = [tuple(r[c] for c in cols) for r in matched]
-            elif "select t.source_id from public.assistant_deliveries t where t.id = %s" in sl:
-                pk = p[0] if isinstance(p, tuple) else p
-                hit = next((r["source_id"] for r in rows if r["id"] == pk), None)
-                if hit is not None:
-                    self._one = (hit,)
+                if "for update skip locked" in sl:
+                    hit = next((r for r in matched if r["id"] == p["pk"]), None)
+                    if hit is not None:
+                        self._one = (hit["content"], hit["source_id"])
+                else:
+                    cols = ("id", "source_id", "content", "embedding", "embed_model")
+                    self.description = [(c,) for c in (*cols, "_marker_id")]
+                    after_key = p["after_key"]
+                    if after_key is not None:
+                        matched = [r for r in matched if r["id"] > after_key]
+                    self._many = [
+                        tuple(r[c] for c in cols) + (r["source_id"],) for r in matched[:p["limit"]]
+                    ]
             elif sl.startswith("update public.assistant_deliveries set embedding="):
                 vec_str, fp, pk = p
                 for r in rows:
