@@ -153,6 +153,25 @@ Each completed vector and its chunks commit together. Rerun the command to
 pick up eligible rows after a stop. A row that a live writer changes or locks
 during the repair is counted under `skipped_concurrent`.
 
+### Long explicit memories
+
+For an existing install, preview and apply the additive schema upgrade before
+indexing long explicit memories. The upgrade creates
+`explicit_memory_embedding_chunks` alongside the canonical explicit memory table.
+
+```bash
+python -m v3core.tools.embedding_backfill --table explicit_memories --limit 2 --batch-size 1
+```
+
+The preview reports the token plan and the per-chunk token counts. The configured
+model's tokenizer decides when to split and verifies each passage before sending
+it for embedding. `--max-chars` can still limit the candidates for an operator
+pass. Add `--apply` after reviewing the plan.
+
+The original memory owns the text, scope, and archive state. Recall filters on
+that parent before ranking and returns one result per memory ID, using the
+best-scoring passage when it wins.
+
 ## Troubleshooting
 
 **`dsh` not found.** DSH stores sessions under `~/.dsh/sessions/`. If

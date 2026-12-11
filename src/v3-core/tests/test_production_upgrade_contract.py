@@ -405,6 +405,31 @@ def test_live_schema_change_changes_plan_sha(monkeypatch):
 # ===========================================================================
 
 
+def test_upgrade_preview_reports_missing_explicit_chunk_index(monkeypatch):
+    tables, cols = _full_shape()
+    pg = FakePg()
+    pg.tables = set(tables)
+    pg.columns = set(cols)
+    pg.schema_row = ("v0.2", "2026-09-18")
+    _install_fake_pg(monkeypatch, pg)
+    args = _ns(target=NONPROD_DSN, dry_run=True)
+
+    rc, output, _ = _run(dc._upgrade_dry_run, args)
+    before = json.loads(output)
+    assert rc == 1
+    assert before["tables_present"]["explicit_memory_embedding_chunks"] is False
+    assert before["missing_required_tables"] == []
+    assert "public.explicit_memory_embedding_chunks" in before["plan"]["expected_objects_after_apply"]["tables"]
+    assert not _executed_has_ddl(pg.executed)
+
+    pg.tables.add("explicit_memory_embedding_chunks")
+    rc, output, _ = _run(dc._upgrade_dry_run, args)
+    after = json.loads(output)
+    assert rc == 0
+    assert after["tables_present"]["explicit_memory_embedding_chunks"] is True
+    assert after["plan_sha256"] != before["plan_sha256"]
+
+
 def test_dry_run_produces_zero_ddl(monkeypatch):
     tables, cols = _full_shape()
     pg = FakePg()

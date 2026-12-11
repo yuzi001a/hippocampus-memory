@@ -102,6 +102,22 @@ CREATE INDEX IF NOT EXISTS explicit_memories_tags_gin
     ON public.explicit_memories
     USING GIN (tags);
 
+-- Long-memory projection. The parent owns canonical text, lifecycle, and
+-- scope. Offsets refer to its original text. Match the embedding dimension
+-- of the parent's configured model at write time, including custom installs.
+CREATE TABLE IF NOT EXISTS public.explicit_memory_embedding_chunks (
+    memory_id              TEXT        NOT NULL REFERENCES public.explicit_memories(memory_id),
+    chunk_index            INTEGER     NOT NULL CHECK (chunk_index >= 0),
+    source_start           INTEGER     NOT NULL CHECK (source_start >= 0),
+    source_end             INTEGER     NOT NULL CHECK (source_end > source_start),
+    source_sha256          TEXT        NOT NULL,
+    token_count            INTEGER     NOT NULL CHECK (token_count > 0),
+    representation_version TEXT       NOT NULL,
+    embed_model            TEXT        NOT NULL,
+    embedding              VECTOR      NOT NULL,
+    PRIMARY KEY (memory_id, chunk_index)
+);
+
 -- =============================================================================
 -- End of artifact. Do NOT add ad-hoc DDL below — extend this file in version
 -- control and ship via ops migration.

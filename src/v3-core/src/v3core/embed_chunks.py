@@ -187,7 +187,10 @@ def _load_tokenizers_lib(model_name: str) -> Any:
     except Exception:
         return None
     try:
-        return Tokenizer.from_pretrained(model_name)
+        tokenizer = Tokenizer.from_pretrained(model_name)
+        tokenizer.no_truncation()
+        tokenizer.no_padding()
+        return tokenizer
     except Exception:
         return None
 
@@ -409,6 +412,9 @@ def _c_wrapper_call(encoder: Any, text: str) -> Any:
     if not text:
         # Encode an empty string to keep ids/offsets shape consistent.
         text = ""
+    # A fast transformers tokenizer returns offsets from its callable API.
+    if callable(encoder) and getattr(encoder, "is_fast", False):
+        return encoder(text, return_offsets_mapping=True, truncation=False)
     # Fast path: ``tokenizers.Tokenizer.encode``
     encode_fn = getattr(encoder, "encode", None)
     if callable(encode_fn):

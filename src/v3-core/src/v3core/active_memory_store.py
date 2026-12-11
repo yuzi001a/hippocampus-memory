@@ -2408,7 +2408,23 @@ class ActiveMemoryWriter:
         caller_embedder = embedder if embedder is not None else self._embedder
 
         try:
-            vector = caller_embedder(content, cfg)
+            from .explicit_embedding import (
+                embed_explicit_chunks,
+                plan_explicit_embedding,
+                require_embedding_chunk_table,
+                store_explicit_chunks,
+            )
+
+            chunks = plan_explicit_embedding(content, cfg).chunks
+            if chunks:
+                readiness = _acquire_lease(self._pool, self._pg)
+                try:
+                    require_embedding_chunk_table(readiness.connection)
+                finally:
+                    readiness.close()
+                vector, child_vectors = embed_explicit_chunks(chunks, caller_embedder, cfg)
+            else:
+                vector = caller_embedder(content, cfg)
         except Exception as exc:
             msg = f"embedding 调用失败: {exc!r}"
             return [msg], msg
@@ -2430,21 +2446,29 @@ class ActiveMemoryWriter:
         warning_text: Optional[str] = None
         try:
             try:
-                cur = lease.connection.cursor()
-                cur.execute(
-                    f"""
-                    UPDATE {_TABLE}
-                       SET embedding = %s::vector,
-                           embed_model = %s
-                     WHERE memory_id = %s
-                    """,
-                    (_emb_str(vector), model, mid),
-                )
-                lease.connection.commit()
+                if chunks:
+                    from .pg_store import embedding_write_transaction
+
+                    with embedding_write_transaction(lease.connection) as cur:
+                        rowcount = int(store_explicit_chunks(
+                            cur, mid, content, model, vector, chunks, child_vectors,
+                        ))
+                else:
+                    cur = lease.connection.cursor()
+                    cur.execute(
+                        f"""
+                        UPDATE {_TABLE}
+                           SET embedding = %s::vector,
+                               embed_model = %s
+                         WHERE memory_id = %s
+                        """,
+                        (_emb_str(vector), model, mid),
+                    )
+                    lease.connection.commit()
+                    rowcount = getattr(cur, "rowcount", None)
                 # rowcount may be None (driver doesn't report) or -1 ("no statement
                 # count", e.g. some SQLite/async configurations); accept None/-1/1
                 # and only warn on any other confirmed count.
-                rowcount = getattr(cur, "rowcount", None)
                 if rowcount is not None and rowcount not in (-1, 1):
                     warning_text = (
                         f"embedding UPDATE rowcount={rowcount} (期望 1)；"
@@ -2717,6 +2741,37 @@ def _read_scope_filter(reader: Any) -> tuple[str, list[Any]]:
     return "".join(f" AND {clause}" for clause in clauses), params
 
 
+def _search_explicit_chunks(conn, emb, dim, limit, scope_filter, scope_params):
+    from .explicit_embedding import CHUNK_TABLE, embedding_chunk_table_exists
+
+    with conn.cursor() as cur:
+        if not embedding_chunk_table_exists(cur):
+            return []
+        cur.execute(
+            f"""
+            WITH best_chunks AS (
+                SELECT DISTINCT ON (c.memory_id)
+                       c.memory_id, c.source_start, c.source_end,
+                       c.embedding <=> %s::vector AS distance
+                  FROM {CHUNK_TABLE} c JOIN {_TABLE} m USING (memory_id)
+                 WHERE m.status = 'active' AND m.embedding IS NOT NULL
+                   AND c.embed_model = m.embed_model
+                   AND vector_dims(c.embedding) = %s{scope_filter}
+                 ORDER BY c.memory_id, distance, c.chunk_index
+            )
+            SELECT m.memory_id, m.category, m.title, m.content, m.tags,
+                   m.provenance, m.status, m.created_at, m.updated_at,
+                   m.embedding, m.embed_model, 1 - b.distance AS cosine,
+                   b.source_start, b.source_end
+              FROM best_chunks b JOIN {_TABLE} m USING (memory_id)
+             ORDER BY b.distance, m.memory_id
+             LIMIT %s
+            """,
+            (emb, dim, *scope_params, limit),
+        )
+        return cur.fetchall()
+
+
 class ActiveMemoryReader:
     """Read-side counterpart. Filters ``status='active'`` only."""
 
@@ -2784,7 +2839,7 @@ class ActiveMemoryReader:
     def search_vector(
         self, q_emb: Iterable[float], limit: int = 20, *, read_context: Any = None,
     ) -> list[dict[str, Any]]:
-        """Cosine-distance ANN; status='active' AND embedding IS NOT NULL."""
+        """Rank visible parents by their best parent or passage cosine."""
         vec = list(q_emb) if q_emb is not None else []
         if not vec:
             return []
@@ -2810,6 +2865,7 @@ class ActiveMemoryReader:
         except Exception as exc:
             logger.warning("search_vector lease failed: %s", exc)
             return []
+        chunk_rows = []
         try:
             try:
                 cur = lease.connection.cursor()
@@ -2829,6 +2885,14 @@ class ActiveMemoryReader:
                     (*scope_params, emb, emb, limit),
                 )
                 rows = cur.fetchall()
+                try:
+                    chunk_rows = _search_explicit_chunks(
+                        lease.connection, emb, len(vec), limit, scope_filter, scope_params,
+                    )
+                except PrefetchDeadlineExceeded:
+                    raise
+                except Exception as exc:
+                    logger.debug("explicit memory chunk search failed: %s", exc)
             finally:
                 lease.close()
         except PrefetchDeadlineExceeded:
@@ -2844,7 +2908,23 @@ class ActiveMemoryReader:
             except (TypeError, ValueError):
                 row["cosine"] = 0.0
             out.append(row)
-        return out
+        if not chunk_rows:
+            return out
+
+        by_id = {row["memory_id"]: row for row in out}
+        for raw in chunk_rows:
+            row = _row_to_dict(raw[:-2])
+            row["cosine"] = float(raw[-3])
+            start, end = raw[-2:]
+            if not 0 <= start < end <= len(row["content"]):
+                continue
+            current = by_id.get(row["memory_id"])
+            if current is None or row["cosine"] >= current["cosine"]:
+                row["matched_content"] = row["content"][start:end]
+                row["matched_span"] = {"start": start, "end": end}
+                row["content_preview"] = row["matched_content"][:_PREVIEW_LEN]
+                by_id[row["memory_id"]] = row
+        return sorted(by_id.values(), key=lambda row: (-row["cosine"], row["memory_id"]))[:limit]
 
     def get_by_memory_id(self, memory_id: str) -> Optional[dict[str, Any]]:
         """One row (any status) or None — tests/lab only."""

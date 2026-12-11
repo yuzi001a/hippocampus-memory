@@ -538,6 +538,7 @@ def _add_active_memory_to_hits(rows, *, hits: dict, target_ids: set, with_cosine
         if not isinstance(mid, str) or not mid:
             continue
         sid = mid  # canonical source_id == memory_id for explicit_memories
+        matched_content = row.get("matched_content") if with_cosine else None
         if sid in hits:
             # Already collected by another path — keep the higher cosine if any,
             # otherwise leave the existing hit untouched (preserves precedence).
@@ -547,6 +548,9 @@ def _add_active_memory_to_hits(rows, *, hits: dict, target_ids: set, with_cosine
                 rc = 0.0
             if rc > hits[sid].cosine:
                 hits[sid].cosine = rc
+            if matched_content and hits[sid].kind == "active_memory":
+                hits[sid].content = matched_content
+                hits[sid].content_preview = row["content_preview"]
             target_ids.add(sid)
             continue
         try:
@@ -554,7 +558,7 @@ def _add_active_memory_to_hits(rows, *, hits: dict, target_ids: set, with_cosine
         except (AttributeError, TypeError):
             title = ""
         try:
-            content = row.get("content") or ""
+            content = matched_content or row.get("content") or ""
         except (AttributeError, TypeError):
             content = ""
         try:

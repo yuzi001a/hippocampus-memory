@@ -65,12 +65,10 @@ BOOTSTRAP_ARTIFACT = "alpha_bootstrap.sql"
 UPGRADE_ARTIFACT = "upgrade_v0_2.sql"
 QA_CHUNKS_ARTIFACT = "qa_embedding_chunks.sql"
 
-#: Tables that feature code probes for at runtime but that the shipped DDL
-#: deliberately does not create. ``note_segments`` is the E1 sentence index
-#: added in v1.4: the reader degrades on UndefinedTable/42P01 and the table is
-#: built by the observation indexer, not by bootstrap. A missing optional table
-#: degrades one feature; it does not make an install "not ready".
-OPTIONAL_TABLES: tuple[str, ...] = ("note_segments",)
+#: Derived tables whose absence affects one feature. The observation indexer
+#: owns ``note_segments``. The explicit chunk table is installed by an additive
+#: upgrade and is required only for indexing and recalling long passages.
+OPTIONAL_TABLES: tuple[str, ...] = ("note_segments", "explicit_memory_embedding_chunks")
 
 #: Columns a live durability path writes unconditionally. Losing any of these
 #: turns every flush into a failed INSERT — the production failure mode — so a

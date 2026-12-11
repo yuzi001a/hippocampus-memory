@@ -30,6 +30,28 @@ except (ImportError, AttributeError):
 logger = logging.getLogger("v3core.pg_store")
 
 
+@contextlib.contextmanager
+def embedding_write_transaction(conn):
+    """Commit a complete vector projection on a borrowed connection."""
+    manual_tx = getattr(conn, "autocommit", False)
+    with conn.cursor() as cur:
+        if manual_tx:
+            cur.execute("BEGIN")
+        try:
+            yield cur
+            if manual_tx:
+                cur.execute("COMMIT")
+            else:
+                conn.commit()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                if manual_tx:
+                    cur.execute("ROLLBACK")
+                else:
+                    conn.rollback()
+            raise
+
+
 def _normalize_timestamp(value: Any) -> datetime | None:
     """Normalize supported timestamp inputs for PostgreSQL timestamptz."""
     if value is None:

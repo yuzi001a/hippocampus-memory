@@ -32,7 +32,7 @@ import argparse
 import json
 import math
 import sys
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from time import monotonic
 
@@ -113,8 +113,8 @@ CANONICAL_TABLES: dict[str, dict] = {
         "model_col": "embed_model",
         "text_col": "content",
         "source_fields": ("content", "status"),
-        "mode": "plain",
-        "note": "canonical active-memory content — matches ActiveMemoryWriter._embed_and_persist",
+        "mode": "explicit_chunked",
+        "note": "canonical active-memory content with token-safe chunks for long rows",
     },
 }
 
@@ -267,6 +267,7 @@ def _select_sql(spec: dict, include_nonretryable: bool, table: str,
                 AND f2.resolved_at IS NULL)
     """.format(marker_expr=marker_expr)
     after = f"AND t.{spec['pk']} > %(after_key)s" if after_key else ""
+    active = "AND t.status = 'active'" if table == "explicit_memories" else ""
     # max_chars defers rows whose canonical text exceeds the budget for THIS pass.
     # They stay NULL (visible, countable) instead of silently getting a truncated
     # vector that disagrees with the live writer.
@@ -284,44 +285,32 @@ def _select_sql(spec: dict, include_nonretryable: bool, table: str,
            AND COALESCE(btrim(t.{txt}), '') <> ''
            {skip}
            {too_long}
+           {active}
            {after}
          ORDER BY t.{pk}
          LIMIT %(limit)s
     """.format(table=table, vec_filter=_vector_filter(spec, reembed_mismatched),
                txt=spec["text_col"], pk=spec["pk"], marker_expr=marker_expr,
-               skip=skip, too_long=too_long, after=after)
+               skip=skip, too_long=too_long, active=active, after=after)
 
 
 @contextmanager
 def _lock_current_row(conn, table, spec, row, *, reembed_mismatched, expected_model):
     """Hold a row lock only while persisting a repair of the same source."""
-    manual_tx = getattr(conn, "autocommit", False)
+    from v3core.pg_store import embedding_write_transaction
+
     marker_expr = spec.get("marker_key_sql") or f"t.{spec['pk']}"
     fields = spec.get("source_fields", (spec["text_col"],))
-    with conn.cursor() as cur:
-        if manual_tx:
-            cur.execute("BEGIN")
-        try:
-            cur.execute(
-                f"SELECT {', '.join(f't.{column}' for column in fields)}, ({marker_expr})::text "
-                f"FROM public.{table} t WHERE t.{spec['pk']} = %(pk)s "
-                f"AND {_vector_filter(spec, reembed_mismatched)} FOR UPDATE SKIP LOCKED",
-                {"pk": row[spec["pk"]], "expected_model": expected_model},
-            )
-            current = cur.fetchone()
-            expected = tuple(row[column] for column in fields) + (row["_marker_id"],)
-            yield cur if current is not None and tuple(current) == expected else None
-            if manual_tx:
-                cur.execute("COMMIT")
-            else:
-                conn.commit()
-        except BaseException:
-            with suppress(Exception):
-                if manual_tx:
-                    cur.execute("ROLLBACK")
-                else:
-                    conn.rollback()
-            raise
+    with embedding_write_transaction(conn) as cur:
+        cur.execute(
+            f"SELECT {', '.join(f't.{column}' for column in fields)}, ({marker_expr})::text "
+            f"FROM public.{table} t WHERE t.{spec['pk']} = %(pk)s "
+            f"AND {_vector_filter(spec, reembed_mismatched)} FOR UPDATE SKIP LOCKED",
+            {"pk": row[spec["pk"]], "expected_model": expected_model},
+        )
+        current = cur.fetchone()
+        expected = tuple(row[column] for column in fields) + (row["_marker_id"],)
+        yield cur if current is not None and tuple(current) == expected else None
 
 
 def _observation_ledger_state(conn, entity_id: object) -> dict:
@@ -396,6 +385,25 @@ def _validate_budget(batch_size: int, max_seconds: float | None) -> None:
 
 
 def _preview_row(conn, table, spec, row, st, embed_cfg, index) -> None:
+    if table == "explicit_memories":
+        from v3core.explicit_embedding import plan_explicit_embedding
+
+        memory_id = row["memory_id"]
+        try:
+            plan = plan_explicit_embedding(row["content"], embed_cfg)
+        except Exception as exc:
+            st.failed_retryable += 1
+            st.errors.append(f"explicit_memories:{memory_id} plan {type(exc).__name__}: {str(exc)[:160]}")
+            return
+        st.plans.append({
+            "id": memory_id,
+            "token_count": plan.token_count,
+            "safe_target": plan.safe_target,
+            "chunk_count": len(plan.chunks),
+            "chunk_tokens": [chunk.token_count for chunk in plan.chunks],
+        })
+        return
+
     if table != "observation_notes":
         if index < 5:
             txt = _row_text(table, row)
@@ -456,7 +464,8 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
         with conn.cursor() as cur:
             cur.execute(
                 f"SELECT COUNT(*) FROM public.{table} t "
-                f"WHERE {_vector_filter(spec, reembed_mismatched)} AND {len_expr} > %(max_chars)s",
+                f"WHERE {_vector_filter(spec, reembed_mismatched)} AND {len_expr} > %(max_chars)s"
+                + (" AND t.status = 'active'" if table == "explicit_memories" else ""),
                 params,
             )
             st.deferred_oversized = int(cur.fetchone()[0])
@@ -504,6 +513,8 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
                 ok = _repair_qa_row(conn, row, spec, embed_cfg, st, marker_id, write_cursor)
             elif spec["mode"] == "observation_chunked":
                 ok = _repair_observation_row(conn, row, spec, embed_cfg, st, marker_id, write_cursor)
+            elif spec["mode"] == "explicit_chunked":
+                ok = _repair_explicit_row(conn, row, spec, embed_cfg, st, marker_id, write_cursor)
             else:
                 ok = _repair_plain_row(conn, row, spec, table, embed_cfg, st, marker_id, write_cursor)
 
@@ -560,6 +571,64 @@ def _repair_plain_row(conn, row, spec, table, embed_cfg, st, marker_id, write_cu
                 (_vec_literal(out.vector), row.get(spec["pk"])),
             )
     st.repaired += 1
+    return True
+
+
+def _repair_explicit_row(conn, row, spec, embed_cfg, st, marker_id, write_cursor) -> bool:
+    from v3core.embedding import BATCH_EMBED_POLICY, EmbeddingCallError, call_embedding, classify_embed_error
+    from v3core.explicit_embedding import (
+        embed_explicit_chunks,
+        plan_explicit_embedding,
+        require_embedding_chunk_table,
+        store_explicit_chunks,
+    )
+    from v3core.pg_store import _resolve_embed_cfg
+
+    table = "explicit_memories"
+    content = row["content"]
+    phase = "tokenizer"
+    try:
+        plan = plan_explicit_embedding(content, embed_cfg)
+        if plan.chunks:
+            phase = "chunk_schema"
+            require_embedding_chunk_table(conn)
+            if not getattr(conn, "autocommit", False):
+                conn.commit()
+            phase = "chunk_embedding"
+            model, _ = _resolve_embed_cfg(embed_cfg)
+            parent, vectors = embed_explicit_chunks(
+                plan.chunks,
+                lambda text, cfg: call_embedding(text, cfg, policy=BATCH_EMBED_POLICY, cache=False),
+                embed_cfg,
+            )
+    except Exception as exc:
+        retryable = exc.retryable if isinstance(exc, EmbeddingCallError) else classify_embed_error(exc).retryable
+        if retryable:
+            st.failed_retryable += 1
+        else:
+            st.failed_permanent += 1
+        st.errors.append(f"{table}:{marker_id} {phase} {type(exc).__name__}: {str(exc)[:160]}")
+        _mark(conn, table, marker_id, exc, phase=phase)
+        return False
+
+    if not plan.chunks:
+        return _repair_plain_row(conn, row, spec, table, embed_cfg, st, marker_id, write_cursor)
+
+    try:
+        with write_cursor as cur:
+            if cur is None or not store_explicit_chunks(
+                cur, row["memory_id"], content, model, parent, plan.chunks, vectors,
+            ):
+                st.skipped_concurrent += 1
+                return False
+    except Exception as exc:
+        st.failed_retryable += 1
+        st.errors.append(f"{table}:{marker_id} sidecar {type(exc).__name__}: {str(exc)[:160]}")
+        _mark(conn, table, marker_id, exc, phase="sidecar")
+        return False
+
+    st.repaired += 1
+    st.sidecar_written += len(plan.chunks)
     return True
 
 

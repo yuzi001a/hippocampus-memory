@@ -332,3 +332,26 @@ def test_assistant_deliveries_canonical_input_and_reembed_sql():
 
     sql_reembed = _select_sql(spec, False, "assistant_deliveries", reembed_mismatched=True)
     assert "COALESCE(t.embed_model, '') <> %(expected_model)s" in sql_reembed
+
+
+def test_explicit_split_uses_model_tokens_and_keeps_original_spans(monkeypatch):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from v3core import embed_chunks
+    from v3core.explicit_embedding import plan_explicit_embedding
+
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    monkeypatch.setattr(embed_chunks, "_load_or_get_tokenizer", lambda name: tokenizer)
+    config = {"model": "mock", "max_input_tokens": 3, "chunk_safety_margin": 0}
+
+    short = plan_explicit_embedding("x" * 100, config)
+    assert short.token_count == 1 and short.chunks == []
+
+    content = "  测试 A B\n\n C D E 中文 "
+    long = plan_explicit_embedding(content, config)
+    assert long.token_count == 7
+    assert len(long.chunks) == 3
+    assert "".join(chunk.text for chunk in long.chunks) == content
+    for chunk in long.chunks:
+        assert chunk.text == content[chunk.source_start:chunk.source_end]
+        assert chunk.token_count == len(tokenizer.encode(chunk.text).ids) <= 3
