@@ -426,6 +426,7 @@ def embed_for_write(
     conn_factory=None,
     policy: EmbedPolicy | None = None,
     cache: bool = False,
+    resolve_on_success: bool = True,
 ) -> EmbedOutcome:
     """Embed ``text`` as part of persisting one entity, with explicit failure state.
 
@@ -446,6 +447,8 @@ def embed_for_write(
       reported as ``failed``, so it stays visible as a defect.
     * The outcome distinguishes "no vector, retry later" from "no vector, and
       retrying will never help". Both keep the source row.
+    * Writers that resolve markers after committing the vector can pass
+      ``resolve_on_success=False``.
     """
     pol = policy or DURABLE_WRITE_EMBED_POLICY
     started = time.time()
@@ -524,7 +527,7 @@ def embed_for_write(
             detail=f"unexpected {type(exc).__name__}", model_fingerprint=_fp,
         )
 
-    if conn is not None or conn_factory is not None:
+    if resolve_on_success and (conn is not None or conn_factory is not None):
         # A success clears any stale marker for this entity+phase.
         resolve_embedding_failure(
             conn, conn_factory=conn_factory, entity_table=entity_table,

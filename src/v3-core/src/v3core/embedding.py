@@ -814,8 +814,11 @@ def embed_batch(
     retries: int = 3,
     *,
     collision_safe_key: bool = False,
+    policy: EmbedPolicy | None = None,
 ) -> list[list[float]]:
     """Batch embedding with retries and exponential backoff.
+
+    A supplied policy sets the per-attempt timeout and retry count.
 
     **阶段1 契约**:
     * **禁止** zero-vector 兜底: 重试耗尽 raise 真实错误, 调用方按需 catch.
@@ -837,6 +840,10 @@ def embed_batch(
 
     if not texts:
         return []
+
+    timeout = policy.timeout if policy is not None else 60
+    if policy is not None:
+        retries = policy.retries + 1
 
     # 1. 校验必须在做任何工作前 (含去重 + cache)
     endpoint, model, api_key, proxy, fp = _validate_for_call(embed_cfg)
@@ -873,7 +880,7 @@ def embed_batch(
     for attempt in range(retries):
         try:
             resp = _http_post(
-                endpoint, json=body, headers=headers, proxies=proxies, timeout=60
+                endpoint, json=body, headers=headers, proxies=proxies, timeout=timeout
             )
             resp.raise_for_status()
             data = resp.json()
