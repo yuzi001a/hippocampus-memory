@@ -270,7 +270,13 @@ def test_explicit_passage_can_use_the_last_rerank_slot(monkeypatch, case):
 
 
 @pytest.mark.parametrize(
-    ("case", "max_chars"), [("overflow", 10_000), ("insufficient", 6_000), ("already_fits", 7_000)],
+    ("case", "max_chars"), [
+        ("overflow", 10_000),
+        ("borrow_tail", 10_000),
+        ("later_fits", 10_000),
+        ("insufficient", 6_500),
+        ("already_fits", 7_000),
+    ],
 )
 def test_selected_explicit_passage_uses_remaining_hermes_injection_budget(monkeypatch, caplog, case, max_chars):
     import v3core
@@ -282,10 +288,14 @@ def test_selected_explicit_passage_uses_remaining_hermes_injection_budget(monkey
     situation = "Situation\n" + "S" * 700
     checkpoint = "Checkpoint\n" + "C" * 800
     yin = "Yin\n" + "Y" * 400
+    if case in ("borrow_tail", "later_fits"):
+        # Reserve enough yin to leave the passage 270 chars short after QA.
+        yin += "Y" * 2_030
     large_anchor = "Large anchor\n" + "A" * 5_000
     small_anchor = "Small anchor\n" + "a" * 400
     passage = "Passage begin\n" + "m" * 3_300 + "\nPassage end"
-    second_passage = "Second passage\n" + "n" * 1_500
+    second_passage_size = 4_000 if case in ("borrow_tail", "insufficient") else 1_500
+    second_passage = "Second passage\n" + "n" * second_passage_size
     qa_contents = [f"QA {i} " + "q" * size for i, size in enumerate((1_000, 460, 250, 250))]
 
     hits = [
@@ -328,17 +338,26 @@ def test_selected_explicit_passage_uses_remaining_hermes_injection_budget(monkey
     assert len(block) <= max_chars
     for unit in [identity, situation, checkpoint, yin]:
         assert unit in block
-    if case != "already_fits":
+    if case == "borrow_tail":
+        assert all(text in block for text in qa_contents[:2])
+        assert all(text not in block for text in qa_contents[2:])
+        assert "needed_chars=3351 remaining_chars=3081 released_chars=524 released_units=2" in caplog.text
+    elif case != "already_fits":
         for unit in [small_anchor, *qa_contents]:
             assert unit in block
     assert large_anchor not in block
-    assert second_passage not in block
     if case == "insufficient":
         assert "[主动记忆]" not in block
         assert "source_id=mem_best needed_chars=" in caplog.text
+        assert "releasing QA tail" not in caplog.text
+    elif case == "later_fits":
+        assert f"[主动记忆] Another memory\n{second_passage}" in block
+        assert passage not in block
+        assert "releasing QA tail" not in caplog.text
     else:
         assert f"[主动记忆] Selected memory\n{passage}" in block
         assert block.count("[主动记忆]") == 1
+        assert second_passage not in block
 
 
 # ── 3) Session Checkpoints lifecycle (list / delete / prune) ───────────────
