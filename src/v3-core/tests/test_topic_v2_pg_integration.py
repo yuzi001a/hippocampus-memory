@@ -584,6 +584,7 @@ def test_pg_explicit_chunks_keep_parent_identity_and_scope(pg_pool: PgPool, monk
                                    hits=hits, target_ids=ids_seen, with_cosine=False)
         _add_active_memory_to_hits(result, hits=hits, target_ids=ids_seen, with_cosine=True)
         assert "opening" not in hits[long_id].content and "chapter" in hits[long_id].content
+        assert hits[long_id].matched_span == result[0]["matched_span"]
 
         assert writer.archive(long_id, actor_project_id="alpha").archived
         assert [row["memory_id"] for row in reader.search_vector(query, read_context=context)] == [

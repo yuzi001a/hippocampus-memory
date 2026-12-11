@@ -257,13 +257,13 @@ class MemoryInjector:
                 # 没有任何首轮内容 unit → 不标记 session_id, 允许下一轮重试
                 first_round_header = ""
 
-        # query recall 位于 identity/situation 之后时，先把已经确定会占位的
+        # query recall 位于 identity/situation/checkpoint 之后时，先把会占位的
         # 完整单元和与 recall 的连接符计入内部预算；recall_first 则不预扣。
         recall_max_chars = max_chars
         if self._strategy != STRATEGY_RECALL_FIRST:
             pre_recall_parts: list[str] = []
             seen_pre_recall: set[str] = set()
-            for part in (identity, situation):
+            for part in (identity, situation, checkpoint_block):
                 if not part or part in seen_pre_recall:
                     continue
                 sep_cost = sep_len if pre_recall_parts else 0

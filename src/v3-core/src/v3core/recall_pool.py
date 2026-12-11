@@ -545,6 +545,7 @@ def _add_active_memory_to_hits(rows, *, hits: dict, target_ids: set, with_cosine
             continue
         sid = mid  # canonical source_id == memory_id for explicit_memories
         matched_content = row.get("matched_content") if with_cosine else None
+        matched_span = row.get("matched_span") if matched_content else None
         if sid in hits:
             # Already collected by another path — keep the higher cosine if any,
             # otherwise leave the existing hit untouched (preserves precedence).
@@ -557,6 +558,7 @@ def _add_active_memory_to_hits(rows, *, hits: dict, target_ids: set, with_cosine
             if matched_content and hits[sid].kind == "active_memory":
                 hits[sid].content = matched_content
                 hits[sid].content_preview = row["content_preview"]
+                hits[sid].matched_span = matched_span
             target_ids.add(sid)
             continue
         try:
@@ -604,6 +606,7 @@ def _add_active_memory_to_hits(rows, *, hits: dict, target_ids: set, with_cosine
             kind="active_memory",
             created_at=created_at,
             memory_scope=scope,
+            matched_span=matched_span,
         )
         target_ids.add(sid)
 

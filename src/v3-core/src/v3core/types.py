@@ -78,6 +78,8 @@ class RecallHit:
     # Optional explicit QA provenance range (e.g. PG INT8RANGE from observation_notes.source_qa_range)
     source_qa_range: Any = None
     memory_scope: MemoryScope | None = None
+    # Character offsets of a matched explicit-memory passage within its parent.
+    matched_span: dict[str, int] | None = None
 
     def to_dict(self) -> dict:
         return {
