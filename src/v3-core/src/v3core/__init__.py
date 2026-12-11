@@ -3617,25 +3617,48 @@ class V3Core:
                             seen_content_parts.add(p)
                             sel_qa.add(i)
                             budget -= len(p) + unit_sep_cost
-                        # Offer one passage the remaining space before anchors
-                        # and topics when the primary pass selected no passage.
-                        if sel_qa.isdisjoint(passage_ids_by_index):
-                            for i, source_id in passage_ids_by_index.items():
+                        # Try the remaining space before borrowing from the QA
+                        # tail. Keep the first selected QA unit in either case.
+                        if passage_ids_by_index and sel_qa.isdisjoint(passage_ids_by_index):
+                            qa_tail = sorted(sel_qa, reverse=True)[:-1]
+                            passage_order = sorted(
+                                passage_ids_by_index,
+                                key=lambda i: len(qa_parts[i]) + unit_sep_cost > budget,
+                            )
+                            for i in passage_order:
                                 p = qa_parts[i]
                                 if p in seen_content_parts:
                                     continue
                                 cost = len(p) + unit_sep_cost
-                                if cost > budget:
+                                available = budget
+                                released_indices: list[int] = []
+                                for qa_index in qa_tail:
+                                    if cost <= available:
+                                        break
+                                    available += len(qa_parts[qa_index]) + unit_sep_cost
+                                    released_indices.append(qa_index)
+                                if cost > available:
                                     logger.debug(
                                         "explicit memory passage exceeds remaining injection budget "
-                                        "source_id=%s needed_chars=%d remaining_chars=%d",
-                                        source_id, cost, max(0, budget),
+                                        "source_id=%s needed_chars=%d remaining_chars=%d reclaimable_chars=%d",
+                                        passage_ids_by_index[i], cost, max(0, budget), available - budget,
                                     )
                                     continue
+                                if released_indices:
+                                    for qa_index in released_indices:
+                                        seen_content_parts.remove(c_qa.pop())
+                                        sel_qa.remove(qa_index)
+                                    logger.debug(
+                                        "explicit memory passage fitted by releasing QA tail "
+                                        "source_id=%s needed_chars=%d remaining_chars=%d "
+                                        "released_chars=%d released_units=%d",
+                                        passage_ids_by_index[i], cost, budget,
+                                        available - budget, len(released_indices),
+                                    )
                                 c_qa.append(p)
                                 seen_content_parts.add(p)
                                 sel_qa.add(i)
-                                budget -= cost
+                                budget = available - cost
                                 break
                         for i, p in enumerate(anchor_parts):
                             if len(c_anchor) >= N_ANCHOR:
