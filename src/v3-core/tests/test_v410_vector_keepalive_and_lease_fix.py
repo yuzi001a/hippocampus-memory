@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -199,6 +200,36 @@ def test_recall_pool_qa_chunk_vector_sql_pushes_order_by_limit_per_leg(monkeypat
         assert len(params) == 7
     finally:
         pool.shutdown(timeout=2.0)
+
+
+def test_recall_pool_finds_sqlite_topics_when_pg_is_unavailable(tmp_path):
+    from v3core.recall_pool import recall_pool
+
+    topic_db = sqlite3.connect(tmp_path / "v3_topic_full.db")
+    try:
+        with topic_db:
+            topic_db.execute("CREATE TABLE topic_blocks (id TEXT, title TEXT, summary TEXT, body TEXT)")
+            topic_db.execute(
+                "INSERT INTO topic_blocks VALUES (?, ?, ?, ?)",
+                ("fixture", "SQLite fallback", "", "fallbackneedle in a cached topic"),
+            )
+    finally:
+        topic_db.close()
+
+    errors = []
+    core = SimpleNamespace(_topic_recall=SimpleNamespace(match=lambda *args, **kwargs: []))
+    hits, _ = recall_pool(
+        "fallbackneedle",
+        config={"basePath": str(tmp_path)},
+        core=core,
+        include_yin=False,
+        include_notes=False,
+        rerank_top_n=None,
+        telemetry_source="",
+        trace=SimpleNamespace(error=errors.append),
+    )
+    assert [hit.source_id for hit in hits] == ["topic_fixture"]
+    assert not errors
 
 
 def test_embedding_and_rerank_keepalive_session_and_monkeypatch_compat(monkeypatch):

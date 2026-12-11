@@ -175,30 +175,31 @@ def query_with_exact_fallback(
 
         cur.execute(sql, params)
         rows = cur.fetchall()
-        if rows:
-            if transaction_started:
-                conn.commit()
-            return rows, False
+        used_fallback = not rows
+        if used_fallback:
+            cur.execute("SET LOCAL enable_indexscan = off")
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            cur.execute(f"SELECT EXISTS (SELECT 1 FROM {table})")
+            if cur.fetchone()[0]:
+                logger.warning(
+                    "vector ANN returned no rows for nonempty table; exact fallback used "
+                    "table=%s context=%s",
+                    table,
+                    context,
+                )
 
-        cur.execute("SET LOCAL enable_indexscan = off")
-        cur.execute(sql, params)
-        fallback_rows = cur.fetchall()
-        cur.execute(f"SELECT EXISTS (SELECT 1 FROM {table})")
-        table_has_rows = bool(cur.fetchone()[0])
-        if table_has_rows:
-            logger.warning(
-                "vector ANN returned no rows for nonempty table; exact fallback used "
-                "table=%s context=%s",
-                table,
-                context,
-            )
         if transaction_started:
-            conn.commit()
-        return fallback_rows, True
-    except Exception:
+            # psycopg2 leaves SQL BEGIN open on an autocommit connection
+            # when its driver-level commit()/rollback() methods are called.
+            cur.execute("COMMIT")
+        return rows, used_fallback
+    except BaseException:
         if transaction_started:
             try:
-                conn.rollback()
+                # Cleanup must still run if the query deadline has expired.
+                with conn.cursor() as cleanup:
+                    cleanup.execute("ROLLBACK")
             except Exception:
                 logger.debug("failed to rollback exact vector fallback transaction", exc_info=True)
         raise

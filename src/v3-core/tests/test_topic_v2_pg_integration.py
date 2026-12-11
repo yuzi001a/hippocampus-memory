@@ -288,6 +288,34 @@ def _insert_qa(
     return qa_id
 
 
+def test_pg_vector_fallback_leaves_autocommit_connection_ready_for_reuse(pg_pool: PgPool):
+    from psycopg2.errors import DivisionByZero
+    from psycopg2.extensions import TRANSACTION_STATUS_IDLE
+
+    from v3core.vector_recall import query_with_exact_fallback
+
+    with pg_pool.lease() as lease:
+        conn = lease.connection
+        assert conn.autocommit is True
+        with conn.cursor() as cur:
+            cur.execute("SHOW enable_indexscan")
+            original_indexscan = cur.fetchone()
+
+            assert query_with_exact_fallback(cur, "SELECT 1", None, table="qa_pairs") == ([(1,)], False)
+            assert conn.get_transaction_status() == TRANSACTION_STATUS_IDLE
+
+            assert query_with_exact_fallback(cur, "SELECT 1 WHERE FALSE", None, table="qa_pairs") == ([], True)
+            assert conn.get_transaction_status() == TRANSACTION_STATUS_IDLE
+            cur.execute("SHOW enable_indexscan")
+            assert cur.fetchone() == original_indexscan
+
+            with pytest.raises(DivisionByZero):
+                query_with_exact_fallback(cur, "SELECT 1 / 0", None, table="qa_pairs")
+            assert conn.get_transaction_status() == TRANSACTION_STATUS_IDLE
+            cur.execute("SELECT 1")
+            assert cur.fetchone() == (1,)
+
+
 def test_pg_pipeline_progress_counts_parent_and_chunk_vectors_once(pg_pool: PgPool, tmp_path: Path):
     from v3core.pipeline_progress import collect_pipeline_progress
 

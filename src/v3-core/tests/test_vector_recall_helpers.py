@@ -141,8 +141,9 @@ def test_empty_ann_retries_in_owned_transaction_and_warns_with_context(caplog):
         "SET LOCAL enable_indexscan = off",
         sql,
         "SELECT EXISTS (SELECT 1 FROM yin_paragraphs)",
+        "COMMIT",
     ]
-    assert conn.commits == 1
+    assert conn.commits == 0
     assert conn.rollbacks == 0
     assert any("table=yin_paragraphs context=unit-yin" in record.getMessage() for record in caplog.records)
 
@@ -160,6 +161,7 @@ def test_fallback_does_not_commit_an_existing_transaction():
     assert rows
     assert used_fallback is True
     assert cur.statements[0] == sql
+    assert "COMMIT" not in cur.statements
     assert conn.commits == 0
 
 

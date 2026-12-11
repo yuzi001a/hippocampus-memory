@@ -25,7 +25,7 @@ from ._deadline import (
     coerce_deadline,
 )
 from ._expand_query import _maybe_expand_query
-from .config import _resolve_data_dir
+from . import config as _config
 from .pg_pool import PgPool
 from .derived_suppression import (
     DERIVED_KIND_TOPIC as _M03_KIND_TOPIC,
@@ -3293,7 +3293,7 @@ def _recall_pool_impl(
             elif _terms and include_topic:
                 # SQLite 兜底
                 import os as _os
-                _kw_db = str(_resolve_data_dir(config) / 'v3_topic_full.db')
+                _kw_db = str(_config._resolve_data_dir(config) / 'v3_topic_full.db')
                 if _os.path.exists(_kw_db):
                     import sqlite3 as _sqlite3
                     _c = _sqlite3.connect(_kw_db)
@@ -4597,8 +4597,7 @@ def _recall_pool_impl(
             if _recalled_qids:
                 _tv2_state_dir = None
                 try:
-                    from .config import _resolve_data_dir
-                    _tv2_state_dir = _resolve_data_dir(config)
+                    _tv2_state_dir = _config._resolve_data_dir(config)
                 except Exception:
                     _tv2_state_dir = None
                 _pg_sup_qas = fetch_pg_superseded_qa_ids(
