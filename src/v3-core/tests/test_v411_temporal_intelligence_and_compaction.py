@@ -269,8 +269,10 @@ def test_explicit_passage_can_use_the_last_rerank_slot(monkeypatch, case):
         assert "mem_best" not in evidence
 
 
-@pytest.mark.parametrize("max_chars", [10_000, 6_000])
-def test_selected_explicit_passage_uses_remaining_hermes_injection_budget(monkeypatch, caplog, max_chars):
+@pytest.mark.parametrize(
+    ("case", "max_chars"), [("overflow", 10_000), ("insufficient", 6_000), ("already_fits", 7_000)],
+)
+def test_selected_explicit_passage_uses_remaining_hermes_injection_budget(monkeypatch, caplog, case, max_chars):
     import v3core
     from v3core import V3Core, recall_pool
     from v3core.injector import MemoryInjector
@@ -302,6 +304,8 @@ def test_selected_explicit_passage_uses_remaining_hermes_injection_budget(monkey
             content=second_passage, matched_span={"start": 0, "end": len(second_passage)},
         ),
     ])
+    if case == "already_fits":
+        hits.insert(0, hits.pop(6))
 
     core = V3Core.__new__(V3Core)
     core.config = {"inject": {"max_chars": max_chars, "qa": 4}}
@@ -322,16 +326,19 @@ def test_selected_explicit_passage_uses_remaining_hermes_injection_budget(monkey
         block = core.build_memory_context("Find a passage")
 
     assert len(block) <= max_chars
-    for unit in [identity, situation, checkpoint, yin, small_anchor, *qa_contents]:
+    for unit in [identity, situation, checkpoint, yin]:
         assert unit in block
+    if case != "already_fits":
+        for unit in [small_anchor, *qa_contents]:
+            assert unit in block
     assert large_anchor not in block
     assert second_passage not in block
-    if max_chars == 10_000:
-        assert f"[主动记忆] Selected memory\n{passage}" in block
-        assert block.count("[主动记忆]") == 1
-    else:
+    if case == "insufficient":
         assert "[主动记忆]" not in block
         assert "source_id=mem_best needed_chars=" in caplog.text
+    else:
+        assert f"[主动记忆] Selected memory\n{passage}" in block
+        assert block.count("[主动记忆]") == 1
 
 
 # ── 3) Session Checkpoints lifecycle (list / delete / prune) ───────────────

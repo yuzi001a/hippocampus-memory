@@ -3607,7 +3607,7 @@ class V3Core:
                         for i, p in enumerate(qa_parts):
                             if len(c_qa) >= N_QA:
                                 break
-                            if i in passage_ids_by_index or p in seen_content_parts:
+                            if p in seen_content_parts:
                                 continue
                             if budget - (len(p) + unit_sep_cost) < 0:
                                 continue  # 超预算 → 跳过本候选, 继续试下一个
@@ -3617,26 +3617,26 @@ class V3Core:
                             seen_content_parts.add(p)
                             sel_qa.add(i)
                             budget -= len(p) + unit_sep_cost
-                        # Give one ranked passage first use of the space left
-                        # after the QA pass and the reserved yin block. Other
-                        # passages can still use the regular elastic pass.
-                        for i, source_id in passage_ids_by_index.items():
-                            p = qa_parts[i]
-                            if p in seen_content_parts:
-                                continue
-                            cost = len(p) + unit_sep_cost
-                            if cost > budget:
-                                logger.debug(
-                                    "explicit memory passage exceeds remaining injection budget "
-                                    "source_id=%s needed_chars=%d remaining_chars=%d",
-                                    source_id, cost, budget,
-                                )
-                                continue
-                            c_qa.append(p)
-                            seen_content_parts.add(p)
-                            sel_qa.add(i)
-                            budget -= cost
-                            break
+                        # Offer one passage the remaining space before anchors
+                        # and topics when the primary pass selected no passage.
+                        if sel_qa.isdisjoint(passage_ids_by_index):
+                            for i, source_id in passage_ids_by_index.items():
+                                p = qa_parts[i]
+                                if p in seen_content_parts:
+                                    continue
+                                cost = len(p) + unit_sep_cost
+                                if cost > budget:
+                                    logger.debug(
+                                        "explicit memory passage exceeds remaining injection budget "
+                                        "source_id=%s needed_chars=%d remaining_chars=%d",
+                                        source_id, cost, max(0, budget),
+                                    )
+                                    continue
+                                c_qa.append(p)
+                                seen_content_parts.add(p)
+                                sel_qa.add(i)
+                                budget -= cost
+                                break
                         for i, p in enumerate(anchor_parts):
                             if len(c_anchor) >= N_ANCHOR:
                                 break
