@@ -4285,7 +4285,7 @@ def _observe_worker(
             if _row and _row[0] and _row[2] and _row[2] > _infl_threshold:
                 logger.info(
                     "observer: 观察者印 %d 字 > 阈值 %d — 观察前先跑 E1 复盘压缩",
-                    _row[0], _infl_threshold,
+                    _row[2], _infl_threshold,
                 )
                 def _run_e1_work() -> None:
                     nonlocal _e1_compression_failure_reason

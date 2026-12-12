@@ -516,6 +516,14 @@ def test_pg_e1_synthesize_yin_via_gateway_reads_clean_topics_and_never_mutates(
             )
         cur.execute(
             """
+            INSERT INTO public.topics (topic_id, title, summary, updated_at)
+            VALUES (%s, 'future-only', 'outside-window', NOW() + interval '1 day'),
+                   (%s, 'expired-only', 'outside-window', NOW() - interval '8 days')
+            """,
+            (f"{_EXTRA_TOPIC_PREFIX}future", f"{_EXTRA_TOPIC_PREFIX}expired"),
+        )
+        cur.execute(
+            """
             INSERT INTO public.observation_notes (version, content, embedding, embed_model, created_at)
             VALUES ('v1', %s, %s::vector, 'bge-m3', NOW())
             """,
@@ -535,6 +543,10 @@ def test_pg_e1_synthesize_yin_via_gateway_reads_clean_topics_and_never_mutates(
     assert "E1 完成" in res or "y_" in res
     assert len(captured_llm) == 3
     assert all(req["url"] == "https://api.deepseek.com/v1/chat/completions" for req in captured_llm)
+    # Verify the real TIMESTAMPTZ rows reached the overview request, not just the file write.
+    _, heading, active = seen_prompts[-1].partition("## 最近 7 天活跃主题")
+    assert heading and "调度器升级-A" in active and "调度器升级-B" in active
+    assert "outside-window" not in active
 
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()

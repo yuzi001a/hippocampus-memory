@@ -1007,8 +1007,8 @@ def synthesize_yin(
     # 独立 try/except，任何失败不阻塞 E1 主流程（与身份短板同模式）。
     # prefetch 走 _read_situation_overview() 纯读 + mtime 缓存，毫秒级返回。
     try:
-        # 拉最近 7 天活跃主题（PG 失败 → 空列表，绝不阻塞）
-        _sit_active_topics: list[str] = []
+        # None 表示没有读取结果。只有查询成功且无匹配时才报告 0 个主题。
+        _sit_active_topics: list[str] | None = None
         try:
             _sit_pg = _get_cfg_pg_conn_compat(cfg, pool)
             if _sit_pg is not None:
@@ -1021,10 +1021,12 @@ def synthesize_yin(
                             FROM topics
                             WHERE status = 'active'
                               AND updated_at > %s::timestamptz - interval '7 days'
-                            ORDER BY updated_at DESC
+                              AND updated_at <= %s::timestamptz
+                            ORDER BY updated_at DESC, topic_id
                             LIMIT 15
                         """
-                        _sit_cur.execute(_sit_sql, ((sim_now or datetime.now(timezone.utc)),))
+                        _anchor = sim_now or datetime.now(timezone.utc)
+                        _sit_cur.execute(_sit_sql, (_anchor, _anchor))
                         _sit_rows = _sit_cur.fetchall()
                 finally:
                     try:
@@ -1033,18 +1035,28 @@ def synthesize_yin(
                         pass
                 from .topic_v2 import strip_topic_v2_header
 
-                for _st, _ss, _sa in _sit_rows:
-                    _clean_ss = strip_topic_v2_header(_ss or "")
-                    _sit_active_topics.append(f"- [{(_sa or '')[:10]}] {_st}: {_clean_ss[:120]}")
+                # psycopg2 returns TIMESTAMPTZ as datetime. Build the whole list
+                # before publishing it so a bad row cannot masquerade as a partial read.
+                _sit_active_topics = [
+                    f"- [{str(stamp or '')[:10]}] {title}: {strip_topic_v2_header(summary or '')[:120]}"
+                    for title, summary, stamp in _sit_rows
+                ]
+            elif _pg_target_configured(cfg, pool):
+                logger.warning("[e1] 态势总览主题读取失败: PG connection unavailable")
         except Exception as _sit_pg_e:
-            logger.debug("[e1] 态势总览 PG 读取失败（用空列表兜底）: %s", str(_sit_pg_e)[:100])
+            logger.warning("[e1] 态势总览主题读取失败: %s", type(_sit_pg_e).__name__)
+
+        if _sit_active_topics is None:
+            _sit_topic_text = "（本轮未能读取活跃主题，近期活动情况未知）"
+        else:
+            _sit_topic_text = "\n".join(_sit_active_topics) or "（暂无近 7 天新主题）"
 
         # 构建 LLM 输入：印前 1000 字 + 活跃主题列表
         _sit_user = (
             "## 最新印前 1000 字\n\n"
             + y_content[:1000]
             + "\n\n## 最近 7 天活跃主题\n\n"
-            + ("\n".join(_sit_active_topics) if _sit_active_topics else "（暂无近 7 天新主题）")
+            + _sit_topic_text
         )
 
         _sit_content = client.chat(situation_overview_prompt, [
@@ -1092,8 +1104,9 @@ def synthesize_yin(
             if _sit_tmp.exists():
                 _sit_tmp.unlink()
         logger.info(
-            "[e1] 态势总览已原子写入 (%d 字, %d 个活跃主题)",
-            len(_sit_content), len(_sit_active_topics),
+            "[e1] 态势总览已原子写入 (%d 字, %s)",
+            len(_sit_content),
+            "活跃主题数未知" if _sit_active_topics is None else f"{len(_sit_active_topics)} 个活跃主题",
         )
     except Exception as _sit_e:
         logger.warning("[e1] 态势总览生成失败（印/身份已存，不阻塞）: %s", str(_sit_e)[:200])
