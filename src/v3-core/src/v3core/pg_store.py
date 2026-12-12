@@ -1161,12 +1161,14 @@ class PgEmbedStore:
                 scope_value = scope_id
             with conn.cursor() as cur:
                 if pool_role == "yin_segment":
+                    from .yin_revisions import paragraph_text
+                    content = paragraph_text(content, 5000)
                     try:
                         cur.execute(
                             "UPDATE yin_paragraphs SET section = %s, content = %s, "
                             "embedding = %s::vector, embed_model = %s "
                             "WHERE yin_version = %s",
-                            (title or "", content[:5000], emb_str, fp, str(source_id)),
+                            (title or "", content, emb_str, fp, str(source_id)),
                         )
                         if cur.rowcount == 0:
                             cur.execute(
@@ -1174,7 +1176,7 @@ class PgEmbedStore:
                                 "(yin_version, section, content, embedding, "
                                 "embed_model, created_at) "
                                 "VALUES (%s, %s, %s, %s::vector, %s, NOW())",
-                                (str(source_id), title or "", content[:5000], emb_str, fp),
+                                (str(source_id), title or "", content, emb_str, fp),
                             )
                     except Exception as _e_ins:
                         if _is_undefined_column_error(_e_ins):
@@ -1191,14 +1193,14 @@ class PgEmbedStore:
                                 "UPDATE yin_paragraphs SET section = %s, content = %s, "
                                 "embedding = %s::vector "
                                 "WHERE yin_version = %s",
-                                (title or "", content[:5000], emb_str, str(source_id)),
+                                (title or "", content, emb_str, str(source_id)),
                             )
                             if cur.rowcount == 0:
                                 cur.execute(
                                     "INSERT INTO yin_paragraphs "
                                     "(yin_version, section, content, embedding, created_at) "
                                     "VALUES (%s, %s, %s, %s::vector, NOW())",
-                                    (str(source_id), title or "", content[:5000], emb_str),
+                                    (str(source_id), title or "", content, emb_str),
                                 )
                         else:
                             raise
@@ -1283,13 +1285,13 @@ class PgEmbedStore:
                     exact_table = "observation_notes"
                 else:
                     sql = (
-                        "SELECT source_id, title, content, cosine FROM ("
+                        "SELECT source_id, title, content, cosine, is_yin FROM ("
                         "SELECT yin_version AS source_id, section AS title, content, "
-                        "1 - (embedding <=> %s::vector) AS cosine "
+                        "1 - (embedding <=> %s::vector) AS cosine, TRUE AS is_yin "
                         "FROM yin_paragraphs WHERE embedding IS NOT NULL "
                         "UNION ALL "
                         "SELECT version AS source_id, COALESCE(links->>'title', ''), content, "
-                        "1 - (embedding <=> %s::vector) AS cosine "
+                        "1 - (embedding <=> %s::vector) AS cosine, FALSE AS is_yin "
                         "FROM observation_notes WHERE embedding IS NOT NULL"
                         ") effective ORDER BY cosine DESC LIMIT %s"
                     )
@@ -1303,6 +1305,7 @@ class PgEmbedStore:
                     cur.execute(sql, params)
                     rows = cur.fetchall()
                 out = []
+                yin_indices = set()
                 for r in rows:
                     item = {
                         "source_id": r[0],
@@ -1310,9 +1313,16 @@ class PgEmbedStore:
                         "content": r[2],
                         "cosine": float(r[3]),
                     }
-                    # M03: the yin branch selects ``id`` as an extra trailing
-                    # column; other branches have no id and simply omit it.
-                    if len(r) > 4:
-                        item["id"] = r[4]
+                    # The mixed query uses a private discriminator. Do not
+                    # interpret literal citation text in an observation as Yin.
+                    if pool_role == "yin_segment":
+                        if len(r) > 4:
+                            item["id"] = r[4]
+                        yin_indices.add(len(out))
+                    elif not pool_role and len(r) > 4 and r[4]:
+                        yin_indices.add(len(out))
                     out.append(item)
+                if yin_indices:
+                    from .yin_revisions import filter_recalled
+                    return filter_recalled(conn, out, yin_indices=yin_indices)
                 return out

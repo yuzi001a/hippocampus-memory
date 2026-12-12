@@ -55,3 +55,11 @@ def test_semantic_fingerprint_includes_evidence_and_conditions():
         rev.Source("retired", successor="c2"),
     ):
         assert original.fingerprint != other.fingerprint
+
+
+def test_storage_keeps_the_citation_with_the_judgment_beyond_both_old_limits():
+    body = "- " + "内容" * 3100
+    tagged = body + "【依据:R12】"
+    for limit in (5000, 6000):
+        assert rev.paragraph_text(tagged, limit) == tagged
+        assert rev.paragraph_text(body, limit) == body[:limit]

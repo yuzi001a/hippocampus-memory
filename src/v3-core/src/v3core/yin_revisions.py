@@ -9,15 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import timezone
 from typing import Any
-
-logger = logging.getLogger("v3core.e1")
 
 # A fixed bound on the EXTRA material. Skip whole oversize units and leave
 # them pending; they must not prevent a smaller, later correction from flowing.
@@ -326,11 +323,19 @@ INSTRUCTIONS = """
 """
 
 
-def filter_recalled(conn: Any, hits: list[dict]) -> list[dict]:
-    """Retain independent judgments in a paragraph when one reference expires."""
+def paragraph_text(content: str, legacy_limit: int) -> str:
+    """Never detach a judgment from a citation at the end of its line."""
+    return content if "【依据" in content else content[:legacy_limit]
+
+
+def filter_recalled(
+    conn: Any, hits: list[dict], *, yin_indices: set[int] | None = None
+) -> list[dict]:
+    """Retain independent judgments; leave notes in a mixed result untouched."""
     refs = set()
-    for hit in hits:
-        refs.update(references(hit.get("content") or ""))
+    for i, hit in enumerate(hits):
+        if yin_indices is None or i in yin_indices:
+            refs.update(references(hit.get("content") or ""))
     if not refs:
         return hits
     valid = set()
@@ -350,9 +355,9 @@ def filter_recalled(conn: Any, hits: list[dict]) -> list[dict]:
                     if n in delivered and source.status == "active" and source.fingerprint == fp:
                         valid.add(n)
     out = []
-    for hit in hits:
+    for i, hit in enumerate(hits):
         content = hit.get("content") or ""
-        if not references(content):
+        if (yin_indices is not None and i not in yin_indices) or not references(content):
             out.append(hit)
             continue
         lines = [line for line in content.splitlines() if references(line).issubset(valid)]

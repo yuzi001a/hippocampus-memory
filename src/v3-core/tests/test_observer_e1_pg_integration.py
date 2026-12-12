@@ -840,7 +840,7 @@ def _revision_client(monkeypatch, cfg, generate):
 
 
 def test_pg_yin_revision_reaches_prompt_and_invalidates_only_the_old_judgment(
-    pg_pool, tmp_path, monkeypatch
+    pg_pool, pg_store, tmp_path, monkeypatch
 ):
     from v3core.yin_pool import search_yin
 
@@ -854,9 +854,11 @@ def test_pg_yin_revision_reaches_prompt_and_invalidates_only_the_old_judgment(
         prompts.append(user)
         if len(prompts) == 1:
             return (
-                f"OLD_POLICY【依据:R{old[0]}】\n- STABLE_POLICY "
-                + "复核。" * 35
-                + f"【依据:R{stable[0]}】"
+                "STABLE_POLICY "
+                + f"【依据:R{stable[0]}】\n- OLD_POLICY "
+                # This line used to lose its trailing reference at 5,000/6,000 chars.
+                + "复核。" * 2100
+                + f"【依据:R{old[0]}】"
             )
         return f"NEW_POLICY【依据:R{new_ref}】"
 
@@ -864,6 +866,13 @@ def test_pg_yin_revision_reaches_prompt_and_invalidates_only_the_old_judgment(
     assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
     assert "OLD_MARKER" in prompts[0]
     assert all(row[-1] for row in _revision_rows(pg_pool))
+
+    core = v3core.V3Core.__new__(v3core.V3Core)
+    core._pg = pg_store
+    core._pg_pool = pg_pool
+    vec = _EMBED_FN("STABLE_POLICY")
+    before = core._recall_yin_segments("q", {}, q_emb=vec)
+    assert f"【依据:R{old[0]}】" in before and "OLD_POLICY" in before
 
     fresh = _write_revision(pg_pool, "a", "NEW_MARKER", previous=first, padding=400)
     events = [r for r in _revision_rows(pg_pool) if not r[-1]]
@@ -873,6 +882,23 @@ def test_pg_yin_revision_reaches_prompt_and_invalidates_only_the_old_judgment(
         rows = search_yin(None, keyword="STABLE_POLICY", pg=lease.connection)
         assert rows and "OLD_POLICY" not in rows[0]["content"]
         assert "STABLE_POLICY" in rows[0]["content"]
+
+    # Automatic injection bypasses search_yin. Exercise both PostgreSQL
+    # effective-pool queries and inspect exactly what the renderer returns.
+    injected = core._recall_yin_segments("q", {}, q_emb=vec)
+    assert "STABLE_POLICY" in injected and "OLD_POLICY" not in injected
+    literal = f"{_MARKER} quoted notation 【依据:R{old[0]}】"
+    with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+        cur.execute(
+            "INSERT INTO observation_notes (version,content,embedding) VALUES (%s,%s,%s::vector)",
+            ("oepg_literal", literal, _vec_literal(vec)),
+        )
+        lease.connection.commit()
+    mixed = pg_store.search_effective(vec, limit=10)
+    assert any(h["content"] == literal for h in mixed)
+    assert any("STABLE_POLICY" in h["content"] for h in mixed)
+    assert all("OLD_POLICY" not in h["content"] for h in mixed)
+    assert all("is_yin" not in h for h in mixed)
 
     assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
     assert fresh.text in prompts[-1] and "背景" not in prompts[-1]
