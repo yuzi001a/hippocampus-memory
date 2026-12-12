@@ -1,4 +1,4 @@
-# 4.19.0 主题修订如何进入印
+# 主题修订如何进入印
 
 [设计目标](YIN-TOPIC-CONTINUITY.zh-CN.md) · [只读审计](YIN-TOPIC-AUDIT.zh-CN.md)
 
@@ -10,6 +10,20 @@
 - 新装走 bootstrap。已有安装从同一提交更新核心和 Hermes 插件，并通过现有 upgrade 流程增加 public.yin_topic_revisions 和两个索引。未安装修订表时保留原有增量路径。各个写入进程应使用相同版本。
 - 新表保存主题及结论 ID、状态、内容指纹、已核对存在的 QA 编号、后继 ID 和已交付的印版本。没有复制 QA 原文、标题或结论正文。生成模型会收到获选的主题标题、完整结论、适用时间及来源编号。态势模型可收到最近七天内至多 15 张卡的标题和摘要片段。正式使用前核对现有模型配置和数据外发范围。
 - 升级不批量改写旧记忆。第一次正常 E1 会登记当前有可查 supports 的非 legacy_seed 结论。无法还原升级前每次变化。历史种子没有可靠来源时不猜配相似 QA，也不把旧印标题转换为证据。
+
+## 4.20.0 如何核对旧主题卡
+
+假设卡上写着“只有负责人签字后才允许发布”。新材料里的“允许发布”缺少前提，不能给整条旧结论追加证据。Topic V2 在新增或记录问题时只向正文完整相同且唯一的结论追加 QA。没有相同结论就另存一条，有多条相同结论就放弃这次归属。已有的支持关系保持原状。
+
+旧卡拆出的 `legacy_seed` 常常没有结论级来源。正常 E1 运行时会在本地核对以下条件。
+
+1. 主题和结论仍活跃，同一主题的条目通过 `source_qa_id` 指向真实 QA。条目、QA、用户事件的时间均不晚于结论创建时间。
+2. QA 的来源是 `qa_sync/<host>/<session_id>/<event_id>` 或 `qa_import/<host>/<session_id>/<event_id>`。原事件的角色为 user，会话来源为 desktop、tui、feishu 或 weixin。缺少标识、来源未知或自动任务均跳过。
+3. QA 问句和原事件正文逐字相同。问句去掉首尾空格后必须与整条结论相同，允许多一个旧卡拆分时去掉的末尾句号“。”。重复条目指向同一 QA 只算一次。来源有歧义、命中失效记录或 QA 曾支持已被取代的结论时跳过。摘要、相似文本和助手回答都不能补出原话。
+
+核对成功后，主印模型可收到 `kind=legacy_user_quote` 的记录，包含旧卡完整原文、主题标题、引用编号、QA 编号和用户当时发言的时间 `spoken_at`。沿用现有 E1 模型配置，使用远端模型时这部分文字也会发给该模型。只证明当时说过这句话，不能据此判断现在仍有效或获得操作授权。更正和撤销优先，历史引文使用同一批次的剩余预算。提交和召回会复核引用，来源不再成立时停止沿用相关判断。没有新增表，不改写旧卡、原始对话或 `supports` 关系。
+
+已配置且无项目或 agent 范围的 profile 通过 `v3_get(target="topic_timeline", topic_id=...)` 读当前数据库时，可见额外的 `user_quote.qa_id` 与 `user_quote.spoken_at`。不改变 `evidence_qa_ids`，不把今天的核对结果写进历史时点、区间查询或本地备份。核不到原话时省略该字段。
 
 ## 处理与恢复
 
@@ -44,17 +58,18 @@ active_events 统计历史事件，不能作为当前唯一结论数。E1 的 dr
 
 ### 核对当前印和主题结论
 
-等 E1 自然运行后，使用已安装 4.19.0 的 Python，在含有[验收脚本](../src/v3-core/scripts/yin_revision_audit.py)的源码根目录执行以下命令。可以从独立源码副本运行，无需更换运行中的插件。事先在本机安全地为该进程设置 `V3CORE_AUDIT_DSN`，指向目标 profile 的独立 PostgreSQL 库。不要把连接串写入命令行。
+等 E1 自然运行后，使用已安装 4.19.0 或更高版本核心的 Python，在含有[验收脚本](../src/v3-core/scripts/yin_revision_audit.py)的源码根目录执行以下命令。可以从独立源码副本运行，无需更换运行中的插件。事先在本机安全地为该进程设置 `V3CORE_AUDIT_DSN`，指向目标 profile 的独立 PostgreSQL 库。不要把连接串写入命令行。
 
 ```sh
 python -B src/v3-core/scripts/yin_revision_audit.py
 ```
 
-脚本单独打开一个只读、可重复读的事务，确认只读后查询，结束时回滚并关闭连接。只需要查询 topics、topic_claims、topic_claim_evidence、qa_pairs、yin、yin_history 和 yin_topic_revisions。脚本使用本机内存检查正文与引用，只输出聚合 JSON。它不会初始化核心、执行成印、调用模型或写入待处理记录。输出中的时间均为 UTC。
+脚本单独打开一个只读、可重复读的事务，确认只读后查询，结束时回滚并关闭连接。4.19.0 需要查询 topics、topic_claims、topic_claim_evidence、qa_pairs、yin、yin_history 和 yin_topic_revisions。4.20.0 核对历史原话还需要读取 topic_entries、conversation_stream 和 derived_memory_invalidations。脚本使用本机内存检查正文与引用，只输出聚合 JSON。它不会初始化核心、执行成印、调用模型或写入待处理记录。输出中的时间均为 UTC。
 
 | 想核对的事项 | 读数和判断 |
 | --- | --- |
 | 主题结论有没有依据 | `claims.with_qa / claims.active` 按活跃主题下的活跃结论计数。只有同一主题、同一结论的 supports 能关联到现存 QA 才算，多个 QA 只计一次。历史种子和其他结论分开统计。健康页的 `source_qa_coverage` 统计的是主题条目填写来源编号的比例。 |
+| 有多少旧结论能核回原话 | `verified_legacy_user_quotes` 统计当前可核对的旧结论，`current_yin.cited_legacy_user_quotes` 统计当前印实际引用且仍有效的不同原话修订。与 `claims.with_qa` 可能重叠，不能相加。使用 4.19.0 核心或缺少核对表时两项为 null。 |
 | 登记和交付是否在前进 | `registered = pending + delivered`。若升级后只见一条登记，且未清理记录，可用 `first_retained_delivered` 跟踪最小修订编号是否已交付。无记录时为 null。生成期间仍可有新登记，快照里的 pending 和生成日志里的 deferred 可能不同。 |
 | 这轮是否确实写入 | 核对 `current_yin.history_matches`、`consumed_utc`、`consumed` 与同轮的已提交日志。没有当前印时 `current_yin` 为 null。旧印可能仍位于当前行，单看行存在不能判定新一轮已完成。 |
 | 这轮新依据是否被引用 | `cited` 按不同编号计数。`cited_from_current_batch` 只计当前版本交付的有效类型编号，其他版本交付的另列。找不到 active 交付记录的引用计入 `cited_without_active_receipt`。 |

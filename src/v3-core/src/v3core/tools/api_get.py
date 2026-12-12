@@ -196,6 +196,7 @@ def _handle_topic_timeline(args: dict, **kw) -> str:
     """Handle ``v3_get(target='topic_timeline')`` via ``topic_v2.query_topic_claims_timeline``."""
     from ..config import _resolve_data_dir
     from ..topic_v2 import query_topic_claims_timeline
+    from ..memory_scope import recall_read_context
     from .memory_correction import resolve_scope
 
     topic_id = str(args.get("topic_id") or "").strip()
@@ -225,6 +226,7 @@ def _handle_topic_timeline(args: dict, **kw) -> str:
     res = query_topic_claims_timeline(
         pg_target,
         topic_id,
+        include_user_quotes=cfg is not None and recall_read_context(cfg) is None,
         as_of=args.get("as_of"),
         known_at=args.get("known_at"),
         from_ts=args.get("from_ts"),

@@ -1,4 +1,4 @@
-"""Read-only E1 acceptance for a 4.19.0 database. No runtime or model calls.
+"""Read-only E1 acceptance for a 4.19.0 or later database. No runtime or model calls.
 
 Run with the installed core's Python and an explicit V3CORE_AUDIT_DSN.
 The JSON contains counts, timestamps and consistency checks only.
@@ -50,11 +50,12 @@ def _coverage(cur):
     }
 
 
-def _judgments(cur, version, content):
+def _judgments(cur, version, content, quotes):
     # E1 reports unique cited revision IDs, which may include prior receipts.
     refs = rev.references(content)
     receipts = {}
     live = set()
+    cited_quotes = set()
     if refs:
         cur.execute(
             """SELECT revision_id, topic_id, claim_id, consumed_version
@@ -77,11 +78,14 @@ def _judgments(cur, version, content):
                     and heads.get((tid, cid)) == (n, source.fingerprint)
                 ):
                     live.add(n)
+                    if source.kind == "legacy_user_quote":
+                        cited_quotes.add(n)
 
     lines = [line for line in content.splitlines() if rev._BULLET.match(line)]
     linked = [rev.references(line) for line in lines]
     return {
         "cited": len(refs),
+        "cited_legacy_user_quotes": len(cited_quotes) if quotes is not None else None,
         "cited_from_current_batch": sum(v == version for v in receipts.values()),
         "cited_from_other_versions": sum(v != version for v in receipts.values()),
         "cited_without_active_receipt": len(refs - receipts.keys()),
@@ -103,7 +107,14 @@ def _snapshot(cur):
           FROM public.yin_topic_revisions
     """)
     registered, pending, first_delivered = cur.fetchone()
+    # Source-only audits still run against installed 4.19.0. An unavailable
+    # verifier must not look like a measured zero.
+    evidence = getattr(rev, "topic_evidence", None)
+    quotes = None
+    if evidence and evidence.available(cur):
+        quotes = len(evidence.legacy_user_quotes(cur, None))
     result = {
+        "verified_legacy_user_quotes": quotes,
         "snapshot_utc": snapshot_at,
         "claims": _coverage(cur),
         "registered": registered,
@@ -137,7 +148,7 @@ def _snapshot(cur):
         "consumed_utc": consumed_at.astimezone(timezone.utc).isoformat()
         if consumed_at
         else None,
-        **_judgments(cur, version, content),
+        **_judgments(cur, version, content, quotes),
     }
     return result
 
