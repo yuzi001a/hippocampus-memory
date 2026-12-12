@@ -890,3 +890,23 @@ def test_automatic_correction_must_be_grounded_in_user_text_and_shown_claims():
     offline = TopicConsolidatorV2(embed_fn=embed_text)
     note = offline.distill_qa({**qa, "question": "发布规则是什么？", "answer": "禁止包分发，必须拉取源码。"}, [d])
     assert note.update_type == "skip"
+
+
+def test_offline_correction_disambiguates_shared_terms_and_rejects_old_replay():
+    from v3core.topic_v2 import TopicClaim
+
+    docs = [TopicDossier(
+        topic_id=title, title=title, embedding=embed_text(title),
+        current_claims=[TopicClaim(claim_id=title, text="使用 OldCache", evidence_qa_ids=[1])],
+    ) for title in ("甲项目", "乙项目")]
+    worker = TopicConsolidatorV2(embed_fn=embed_text)
+    qa = {"id": 3, "timestamp": _utc(1), "question": "禁止 OldCache，必须使用 NewCache。", "answer": "好。"}
+    unchanged, receipt = worker.consolidate_qa_stream([qa], docs)
+    assert receipt.skipped_qas == 1 and not receipt.failed_qa_ids
+    assert [d.to_dict() for d in unchanged] == [d.to_dict() for d in docs]
+    updated, receipt = worker.consolidate_qa_stream([{**qa, "question": "甲项目：" + qa["question"]}], docs)
+    assert receipt.superseded_claims == 1
+    assert updated[0].active_qa_ids() == [3] and updated[1].active_qa_ids() == [1]
+    replay = {**qa, "id": 2, "timestamp": _utc(2), "question": "甲项目：禁止 NewCache，必须使用 Legacy。"}
+    later, _ = worker.consolidate_qa_stream([replay], updated, allow_update_existing_qa=True)
+    assert [d.to_dict() for d in later] == [d.to_dict() for d in updated]

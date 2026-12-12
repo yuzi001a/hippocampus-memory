@@ -1592,9 +1592,25 @@ class TopicConsolidatorV2:
         if m_corr:
             old_tok = _clean_clause(m_corr.group("old"))
             new_rule = _clean_clause(m_corr.group("new"))
-            target = self._pick_target_candidate(question, candidates, replaces_text=old_tok)
+            # Similarity alone cannot authorize a correction. A short name
+            # shared by two subjects needs an explicit topic in the user turn.
+            pattern = re.compile(
+                r"(?<![a-zA-Z0-9_-])" + re.escape(old_tok) + r"(?![a-zA-Z0-9_-])", re.I,
+            )
+            matches = [
+                (d, [c for c in d.current_claims if pattern.search(c.text)])
+                for _, d in candidates
+            ]
+            matches = [(d, cs) for d, cs in matches if cs]
+            named = [(d, cs) for d, cs in matches if d.title and d.title.casefold() in question.casefold()]
+            if named:
+                matches = named
+            target, claims = matches[0] if matches else (None, [])
+            if (not old_tok or len(matches) > 1 or any(not c.claim_id for c in claims)
+                    or sum(c.kind not in ("problem", "legacy_seed") for c in claims) > 1):
+                return Phase1Note("skip", "", "", "skip", "", "", "ambiguous_correction", [], qa_id, ts)
             new_codes = _ASCII_CODE_TOKEN_RE.findall(new_rule)
-            prefix = target.title if target else title_hint
+            prefix = target.title if target else "用户规则"
             return Phase1Note(
                 action="attach" if target else "create",
                 target_topic_id=target.topic_id if target else "",
@@ -1603,6 +1619,7 @@ class TopicConsolidatorV2:
                 claim_text=f"{prefix}：{new_rule}",
                 replaces_text=old_tok,
                 reason=f"用户纠正：{new_rule}",
+                replaces_claim_ids=tuple(c.claim_id for c in claims),
                 keywords=new_codes,
                 evidence_qa_id=qa_id,
                 timestamp=ts,
@@ -1732,6 +1749,18 @@ class TopicConsolidatorV2:
             or any(note.evidence_qa_id in s.evidence_qa_ids for s in target.superseded_claims)
         ):
             return target
+
+        if note.update_type == "correct" and note.replaces_claim_ids:
+            # An old correction routed again after a late answer cannot
+            # supersede a more recent rule, or recreate a retired claim.
+            selected = [c for c in target.current_claims if c.claim_id in note.replaces_claim_ids]
+            if len(selected) != len(set(note.replaces_claim_ids)):
+                return None
+            for claim in selected:
+                old_ts, incoming_ts = _parse_iso_ts(claim.updated_at), _parse_iso_ts(note.timestamp)
+                if (max(claim.evidence_qa_ids, default=0) >= note.evidence_qa_id
+                        or (old_ts and incoming_ts and incoming_ts < old_ts)):
+                    return None
 
         if note.evidence_qa_id > target.last_evidence_qa_id:
             target.last_evidence_qa_id = note.evidence_qa_id
