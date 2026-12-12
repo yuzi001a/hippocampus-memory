@@ -310,6 +310,7 @@ class V3Config:
     prompts_extract: str = ""
     half_life: int = 30  # P3 — 时间衰减半衰期 (recall_pool)
     observer_state_path: str = ""
+    inject: dict[str, Any] = field(default_factory=dict)
 
     # -- Backward-compat: legacy dict access -------------------------------
     def to_legacy_dict(self) -> dict:
@@ -348,6 +349,8 @@ class V3Config:
                 "rerank": self.rerank.to_legacy_dict() if self.rerank else {},
             },
         }
+        if self.inject:
+            out["inject"] = copy.deepcopy(self.inject)
         return out
 
     def _embed_legacy(self) -> dict:
@@ -652,6 +655,7 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         prefetch=prefetch,
         ingest=ingest,
         body=body_cfg,
+        inject=copy.deepcopy(src["inject"]) if isinstance(src.get("inject"), dict) else {},
         # 整个 prompts dict 入新版字段
         prompts={k: str(v) for k, v in prompts.items() if isinstance(k, str) and v is not None}
                 if isinstance(prompts, dict) else {},

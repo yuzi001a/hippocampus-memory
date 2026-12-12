@@ -4192,6 +4192,7 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
     from v3core.serve import build_handler
 
     query = "scoperecalltoken"
+    passage = "正文" * 750 + "ANSWER_AFTER_1200"
     prefix = "tv2_recall_scope_"
     target_vector = [1.0] + [0.0] * 1023
     project_a_vector = _vec_literal([0.8, 0.6] + [0.0] * 1022)
@@ -4228,7 +4229,7 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
                         (memory_id, category, title, content, provenance, embedding, embed_model, created_at)
                     VALUES (%s, 'note', %s, %s, %s::jsonb, %s::vector, 'test', %s)
                     """,
-                    [(f"{prefix}{project}_{i}", f"{query} {project} {i}", f"source {project} {i}",
+                    [(f"{prefix}{project}_{i}", f"{query} {project} {i}", f"source {project} {i} {passage}",
                       json.dumps({"scope": "project", "project_id": project}), vector, created_at)
                      for i in range(count)],
                 )
@@ -4268,6 +4269,7 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
             try:
                 cfg = _default_pg_dict_config(tmp_path)
                 cfg["body"] = {"project_id": "project_a"}
+                cfg["inject"] = {"max_chars": 2000}
                 cfg["storage"]["rerank"] = {
                     "endpoint": f"http://127.0.0.1:{reranker.server_port}/rerank",
                     "allowed_scopes": ["project"],
@@ -4298,12 +4300,25 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
                         result = post(bridge.server_port, "prefetch", args)
                         assert result["ok"] and "source project_a" in result["block"]
                         assert "project_b" not in result["block"]
+                        assert result["block"].count(passage) == 1
+                        assert len(result["block"]) <= 2000
                         assert len(requests_seen) == 1
                         assert all(doc.startswith("source project_a ") for doc in requests_seen[0]["documents"])
 
                         config.rerank.allowed_scopes = ("global",)
                         local = post(bridge.server_port, "prefetch", args)
                         assert "source project_a" in local["block"]
+                        assert local["block"].count(passage) == 1
+                        implicit = post(bridge.server_port, "prefetch", {"query": query})
+                        assert implicit["block"].count(passage) == 1
+                        for name in ("v3_get", "v3_prefetch"):
+                            tool = post(bridge.server_port, "tool", {"name": name, "args": {
+                                "target": "prefetch", "query": query, "format": "context",
+                            }})
+                            block = tool["result"]
+                            if name == "v3_get":
+                                block = json.loads(block)["context"]
+                            assert block.count(passage) == 1 and len(block) <= 2000
                         assert len(requests_seen) == 1
                         with pytest.raises(HTTPError) as denied:
                             post(bridge.server_port, "prefetch", {**args, "project_id": "project_b"})
@@ -4325,6 +4340,7 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
                 assert all(card["source_id"].startswith(f"{prefix}project_a_") for card in chain["cards"])
                 compact = core.build_memory_context(query, session_id="test_scoped_recall_session")
                 assert "source project_a" in compact and "project_b" not in compact
+                assert compact.count(passage) == 1 and len(compact) <= 2000
                 assert "ambiguous old correction" not in compact and "old QA" not in compact
             finally:
                 reranker.shutdown()

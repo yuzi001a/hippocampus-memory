@@ -561,15 +561,15 @@ class V3HermesProvider(MemoryProvider):
                     "error": "SCOPE_OWNERSHIP_CONFLICT" if cur_sid else "session_id required",
                 })
             args = {**args, "session_id": cur_sid}
+        if name == "v3_get" and args.get("target") == "prefetch":
+            args = {**args, "session_id": cur_sid}
         if cur_sid and not getattr(core, "_active_session_id", ""):
             core._active_session_id = cur_sid
         # v3_prefetch / v3_get_message_context 需要 V3Core 实例
         if name == 'v3_prefetch':
             try:
-                results = core.prefetch(args.get('query', ''), args.get('limit', 5))
-                from v3core.prefetch import format_prefetch
-                fmt = args.get('format', 'json')
-                return format_prefetch(results, fmt)
+                from v3core.prefetch import host_prefetch
+                return host_prefetch(core, args, session_id=cur_sid)
             except Exception as e:
                 from v3core import _safe_err; return json.dumps({"success": False, "error": _safe_err(e)})
         if name == 'v3_get_message_context':
@@ -638,7 +638,7 @@ class V3HermesProvider(MemoryProvider):
         try:
             block = core.build_memory_context(
                 query,
-                session_id=session_id,
+                session_id=session_id or getattr(self, "_current_session_id", ""),
                 deadline=deadline,
             )
             if not block:

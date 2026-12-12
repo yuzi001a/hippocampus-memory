@@ -497,8 +497,9 @@ def prefetch_to_context_block(query: str, limit: int = 5, config: dict | None = 
     prefetch_kwargs["trace_out"] = trace_holder
     results = prefetch(query, limit, config, card_index, pg, q_emb,
                        **prefetch_kwargs)
-    if recall_read_context(config if config is not None else getattr(core, "config", None)) is not None:
-        return format_scoped_recall(results, max_chars)
+    profile = config if config is not None else getattr(core, "config", None)
+    if recall_read_context(profile) is not None:
+        return format_scoped_recall(results, max_chars, config=profile)
     # Resolve the trace instance that the engine published (if any).
     # ``trace_holder`` is populated by the engine on the success
     # path; if the engine used the pre-supplied ``trace=`` instead,
@@ -668,9 +669,14 @@ def _format_unit_lines(r: dict, expand: bool) -> list[str]:
             lines.append(f"  {full}")
     return lines
 
-def format_scoped_recall(results: list[dict], max_chars: int | None = None) -> str:
-    """Render verified hits without appending unscoped identity or session tails."""
-    remaining = 10_000 if max_chars is None else max_chars
+def format_scoped_recall(
+    results: list[dict], max_chars: int | None = None, *, config=None,
+) -> str:
+    """Fit complete verified units within the caller or profile budget."""
+    if max_chars is None:
+        inject = config.get("inject") if hasattr(config, "get") else getattr(config, "inject", None)
+        max_chars = int((inject or {}).get("max_chars", 10_000))
+    remaining = max_chars
     lines = []
     for hit in results:
         content = hit.get("content") or hit.get("content_preview")
@@ -682,6 +688,18 @@ def format_scoped_recall(results: list[dict], max_chars: int | None = None) -> s
             lines.append(line)
             remaining -= cost
     return "\n".join(lines)
+
+
+def host_prefetch(core, args: dict, *, session_id: str = "") -> str:
+    """Shared v3_prefetch tool contract for Hermes and the HTTP bridge."""
+    config = getattr(core, "config", None)
+    reader = recall_read_context(config, session_id=session_id)
+    scope_args = {} if reader is None else {"read_context": reader}
+    results = core.prefetch(args.get("query", ""), args.get("limit", 5), **scope_args)
+    fmt = args.get("format", "json")
+    if reader is not None and fmt == "context":
+        return format_scoped_recall(results, config=config)
+    return format_prefetch(results, fmt)
 
 
 def format_prefetch(results, fmt: str = "json") -> str:

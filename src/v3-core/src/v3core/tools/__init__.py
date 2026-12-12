@@ -174,7 +174,7 @@ def handle_v3_prefetch(args: dict, **kw) -> str:
             if fmt == "ids":
                 result.update(format="ids", ids=[card["source_id"] for card in cards])
             elif fmt == "context":
-                result.update(format="context", context=format_scoped_recall(cards))
+                result.update(format="context", context=format_scoped_recall(cards, config=cfg))
             elif fmt == "chain":
                 result.update(format="chain", cards=cards, yin_context="", entries=[])
             else:

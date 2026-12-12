@@ -37,10 +37,8 @@ def _dispatch_tool(core, name: str, args: dict) -> str:
     """
     if name == "v3_prefetch":
         try:
-            results = core.prefetch(args.get("query", ""), args.get("limit", 5))
-            from .prefetch import format_prefetch
-            fmt = args.get("format", "json")
-            return format_prefetch(results, fmt)
+            from .prefetch import host_prefetch
+            return host_prefetch(core, args, session_id=args.get("session_id", ""))
         except Exception as e:
             return json.dumps({"success": False, "error": _safe_err(e)}, ensure_ascii=False)
     if name == "v3_get_message_context":
@@ -428,7 +426,7 @@ class _Handler(BaseHTTPRequestHandler):
             if read_ctx is not None:
                 hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx)
                 from .prefetch import format_scoped_recall
-                block = format_scoped_recall(hits)
+                block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
             else:
                 block = self.core.prefetch_to_context_block(query, session_id)
             self._send_json(200, {"ok": True, "block": block})
