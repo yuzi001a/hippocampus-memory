@@ -193,7 +193,7 @@ to:
 
 > **“make the agent remember without losing the difference between memory and evidence.”**
 
-That is also why the next phase is focused less on adding another retrieval trick and more on **memory inspection, correction, changed facts, and time**.
+One practical test is whether a new session can act on the latest decision and still explain why the team once chose a different approach.
 
 Read the longer story in [Why Hippocampus](docs/WHY_HIPPOCAMPUS.md).
 
@@ -203,9 +203,7 @@ Read the longer story in [Why Hippocampus](docs/WHY_HIPPOCAMPUS.md).
 
 **Done:** durable core · install/bootstrap · shared bridge · pi automatic memory · DSH automatic memory · source trace · reliability hardening · one-click history import · explicit correction · derived-memory correction propagation · late-assistant QA derivation recovery.
 
-**Now:** preserve standalone assistant task/delivery summaries even when there is no paired user question.
-
-**Next:** repair cumulative derived-state semantics before returning to temporal recall.
+The [proposed roadmap (中文)](docs/MEMORY-ROADMAP.zh-CN.md) starts with cross-session task evaluation and covers repeated evidence, automatic correction and isolation across hosts. The [research notes (中文)](docs/MEMORY-RESEARCH.zh-CN.md) explain the design choices and their limits.
 
 See [Current status](docs/STATUS.md) for the maintained technical snapshot.
 

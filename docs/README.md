@@ -30,6 +30,7 @@ If you are new to the project, do **not** start with milestone files such as `B0
 - [ARCHITECTURE-OVERVIEW.md](ARCHITECTURE-OVERVIEW.md) — core architecture.
 - [TOPIC-V2-ARCHITECTURE.md](TOPIC-V2-ARCHITECTURE.md) — default-on two-phase structured topic consolidation & freshness guard (`prefetch.topic_v2_mode`).
 - [COMPARISON.md](COMPARISON.md) / [COMPARISON.zh-CN.md](COMPARISON.zh-CN.md) — how Hippocampus differs from other memory approaches.
+- [Proposed development roadmap (中文)](MEMORY-ROADMAP.zh-CN.md) and [research notes (中文)](MEMORY-RESEARCH.zh-CN.md) — implementation stages, evidence, evaluation criteria and rollout decisions for long-term memory.
 - [COST.md](COST.md) — provider/cost considerations.
 - [PRIVACY-DATA-FLOW.md](PRIVACY-DATA-FLOW.md) — what can leave the machine and under which configuration.
 - [KNOWN-LIMITATIONS.md](KNOWN-LIMITATIONS.md) — limitations and evidence boundaries.
