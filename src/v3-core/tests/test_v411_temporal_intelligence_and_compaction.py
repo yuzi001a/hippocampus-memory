@@ -156,6 +156,58 @@ def test_rerank_top_n_config_and_validation():
 
 
 @pytest.mark.parametrize(
+    ("query", "expected"), [
+        ("JET SDK 只接受完整文件名，为什么？", 8),
+        ("JET SDK", 8),
+        ("jet sdk 只接受完整文件名", 8),
+        ("只接受完整文件名", 8),
+        ("file-import-guide", 8),
+        ("JET", 5),
+        ("完整文件名", 5),
+        ("JET SD", 5),
+        ("JET SDKX", 5),
+        ("JET JET", 5),
+        ("", 5),
+    ],
+)
+def test_explicit_passage_literal_evidence(query, expected):
+    import hashlib
+    from v3core.explicit_embedding import choose_explicit_passage, passage_phrases
+
+    parts = {
+        0: "备份需要完整文件名。操作详见 file-import-guide-old。",
+        5: "JET 安装与授权。JET SDKTools 安装指南。",
+        8: "文件导入：Jet  sdk 只接受完整文件名，详见 file-import-guide。",
+    }
+    text = ""
+    spans = {}
+    for index, part in parts.items():
+        digest = hashlib.sha256(part.encode()).hexdigest()
+        spans[index] = (index, len(text), len(text) + len(part), digest, 0.55 if index == 5 else 0.3)
+        text += part
+    chunks = [spans[5], spans[0], spans[8]]
+    phrases = passage_phrases(query)
+    assert choose_explicit_passage(text, chunks, phrases) == spans[expected]
+
+
+def test_explicit_passage_ties_and_invalid_alternatives_keep_vector_winner():
+    import hashlib
+    from v3core.explicit_embedding import choose_explicit_passage, passage_phrases
+
+    parts = ["Deployment.", "JET SDK setup.", "JET SDK examples."]
+    content = "".join(parts)
+    chunks = []
+    for index, text in enumerate(parts):
+        start = content.index(text)
+        chunks.append((index, start, start + len(text), hashlib.sha256(text.encode()).hexdigest(), 0.6 - index / 10))
+    phrases = passage_phrases("JET SDK")
+    assert choose_explicit_passage(content, chunks, phrases) == chunks[0]
+    assert choose_explicit_passage(content, chunks[:2], phrases) == chunks[1]
+    assert choose_explicit_passage(content.replace("setup", "guide"), chunks[:2], phrases) == chunks[0]
+    assert choose_explicit_passage(content[:15], chunks[:2], phrases) == chunks[0]
+
+
+@pytest.mark.parametrize(
     "case", ["strong", "weak", "parent_match", "disallowed_passage", "disallowed_window", "provider_error"],
 )
 def test_explicit_passage_can_use_the_last_rerank_slot(monkeypatch, case):

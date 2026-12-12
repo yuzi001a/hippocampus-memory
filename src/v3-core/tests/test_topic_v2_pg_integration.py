@@ -492,10 +492,10 @@ def test_pg_backfill_rolls_back_parent_vector_when_a_qa_chunk_fails(pg_pool: PgP
         assert stats.repaired == 1 and stats.sidecar_written == 2
 
 
-def test_pg_explicit_chunks_keep_parent_identity_and_scope(pg_pool: PgPool, monkeypatch):
+def test_pg_explicit_chunks_keep_parent_identity_and_scope(pg_pool: PgPool, monkeypatch, caplog):
     from requests import ConnectionError
     from tokenizers import Tokenizer, models, pre_tokenizers
-    from v3core import embed_chunks, embedding
+    from v3core import embed_chunks, embedding, recall_pool, rerank
     from v3core.active_memory_store import ActiveMemoryReader, ActiveMemoryWriter
     from v3core.memory_scope import ReadContext
     from v3core.recall_pool import _add_active_memory_to_hits
@@ -511,13 +511,16 @@ def test_pg_explicit_chunks_keep_parent_identity_and_scope(pg_pool: PgPool, monk
     long_id, other_id, neighbor_id = (f"tv2_chunks_{suffix}" for suffix in ("long", "other", "neighbor"))
     distractor_id = "tv2_chunks_distractor"
     ids = [long_id, other_id, neighbor_id, distractor_id]
-    long_text = "opening " * 16 + "chapter " * 4 + "passage " * 4
+    exact = "JET SDK 只接受完整文件名 manual"
+    long_text = "opening " * 16 + "chapter " * 4 + "passage " * 4 + exact
     other_text = "outside " * 4 + "other " * 4
     neighbor_text = "quiet " * 12 + "neighbor " * 4
 
     def embed(text, _cfg, **kwargs):
         if "chapter" in text or "passage" in text:
             return [0.8, 0.6] + [0.0] * 1022
+        if "JET" in text:
+            return [0.3, math.sqrt(0.91)] + [0.0] * 1022
         if "outside" in text:
             return [1.0, 0.0] + [0.0] * 1022
         if "neighbor" in text:
@@ -568,7 +571,7 @@ def test_pg_explicit_chunks_keep_parent_identity_and_scope(pg_pool: PgPool, monk
                     "WHERE memory_id = %s",
                     (long_id,),
                 )
-                assert cur.fetchone() == (6, 4)
+                assert cur.fetchone() == (7, 4)
 
         reader = ActiveMemoryReader(pool=pg_pool)
         query = [1.0, 0.0] + [0.0] * 1022
@@ -586,8 +589,41 @@ def test_pg_explicit_chunks_keep_parent_identity_and_scope(pg_pool: PgPool, monk
         assert "opening" not in hits[long_id].content and "chapter" in hits[long_id].content
         assert hits[long_id].matched_span == result[0]["matched_span"]
 
+        # The last chunk has lower cosine than both the best sibling and a
+        # competing parent. Only the returned evidence should change.
+        with caplog.at_level("DEBUG", logger="v3core.active_memory_store"):
+            literal = reader.search_vector(query, limit=2, read_context=context, query_text="JET SDK 只接受完整文件名")
+        assert [(r["memory_id"], r["cosine"]) for r in literal] == [
+            (r["memory_id"], r["cosine"]) for r in result
+        ]
+        assert literal[0]["matched_content"] == literal[0]["content_preview"] == exact
+        assert literal[0]["matched_cosine"] == pytest.approx(0.3)
+        assert literal[0]["cosine"] == pytest.approx(0.8)
+        assert literal[0]["matched_span"] == {"start": long_text.index(exact), "end": len(long_text)}
+        assert "vector_chunk=4 matched_chunk=6" in caplog.text and exact not in caplog.text
+
+        # Exercise keyword/vector merging and the actual rerank input under
+        # the same project filter. No embedding or network service is used.
+        sent = []
+
+        def mock_rerank(q, documents, cfg):
+            sent.append(documents)
+            return [0.95 if doc == exact else 0.2 for doc in documents]
+
+        monkeypatch.setattr(recall_pool, "_active_memory_reader_for", lambda *args: reader)
+        monkeypatch.setattr(rerank, "rerank", mock_rerank)
+        selected, _ = recall_pool.recall_pool(
+            "JET SDK 只接受完整文件名", q_emb=query, include_card_vector=True,
+            read_context=context, limit=1, rerank_top_n=2,
+            rerank_cfg={"endpoint": "https://rerank.invalid", "allowed_scopes": ["project"]},
+        )
+        assert len(sent) == 1 and len(sent[0]) == 2 and sent[0].count(exact) == 1
+        assert all("outside" not in doc and "chapter" not in doc for doc in sent[0])
+        assert [hit.source_id for hit in selected] == [long_id]
+        assert selected[0].content == exact and selected[0].matched_span == literal[0]["matched_span"]
+
         assert writer.archive(long_id, actor_project_id="alpha").archived
-        assert [row["memory_id"] for row in reader.search_vector(query, read_context=context)] == [
+        assert [row["memory_id"] for row in reader.search_vector(query, read_context=context, query_text=exact)] == [
             neighbor_id, distractor_id,
         ]
     finally:
