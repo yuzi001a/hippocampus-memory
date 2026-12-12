@@ -490,6 +490,96 @@ def test_phase3b_pre_compress_saves_checkpoint_and_on_tool_result_is_fail_open(t
     assert provider.on_tool_result("pytest", "AssertionError", is_error=True) == ""
 
 
+@pytest.mark.parametrize("tool", ["v3_store", "v3_add"])
+def test_session_writes_use_the_current_hermes_owner(tool):
+    import json
+
+    writes = []
+
+    def store(*args, **kwargs):
+        writes.append(kwargs.get("provenance"))
+        return SimpleNamespace(success=True, durable=True, durable_store="explicit_memories")
+
+    core = SimpleNamespace(config={}, pg_pool=object(), _active_session_id="stale", store_card=store)
+    provider = _provider(core=core)
+    args = {"category": "note", "title": "same", "content": "same", "scope": "session"}
+    assert not json.loads(provider.handle_tool_call(tool, args))["durable"]
+    provider._current_session_id = "one"
+    assert json.loads(provider.handle_tool_call(tool, args))["success"]
+    assert json.loads(provider.handle_tool_call(tool, args, session_id="two"))["success"]
+    mismatch = provider.handle_tool_call(tool, {**args, "session_id": "other"})
+    assert json.loads(mismatch)["error"] == "SCOPE_OWNERSHIP_CONFLICT"
+    assert "session_id" not in args
+    assert writes == [
+        {"scope": "session", "session_id": "one"},
+        {"scope": "session", "session_id": "two"},
+    ]
+
+
+def test_hermes_scoped_add_never_mirrors_into_shared_handbook(monkeypatch):
+    import json
+    from v3core.tools import write_tool
+
+    def store(*args, **kwargs):
+        assert kwargs["scope"] == "session" and kwargs["session_id"] == "one"
+        return SimpleNamespace(success=True, durable=True, durable_store="explicit_memories")
+
+    monkeypatch.setattr(write_tool, "_build_handbook_manager", lambda *_: pytest.fail("shared copy"))
+    provider = _provider(core=SimpleNamespace(config={}, pg_pool=object(), store_card=store))
+    result = json.loads(provider.handle_tool_call("v3_add", {
+        "category": "note", "title": "same", "content": "same", "scope": "session",
+        "to_handbook": True, "handbook_key": "key",
+    }, session_id="one"))
+    assert result["durable"] and result["status"] == "DERIVED_WARNING"
+    assert result["handbook"] == "failed" and result["warnings"]
+
+
+def test_scoped_hermes_context_budgets_the_whole_selected_passage(monkeypatch):
+    import json
+    import v3core
+    from v3core.config_model import from_legacy_dict
+    from v3core.types import RecallHit
+
+    passage = "正文" * 750 + "ANSWER_AFTER_1200"
+    expected = "- [manual] " + passage
+    core = v3core.V3Core.__new__(v3core.V3Core)
+    core.config = from_legacy_dict({
+        "body": {"project_id": "alpha"}, "inject": {"max_chars": len(expected)},
+    })
+    core._pg = core._pg_pool = object()
+    core._pg_was_connected = True
+    core._active_session_id = "stale"
+    provider = _provider(core=core)
+    provider._current_session_id = "live"
+    seen = []
+
+    def recall(query, **kw):
+        ctx = kw["read_context"]
+        seen.append((ctx.project_id, ctx.session_id))
+        return [
+            RecallHit(
+                "mem_long", "manual", "parent preview", kind="active_memory",
+                content=passage, matched_span={"start": 5000, "end": 5000 + len(passage)},
+            ),
+            RecallHit("mem_short", "short", "preview", kind="active_memory", content="next"),
+        ], False
+
+    monkeypatch.setattr(v3core, "safe_embed_cfg", lambda cfg: None)
+    monkeypatch.setattr("v3core.recall_pool.recall_pool", recall)
+    args = {"query": "manual", "format": "context"}
+    assert provider.prefetch("manual") == expected
+    assert provider.handle_tool_call("v3_prefetch", args) == expected
+    wrapped = provider.handle_tool_call("v3_get", {**args, "target": "prefetch"})
+    assert json.loads(wrapped)["context"] == expected
+    assert seen == [("alpha", "live")] * 3
+
+    # One character short: skip the entire first unit, never its tail alone.
+    core.config.inject["max_chars"] -= 1
+    assert provider.prefetch("manual", session_id="second") == "- [short] next"
+    assert seen[-1] == ("alpha", "second")
+    assert core.prefetch_to_context_block("manual", max_chars=len(expected)) == expected
+
+
 def test_hermes_provider_crl_active_session_sync(tmp_path: Path):
     """V3HermesProvider syncs _current_session_id to core._active_session_id across v3_manage -> v3_get."""
     import json

@@ -2408,13 +2408,14 @@ class V3Core:
             write_kwargs["tags"] = list(tags)
         # provenance: source / source_j_ids / when / where / who / why /
         # confidence / observation_count — 原值透传给 writer, 作为
-        # ``provenance`` jsonb 落表. 不参与 canonical id.
+        # ``provenance`` jsonb 落表. 仅作用域及对应归属参与 ID 派生.
         prov: dict[str, Any] = {}
         supplied_prov = kwargs.get("provenance")
         if isinstance(supplied_prov, dict):
             prov.update(supplied_prov)
         for k in ("source", "source_j_ids", "when", "where",
-                  "who", "why", "confidence", "observation_count"):
+                  "who", "why", "confidence", "observation_count",
+                  "scope", "project_id", "agent_id", "session_id"):
             v = kwargs.get(k)
             if v is None:
                 continue
@@ -3312,10 +3313,13 @@ class V3Core:
                         for s in sup_claims
                         if isinstance(s, dict)
                     ]
-                if act_claims or sup_claims or (read_context is not None and h.kind == "active_memory"):
+                scoped_memory = read_context is not None and h.kind == "active_memory"
+                if act_claims or sup_claims or scoped_memory:
                     full_content = str(getattr(h, "content", "") or "")
                     if full_content:
-                        d["content"] = full_content[:1200]
+                        # recall_pool already selected the passage. The context
+                        # formatter must budget this whole unit, including its tail.
+                        d["content"] = full_content if scoped_memory else full_content[:1200]
                 return d
 
             cards = [_hit_dict(h) for h in ret]
@@ -3390,10 +3394,8 @@ class V3Core:
                 config, session_id=session_id or getattr(self, "_active_session_id", "")
             )
         if read_context is not None:
-            if max_chars is None and config is not None:
-                max_chars = int((config.get("inject") or {}).get("max_chars", 10_000))
             hits = self.prefetch(query, limit=8, deadline=deadline, read_context=read_context)
-            return format_scoped_recall(hits, max_chars)
+            return format_scoped_recall(hits, max_chars, config=config)
         dedupe_context = None
         dedupe_snapshot = None
         legacy_given = None

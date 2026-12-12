@@ -4101,6 +4101,84 @@ def test_pg16_phase4_shared_brain_and_configurable_dim(
         lease.connection.commit()
 
 
+def test_pg_create_deduplicates_only_within_the_same_owner(pg_pool: PgPool):
+    from v3core.active_memory_store import (
+        ActiveMemoryReader, ActiveMemoryWriter, REQUIRED_CORRECTION_AUTHORITY, derive_memory_id,
+    )
+    from v3core.memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ReadContext
+
+    writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+    title = "tv2ScopedCreateIdentity"
+    payload = ("note", title, "same text")
+    project = {"scope": "project", "project_id": "alpha"}
+    other = {**project, "project_id": "beta"}
+
+    def visible(project_id):
+        reader = ActiveMemoryReader(pool=pg_pool)
+        ctx = ReadContext(project_id=project_id, include_scopes=("project",))
+        return [r["memory_id"] for r in reader.search_keyword(title, read_context=ctx)]
+
+    try:
+        a = writer.create(*payload, provenance=project)
+        b = writer.create(*payload, provenance=other)
+        assert a.success and b.success and a.memory_id != b.memory_id
+        retry = writer.create(*payload, provenance={
+            "scope": " PROJECT ", "project_id": " alpha ", "host": "other", "session_id": "new",
+        })
+        assert retry.status == "DEDUPLICATED" and retry.memory_id == a.memory_id
+        assert visible("alpha") == [a.memory_id]
+        assert visible("beta") == [b.memory_id]
+        for key in ("source_id", "memory_id"):
+            conflict = writer.create(*payload, provenance=other, **{key: a.memory_id})
+            assert not conflict.success and not conflict.durable and conflict.record is None
+            assert conflict.error == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+        global_row = writer.create(*payload)
+        assert global_row.success and global_row.memory_id == derive_memory_id(*payload, [])
+        assert writer.create(*payload, provenance={"scope": "global"}).status == "DEDUPLICATED"
+        ids = {a.memory_id, b.memory_id, global_row.memory_id}
+        for scope in ("agent", "session"):
+            for owner in ("alpha", "beta"):
+                prov = {"scope": scope, f"{scope}_id": owner}
+                row = writer.create(*payload, provenance=prov)
+                assert row.success and row.memory_id not in ids
+                ids.add(row.memory_id)
+                assert writer.create(*payload, provenance=prov).status == "DEDUPLICATED"
+
+        # Before scoped IDs an existing project could occupy the global hash.
+        old = ("note", title, "legacy")
+        legacy_id = derive_memory_id(*old, [])
+        assert writer.create(*old, memory_id=legacy_id, provenance=project).success
+        retry = writer.create(*old, provenance=project)
+        assert retry.memory_id == legacy_id and retry.status == "DEDUPLICATED"
+        new_global = writer.create(*old)
+        assert new_global.success and new_global.memory_id != legacy_id
+        assert writer.create(*old).status == "DEDUPLICATED"
+        new_beta = writer.create(*old, provenance=other)
+        assert new_beta.success and new_beta.memory_id not in (legacy_id, new_global.memory_id)
+
+        correction = writer.correct(
+            a.memory_id, "alpha update", authority=REQUIRED_CORRECTION_AUTHORITY,
+            actor_project_id="alpha",
+        )
+        assert correction["success"], correction
+        reader = ActiveMemoryReader(pool=pg_pool)
+        assert reader.read_version(a.memory_id, mode="history")["requested"]["content"] == payload[2]
+        assert reader.read_version(a.memory_id)["memory"]["content"] == "alpha update"
+        assert reader.read_version(b.memory_id)["memory"]["content"] == payload[2]
+        assert set(visible("alpha")) == {correction["new_memory_id"], legacy_id}
+        assert set(visible("beta")) == {b.memory_id, new_beta.memory_id}
+    finally:
+        with pg_pool.lease() as lease:
+            with lease.connection.cursor() as cur:
+                cur.execute("""
+                    DELETE FROM public.memory_relations WHERE from_memory_id IN
+                    (SELECT memory_id FROM public.explicit_memories WHERE title = %s)
+                """, (title,))
+                cur.execute("DELETE FROM public.explicit_memories WHERE title = %s", (title,))
+            lease.connection.commit()
+
+
 def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
     pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path, monkeypatch,
 ):
@@ -4114,6 +4192,7 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
     from v3core.serve import build_handler
 
     query = "scoperecalltoken"
+    passage = "正文" * 750 + "ANSWER_AFTER_1200"
     prefix = "tv2_recall_scope_"
     target_vector = [1.0] + [0.0] * 1023
     project_a_vector = _vec_literal([0.8, 0.6] + [0.0] * 1022)
@@ -4150,7 +4229,7 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
                         (memory_id, category, title, content, provenance, embedding, embed_model, created_at)
                     VALUES (%s, 'note', %s, %s, %s::jsonb, %s::vector, 'test', %s)
                     """,
-                    [(f"{prefix}{project}_{i}", f"{query} {project} {i}", f"source {project} {i}",
+                    [(f"{prefix}{project}_{i}", f"{query} {project} {i}", f"source {project} {i} {passage}",
                       json.dumps({"scope": "project", "project_id": project}), vector, created_at)
                      for i in range(count)],
                 )
@@ -4190,6 +4269,7 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
             try:
                 cfg = _default_pg_dict_config(tmp_path)
                 cfg["body"] = {"project_id": "project_a"}
+                cfg["inject"] = {"max_chars": 2000}
                 cfg["storage"]["rerank"] = {
                     "endpoint": f"http://127.0.0.1:{reranker.server_port}/rerank",
                     "allowed_scopes": ["project"],
@@ -4220,12 +4300,25 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
                         result = post(bridge.server_port, "prefetch", args)
                         assert result["ok"] and "source project_a" in result["block"]
                         assert "project_b" not in result["block"]
+                        assert result["block"].count(passage) == 1
+                        assert len(result["block"]) <= 2000
                         assert len(requests_seen) == 1
                         assert all(doc.startswith("source project_a ") for doc in requests_seen[0]["documents"])
 
                         config.rerank.allowed_scopes = ("global",)
                         local = post(bridge.server_port, "prefetch", args)
                         assert "source project_a" in local["block"]
+                        assert local["block"].count(passage) == 1
+                        implicit = post(bridge.server_port, "prefetch", {"query": query})
+                        assert implicit["block"].count(passage) == 1
+                        for name in ("v3_get", "v3_prefetch"):
+                            tool = post(bridge.server_port, "tool", {"name": name, "args": {
+                                "target": "prefetch", "query": query, "format": "context",
+                            }})
+                            block = tool["result"]
+                            if name == "v3_get":
+                                block = json.loads(block)["context"]
+                            assert block.count(passage) == 1 and len(block) <= 2000
                         assert len(requests_seen) == 1
                         with pytest.raises(HTTPError) as denied:
                             post(bridge.server_port, "prefetch", {**args, "project_id": "project_b"})
@@ -4247,6 +4340,7 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
                 assert all(card["source_id"].startswith(f"{prefix}project_a_") for card in chain["cards"])
                 compact = core.build_memory_context(query, session_id="test_scoped_recall_session")
                 assert "source project_a" in compact and "project_b" not in compact
+                assert compact.count(passage) == 1 and len(compact) <= 2000
                 assert "ambiguous old correction" not in compact and "old QA" not in compact
             finally:
                 reranker.shutdown()

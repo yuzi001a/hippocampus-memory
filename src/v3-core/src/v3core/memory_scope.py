@@ -81,6 +81,16 @@ class MemoryScope:
             session_id=_pick("session_id"),
         )
 
+    def owner_key(self) -> tuple[str, str]:
+        """Use only the boundary checked by is_visible, ignoring writer metadata."""
+        self.validate()
+        return self.scope, {
+            "global": "",
+            "project": self.project_id,
+            "agent": self.agent_id,
+            "session": self.session_id,
+        }[self.scope]
+
     def to_provenance_dict(self) -> dict[str, str]:
         """Return compact non-empty provenance keys (plus explicit scope)."""
         out: dict[str, str] = {"scope": self.scope or DEFAULT_SCOPE}

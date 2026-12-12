@@ -14,11 +14,12 @@ Boundary rules:
 
 Canonical algorithm (idempotent create):
   1. derive ``memory_id`` (caller-supplied nonempty wins unchanged; else
-     ``mem_<sha256(canonical_json(category, title, content, tags))>``).
+     hash the canonical payload within its visibility boundary). Global
+     writes and retries of old scoped rows retain their original IDs.
   2. lease #1 → INSERT ... ON CONFLICT (memory_id) DO NOTHING RETURNING
      memory_id; commit.
-  3. lease #2 (fresh) → SELECT memory_id, category, title, content, tags;
-     compare. Equal → DEDUPLICATED. Same id, different payload →
+  3. lease #2 (fresh) → compare owner and canonical payload.
+     Equal → DEDUPLICATED. Same id, different payload →
      DURABLE_FAILED (existing row preserved, no UPDATE on canonical fields).
   4. AFTER both canonical leases close, resolve embed_cfg; call injected
      embedder OUTSIDE the lease. Fresh lease #3 only for the post-commit
@@ -117,6 +118,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Optional
 
 from ._deadline import DeadlinePoolView, PrefetchDeadlineExceeded
+from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, MemoryScope
 from .pg_pool import DEFAULT_LEASE_TIMEOUT, PgPool
 
 logger = logging.getLogger("v3core.active_memory_store")
@@ -237,19 +239,38 @@ _OK_STATUSES = (DURABLE_COMMITTED, DEDUPLICATED, DERIVED_WARNING)
 # ── canonical id ──────────────────────────────────────────────────────────
 
 
+def _stored_owner(provenance: Any) -> tuple[str, str] | None:
+    """Invalid stored metadata cannot authorize a successful retry."""
+    try:
+        if isinstance(provenance, str):
+            provenance = json.loads(provenance)
+        if not isinstance(provenance, dict):
+            return None
+        # Match _read_scope_filter for old corrections with unknown ownership.
+        if "corrected_from" in provenance and not str(provenance.get("scope") or "").strip():
+            return None
+        return MemoryScope.from_mapping(provenance).owner_key()
+    except ValueError:
+        return None
+
+
 def derive_memory_id(
     category: str,
     title: str,
     content: str,
     tags: Iterable[str],
+    *,
+    owner: tuple[str, str] | None = None,
 ) -> str:
-    """``"mem_" + sha256(utf-8(canonical_json))``; tag order preserved."""
+    """Hash the payload and optional owner. Omission preserves legacy IDs."""
     payload = {
         "category": category,
         "title": title,
         "content": content,
         "tags": list(tags) if tags is not None else [],
     }
+    if owner is not None:
+        payload["owner"] = owner
     canonical = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
@@ -589,8 +610,8 @@ def derive_correction_memory_id(
 ) -> str:
     """Canonical id of the REPLACEMENT row — target-bound, not payload-only.
 
-    ``derive_memory_id`` intentionally hashes the payload alone, because an
-    ordinary create must dedupe on identical content. A replacement must not:
+    Ordinary creates dedupe identical content within one owner. A
+    replacement must retain the target identity even within that owner:
     correcting target X to content C and correcting target Y to the same
     content C are two DIFFERENT versions of two different subjects, and
     ``A -> B -> A-content`` is a new version rather than a return to A's row.
@@ -1092,14 +1113,13 @@ class ActiveMemoryWriter:
 
         prov = dict(provenance) if provenance else {}
 
-        # Phase 4: validate Shared Brain / Local Body scope metadata if present.
-        if any(k in prov for k in ("scope", "project_id", "agent_id")):
-            try:
-                from .memory_scope import MemoryScope
-                sc = MemoryScope.from_mapping(prov).validate()
-                prov = sc.merge_into_provenance(prov)
-            except ValueError as exc:
-                return _failed("", "", str(exc))
+        try:
+            sc = MemoryScope.from_mapping(prov)
+            owner = sc.owner_key()
+        except ValueError as exc:
+            return _failed("", "", str(exc))
+        if sc.scope != "global" or any(k in prov for k in ("scope", "project_id", "agent_id")):
+            prov = sc.merge_into_provenance(prov)
 
         # canonical id — preserve caller values unchanged (whitespace-only is
         # treated as empty for the "supplied" check, but the raw selected
@@ -1116,12 +1136,8 @@ class ActiveMemoryWriter:
                 "memory_id 和 source_id 不一致；两者必须相同或只提供一个",
             )
 
-        if explicit is not None:
-            mid = explicit
-        elif alias is not None:
-            mid = alias
-        else:
-            mid = derive_memory_id(category, title, content, tag_list)
+        automatic = explicit is None and alias is None
+        mid = explicit or alias or derive_memory_id(category, title, content, tag_list)
 
         # M03: a declared source reference is validated BEFORE any write, through
         # the one canonical resolver. Unresolvable / ambiguous / conflicting →
@@ -1143,6 +1159,13 @@ class ActiveMemoryWriter:
         try:
             try:
                 cur = lease_a.connection.cursor()
+                if automatic and sc.scope != "global":
+                    # Before scoped IDs, the first owner occupied the payload-only
+                    # key. Reuse it for that owner without moving history or chunks.
+                    cur.execute(f"SELECT provenance FROM {_TABLE} WHERE memory_id = %s", (mid,))
+                    legacy = cur.fetchone()
+                    if not legacy or _stored_owner(legacy[0]) != owner:
+                        mid = derive_memory_id(category, title, content, tag_list, owner=owner)
                 cur.execute(
                     f"""
                     INSERT INTO {_TABLE}
@@ -1190,26 +1213,21 @@ class ActiveMemoryWriter:
         if row is None:
             return _failed(mid, mid, "readback returned no row after INSERT")
 
-        keys = (
-            "memory_id", "category", "title", "content", "tags", "provenance",
-            "status", "created_at", "updated_at", "embedding", "embed_model",
-        )
-        raw = dict(zip(keys, row))
-        record = {
-            "memory_id": raw["memory_id"],
-            "source_id": raw["memory_id"],
-            "category": raw["category"],
-            "title": raw["title"],
-            "content": raw["content"],
-            "tags": list(raw["tags"] or []),
-            "provenance": raw["provenance"] if isinstance(raw["provenance"], dict) else {},
-            "status": raw["status"],
-            "created_at": raw["created_at"].isoformat() if raw["created_at"] else None,
-            "updated_at": raw["updated_at"].isoformat() if raw["updated_at"] else None,
-            "embedding": list(raw["embedding"]) if raw["embedding"] is not None else None,
-            "embed_model": raw["embed_model"],
-        }
+        stored_owner = _stored_owner(row[_MEMORY_COLUMNS.index("provenance")])
+        if stored_owner != owner:
+            if automatic and sc.scope == "global" and stored_owner is not None:
+                # A legacy scoped row already owns the historical global key.
+                # Retry once with a distinct, deterministic global ID.
+                return self.create(
+                    category, title, content, tags=tag_list, provenance=prov, embedder=embedder,
+                    memory_id=derive_memory_id(category, title, content, tag_list, owner=owner),
+                )
+            # Never echo another owner's record or schedule an embedding for it.
+            return _failed(mid, mid, ERR_SCOPE_OWNERSHIP_CONFLICT)
 
+        record = _row_to_dict(row)
+        record.pop("kind")
+        record.pop("content_preview")
         same_canonical = (
             record["memory_id"] == mid
             and record["category"] == category
