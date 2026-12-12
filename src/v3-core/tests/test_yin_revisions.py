@@ -63,3 +63,39 @@ def test_storage_keeps_the_citation_with_the_judgment_beyond_both_old_limits():
     for limit in (5000, 6000):
         assert rev.paragraph_text(tagged, limit) == tagged
         assert rev.paragraph_text(body, limit) == body[:limit]
+
+
+def test_audit_does_not_connect_without_an_explicit_target(monkeypatch, capsys):
+    from scripts import yin_revision_audit as audit
+
+    monkeypatch.setattr(audit.sys, "argv", ["audit"])
+    monkeypatch.delenv("V3CORE_AUDIT_DSN", raising=False)
+    monkeypatch.setenv("V3CORE_UPGRADE_DSN", "private-fallback")
+    monkeypatch.setattr(audit.psycopg2, "connect", lambda *a, **kw: pytest.fail("connected"))
+    assert audit.main() == 2
+    assert "private" not in capsys.readouterr().out
+
+
+def test_audit_fails_closed_before_reading_data_and_redacts_errors(monkeypatch, capsys):
+    from unittest.mock import MagicMock
+
+    from scripts import yin_revision_audit as audit
+
+    monkeypatch.setattr(audit.sys, "argv", ["audit"])
+    monkeypatch.setenv("V3CORE_AUDIT_DSN", "dbname=private-dsn")
+    conn = MagicMock()
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.fetchone.return_value = ("off",)
+    monkeypatch.setattr(audit.psycopg2, "connect", lambda *a, **kw: conn)
+    assert audit.main() == 1
+    conn.set_session.assert_called_once_with(
+        readonly=True, isolation_level="REPEATABLE READ", autocommit=False
+    )
+    cur.execute.assert_called_once_with("SHOW transaction_read_only")
+    conn.rollback.assert_called_once()
+    conn.close.assert_called_once()
+    conn.commit.assert_not_called()
+    cur.execute.side_effect = RuntimeError("private-dsn secret message")
+    assert audit.main() == 1
+    captured = capsys.readouterr()
+    assert "RuntimeError" in captured.out and "private" not in captured.out and not captured.err

@@ -41,3 +41,23 @@ ROLLBACK;
 ```
 
 active_events 统计历史事件，不能作为当前唯一结论数。E1 的 dry_run 和模拟时钟回放不会登记或确认生产修订，不能用它们的“新卡片数”推断待处理量。验收回传不得包含私有原文、标题、完整编号、连接串或模型请求。
+
+### 核对当前印和主题结论
+
+等 E1 自然运行后，使用已安装 4.19.0 的 Python，在含有[验收脚本](../src/v3-core/scripts/yin_revision_audit.py)的源码根目录执行以下命令。可以从独立源码副本运行，无需更换运行中的插件。事先在本机安全地为该进程设置 `V3CORE_AUDIT_DSN`，指向目标 profile 的独立 PostgreSQL 库。不要把连接串写入命令行。
+
+```sh
+python -B src/v3-core/scripts/yin_revision_audit.py
+```
+
+脚本单独打开一个只读、可重复读的事务，确认只读后查询，结束时回滚并关闭连接。只需要查询 topics、topic_claims、topic_claim_evidence、qa_pairs、yin、yin_history 和 yin_topic_revisions。脚本使用本机内存检查正文与引用，只输出聚合 JSON。它不会初始化核心、执行成印、调用模型或写入待处理记录。输出中的时间均为 UTC。
+
+| 想核对的事项 | 读数和判断 |
+| --- | --- |
+| 主题结论有没有依据 | `claims.with_qa / claims.active` 按活跃主题下的活跃结论计数。只有同一主题、同一结论的 supports 能关联到现存 QA 才算，多个 QA 只计一次。历史种子和其他结论分开统计。健康页的 `source_qa_coverage` 统计的是主题条目填写来源编号的比例。 |
+| 登记和交付是否在前进 | `registered = pending + delivered`。若升级后只见一条登记，且未清理记录，可用 `first_retained_delivered` 跟踪最小修订编号是否已交付。无记录时为 null。生成期间仍可有新登记，快照里的 pending 和生成日志里的 deferred 可能不同。 |
+| 这轮是否确实写入 | 核对 `current_yin.history_matches`、`consumed_utc`、`consumed` 与同轮的已提交日志。没有当前印时 `current_yin` 为 null。旧印可能仍位于当前行，单看行存在不能判定新一轮已完成。 |
+| 这轮新依据是否被引用 | `cited` 按不同编号计数。`cited_from_current_batch` 只计当前版本交付的有效类型编号，其他版本交付的另列。找不到 active 交付记录的引用计入 `cited_without_active_receipt`。 |
+| 引用是否仍有效 | `cited_still_valid` 复核当前版本指纹和 QA 证据。`judgments_fully_linked_now` 只计带引用且全部引用仍成立的项目符号行，`judgments_marked_unconfirmed` 统计显式标记的行。依据可能在成印之后变化。结构可核对不代表模型判断正确。 |
+
+请同时保留当轮日志中的 selected、deferred、consumed、cited、态势活跃主题数和异常类别。没有新一轮提交时，报告未完成和已知原因。不要用旧印引用数、调度器返回或“新卡片数”代替当轮结果。脚本退出码 0 表示已取得快照，1 表示检查失败，2 表示缺少专用连接配置或误传了参数。
