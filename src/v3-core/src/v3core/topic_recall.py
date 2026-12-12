@@ -719,6 +719,7 @@ class TopicRecall:
         best_sim = matches[0][0] if matches else 0.0
         if not matches or best_sim < 0.65:
             yin_text = ''
+            read_current = False
             try:
                 with self.lease() as pg:
                     if pg:
@@ -728,19 +729,24 @@ class TopicRecall:
                             )
                             r = cur.fetchone()
                             if r:
-                                yin_text = r[0]
+                                from .yin_revisions import filter_recalled
+                                read_current = True
+                                checked = filter_recalled(pg, [{"content": r[0]}])
+                                yin_text = checked[0]["content"] if checked else ""
             except PrefetchDeadlineExceeded:
                 raise
             except Exception:
                 pass
 
-            if not yin_text:
+            if not yin_text and not read_current:
                 # 文件兜底
                 y_dir = base / 'y'
                 y_files = sorted(y_dir.glob('y_*.md'))
                 if y_files:
                     try:
-                        yin_text = y_files[-1].read_text(encoding='utf-8')
+                        raw_yin = y_files[-1].read_text(encoding='utf-8')
+                        # Without PG we cannot establish that a referenced claim still holds.
+                        yin_text = '\n'.join(line for line in raw_yin.splitlines() if "【依据" not in line)
                     except Exception:
                         pass
 

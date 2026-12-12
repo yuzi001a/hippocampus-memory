@@ -254,4 +254,11 @@ def search_yin(query_emb: list[float] | None, keyword: str = "", pg=None, limit:
         raise
     except Exception as e:
         logger.warning("yin_pool: 召回失败: %s", str(e)[:150])
-    return out
+    from .yin_revisions import filter_recalled
+    try:
+        return filter_recalled(conn, out)
+    except PrefetchDeadlineExceeded:
+        raise
+    except Exception as exc:
+        logger.warning("yin_pool: 来源校验失败: %s", type(exc).__name__)
+        return [hit for hit in out if "【依据" not in (hit.get("content") or "")]

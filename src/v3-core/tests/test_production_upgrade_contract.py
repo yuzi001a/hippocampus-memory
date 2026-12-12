@@ -424,7 +424,16 @@ def test_upgrade_preview_reports_missing_explicit_chunk_index(monkeypatch):
 
     pg.tables.add("explicit_memory_embedding_chunks")
     rc, output, _ = _run(dc._upgrade_dry_run, args)
+    journal_missing = json.loads(output)
+    assert rc == 1
+    assert not journal_missing["tables_present"]["yin_topic_revisions"]
+    assert "public.yin_topic_revisions" in journal_missing["plan"]["expected_objects_after_apply"]["tables"]
+    assert journal_missing["missing_required_tables"] == []
+    pg.tables.add("yin_topic_revisions")
+    rc, output, _ = _run(dc._upgrade_dry_run, args)
     after = json.loads(output)
+    assert after["tables_present"]["yin_topic_revisions"]
+    assert after["plan_sha256"] != journal_missing["plan_sha256"]
     assert rc == 0
     assert after["tables_present"]["explicit_memory_embedding_chunks"] is True
     assert after["plan_sha256"] != before["plan_sha256"]

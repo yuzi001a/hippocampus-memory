@@ -2604,6 +2604,9 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
                     "ON CONFLICT (claim_id, qa_id, relation) DO NOTHING",
                     (scid, tid, rep_qid),
                 )
+    from .yin_revisions import record_changes
+
+    record_changes(cur, [d.topic_id for d in dossiers])
     return upserted_claims
 
 
@@ -5423,6 +5426,8 @@ def compact_bloated_topics(
                                         evidence_migrated += int(getattr(cur, "rowcount", 0) or 0)
                             if has_topics:
                                 _refresh_compacted_topic_projection(cur, tid)
+                                from .yin_revisions import record_changes
+                                record_changes(cur, [tid])
 
                     return {
                         "available": True,

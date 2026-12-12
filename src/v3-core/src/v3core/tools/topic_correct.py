@@ -904,6 +904,8 @@ def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mode
                 status=t_dossier.status if t_dossier is not None else str(t_row[5] or "active"),
             )
             cur.execute("DELETE FROM public.topics WHERE topic_id = %s", (source,))
+            from ..yin_revisions import record_changes
+            record_changes(cur, [source, target])
             return entry_cnt
 
         total_entries = _pg_tx_exec(pg, _commit_merge)
@@ -1111,6 +1113,8 @@ def _pg_delete(args: dict, *, pg, state_dir) -> dict:
                 cur.execute("DELETE FROM public.topic_claim_evidence WHERE topic_id = %s", (topic_id,))
                 cur.execute("DELETE FROM public.topic_claims WHERE topic_id = %s", (topic_id,))
             cur.execute("DELETE FROM public.topics WHERE topic_id = %s", (topic_id,))
+            from ..yin_revisions import record_changes
+            record_changes(cur, [topic_id])
             return title, entry_count, legacy
 
         deleted = _pg_tx_exec(pg, _commit_delete)

@@ -80,3 +80,23 @@ ALTER TABLE public.topic_claims
 -- Last observation of a change in the claim's displayed fact payload.
 ALTER TABLE public.topic_claims
     ADD COLUMN IF NOT EXISTS recorded_payload_at TIMESTAMPTZ;
+
+-- Immutable E1 inputs (identifiers and content fingerprints only). A receipt
+-- belongs to one committed Yin version. No high-water mark across transactions.
+CREATE TABLE IF NOT EXISTS public.yin_topic_revisions (
+    revision_id      BIGSERIAL PRIMARY KEY,
+    topic_id         TEXT NOT NULL,
+    claim_id         TEXT NOT NULL,
+    revision_kind    TEXT NOT NULL,
+    fingerprint      TEXT NOT NULL,
+    qa_ids           BIGINT[] NOT NULL DEFAULT '{}'::bigint[],
+    successor_id     TEXT NOT NULL DEFAULT '',
+    recorded_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    consumed_version TEXT,
+    consumed_at      TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS yin_topic_revisions_latest_idx
+    ON public.yin_topic_revisions (topic_id, claim_id, revision_id DESC);
+CREATE INDEX IF NOT EXISTS yin_topic_revisions_pending_idx
+    ON public.yin_topic_revisions (revision_id) WHERE consumed_version IS NULL;
