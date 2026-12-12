@@ -1481,3 +1481,32 @@ def test_pg_echo_does_not_amplify_regular_claim(pg_pool, quote_source, restateme
                   (invalidation_id,correction_id,derived_kind,derived_id,source_memory_id,state)
                   VALUES ('oepg_inv','oepg_quote','topic',%s,'m1','rebuilt')""", (tid,))
         assert not rev.prepare(lease.connection).allowed
+
+
+def test_pg_raw_qa_restatement_flows_through_both_phases_to_yin(pg_pool, quote_source):
+    """Start before Phase 1, without manufacturing a matching Phase1Note."""
+    from v3core import topic_v2 as tv, yin_revisions as rev
+
+    tid, cid, label, _, change = quote_source
+    raw = label + "。"
+    change("""INSERT INTO conversation_stream(host,session_id,event_id,session_source,role,content)
+              VALUES ('oepg','quote_session','raw','desktop','user',%s)""", (raw,))
+    qid = _insert_qa(
+        pg_pool, source_id="qa_sync/oepg/quote_session/raw", session_id="quote_session",
+        turn_id=2, question=raw, answer="收到。", ts=datetime.now(timezone.utc),
+    )
+    worker = tv.TopicConsolidatorV2(embed_fn=_EMBED_FN)
+    with pg_pool.lease() as lease:
+        with rev.transaction(lease.connection) as cur:
+            dossiers, _ = tv._load_dossiers_from_pg_claims(
+                cur, [{"topic_id": tid, "title": "交付", "embedding": _EMBED_FN(label)}],
+            )
+            cur.execute("SELECT id, question, answer, timestamp FROM qa_pairs WHERE id=%s", (qid,))
+            qa = dict(zip(("id", "question", "answer", "timestamp"), cur.fetchone(), strict=True))
+            updated, _ = worker.consolidate_qa_stream([qa], dossiers)
+            tv._sync_dossiers_to_pg_claims(cur, updated)
+        batch = rev.prepare(lease.connection)
+        items = [json.loads(line) for line in batch.material.splitlines()]
+        assert [(row["claim"], row["kind"], row["qa_ids"], row["text"]) for row in items] == [
+            (cid, "legacy_user_restatement", [qid], label),
+        ]

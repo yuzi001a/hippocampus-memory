@@ -40,7 +40,7 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -215,6 +215,15 @@ class TopicClaim:
             updated_at=str(data.get("updated_at") or ""),
             effective_at=str(data.get("effective_at") or ""),
         )
+
+
+def _matches_claim(claim: TopicClaim, incoming: str) -> bool:
+    # The legacy seeder splits on 。 and drops that delimiter. Nothing else
+    # (in particular no substring of a rule) establishes a match.
+    text = claim.text.strip()
+    return incoming == text or (
+        claim.kind == "legacy_seed" and not text.endswith("。") and incoming == text + "。"
+    )
 
 
 @dataclass
@@ -1340,8 +1349,30 @@ class TopicConsolidatorV2:
 
         if self.llm_fn is not None:
             note = self._distill_with_llm(qa_id, question, answer, ts, candidates)
-            return (note, note is None)
-        return self._distill_deterministic(qa_id, question, answer, ts, qa_text, candidates), False
+            if note is None:
+                return None, True
+        else:
+            note = self._distill_deterministic(qa_id, question, answer, ts, qa_text, candidates)
+
+        # Keep the selected topic and operation. An acknowledgement or a
+        # shortened summary can lose the exception in a verbatim restatement.
+        # Only the complete user turn can identify a seed; Phase 2 still
+        # rejects ambiguous matches and Yin verifies the canonical user event.
+        if (
+            note.action == "attach" and note.update_type in ("add", "problem")
+            and note.claim_text
+            and (_TRIVIAL_NOISE_RE.fullmatch(note.claim_text) or note.claim_text in question)
+        ):
+            target = next((d for _, d in candidates if d.topic_id == note.target_topic_id), None)
+            matches = [c for c in target.current_claims if _matches_claim(c, question)] if target else []
+            if any(c.kind == "legacy_seed" for c in matches):
+                if len(matches) != 1:
+                    return None, False
+                # Use the seed spelling so the second ambiguity check also
+                # sees ordinary claims without the trailing delimiter.
+                effective = extract_explicit_effective_at(question, anchor_ts=ts) if self.auto_effective_at else ""
+                note = replace(note, claim_text=matches[0].text, effective_at=effective)
+        return note, False
 
     def _select_active_claims_for_prompt(
         self,
@@ -1865,14 +1896,7 @@ class TopicConsolidatorV2:
                 # A short phrase cannot support the conditions or negation
                 # around it. Never attach to the first of several equal claims.
                 incoming = note.claim_text.strip()
-                # The legacy seeder splits on 。 and drops that delimiter.
-                matches = [
-                    c for c in target.current_claims
-                    if incoming == c.text.strip() or (
-                        c.kind == "legacy_seed" and not c.text.strip().endswith("。")
-                        and incoming == c.text.strip() + "。"
-                    )
-                ]
+                matches = [c for c in target.current_claims if _matches_claim(c, incoming)]
                 if len(matches) == 1:
                     c = matches[0]
                     if note.evidence_qa_id > 0 and note.evidence_qa_id not in c.evidence_qa_ids:

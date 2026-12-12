@@ -935,3 +935,56 @@ def test_evidence_does_not_move_from_a_short_claim_to_a_longer_or_ambiguous_one(
     attach(new.text, 12)
     assert 12 not in target.active_qa_ids()
     assert len(target.current_claims) == 3
+
+
+def test_raw_legacy_confirmation_preserves_the_whole_user_statement():
+    """An acknowledgement or abbreviated distillation is not a new fact."""
+    label = "日常合并验证，紧急情况除外"
+    qa = {"id": 11, "question": label + "。", "answer": "收到。", "timestamp": _utc(1)}
+
+    def summarize(_):
+        return json.dumps({"action": "attach", "target_topic_id": "tid", "update_type": "add",
+                           "claim_text": "日常合并验证"})
+
+    for llm in (None, summarize):
+        worker = TopicConsolidatorV2(embed_fn=embed_text, llm_fn=llm)
+        docs = worker.seed_from_legacy_topics([{"topic_id": "tid", "title": "交付", "body": label}])
+        result, report = worker.consolidate_qa_stream([qa, qa], docs)
+        assert not report.failed_qa_ids
+        assert len(result) == 1
+        assert [(c.claim_id, c.text, c.evidence_qa_ids) for c in result[0].current_claims] == [
+            (docs[0].current_claims[0].claim_id, label, [11]),
+        ]
+
+
+def test_raw_legacy_confirmation_does_not_infer_support_from_partial_or_unrelated_turns():
+    from v3core.topic_v2 import TopicClaim
+
+    label = "只有负责人签字后才允许发布"
+    raw = {"id": 11, "question": label + "。", "answer": "收到。", "timestamp": _utc(1)}
+    old = TopicClaim("legacy", label, kind="legacy_seed")
+    target = TopicDossier("tid", "发布", current_claims=[old], embedding=embed_text(label))
+    worker = TopicConsolidatorV2(embed_fn=lambda _: target.embedding)
+    for question in ("允许发布", label + "？", "仅限内部，" + label):
+        result, _ = worker.consolidate_qa_stream([{**raw, "question": question}], [target])
+        assert not result[0].current_claims[0].evidence_qa_ids
+    other = worker.distill_qa({**raw, "answer": "新增独立事项"}, [target])
+    assert other.claim_text == "新增独立事项"
+    skip = TopicConsolidatorV2(embed_fn=embed_text, llm_fn=lambda _: '{"action":"skip"}')
+    assert skip.distill_qa(raw, [target]).action == "skip"
+    for kind, text in (("legacy_seed", label), ("fact", label), ("fact", label + "。")):
+        target.current_claims = [old, TopicClaim("another", text, kind=kind)]
+        result, _ = worker.consolidate_qa_stream([raw], [target])
+        assert not result[0].active_qa_ids()
+
+
+def test_raw_legacy_confirmation_cannot_inherit_an_assistant_only_date():
+    label = "日常合并验证，紧急情况除外"
+    worker = TopicConsolidatorV2(embed_fn=lambda _: [1.0], auto_effective_at=True)
+    docs = worker.seed_from_legacy_topics([{"topic_id": "tid", "title": "交付", "body": label}])
+    qa = {"id": 11, "question": label + "。", "timestamp": _utc(1),
+          "answer": "日常合并验证，自2027年1月1日生效。"}
+    worker.llm_fn = lambda _: json.dumps({"action": "attach", "target_topic_id": "tid",
+                                         "update_type": "add", "claim_text": "日常合并验证"})
+    note = worker.distill_qa(qa, docs)
+    assert note.claim_text == label and not note.effective_at
