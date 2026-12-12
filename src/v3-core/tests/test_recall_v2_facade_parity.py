@@ -535,7 +535,7 @@ class TestExplicitMemory:
         class _StubAMReader:
             def search_keyword(self, query, limit, *, read_context=None):
                 return list(am_kw_rows)
-            def search_vector(self, q_emb, limit, *, read_context=None):
+            def search_vector(self, q_emb, limit, *, read_context=None, query_text=""):
                 return list(am_vec_rows)
 
         _disable_optional_lanes(monkeypatch)

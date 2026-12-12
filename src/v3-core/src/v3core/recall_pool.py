@@ -2665,6 +2665,7 @@ def _recall_pool_impl(
     if not isinstance(_pg_pool, (PgPool, DeadlinePoolView)):
         _pg_pool = None
     _use_combined_qa = _pg_pool is not None
+    original_query = query
     scoped = limits_recall(read_context)
     explicit_reader = read_context if read_context is not None else ReadContext()
     if scoped:
@@ -3616,7 +3617,8 @@ def _recall_pool_impl(
                         _am_vec_reader_present = True
                         try:
                             _am_vec_rows = _am_reader_v.search_vector(
-                                q_emb, limit=max(rerank_top_n or 0, limit * 3), read_context=explicit_reader
+                                q_emb, limit=max(rerank_top_n or 0, limit * 3),
+                                read_context=explicit_reader, query_text=original_query,
                             )
                         except PrefetchDeadlineExceeded:
                             # A8 (G6B Slice B): record the lane timeout

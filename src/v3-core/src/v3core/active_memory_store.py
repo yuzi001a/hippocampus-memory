@@ -2749,23 +2749,34 @@ def _search_explicit_chunks(conn, emb, dim, limit, scope_filter, scope_params):
             return []
         cur.execute(
             f"""
-            WITH best_chunks AS (
-                SELECT DISTINCT ON (c.memory_id)
-                       c.memory_id, c.source_start, c.source_end,
+            WITH scored AS (
+                SELECT c.memory_id, c.chunk_index, c.source_start, c.source_end,
+                       c.source_sha256,
                        c.embedding <=> %s::vector AS distance
                   FROM {CHUNK_TABLE} c JOIN {_TABLE} m USING (memory_id)
                  WHERE m.status = 'active' AND m.embedding IS NOT NULL
                    AND c.embed_model = m.embed_model
                    AND vector_dims(c.embedding) = %s{scope_filter}
-                 ORDER BY c.memory_id, distance, c.chunk_index
+            ), best AS (
+                SELECT memory_id, MIN(distance) AS distance
+                  FROM scored
+                 GROUP BY memory_id
+                 ORDER BY distance, memory_id
+                 LIMIT %s
+            ), passages AS (
+                SELECT c.memory_id,
+                       json_agg(json_build_array(c.chunk_index, c.source_start, c.source_end,
+                                                 c.source_sha256, 1 - c.distance)
+                                ORDER BY c.distance, c.chunk_index) AS chunks
+                  FROM scored c JOIN best USING (memory_id)
+                 GROUP BY c.memory_id
             )
             SELECT m.memory_id, m.category, m.title, m.content, m.tags,
                    m.provenance, m.status, m.created_at, m.updated_at,
-                   m.embedding, m.embed_model, 1 - b.distance AS cosine,
-                   b.source_start, b.source_end
-              FROM best_chunks b JOIN {_TABLE} m USING (memory_id)
+                   m.embedding, m.embed_model, 1 - b.distance AS cosine, p.chunks
+              FROM best b JOIN {_TABLE} m USING (memory_id)
+                          JOIN passages p USING (memory_id)
              ORDER BY b.distance, m.memory_id
-             LIMIT %s
             """,
             (emb, dim, *scope_params, limit),
         )
@@ -2838,8 +2849,13 @@ class ActiveMemoryReader:
 
     def search_vector(
         self, q_emb: Iterable[float], limit: int = 20, *, read_context: Any = None,
+        query_text: str = "",
     ) -> list[dict[str, Any]]:
-        """Rank visible parents by their best parent or passage cosine."""
+        """Rank visible parents by cosine, then resolve their passage using query_text.
+
+        cosine remains the retrieval score. matched_cosine belongs to the
+        actual passage supplied to reranking and formatting.
+        """
         vec = list(q_emb) if q_emb is not None else []
         if not vec:
             return []
@@ -2911,20 +2927,39 @@ class ActiveMemoryReader:
         if not chunk_rows:
             return out
 
+        from .explicit_embedding import choose_explicit_passage, passage_phrases
+
         by_id = {row["memory_id"]: row for row in out}
+        passages = {}
         for raw in chunk_rows:
-            row = _row_to_dict(raw[:-2])
-            row["cosine"] = float(raw[-3])
-            start, end = raw[-2:]
+            row = _row_to_dict(raw[:-1])
+            chunks = raw[-1]
+            start, end = chunks[0][1:3]
             if not 0 <= start < end <= len(row["content"]):
                 continue
             current = by_id.get(row["memory_id"])
             if current is None or row["cosine"] >= current["cosine"]:
-                row["matched_content"] = row["content"][start:end]
-                row["matched_span"] = {"start": start, "end": end}
-                row["content_preview"] = row["matched_content"][:_PREVIEW_LEN]
                 by_id[row["memory_id"]] = row
-        return sorted(by_id.values(), key=lambda row: (-row["cosine"], row["memory_id"]))[:limit]
+                passages[row["memory_id"]] = chunks
+        result = sorted(by_id.values(), key=lambda row: (-row["cosine"], row["memory_id"]))[:limit]
+        phrases = passage_phrases(query_text)
+        for row in result:
+            chunks = passages.get(row["memory_id"])
+            if not chunks:
+                continue
+            index, start, end, _, cosine = choose_explicit_passage(
+                row["content"], chunks, phrases, deadline=self._deadline,
+            )
+            row["matched_content"] = row["content"][start:end]
+            row["matched_span"] = {"start": start, "end": end}
+            row["matched_cosine"] = float(cosine)
+            row["content_preview"] = row["matched_content"][:_PREVIEW_LEN]
+            logger.debug(
+                "explicit memory passage source_id=%s vector_chunk=%d matched_chunk=%d "
+                "retrieval_cosine=%.4f matched_cosine=%.4f",
+                row["memory_id"], chunks[0][0], index, row["cosine"], row["matched_cosine"],
+            )
+        return result
 
     def get_by_memory_id(self, memory_id: str) -> Optional[dict[str, Any]]:
         """One row (any status) or None — tests/lab only."""

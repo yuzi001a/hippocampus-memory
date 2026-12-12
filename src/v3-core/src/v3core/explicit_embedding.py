@@ -1,6 +1,8 @@
 """Token-aware vector projection for a single explicit memory."""
 from __future__ import annotations
 
+import hashlib
+import re
 from dataclasses import dataclass, replace
 
 from .embed_chunks import (
@@ -16,6 +18,66 @@ CHUNK_TABLE = "public.explicit_memory_embedding_chunks"
 REPRESENTATION_VERSION = "explicit-memory-v1"
 # Smaller passages improve the granularity of recall for a long source.
 _PASSAGE_TARGET = 2048
+
+# Keep identifiers whole, including hyphenated names. Han characters have
+# no reliable whitespace boundaries. Punctuation breaks a phrase.
+_UNIT = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*|[\u3400-\u9fff]|[^\s]")
+
+
+def passage_phrases(query: str) -> set[str]:
+    """Build bounded literal evidence from the original, unexpanded query."""
+    units = _UNIT.findall(query)
+    phrases = set()
+    for start in range(len(units)):
+        words = []
+        size = 0
+        for word in units[start:start + 8]:
+            if not word[0].isalnum():
+                break
+            words.append(word)
+            size += len(word)
+            if size < 6:
+                continue
+            # A bare word, repeated word or short conversational pair is weak.
+            # Accept a compound identifier, paired acronyms, or a longer phrase.
+            identifier = len(words) == 1 and ("-" in word or "_" in word)
+            acronyms = len(words) == 2 and all(w.isupper() and len(w) >= 3 for w in words)
+            phrase = len(words) >= 3 and (size >= 12 or any(not w.isascii() for w in words))
+            if identifier or ((acronyms or phrase) and len({w.casefold() for w in words}) >= 2):
+                phrases.add(" " + " ".join(words).casefold() + " ")
+                break
+        if len(phrases) >= 64:
+            break
+    return phrases
+
+
+def choose_explicit_passage(content: str, chunks, phrases: set[str], *, deadline=None):
+    """Return the unique best literal match, keeping the vector winner on ties.
+
+    Each chunk is (index, start, end, source hash, cosine), in vector order.
+    Only offsets from this parent can supply the selected text.
+    """
+    winner = chunks[0]
+    if not phrases or len(chunks) < 2:
+        return winner
+    best = winner
+    best_count = 0
+    for chunk in chunks:
+        if deadline is not None:
+            deadline.check(context="explicit passage selection")
+        _, start, end, digest, _ = chunk
+        if not 0 <= start < end <= len(content):
+            continue
+        text = content[start:end]
+        if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
+            continue
+        normalized = " " + " ".join(_UNIT.findall(text)).casefold() + " "
+        count = sum(phrase in normalized for phrase in phrases)
+        if count > best_count:
+            best, best_count = chunk, count
+        elif count == best_count:
+            best = winner
+    return best
 
 
 @dataclass(frozen=True)
