@@ -1051,3 +1051,77 @@ def test_pg_yin_preserves_intermediate_events_and_recovers_missing_mirror(
     assert prior_file.is_file() and "可以沿用" in prior_file.read_text(encoding="utf-8")
     assert "可以沿用" in observed[1] and "当前选择 RESTORE" not in observed[1]
     assert _revision_rows(pg_pool) == receipts
+
+
+def test_pg_yin_audit_distinguishes_pending_new_inherited_and_stale(pg_pool, tmp_path, monkeypatch):
+    from scripts.yin_revision_audit import audit
+
+    cfg = _test_pg_dict_config(tmp_path)
+    before = audit(_TEST_DSN)
+    first = _write_revision(pg_pool, "a", "PRIVATE_A")
+    original = _revision_rows(pg_pool)
+    a = original[0][0]
+    pending = audit(_TEST_DSN)
+    assert pending["pending"] == before["pending"] + 1
+    assert pending["delivered"] == before["delivered"]
+    assert pending["current_yin"] == before["current_yin"]
+    if not before["registered"]:
+        assert before["first_retained_delivered"] is None
+        assert pending["first_retained_delivered"] is False
+    assert _revision_rows(pg_pool) == original
+
+    _revision_client(monkeypatch, cfg, lambda _: f"PRIVATE_A【依据:R{a}】")
+    assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    _write_revision(pg_pool, "b", "PRIVATE_B")
+    b = _revision_rows(pg_pool)[-1][0]
+    _revision_client(
+        monkeypatch, cfg,
+        lambda _: f"合并【依据:R{a},R{b}】\n- 单独【依据:R{b}】\n- 暂时无法验证",
+    )
+    assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    report = audit(_TEST_DSN)
+    current = report["current_yin"]
+    assert current["history_matches"] and current["consumed"] == 1
+    assert current["consumed_utc"] and report["first_retained_delivered"] is True
+    assert current["cited"] == current["cited_still_valid"] == 2
+    assert current["cited_from_current_batch"] == current["cited_from_other_versions"] == 1
+    assert current["judgments"] == 3 and current["judgments_marked_unconfirmed"] == 1
+    assert current["judgments_with_citations"] == current["judgments_fully_linked_now"] == 2
+    assert current["cited_without_active_receipt"] == 0
+    encoded = json.dumps(report, ensure_ascii=False)
+    for private in (_MARKER, "PRIVATE_A", "同名主题", f"R{a}", "暂时无法验证", _EXTRA_TOPIC_PREFIX):
+        assert private not in encoded
+
+    _write_revision(pg_pool, "a", "CORRECTED", previous=first)
+    stale = audit(_TEST_DSN)["current_yin"]
+    assert stale["cited"] == 2 and stale["cited_still_valid"] == 1
+    assert stale["judgments_fully_linked_now"] == 1
+    assert stale["consumed"] == 1  # future work must not alter this receipt
+
+
+def test_pg_yin_audit_requires_real_same_topic_support_once_per_claim(pg_pool):
+    from scripts.yin_revision_audit import audit
+
+    base = audit(_TEST_DSN)["claims"]
+    first = _write_revision(pg_pool, "a", "A_ONE", padding=2)
+    second = _write_revision(pg_pool, "b", "B_TWO", padding=2)
+    t1, t2 = _EXTRA_TOPIC_PREFIX + "a", _EXTRA_TOPIC_PREFIX + "b"
+    q1, q2 = first.evidence_qa_ids[0], second.evidence_qa_ids[0]
+    with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO topic_claim_evidence (topic_id,claim_id,qa_id,relation) VALUES (%s,%s,%s,%s)",
+            [
+                (t1, first.claim_id, q2, "supports"),  # second real QA for the same claim
+                (t1, "padding_a", q1, "supports"),    # legitimate legacy support
+                (t1, "padding_b", q2, "supports"),    # wrong topic
+                (t2, "padding_b", q1, "refutes"),
+                (t2, "padding_b", -1, "supports"),    # missing QA parent
+            ],
+        )
+        lease.connection.commit()
+    counts = audit(_TEST_DSN)["claims"]
+    assert {k: counts[k] - base[k] for k in counts} == {
+        "active": 4, "with_qa": 3,
+        "legacy_seed": 2, "legacy_seed_with_qa": 1,
+        "nonlegacy": 2, "nonlegacy_with_qa": 2,
+    }
