@@ -704,7 +704,7 @@ def build_scenarios() -> list[AblationScenario]:
     for sid, query, old_rule, new_rule, title in corr_specs:
         qas = [
             _make_qa(1, 18, f"关于{title}最初怎么约定？", f"早期习惯采用 {old_rule}。", "s-c1"),
-            _make_qa(2, 1, f"我纠正一下{title}：以后一律改为什么？", f"明确纠正：禁止 {old_rule}，必须严格遵守 {new_rule}。", "s-c2"),
+            _make_qa(2, 1, f"我纠正一下{title}：禁止 {old_rule}，必须严格遵守 {new_rule}。", "收到。", "s-c2"),
         ]
         topic = _make_topic(
             f"t_{sid}",

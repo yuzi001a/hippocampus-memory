@@ -3367,6 +3367,17 @@ class V3Core:
                 deadline=deadline, **scope_args,
             )
 
+    def _direct_user_fact_context(self, query, *, deadline=None, max_chars=None) -> str | None:
+        """Return None for ordinary recall, or a complete budgeted answer (possibly empty)."""
+        from .user_facts import fact_query
+        if not fact_query(query):
+            return None
+        from .recall_pool import direct_user_fact
+        fact = direct_user_fact(query, self.pg, self.config, deadline=deadline)
+        if fact is None:
+            return None
+        return format_scoped_recall([fact.to_dict()], max_chars, config=self.config)
+
     def prefetch_to_context_block(self, query: str, session_id: str = "",
                                     max_chars: int | None = None, *, deadline=None,
                                     read_context: ReadContext | None = None) -> str:
@@ -3396,6 +3407,9 @@ class V3Core:
         if read_context is not None:
             hits = self.prefetch(query, limit=8, deadline=deadline, read_context=read_context)
             return format_scoped_recall(hits, max_chars, config=config)
+        direct = self._direct_user_fact_context(query, deadline=deadline, max_chars=max_chars)
+        if direct is not None:
+            return direct
         dedupe_context = None
         dedupe_snapshot = None
         legacy_given = None
@@ -4274,6 +4288,12 @@ class V3Core:
                 return self.prefetch_to_context_block(
                     query, session_id, deadline=deadline, read_context=read_context
                 )
+            # A direct self-query can be answered from committed user evidence
+            # alone. Leave the session's first-round notes and tail for the next
+            # ordinary query so old assistant guesses cannot contradict it.
+            direct = self._direct_user_fact_context(query, deadline=deadline)
+            if direct is not None:
+                return direct
             if strategy is not None:
                 # 临时策略, 不影响 injector 内部缓存
                 inj = MemoryInjector(self, strategy=strategy)

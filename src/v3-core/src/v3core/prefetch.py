@@ -5,6 +5,7 @@ import logging
 from typing import Any
 from .types import DEFAULT_CATEGORIES
 from .memory_scope import ReadContext, recall_read_context
+from .user_facts import FACT_TOPICS, fact_query
 from ._deadline import PrefetchDeadlineExceeded, bind_store_deadline, coerce_deadline
 from .recall_v2.contracts import DropReasonCode, CandidateEventType
 
@@ -498,7 +499,10 @@ def prefetch_to_context_block(query: str, limit: int = 5, config: dict | None = 
     results = prefetch(query, limit, config, card_index, pg, q_emb,
                        **prefetch_kwargs)
     profile = config if config is not None else getattr(core, "config", None)
-    if recall_read_context(profile) is not None:
+    if recall_read_context(profile) is not None or (
+        len(results) == 1 and fact_query(query)
+        and str(results[0].get("source_id") or "").removeprefix("topic_") in FACT_TOPICS
+    ):
         return format_scoped_recall(results, max_chars, config=profile)
     # Resolve the trace instance that the engine published (if any).
     # ``trace_holder`` is populated by the engine on the success
