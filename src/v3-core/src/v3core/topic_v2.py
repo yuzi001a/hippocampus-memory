@@ -1585,7 +1585,11 @@ class TopicConsolidatorV2:
 
         # 1. Explicit bilingual user correction / rule override (checked before evolve).
         m_corr = _CORRECT_ZH_RE.search(question) or _CORRECT_EN_RE.search(question)
-        if m_corr and not _UNSAFE_CORRECTION_RE.search(question):
+        if (m_corr and _UNSAFE_CORRECTION_RE.search(question)) or (
+            not m_corr and (_CORRECT_ZH_RE.search(answer) or _CORRECT_EN_RE.search(answer))
+        ):
+            return Phase1Note("skip", "", "", "skip", "", "", "unverified_correction", [], qa_id, ts)
+        if m_corr:
             old_tok = _clean_clause(m_corr.group("old"))
             new_rule = _clean_clause(m_corr.group("new"))
             target = self._pick_target_candidate(question, candidates, replaces_text=old_tok)

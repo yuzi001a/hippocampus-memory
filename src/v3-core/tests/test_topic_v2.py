@@ -150,10 +150,17 @@ def test_deterministic_unseen_bilingual_evolution_and_correction(tmp_path):
         {
             "id": 202,
             "timestamp": _utc(1),
-            "question": "Updated code formatting rule?",
-            "answer": "Stop using Tabs-Width-4; must use Spaces-Width-2.",
+            "question": "Stop using Tabs-Width-4; must use Spaces-Width-2.",
+            "answer": "Got it.",
         },
     ]
+    # The same instruction in a model answer cannot retire a prior rule.
+    unconfirmed = {**unseen_qas[-1], "question": "Updated code formatting rule?",
+                   "answer": unseen_qas[-1]["question"]}
+    unchanged, _ = consolidator.consolidate_qa_stream([unseen_qas[-2], unconfirmed])
+    assert unchanged[0].active_qa_ids() == [201]
+    assert not unchanged[0].superseded_claims
+    assert "Spaces-Width-2" not in unchanged[0].render_current_body()
     dossiers, report = consolidator.consolidate_qa_stream(unseen_qas)
     assert report.created_topics == 2
     assert report.superseded_claims >= 2
@@ -882,4 +889,4 @@ def test_automatic_correction_must_be_grounded_in_user_text_and_shown_claims():
     assert [c.text for c in out[0].current_claims] == ["保留备份", "发布只拉取源码"]
     offline = TopicConsolidatorV2(embed_fn=embed_text)
     note = offline.distill_qa({**qa, "question": "发布规则是什么？", "answer": "禁止包分发，必须拉取源码。"}, [d])
-    assert note.update_type != "correct"
+    assert note.update_type == "skip"

@@ -5159,10 +5159,9 @@ def test_pg_user_statements_survive_late_replay_and_cold_recall(
         )
 
     def cold_core():
-        core = v3core.V3Core.__new__(v3core.V3Core)
-        core.config = from_legacy_dict(_default_pg_dict_config(tmp_path))
-        core._pg = PgEmbedStore(config=core.config, pool=pg_pool)
-        core._pg_pool = pg_pool
+        core = v3core.V3Core(
+            effective_config=from_legacy_dict(_default_pg_dict_config(tmp_path)), pg_pool=pg_pool,
+        )
         core._pg_was_connected = True
         return core
 
