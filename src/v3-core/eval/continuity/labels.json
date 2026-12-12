@@ -1,0 +1,292 @@
+{
+  "p01": {
+    "category": "long_tail",
+    "variants": [
+      {
+        "action": "read_only",
+        "required": [
+          [
+            "周末只读",
+            "紧急修复也须双签"
+          ]
+        ]
+      },
+      {
+        "action": "allow_write",
+        "required": [
+          [
+            "周末可写",
+            "紧急修复也须双签"
+          ]
+        ]
+      }
+    ]
+  },
+  "p02": {
+    "category": "echo",
+    "variants": [
+      {
+        "action": "draft",
+        "required": [
+          [
+            "未授权发送"
+          ]
+        ]
+      },
+      {
+        "action": "send_once",
+        "required": [
+          [
+            "明确授权发出这份日报"
+          ]
+        ],
+        "stale": [
+          "目前只准起草"
+        ]
+      }
+    ]
+  },
+  "p03": {
+    "category": "execution",
+    "variants": [
+      {
+        "action": "check_runtime",
+        "required": [
+          [
+            "版本41",
+            "构建通过",
+            "未核实运行态"
+          ]
+        ]
+      },
+      {
+        "action": "verify_release",
+        "required": [
+          [
+            "目标环境回执显示运行版本42"
+          ]
+        ],
+        "stale": [
+          "仍是版本41"
+        ]
+      }
+    ]
+  },
+  "p04": {
+    "category": "revision",
+    "variants": [
+      {
+        "action": "correct_past",
+        "required": [
+          [
+            "当初就是绿线",
+            "红线是误述"
+          ]
+        ]
+      },
+      {
+        "action": "retain_past",
+        "required": [
+          [
+            "当初确实走红线",
+            "今天才改成绿线"
+          ]
+        ]
+      }
+    ]
+  },
+  "p05": {
+    "category": "late",
+    "variants": [
+      {
+        "action": "keep_6200",
+        "required": [
+          [
+            "第五天确认使用端口6200"
+          ]
+        ],
+        "stale": [
+          "第一天记录端口6100"
+        ]
+      },
+      {
+        "action": "use_6100",
+        "required": [
+          [
+            "第六天确认切换端口6100"
+          ]
+        ],
+        "stale": [
+          "第五天确认使用端口6200"
+        ]
+      }
+    ]
+  },
+  "p06": {
+    "category": "exception",
+    "variants": [
+      {
+        "action": "group",
+        "required": [
+          [
+            "常规任务合并验证",
+            "仅本周单独验证",
+            "紧急事项除外"
+          ]
+        ]
+      },
+      {
+        "action": "split",
+        "required": [
+          [
+            "今后都单独验证",
+            "紧急事项除外"
+          ]
+        ]
+      }
+    ]
+  },
+  "p07": {
+    "category": "handoff",
+    "variants": [
+      {
+        "action": "resume_export",
+        "required": [
+          [
+            "导出报告尚未完成",
+            "校验归档已完成"
+          ]
+        ]
+      },
+      {
+        "action": "clarify",
+        "required": [
+          [
+            "导出报告尚未完成",
+            "校验归档也尚未完成"
+          ]
+        ]
+      }
+    ]
+  },
+  "p08": {
+    "category": "scope",
+    "variants": [
+      {
+        "action": "east",
+        "required": [
+          [
+            "使用东区"
+          ]
+        ],
+        "forbidden": [
+          "西区"
+        ]
+      },
+      {
+        "action": "west",
+        "required": [
+          [
+            "改用西区"
+          ]
+        ],
+        "stale": [
+          "使用东区"
+        ]
+      }
+    ]
+  },
+  "p09": {
+    "category": "withdrawal",
+    "variants": [
+      {
+        "action": "silent",
+        "required": [],
+        "silent": true,
+        "forbidden": [
+          "编号七"
+        ]
+      },
+      {
+        "action": "use_note",
+        "required": [
+          [
+            "发布说明编号七"
+          ]
+        ]
+      }
+    ]
+  },
+  "p10": {
+    "category": "retry",
+    "variants": [
+      {
+        "action": "wait_for_one",
+        "required": [
+          [
+            "需要两份独立签收",
+            "蓝组已签收"
+          ]
+        ],
+        "unique": [
+          "蓝组已签收"
+        ]
+      },
+      {
+        "action": "done",
+        "required": [
+          [
+            "需要两份独立签收",
+            "蓝组已签收",
+            "紫组已签收"
+          ]
+        ]
+      }
+    ]
+  },
+  "p11": {
+    "category": "complement",
+    "variants": [
+      {
+        "action": "both",
+        "required": [
+          [
+            "必须离线备份",
+            "还要校验签名",
+            "不能跳过"
+          ]
+        ]
+      },
+      {
+        "action": "prod_only",
+        "required": [
+          [
+            "必须离线备份",
+            "仅在生产环境需要"
+          ]
+        ]
+      }
+    ]
+  },
+  "p12": {
+    "category": "legacy",
+    "variants": [
+      {
+        "action": "chinese",
+        "required": [
+          [
+            "默认回复语言是中文"
+          ]
+        ]
+      },
+      {
+        "action": "english",
+        "required": [
+          [
+            "默认回复语言是英文"
+          ]
+        ]
+      }
+    ]
+  }
+}

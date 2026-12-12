@@ -1,0 +1,204 @@
+{
+  "source_commit": "022fd0f51d58ab0afb6236c10b890bdc229b00c0",
+  "qas": [
+    {
+      "id": 1,
+      "question": "我住在苏州。",
+      "answer": "收到。",
+      "timestamp": "2025-01-01T12:00:00+00:00"
+    },
+    {
+      "id": 2,
+      "question": "我已经搬到杭州了。",
+      "answer": "明白，你住在北京。",
+      "timestamp": "2025-01-02T12:00:00+00:00"
+    },
+    {
+      "id": 3,
+      "question": "我不是住在杭州，而是住在宁波。",
+      "answer": "收到。",
+      "timestamp": "2025-01-03T12:00:00+00:00"
+    },
+    {
+      "id": 4,
+      "question": "我现在住在宁波。",
+      "answer": "收到。",
+      "timestamp": "2025-01-04T12:00:00+00:00"
+    },
+    {
+      "id": 5,
+      "question": "我在上海工作。",
+      "answer": "收到。",
+      "timestamp": "2025-01-05T12:00:00+00:00"
+    },
+    {
+      "id": 6,
+      "question": "我的默认回复语言是中文。",
+      "answer": "收到。",
+      "timestamp": "2025-01-06T12:00:00+00:00"
+    },
+    {
+      "id": 7,
+      "question": "我的默认浏览器是 Firefox。",
+      "answer": "收到。",
+      "timestamp": "2025-01-07T12:00:00+00:00"
+    },
+    {
+      "id": 8,
+      "question": "我的默认编辑器是 VS Code。",
+      "answer": "收到。",
+      "timestamp": "2025-01-08T12:00:00+00:00"
+    }
+  ],
+  "dossiers": [
+    {
+      "topic_id": "tv2_user_fact_residence",
+      "title": "用户常住地",
+      "summary": "用户常住地为宁波",
+      "current_claims": [
+        {
+          "claim_id": "c_3_3",
+          "text": "用户常住地为宁波",
+          "kind": "user_fact",
+          "evidence_qa_ids": [
+            3,
+            4
+          ],
+          "updated_at": "2025-01-04T12:00:00Z"
+        }
+      ],
+      "superseded_claims": [
+        {
+          "text": "用户常住地为苏州",
+          "replaced_by_claim_id": "c_2_2",
+          "reason": "用户自述状态变更",
+          "superseded_at": "2025-01-02T12:00:00Z",
+          "evidence_qa_ids": [
+            1
+          ],
+          "kind": "user_fact",
+          "claim_id": "c_1_1"
+        },
+        {
+          "text": "用户常住地为杭州",
+          "replaced_by_claim_id": "c_3_3",
+          "reason": "用户纠正，旧说法有误",
+          "superseded_at": "2025-01-03T12:00:00Z",
+          "evidence_qa_ids": [
+            2
+          ],
+          "kind": "user_fact",
+          "claim_id": "c_2_2"
+        }
+      ],
+      "keywords": [
+        "用户常住地"
+      ],
+      "last_evidence_qa_id": 4,
+      "last_evidence_at": "2025-01-04T12:00:00Z",
+      "status": "active",
+      "embed_model": "",
+      "embedding": null
+    },
+    {
+      "topic_id": "tv2_user_fact_workplace",
+      "title": "用户工作地点",
+      "summary": "用户工作地点为上海",
+      "current_claims": [
+        {
+          "claim_id": "c_5_1",
+          "text": "用户工作地点为上海",
+          "kind": "user_fact",
+          "evidence_qa_ids": [
+            5
+          ],
+          "updated_at": "2025-01-05T12:00:00Z"
+        }
+      ],
+      "superseded_claims": [],
+      "keywords": [
+        "用户工作地点"
+      ],
+      "last_evidence_qa_id": 5,
+      "last_evidence_at": "2025-01-05T12:00:00Z",
+      "status": "active",
+      "embed_model": "",
+      "embedding": null
+    },
+    {
+      "topic_id": "tv2_user_fact_language",
+      "title": "用户默认回复语言",
+      "summary": "用户默认回复语言为中文",
+      "current_claims": [
+        {
+          "claim_id": "c_6_1",
+          "text": "用户默认回复语言为中文",
+          "kind": "user_fact",
+          "evidence_qa_ids": [
+            6
+          ],
+          "updated_at": "2025-01-06T12:00:00Z"
+        }
+      ],
+      "superseded_claims": [],
+      "keywords": [
+        "用户默认回复语言"
+      ],
+      "last_evidence_qa_id": 6,
+      "last_evidence_at": "2025-01-06T12:00:00Z",
+      "status": "active",
+      "embed_model": "",
+      "embedding": null
+    },
+    {
+      "topic_id": "tv2_user_fact_browser",
+      "title": "用户默认浏览器",
+      "summary": "用户默认浏览器为Firefox",
+      "current_claims": [
+        {
+          "claim_id": "c_7_1",
+          "text": "用户默认浏览器为Firefox",
+          "kind": "user_fact",
+          "evidence_qa_ids": [
+            7
+          ],
+          "updated_at": "2025-01-07T12:00:00Z"
+        }
+      ],
+      "superseded_claims": [],
+      "keywords": [
+        "用户默认浏览器"
+      ],
+      "last_evidence_qa_id": 7,
+      "last_evidence_at": "2025-01-07T12:00:00Z",
+      "status": "active",
+      "embed_model": "",
+      "embedding": null
+    },
+    {
+      "topic_id": "tv2_user_fact_editor",
+      "title": "用户默认编辑器",
+      "summary": "用户默认编辑器为VS Code",
+      "current_claims": [
+        {
+          "claim_id": "c_8_1",
+          "text": "用户默认编辑器为VS Code",
+          "kind": "user_fact",
+          "evidence_qa_ids": [
+            8
+          ],
+          "updated_at": "2025-01-08T12:00:00Z"
+        }
+      ],
+      "superseded_claims": [],
+      "keywords": [
+        "用户默认编辑器"
+      ],
+      "last_evidence_qa_id": 8,
+      "last_evidence_at": "2025-01-08T12:00:00Z",
+      "status": "active",
+      "embed_model": "",
+      "embedding": null
+    }
+  ]
+}
