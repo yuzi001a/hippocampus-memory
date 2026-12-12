@@ -1324,3 +1324,160 @@ def test_pg_legacy_quote_optional_lookup_does_not_abort_timeline(pg_pool, quote_
         finally:
             conn.rollback()
             conn.autocommit = prior
+
+
+@pytest.fixture
+def restatement(pg_pool, quote_source):
+    """Pass synthesized phase-one results through the real phase-two writer."""
+    from v3core import topic_v2 as tv
+    from v3core.yin_revisions import transaction
+
+    tid, cid, label, _, change = quote_source
+    worker = tv.TopicConsolidatorV2(embed_fn=lambda _: [])
+
+    def append(event, session="s1", *, question=None, role="user", origin="desktop",
+               earlier=False, correct=False, only_entry=False, full_stop=False):
+        sid = "oepg_again_" + session
+        words = "临时调整为逐项验证" if correct else label
+        question = words + "。" if question is None else question
+        with pg_pool.lease() as lease, transaction(lease.connection) as cur:
+            cur.execute("SELECT NOW() - %s * INTERVAL '1 day'", (1 if earlier else 0,))
+            stamp = cur.fetchone()[0]
+            cur.execute(
+                """INSERT INTO conversation_stream(host,session_id,event_id,session_source,role,content,timestamp)
+                   VALUES ('oepg',%s,%s,%s,%s,%s,%s)""", (sid, event, origin, role, question, stamp),
+            )
+            cur.execute(
+                """INSERT INTO qa_pairs(source_id,session_id,question,answer,timestamp)
+                   VALUES (%s,%s,%s,%s,%s) RETURNING id""",
+                (f"qa_sync/oepg/{sid}/{event}", sid, question, words, stamp),
+            )
+            qid = cur.fetchone()[0]
+            if only_entry:
+                cur.execute("INSERT INTO topic_entries(topic_id,source_qa_id) VALUES (%s,%s)", (tid, qid))
+            else:
+                dossiers, _ = tv._load_dossiers_from_pg_claims(cur, [{"topic_id": tid, "title": "交付"}])
+                note = tv.Phase1Note(
+                    "attach", tid, "交付", "correct" if correct else "add", words + ("。" if full_stop else ""), "", "", [],
+                    qid, stamp.isoformat(), replaces_claim_ids=(cid,) if correct else (),
+                )
+                assert worker.apply_note(note, dossiers) is dossiers[0]
+                tv._sync_dossiers_to_pg_claims(cur, dossiers)
+            return qid
+
+    try:
+        yield append
+    finally:
+        change("DELETE FROM conversation_stream WHERE host='oepg' AND session_id LIKE %s", ("oepg_again_%",))
+        change("DELETE FROM qa_pairs WHERE source_id LIKE %s", ("qa_sync/oepg/oepg_again_%",))
+
+
+def test_pg_restatement_delivered_once_per_session_and_retracted(pg_pool, tmp_path, monkeypatch, quote_source, restatement):
+    from v3core import yin_revisions as rev
+
+    tid, cid, label, _, change = quote_source
+    change("DELETE FROM topic_entries WHERE topic_id=%s", (tid,))
+    qid = restatement("first", full_stop=True)
+    rows = _revision_rows(pg_pool)
+    assert len(rows) == 1 and rows[0][1:4] == (cid, "active", [qid])
+    cfg = _test_pg_dict_config(tmp_path)
+    received = []
+
+    def generate(prompt):
+        items = [json.loads(line) for line in prompt.splitlines() if line.startswith('{"claim"')]
+        matched = next(item for item in items if item["claim"] == cid and "ref" in item)
+        received.append(matched)
+        return "保留例外【依据:" + matched["ref"] + "】"
+
+    _revision_client(monkeypatch, cfg, generate)
+    assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    from scripts.yin_revision_audit import audit
+
+    report = audit(_TEST_DSN)
+    assert report["verified_legacy_user_quotes"] == 0
+    assert report["verified_legacy_restatements"] == report["current_yin"]["cited_legacy_restatements"] == 1
+    first, = received
+    assert first["kind"] == "legacy_user_restatement" and first["text"] == label
+    assert first["qa_ids"] == [qid] and first["spoken_at"] and first["user_sessions"] == 1
+    assert "oepg_again" not in str(first)
+    restatement("repeat")
+    restatement("echo", "s2", question="你刚才说的是什么")
+    with pg_pool.lease() as lease:
+        assert rev.prepare(lease.connection).events == ()
+    assert len(_revision_rows(pg_pool)) == 1
+
+    q2 = restatement("again", "s2")
+    assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    last = received[-1]
+    assert last["qa_ids"] == [qid, q2] and last["user_sessions"] == 2
+    hit = [{"content": "- 当前依据【依据:" + last["ref"] + "】"}]
+    with pg_pool.lease() as lease:
+        assert rev.filter_recalled(lease.connection, hit) == hit
+    restatement("correct", "s3", correct=True)
+    with pg_pool.lease() as lease:
+        assert not rev.filter_recalled(lease.connection, hit)
+        corrected = rev.prepare(lease.connection)
+        assert label not in corrected.material and "临时调整" in corrected.material
+        assert last["ref"] not in corrected.previous
+
+
+def test_pg_restatement_separates_historical_from_new_and_checks_during_generation(pg_pool, quote_source, restatement):
+    from v3core import yin_revisions as rev
+
+    tid, cid, _, historic, change = quote_source
+    with pg_pool.lease() as lease:
+        initial = rev.prepare(lease.connection)
+        quote = json.loads(initial.material)
+        assert quote["kind"] == "legacy_user_quote" and quote["qa_ids"] == [historic]
+        with rev.transaction(lease.connection) as cur:
+            initial.confirm(cur, "old")
+        qid = restatement("later")
+        proposal = rev.prepare(lease.connection)
+        item = json.loads(proposal.material)
+        assert item["claim"] == cid and item["qa_ids"] == [qid]
+        assert item["kind"] == "legacy_user_restatement"
+        assert item["spoken_at"] > quote["spoken_at"]
+        change("DELETE FROM topic_claim_evidence WHERE topic_id=%s AND qa_id=%s", (tid, qid))
+        with pytest.raises(rev.RevisionConflict, match="source_changed"), rev.transaction(lease.connection) as cur:
+            proposal.confirm(cur, "stale")
+        restored = rev.prepare(lease.connection)
+        assert int(item["ref"][1:]) not in restored.allowed
+        assert "legacy_user_quote" in restored.material and "legacy_user_restatement" not in restored.material
+
+
+@pytest.mark.parametrize("opts", [
+    {"question": "你刚才说的是什么"}, {"question": "只在小组内部，日常合并验证，紧急情况除外"},
+    {"role": "assistant"}, {"origin": "cron"}, {"origin": None}, {"earlier": True}, {"only_entry": True},
+])
+def test_pg_restatement_requires_later_direct_user_turn_and_support(pg_pool, quote_source, restatement, opts):
+    from v3core import yin_revisions as rev
+
+    tid, _, _, _, change = quote_source
+    change("DELETE FROM topic_entries WHERE topic_id=%s", (tid,))
+    restatement("invalid", **opts)
+    with pg_pool.lease() as lease:
+        assert not rev.prepare(lease.connection).events
+    assert not _revision_rows(pg_pool)
+
+
+def test_pg_echo_does_not_amplify_regular_claim(pg_pool, quote_source, restatement):
+    from v3core import yin_revisions as rev
+
+    tid, _, _, _, change = quote_source
+    change("UPDATE topic_claims SET kind='fact' WHERE topic_id=%s", (tid,))
+    original = restatement("initial", question="这件事怎么办")
+    with pg_pool.lease() as lease:
+        first = rev.prepare(lease.connection)
+        item = json.loads(first.material)
+        assert item["qa_ids"] == [original] and item["user_sessions"] == 0
+        with rev.transaction(lease.connection) as cur:
+            first.confirm(cur, "primary")
+        restatement("echo", "s2", question="请再说一遍")
+        assert not rev.prepare(lease.connection).events
+        direct = restatement("direct", "s3")
+        now = json.loads(rev.prepare(lease.connection).material)
+        assert now["qa_ids"] == [direct] and now["user_sessions"] == 1
+        change("""INSERT INTO derived_memory_invalidations
+                  (invalidation_id,correction_id,derived_kind,derived_id,source_memory_id,state)
+                  VALUES ('oepg_inv','oepg_quote','topic',%s,'m1','rebuilt')""", (tid,))
+        assert not rev.prepare(lease.connection).allowed

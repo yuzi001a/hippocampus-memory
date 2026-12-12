@@ -1864,7 +1864,15 @@ class TopicConsolidatorV2:
             if note.claim_text:
                 # A short phrase cannot support the conditions or negation
                 # around it. Never attach to the first of several equal claims.
-                matches = [c for c in target.current_claims if note.claim_text.strip() == c.text.strip()]
+                incoming = note.claim_text.strip()
+                # The legacy seeder splits on 。 and drops that delimiter.
+                matches = [
+                    c for c in target.current_claims
+                    if incoming == c.text.strip() or (
+                        c.kind == "legacy_seed" and not c.text.strip().endswith("。")
+                        and incoming == c.text.strip() + "。"
+                    )
+                ]
                 if len(matches) == 1:
                     c = matches[0]
                     if note.evidence_qa_id > 0 and note.evidence_qa_id not in c.evidence_qa_ids:
