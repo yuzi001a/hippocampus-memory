@@ -490,6 +490,50 @@ def test_phase3b_pre_compress_saves_checkpoint_and_on_tool_result_is_fail_open(t
     assert provider.on_tool_result("pytest", "AssertionError", is_error=True) == ""
 
 
+@pytest.mark.parametrize("tool", ["v3_store", "v3_add"])
+def test_session_writes_use_the_current_hermes_owner(tool):
+    import json
+
+    writes = []
+
+    def store(*args, **kwargs):
+        writes.append(kwargs.get("provenance"))
+        return SimpleNamespace(success=True, durable=True, durable_store="explicit_memories")
+
+    core = SimpleNamespace(config={}, pg_pool=object(), _active_session_id="stale", store_card=store)
+    provider = _provider(core=core)
+    args = {"category": "note", "title": "same", "content": "same", "scope": "session"}
+    assert not json.loads(provider.handle_tool_call(tool, args))["durable"]
+    provider._current_session_id = "one"
+    assert json.loads(provider.handle_tool_call(tool, args))["success"]
+    assert json.loads(provider.handle_tool_call(tool, args, session_id="two"))["success"]
+    mismatch = provider.handle_tool_call(tool, {**args, "session_id": "other"})
+    assert json.loads(mismatch)["error"] == "SCOPE_OWNERSHIP_CONFLICT"
+    assert "session_id" not in args
+    assert writes == [
+        {"scope": "session", "session_id": "one"},
+        {"scope": "session", "session_id": "two"},
+    ]
+
+
+def test_hermes_scoped_add_never_mirrors_into_shared_handbook(monkeypatch):
+    import json
+    from v3core.tools import write_tool
+
+    def store(*args, **kwargs):
+        assert kwargs["scope"] == "session" and kwargs["session_id"] == "one"
+        return SimpleNamespace(success=True, durable=True, durable_store="explicit_memories")
+
+    monkeypatch.setattr(write_tool, "_build_handbook_manager", lambda *_: pytest.fail("shared copy"))
+    provider = _provider(core=SimpleNamespace(config={}, pg_pool=object(), store_card=store))
+    result = json.loads(provider.handle_tool_call("v3_add", {
+        "category": "note", "title": "same", "content": "same", "scope": "session",
+        "to_handbook": True, "handbook_key": "key",
+    }, session_id="one"))
+    assert result["durable"] and result["status"] == "DERIVED_WARNING"
+    assert result["handbook"] == "failed" and result["warnings"]
+
+
 def test_hermes_provider_crl_active_session_sync(tmp_path: Path):
     """V3HermesProvider syncs _current_session_id to core._active_session_id across v3_manage -> v3_get."""
     import json

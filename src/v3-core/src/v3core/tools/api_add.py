@@ -80,6 +80,7 @@ V3_ADD_SCHEMA = {
             "scope": {"type": "string", "enum": ["global", "project", "agent", "session"], "description": "optional visibility scope (global/project/agent/session)"},
             "project_id": {"type": "string", "description": "optional project boundary identifier (required when scope='project')"},
             "agent_id": {"type": "string", "description": "optional agent boundary identifier (required when scope='agent')"},
+            "session_id": {"type": "string", "description": "Session owner for scope='session'. Hermes uses the current session."},
         },
         "required": ["category", "title", "content"],
     },

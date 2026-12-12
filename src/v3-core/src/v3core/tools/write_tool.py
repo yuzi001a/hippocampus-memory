@@ -242,7 +242,13 @@ def handle_hm_write(args: dict, **kw) -> str:
 
         # -- Step 2: Optionally write to handbook (派生副作用 — 失败仅 warning) --
 
-        if to_handbook:
+        if to_handbook and str(provenance.get("scope", "global")).strip().lower() != "global":
+            # The handbook has no per-owner visibility filter.
+            response["handbook"] = "failed"
+            warnings.append("Scoped memory saved without a copy in the shared handbook")
+            if response["status"] == "DURABLE_COMMITTED":
+                response["status"] = "DERIVED_WARNING"
+        elif to_handbook:
             try:
                 h = _build_handbook_manager(kw.get("effective_config"))
                 h_result = h.set(handbook_key, title, content, tags=tags)

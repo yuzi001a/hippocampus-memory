@@ -4101,6 +4101,84 @@ def test_pg16_phase4_shared_brain_and_configurable_dim(
         lease.connection.commit()
 
 
+def test_pg_create_deduplicates_only_within_the_same_owner(pg_pool: PgPool):
+    from v3core.active_memory_store import (
+        ActiveMemoryReader, ActiveMemoryWriter, REQUIRED_CORRECTION_AUTHORITY, derive_memory_id,
+    )
+    from v3core.memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ReadContext
+
+    writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+    title = "tv2ScopedCreateIdentity"
+    payload = ("note", title, "same text")
+    project = {"scope": "project", "project_id": "alpha"}
+    other = {**project, "project_id": "beta"}
+
+    def visible(project_id):
+        reader = ActiveMemoryReader(pool=pg_pool)
+        ctx = ReadContext(project_id=project_id, include_scopes=("project",))
+        return [r["memory_id"] for r in reader.search_keyword(title, read_context=ctx)]
+
+    try:
+        a = writer.create(*payload, provenance=project)
+        b = writer.create(*payload, provenance=other)
+        assert a.success and b.success and a.memory_id != b.memory_id
+        retry = writer.create(*payload, provenance={
+            "scope": " PROJECT ", "project_id": " alpha ", "host": "other", "session_id": "new",
+        })
+        assert retry.status == "DEDUPLICATED" and retry.memory_id == a.memory_id
+        assert visible("alpha") == [a.memory_id]
+        assert visible("beta") == [b.memory_id]
+        for key in ("source_id", "memory_id"):
+            conflict = writer.create(*payload, provenance=other, **{key: a.memory_id})
+            assert not conflict.success and not conflict.durable and conflict.record is None
+            assert conflict.error == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+        global_row = writer.create(*payload)
+        assert global_row.success and global_row.memory_id == derive_memory_id(*payload, [])
+        assert writer.create(*payload, provenance={"scope": "global"}).status == "DEDUPLICATED"
+        ids = {a.memory_id, b.memory_id, global_row.memory_id}
+        for scope in ("agent", "session"):
+            for owner in ("alpha", "beta"):
+                prov = {"scope": scope, f"{scope}_id": owner}
+                row = writer.create(*payload, provenance=prov)
+                assert row.success and row.memory_id not in ids
+                ids.add(row.memory_id)
+                assert writer.create(*payload, provenance=prov).status == "DEDUPLICATED"
+
+        # Before scoped IDs an existing project could occupy the global hash.
+        old = ("note", title, "legacy")
+        legacy_id = derive_memory_id(*old, [])
+        assert writer.create(*old, memory_id=legacy_id, provenance=project).success
+        retry = writer.create(*old, provenance=project)
+        assert retry.memory_id == legacy_id and retry.status == "DEDUPLICATED"
+        new_global = writer.create(*old)
+        assert new_global.success and new_global.memory_id != legacy_id
+        assert writer.create(*old).status == "DEDUPLICATED"
+        new_beta = writer.create(*old, provenance=other)
+        assert new_beta.success and new_beta.memory_id not in (legacy_id, new_global.memory_id)
+
+        correction = writer.correct(
+            a.memory_id, "alpha update", authority=REQUIRED_CORRECTION_AUTHORITY,
+            actor_project_id="alpha",
+        )
+        assert correction["success"], correction
+        reader = ActiveMemoryReader(pool=pg_pool)
+        assert reader.read_version(a.memory_id, mode="history")["requested"]["content"] == payload[2]
+        assert reader.read_version(a.memory_id)["memory"]["content"] == "alpha update"
+        assert reader.read_version(b.memory_id)["memory"]["content"] == payload[2]
+        assert set(visible("alpha")) == {correction["new_memory_id"], legacy_id}
+        assert set(visible("beta")) == {b.memory_id, new_beta.memory_id}
+    finally:
+        with pg_pool.lease() as lease:
+            with lease.connection.cursor() as cur:
+                cur.execute("""
+                    DELETE FROM public.memory_relations WHERE from_memory_id IN
+                    (SELECT memory_id FROM public.explicit_memories WHERE title = %s)
+                """, (title,))
+                cur.execute("DELETE FROM public.explicit_memories WHERE title = %s", (title,))
+            lease.connection.commit()
+
+
 def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
     pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path, monkeypatch,
 ):

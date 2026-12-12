@@ -2408,13 +2408,14 @@ class V3Core:
             write_kwargs["tags"] = list(tags)
         # provenance: source / source_j_ids / when / where / who / why /
         # confidence / observation_count — 原值透传给 writer, 作为
-        # ``provenance`` jsonb 落表. 不参与 canonical id.
+        # ``provenance`` jsonb 落表. 仅作用域及对应归属参与 ID 派生.
         prov: dict[str, Any] = {}
         supplied_prov = kwargs.get("provenance")
         if isinstance(supplied_prov, dict):
             prov.update(supplied_prov)
         for k in ("source", "source_j_ids", "when", "where",
-                  "who", "why", "confidence", "observation_count"):
+                  "who", "why", "confidence", "observation_count",
+                  "scope", "project_id", "agent_id", "session_id"):
             v = kwargs.get(k)
             if v is None:
                 continue

@@ -550,12 +550,21 @@ class V3HermesProvider(MemoryProvider):
         core = self._ensure_core_for_read(wait_timeout=1.0, allow_lazy_init=False)
         if not core:
             return '{"success": false, "error": "V3Core 未初始化"}'
-        cur_sid = getattr(self, "_current_session_id", "") or ""
+        cur_sid = str(kw.get("session_id") or getattr(self, "_current_session_id", "") or "").strip()
+        if name in ("v3_store", "v3_add", "hm_write") and str(args.get("scope") or "").strip().lower() == "session":
+            # Host identity wins over tool input and potentially stale shared Core state.
+            claimed = str(args.get("session_id") or "").strip()
+            if not cur_sid or (claimed and claimed != cur_sid):
+                return json.dumps({
+                    "success": False, "durable": False, "status": "DURABLE_FAILED",
+                    "source_id": "", "durable_store": "explicit_memories",
+                    "error": "SCOPE_OWNERSHIP_CONFLICT" if cur_sid else "session_id required",
+                })
+            args = {**args, "session_id": cur_sid}
         if cur_sid and not getattr(core, "_active_session_id", ""):
             core._active_session_id = cur_sid
         # v3_prefetch / v3_get_message_context 需要 V3Core 实例
         if name == 'v3_prefetch':
-            import json
             try:
                 results = core.prefetch(args.get('query', ''), args.get('limit', 5))
                 from v3core.prefetch import format_prefetch
@@ -564,7 +573,6 @@ class V3HermesProvider(MemoryProvider):
             except Exception as e:
                 from v3core import _safe_err; return json.dumps({"success": False, "error": _safe_err(e)})
         if name == 'v3_get_message_context':
-            import json
             try:
                 result = core.get_message_context(args.get('source_id', ''))
                 return result
