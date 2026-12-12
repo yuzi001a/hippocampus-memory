@@ -80,6 +80,8 @@ class RecallHit:
     memory_scope: MemoryScope | None = None
     # Character offsets of a matched explicit-memory passage within its parent.
     matched_span: dict[str, int] | None = None
+    # Unlike cosine (also used for vector similarity), only set on provider success.
+    rerank_score: float | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict:
         return {

@@ -3489,7 +3489,10 @@ class V3Core:
                     # endpoint is unset we pass rerank_top_n=None so recall_pool
                     # skips rerank — never silently disabling an explicit endpoint.
                     _rerank_cfg = _extract_rerank_cfg(self.config)
-                    _rerank_endpoint = _rerank_cfg.get("endpoint") if isinstance(_rerank_cfg, dict) else ""
+                    # Keep the retrieval depth fixed. A larger limit also expands
+                    # keyword and vector searches before the rerank cut.
+                    injection_limit = 8
+                    injection_passages = []
                     # P1.3 + A2: outer token released in finally around
                     # ONLY this recall_pool call.  The wider block is left
                     # untouched so existing dedupe/PDE/legacy semantics
@@ -3498,7 +3501,8 @@ class V3Core:
                         hits, _ = recall_pool(
                             query, config=self.config, pg=self.pg, q_emb=q_emb,
                             include_keyword=True, include_card_vector=True,
-                            limit=8,  # 2026-08-12 B-1: 5→8 — 归因 B 类 15.5% (证据在候选 5-29 位被 limit=5 截断); 预算 MAX_INJECT_CHARS 兜底
+                            limit=injection_limit,
+                            injection_passages=injection_passages,
                             core=self,
                             deadline=deadline,
                             rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
@@ -3539,7 +3543,7 @@ class V3Core:
                             raise
                         except Exception:
                             pass
-                        for h in hits[:8]:
+                        for h in [*hits[:injection_limit], *injection_passages]:
                             content = (h.content or h.content_preview or "").strip()
                             if not content:
                                 continue

@@ -270,6 +270,116 @@ def test_explicit_passage_can_use_the_last_rerank_slot(monkeypatch, case):
 
 
 @pytest.mark.parametrize(
+    ("case", "rank", "score", "decision"), [
+        ("in_top", 8, 0.62, None),
+        ("first_extra", 9, 0.62, "consider_for_budget"),
+        ("next_extra", 10, 0.61, "consider_for_budget"),
+        ("boundary", 12, 0.50, "consider_for_budget"),
+        ("too_far", 13, 0.62, "outside_window"),
+        ("weak_rerank", 9, 0.05, "score_out_of_range"),
+        ("weak_vector", 9, 0.62, None),
+        ("other_passage", 10, 0.62, "passage_in_top_k"),
+        ("provider_error", 9, None, None),
+        ("no_room", 9, 0.62, "consider_for_budget"),
+    ],
+)
+def test_injection_can_consider_one_extra_reranked_passage(monkeypatch, caplog, case, rank, score, decision):
+    import v3core
+    from v3core import V3Core, recall_pool, rerank
+    from v3core.injector import MemoryInjector
+
+    passage = "Start\n" + "m" * 3_300 + "\nEnd"
+    best = {
+        "memory_id": "mem_best", "title": "Best", "content": "Parent only\n" + passage,
+        "matched_content": passage, "matched_span": {"start": 12, "end": 12 + len(passage)},
+        "cosine": 0.49 if case == "weak_vector" else 0.64,
+    }
+    # Eight stronger topics put the best vector at fused rank nine on fallback.
+    # Age it in the other cases so it competes via the last rerank slot.
+    if case not in ("provider_error", "weak_vector"):
+        best["created_at"] = "2020-01-01T00:00:00Z"
+    others = [
+        {"memory_id": f"mem_{i}", "content": f"Other {i}", "cosine": 0.45 - i / 100}
+        for i in range(23)
+    ]
+    if case == "other_passage":
+        others[0].update(matched_content="Other 0", matched_span={"start": 0, "end": 7})
+    vector_limits = []
+
+    def search_vector(*args, limit, **kwargs):
+        vector_limits.append(limit)
+        return [best, *others][:limit]
+
+    reader = SimpleNamespace(search_vector=search_vector)
+    monkeypatch.setattr(recall_pool, "_active_memory_reader_for", lambda *a, **k: reader)
+    topics = [
+        (0.90 - i / 100, {"id": i, "title": f"Topic {i}", "body": f"Body {i}"})
+        for i in range(8)
+    ]
+    payloads = []
+
+    def post(url, *, json, **kwargs):
+        payloads.append(json)
+        results = []
+        if score is not None:
+            for i, doc in enumerate(json["documents"]):
+                value = 0.99 - i / 100 if i < rank - 1 else 0.01
+                if doc == passage[:2000]:
+                    value = score
+                elif case == "other_passage" and doc == "Other 0":
+                    value = 1.0
+                results.append({"index": i, "relevance_score": value})
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"results": results[::-1]})
+
+    monkeypatch.setattr(rerank.requests, "post", post)
+    core = V3Core.__new__(V3Core)
+    max_chars = 2_000 if case == "no_room" else 10_000
+    core.config = {"inject": {"max_chars": max_chars}, "storage": {"rerank": {"endpoint": "https://rerank.invalid"}}}
+    core._topic_recall = SimpleNamespace(match=lambda *a, **k: topics)
+    core._pg = object()
+    core._injector = MemoryInjector(core)
+    monkeypatch.setattr(core._injector, "_get_session_checkpoint", lambda *a: ("", ""))
+    monkeypatch.setattr(core, "_compress_yin_to_identity", lambda: "Identity")
+    monkeypatch.setattr(core, "_read_situation_overview", lambda: "")
+    monkeypatch.setattr(core, "_anchor_expand", lambda *a, **k: [])
+    monkeypatch.setattr(core, "_attach_qa_timestamps", lambda text, **k: text)
+    monkeypatch.setattr(core, "_recall_yin_segments", lambda *a, **k: "")
+    monkeypatch.setattr(v3core, "safe_embed_cfg", lambda config: {"model": "fixture"})
+    monkeypatch.setattr(v3core, "call_query_embedding", lambda *a, **k: [1.0])
+    real_pool = recall_pool.recall_pool
+    selected = []
+    returned = []
+
+    def offline_pool(*args, **kwargs):
+        kwargs.update(pg=None, include_keyword=False, include_yin=False, include_notes=False,
+                      trace=SimpleNamespace(select=selected.append))
+        hits, failed = real_pool(*args, **kwargs)
+        returned.extend(h.source_id for h in hits)
+        return hits, failed
+
+    monkeypatch.setattr(recall_pool, "recall_pool", offline_pool)
+    with caplog.at_level("DEBUG", logger="v3core"):
+        block = core.build_memory_context("Find the relevant passage")
+
+    assert vector_limits == [30]
+    assert len(payloads) == 1 and len(payloads[0]["documents"]) == payloads[0]["top_n"] == 30
+    assert selected == returned and len(returned) == 8
+    assert ("mem_best" in returned) == (case == "in_top")
+    assert len(block) <= max_chars and "Parent only" not in block
+    assert ("Other " in block) == (case == "other_passage")
+    if decision:
+        assert f"source_id=mem_best rank={rank} rerank_score={score:.4f} decision={decision}" in caplog.text
+    else:
+        assert "explicit memory injection source_id=mem_best" not in caplog.text
+    if case in ("in_top", "first_extra", "next_extra", "boundary"):
+        assert block.count(f"[主动记忆] Best\n{passage}") == 1
+    else:
+        assert "Start" not in block
+    if case == "no_room":
+        assert "exceeds remaining injection budget source_id=mem_best" in caplog.text
+
+
+@pytest.mark.parametrize(
     ("case", "max_chars"), [
         ("overflow", 10_000),
         ("borrow_tail", 10_000),
