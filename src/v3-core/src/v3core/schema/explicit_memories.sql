@@ -31,8 +31,7 @@ CREATE TABLE IF NOT EXISTS public.explicit_memories (
 
     -- Canonical identity. PK is the canonical id; explicit nonempty caller
     -- memory_id (or source_id alias) wins unchanged. Otherwise it is derived as
-    -- 'mem_' + sha256(canonical JSON of the payload and its scope owner).
-    -- Global IDs and retries of legacy rows retain the payload-only hash.
+    -- 'mem_' + sha256(canonical_json(category, title, content, tags)).
     memory_id      TEXT        PRIMARY KEY,
 
     -- Canonical payload — these four columns drive the canonical hash and the
