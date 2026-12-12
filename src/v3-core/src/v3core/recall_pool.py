@@ -134,6 +134,8 @@ def _is_real_pg_cursor(cursor: Any) -> bool:
 # RRF k 常数 (Reciprocal Rank Fusion, 行业标准 = 60)
 K = 60
 _EXPLICIT_PASSAGE_RERANK_MIN_COSINE = 0.50
+_INJECTION_PASSAGE_LOOKAHEAD = 4
+_INJECTION_PASSAGE_MIN_RERANK_SCORE = 0.50
 
 # Premise 注释解析 — E1 印层写入的 HTML 注释形如
 #   <!-- premise: decisions/b_d1.md, lessons/b_l1.md -->
@@ -367,6 +369,31 @@ def _rerank_allowed(candidates: list[RecallHit], cfg: dict, reader: ReadContext 
     )
 
 
+def _extra_injection_passage(
+    ranked: list[RecallHit], limit: int, passage: RecallHit,
+) -> RecallHit | None:
+    """Offer one vector-qualified passage from the post-guard order to the formatter."""
+    score = passage.rerank_score
+    if score is None or passage.matched_span is None:
+        return None  # No provider result (including RRF fallback) or no complete chunk.
+    position = next((i for i, hit in enumerate(ranked, 1) if hit is passage), None)
+    if position is None or position <= limit:
+        return None
+    if position > limit + _INJECTION_PASSAGE_LOOKAHEAD:
+        decision = "outside_window"
+    elif not _INJECTION_PASSAGE_MIN_RERANK_SCORE <= score <= 1.0:
+        decision = "score_out_of_range"
+    elif any(h.kind == "active_memory" and h.matched_span is not None for h in ranked[:limit]):
+        decision = "passage_in_top_k"
+    else:
+        decision = "consider_for_budget"
+    logger.debug(
+        "explicit memory injection source_id=%s rank=%d rerank_score=%.4f decision=%s",
+        passage.source_id, position, score, decision,
+    )
+    return passage if decision == "consider_for_budget" else None
+
+
 def _rerank(
     query,
     hits,
@@ -460,7 +487,7 @@ def _rerank(
             return hits
         for h, s in zip(shortlist, scores):
             try:
-                h.cosine = float(s)
+                h.cosine = h.rerank_score = float(s)
             except (TypeError, ValueError):
                 pass
         # P0-B4 deterministic-ordering: the provider can return exactly equal
@@ -2440,8 +2467,14 @@ def recall_pool(
     stage_timings: Optional[dict[str, float]] = None,
     telemetry_source: str = "recall_pool",
     read_context: ReadContext | None = None,
+    injection_passages: list[RecallHit] | None = None,
 ):
-    """Multi-path recall + RRF + optional rerank + facts enrichment."""
+    """Multi-path recall + RRF + optional rerank + facts enrichment.
+
+    The unscoped context formatter can supply an empty injection_passages
+    list to receive at most one additional matched passage. This leaves lane
+    sizes, the returned top-k, its enrichment and selection trace unchanged.
+    """
     _t0 = time.perf_counter()
     _timings: dict[str, float] = stage_timings if stage_timings is not None else {}
     _meta: dict[str, Any] = {
@@ -2478,6 +2511,7 @@ def recall_pool(
             _timings=_timings,
             _meta=_meta,
             read_context=read_context if read_context is not None else recall_read_context(config),
+            injection_passages=injection_passages,
         )
         _meta["hit_count"] = len(final)
         return final, pg_fail
@@ -2537,6 +2571,7 @@ def _recall_pool_impl(
     _timings: Optional[dict[str, float]] = None,
     _meta: Optional[dict[str, Any]] = None,
     read_context: ReadContext | None = None,
+    injection_passages: list[RecallHit] | None = None,
 ):
     """Multi-path recall + RRF + optional rerank + facts enrichment.
 
@@ -4661,13 +4696,13 @@ def _recall_pool_impl(
     if rerank_allowed:
         _rerank_kwargs = {}
         passage = hits.get(_top_explicit_passage_id)
-        if (
-            rerank_top_n > 1
-            and passage is not None
+        # Capture the vector gate before _rerank reuses cosine for provider scores.
+        strong_passage = (
+            passage is not None
             and passage.kind == "active_memory"
             and _EXPLICIT_PASSAGE_RERANK_MIN_COSINE <= passage.cosine <= 1.0
-            and all(h is not passage for h in rerank_candidates)
-        ):
+        )
+        if rerank_top_n > 1 and strong_passage and all(h is not passage for h in rerank_candidates):
             # Give the best explicit passage one chance to compete for its
             # final position. Keep the fused ranking available for fallback.
             proposed = rerank_candidates[:-1] + [passage]
@@ -4732,6 +4767,11 @@ def _recall_pool_impl(
                 )
             except Exception as _tv2_post_exc:
                 logger.debug("topic_v2 post-rerank guard failed (skipped): %s", _safe_err(_tv2_post_exc)[:120])
+
+        if injection_passages is not None and read_context is None and strong_passage:
+            extra = _extra_injection_passage(ranked, limit, passage)
+            if extra is not None:
+                injection_passages.append(extra)
 
         # A5 (G6B Slice B): when ``_rerank`` actually runs, emit a
         # RERANKED event for every hit in the reranked list.  Guarded
