@@ -1862,17 +1862,17 @@ class TopicConsolidatorV2:
 
         else:  # add | problem
             if note.claim_text:
-                already_present = any(note.claim_text in c.text for c in target.current_claims)
-                if already_present:
-                    # Attach supporting QA watermark to matching existing claim.
-                    for c in target.current_claims:
-                        if note.claim_text in c.text and note.evidence_qa_id not in c.evidence_qa_ids:
-                            c.evidence_qa_ids.append(note.evidence_qa_id)
-                            c.updated_at = note.timestamp or c.updated_at
-                            if not c.effective_at and note.effective_at:
-                                c.effective_at = note.effective_at
-                            break
-                else:
+                # A short phrase cannot support the conditions or negation
+                # around it. Never attach to the first of several equal claims.
+                matches = [c for c in target.current_claims if note.claim_text.strip() == c.text.strip()]
+                if len(matches) == 1:
+                    c = matches[0]
+                    if note.evidence_qa_id > 0 and note.evidence_qa_id not in c.evidence_qa_ids:
+                        c.evidence_qa_ids.append(note.evidence_qa_id)
+                        c.updated_at = note.timestamp or c.updated_at
+                        if not c.effective_at and note.effective_at:
+                            c.effective_at = note.effective_at
+                elif not matches:
                     new_cid = f"c_{note.evidence_qa_id}_{len(target.current_claims) + len(target.superseded_claims) + 1}"
                     target.current_claims.append(
                         TopicClaim(
@@ -4715,6 +4715,27 @@ def retry_dead_letter_qas(
         }
 
 
+def _timeline_quotes(cur: Any, tid: str) -> dict:
+    """Failure of the optional proof must not discard the loaded PG dossier."""
+    from psycopg2 import Error as PgError
+
+    from .topic_evidence import legacy_user_quotes
+
+    savepoint = not cur.connection.autocommit
+    if savepoint:
+        cur.execute("SAVEPOINT topic_timeline_quote")
+    try:
+        return legacy_user_quotes(cur, [tid])
+    except (PgError, ValueError, OverflowError) as exc:
+        if savepoint:
+            cur.execute("ROLLBACK TO SAVEPOINT topic_timeline_quote")
+        logger.warning("topic_timeline: user quote verification unavailable (%s)", type(exc).__name__)
+        return {}
+    finally:
+        if savepoint:
+            cur.execute("RELEASE SAVEPOINT topic_timeline_quote")
+
+
 def query_topic_claims_timeline(
     pg: Any,
     topic_id: str,
@@ -4725,11 +4746,12 @@ def query_topic_claims_timeline(
     basis: str = "recorded",
     known_at: str | None = None,
     state_dir: str | Path | None = None,
+    include_user_quotes: bool = False,
 ) -> dict[str, Any]:
     """Query Topic V2 claims temporally by ``as_of`` or ``[from_ts, to_ts]``."""
     from .active_memory_store import AS_OF_BASES, ERR_INVALID_REQUEST, _parse_as_of
 
-    tid = str(topic_id or "").replace("topic_", "").strip()
+    tid = str(topic_id or "").strip().removeprefix("topic_")
     if not tid:
         return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": "topic_id 不能为空"}
     if basis not in AS_OF_BASES:
@@ -4766,6 +4788,7 @@ def query_topic_claims_timeline(
         if err is not None:
             return {"success": False, "error_code": ERR_INVALID_REQUEST, "error": f"known_at: {err}"}
     dossier: TopicDossier | None = None
+    quotes = {}
     if pg is not None:
         try:
             with _pg_conn_ctx(pg) as conn:
@@ -4792,6 +4815,11 @@ def query_topic_claims_timeline(
                             )
                             if rec:
                                 dossier = rec[0]
+                                if (
+                                    include_user_quotes and not as_of_dt and not has_interval
+                                    and any(c.kind == "legacy_seed" for c in dossier.current_claims)
+                                ):
+                                    quotes = _timeline_quotes(cur, tid)
         except Exception:
             dossier = None
 
@@ -4821,6 +4849,11 @@ def query_topic_claims_timeline(
             "replaced_by_claim_id": "",
             "supersede_reason": "",
         }
+        # A matching user turn is distinct from an asserted supports link.
+        # Never copy a present-day lookup into a historical answer.
+        quote = quotes.get((tid, c.claim_id))
+        if quote and c.kind == "legacy_seed" and quote.text == c.text:
+            entry["user_quote"] = {"qa_id": quote.qa_id, "spoken_at": quote.spoken_at}
         entries.append(entry)
         if c.claim_id:
             by_cid[c.claim_id] = entry

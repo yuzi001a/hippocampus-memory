@@ -910,3 +910,28 @@ def test_offline_correction_disambiguates_shared_terms_and_rejects_old_replay():
     replay = {**qa, "id": 2, "timestamp": _utc(2), "question": "甲项目：禁止 NewCache，必须使用 Legacy。"}
     later, _ = worker.consolidate_qa_stream([replay], updated, allow_update_existing_qa=True)
     assert [d.to_dict() for d in later] == [d.to_dict() for d in updated]
+
+
+def test_evidence_does_not_move_from_a_short_claim_to_a_longer_or_ambiguous_one():
+    from v3core.topic_v2 import Phase1Note, TopicClaim
+
+    core = TopicConsolidatorV2(embed_fn=embed_text)
+    old = TopicClaim("legacy", "只有负责人签字后才允许发布", kind="legacy_seed")
+    target = TopicDossier(topic_id="tid", title="发布", current_claims=[old])
+
+    def attach(text, qid):
+        note = Phase1Note("attach", "tid", "发布", "add", text, "", "", [], qid, "")
+        core.apply_note(note, [target])
+
+    attach("允许发布", 10)
+    assert not old.evidence_qa_ids
+    assert len(target.current_claims) == 2
+    new = target.current_claims[1]
+    assert new.evidence_qa_ids == [10]
+    attach(new.text, 11)
+    attach(new.text, 11)
+    assert new.evidence_qa_ids == [10, 11]
+    target.current_claims.append(TopicClaim("other", new.text))
+    attach(new.text, 12)
+    assert 12 not in target.active_qa_ids()
+    assert len(target.current_claims) == 3

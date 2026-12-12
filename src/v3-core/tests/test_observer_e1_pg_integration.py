@@ -1125,3 +1125,202 @@ def test_pg_yin_audit_requires_real_same_topic_support_once_per_claim(pg_pool):
         "legacy_seed": 2, "legacy_seed_with_qa": 1,
         "nonlegacy": 2, "nonlegacy_with_qa": 2,
     }
+
+
+@pytest.fixture
+def quote_source(pg_pool):
+    from v3core.yin_revisions import transaction
+
+    tid, cid = _EXTRA_TOPIC_PREFIX + "quote", "oepg_quote_claim"
+    label = "日常合并验证，紧急情况除外"
+    raw = label + "。"
+    sid = "qa_import/oepg/quote_session/evt"
+    with pg_pool.lease() as lease, transaction(lease.connection) as cur:
+        cur.execute("INSERT INTO topics(topic_id,title) VALUES (%s, '交付')", (tid,))
+        cur.execute(
+            "INSERT INTO topic_claims(topic_id,claim_id,kind,claim_text) VALUES (%s,%s,'legacy_seed',%s)",
+            (tid, cid, label),
+        )
+        cur.execute(
+            """INSERT INTO conversation_stream(host,session_id,event_id,session_source,role,content)
+               VALUES ('oepg','quote_session','evt','feishu','user',%s)""", (raw,),
+        )
+        cur.execute(
+            """INSERT INTO qa_pairs(source_id,session_id,question,answer)
+               VALUES (%s,'quote_session',%s,'ASSISTANT_ONLY') RETURNING id""", (sid, raw),
+        )
+        qid = cur.fetchone()[0]
+        cur.execute(
+            """INSERT INTO topic_entries(topic_id,source_qa_id)
+               VALUES (%s,%s),(%s,%s)""", (tid, qid, tid, qid),
+        )
+
+    def change(sql, params=()):
+        with pg_pool.lease() as lease, transaction(lease.connection) as cur:
+            cur.execute(sql, params)
+
+    try:
+        yield tid, cid, label, qid, change
+    finally:
+        change("DELETE FROM derived_memory_invalidations WHERE correction_id='oepg_quote'")
+        change("DELETE FROM conversation_stream WHERE host='oepg' AND session_id='quote_session'")
+        change("DELETE FROM qa_pairs WHERE session_id='quote_session' AND source_id LIKE %s", ("%/oepg/quote_session/%",))
+
+
+def test_pg_legacy_quote_enters_yin_without_forging_support(pg_pool, tmp_path, monkeypatch, quote_source):
+    from scripts.yin_revision_audit import audit
+    from v3core.tools.api_get import handle_v3_get
+    from v3core.yin_revisions import filter_recalled
+
+    tid, cid, label, qid, change = quote_source
+    cfg = _test_pg_dict_config(tmp_path)
+
+    def timeline(config, **opts):
+        args = dict(target="topic_timeline", topic_id="topic_" + tid, **opts)
+        result = json.loads(handle_v3_get(args, effective_config=config, pool=pg_pool, runtime_context=True))
+        assert result["success"], result
+        return next(row for row in result["claims"] if row["claim_id"] == cid)
+
+    entry = timeline(cfg)
+    assert entry["user_quote"]["qa_id"] == qid and entry["user_quote"]["spoken_at"]
+    assert entry["evidence_qa_ids"] == []
+    assert "user_quote" not in timeline(cfg, as_of=datetime.now(timezone.utc).isoformat())
+    assert "user_quote" not in timeline({**cfg, "body": {"project_id": "one"}})
+    initial = audit(_TEST_DSN)
+    assert initial["verified_legacy_user_quotes"] == 1
+    assert not _revision_rows(pg_pool)
+
+    observed = []
+
+    def respond(prompt):
+        items = [json.loads(line) for line in prompt.splitlines() if line.startswith('{"claim"')]
+        matched = next(item for item in items if item["claim"] == cid)
+        observed.append(matched)
+        return "用户曾说明过紧急例外【依据:" + matched["ref"] + "】"
+
+    _revision_client(monkeypatch, cfg, respond)
+    assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    quote, = observed
+    assert quote["qa_ids"] == [qid] and quote["text"] == label
+    assert quote["kind"] == "legacy_user_quote"
+    assert quote["spoken_at"] == entry["user_quote"]["spoken_at"]
+    rows = _revision_rows(pg_pool)
+    assert len(rows) == 1 and rows[0][-1]
+    assert timeline(cfg)["evidence_qa_ids"] == []
+    snapshot = audit(_TEST_DSN)
+    assert snapshot["claims"] == initial["claims"]
+    assert snapshot["current_yin"]["cited_legacy_user_quotes"] == 1
+    encoded = json.dumps(snapshot, ensure_ascii=False)
+    assert label not in encoded and cid not in encoded and "ASSISTANT_ONLY" not in encoded
+
+    from v3core.yin_revisions import prepare
+    with pg_pool.lease() as lease:
+        batch = prepare(lease.connection)
+        assert batch.events == () and quote["ref"] in batch.previous
+        hits = [{"content": batch.previous}]
+        assert filter_recalled(lease.connection, hits) == hits
+    change("DELETE FROM topic_entries WHERE topic_id=%s", (tid,))
+    stale = audit(_TEST_DSN)
+    assert stale["verified_legacy_user_quotes"] == stale["current_yin"]["cited_legacy_user_quotes"] == 0
+    with pg_pool.lease() as lease:
+        assert not filter_recalled(lease.connection, hits)
+        retry = prepare(lease.connection)
+        assert quote["ref"] not in retry.previous and label not in retry.material
+        assert len(retry.events) == 1 and not retry.allowed
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE conversation_stream SET role='assistant' WHERE host='oepg'",
+    "UPDATE conversation_stream SET session_source='cron' WHERE host='oepg'",
+    "UPDATE conversation_stream SET session_source=NULL WHERE host='oepg'",
+    "UPDATE conversation_stream SET content='撤回' WHERE host='oepg'",
+    "UPDATE conversation_stream SET event_id='other' WHERE host='oepg'",
+    "UPDATE topic_entries SET source_qa_id=NULL WHERE topic_id=%s",
+    "UPDATE topic_entries SET topic_id='oepg_topic_other' WHERE topic_id=%s",
+    "UPDATE topic_claims SET claim_text='日常合并验证' WHERE topic_id=%s",
+    "UPDATE topic_claims SET claim_text='ASSISTANT_ONLY' WHERE topic_id=%s",
+    "UPDATE topic_claims SET status='superseded' WHERE topic_id=%s",
+    """INSERT INTO topic_claims(topic_id,claim_id,kind,claim_text)
+        SELECT topic_id,'duplicate_oepg','legacy_seed',claim_text FROM topic_claims WHERE topic_id=%s""",
+    "UPDATE topics SET status='archived' WHERE topic_id=%s",
+    "UPDATE qa_pairs SET timestamp=NOW()+interval '1 day' WHERE session_id='quote_session'",
+    "INSERT INTO qa_pairs(source_id,session_id,question) VALUES ('qa_sync/oepg/quote_session/evt','quote_session','second')",
+    """INSERT INTO derived_memory_invalidations(invalidation_id,correction_id,derived_kind,derived_id,source_memory_id,state)
+        VALUES ('oepg_inv','oepg_quote','topic',%s,'m1','stale')""",
+])
+def test_pg_legacy_quote_rejects_unconfirmed_links(pg_pool, quote_source, damage):
+    from v3core.topic_evidence import legacy_user_quotes
+
+    tid, cid, _, _, change = quote_source
+    with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+        assert (tid, cid) in legacy_user_quotes(cur, [tid])
+    change(damage, (tid,) if "%s" in damage else ())
+    with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+        assert legacy_user_quotes(cur, [tid]) == {}
+
+
+def test_pg_legacy_quote_cannot_consume_a_newer_correction(pg_pool, quote_source, monkeypatch):
+    from v3core import yin_revisions as rev
+
+    _, cid, _, _, change = quote_source
+    with pg_pool.lease() as lease:
+        original = rev.prepare(lease.connection)
+        assert cid in original.material
+        _write_revision(pg_pool, "b", "LATEST")
+        with monkeypatch.context() as m:
+            m.setattr(rev, "MAX_REVISIONS", 1)
+            fresh = rev.prepare(lease.connection)
+            assert "LATEST" in fresh.material and cid not in fresh.material
+            assert fresh.deferred == 1
+        change("UPDATE conversation_stream SET content='撤回' WHERE host='oepg'")
+        with pytest.raises(rev.RevisionConflict, match="source_changed"), rev.transaction(lease.connection) as cur:
+            original.confirm(cur, "stale")
+        assert all(not r[-1] for r in _revision_rows(pg_pool))
+
+
+def test_pg_legacy_quote_rejects_two_distinct_valid_sources(pg_pool, quote_source):
+    from v3core.topic_evidence import legacy_user_quotes
+
+    tid, cid, label, qid, change = quote_source
+    change(
+        """INSERT INTO conversation_stream(host,session_id,event_id,session_source,role,content,timestamp)
+               VALUES ('oepg','quote_session','evt2','desktop','user',%s,NOW()-interval '1 day');
+           WITH q AS (
+               INSERT INTO qa_pairs(source_id,session_id,question,timestamp)
+               VALUES ('qa_sync/oepg/quote_session/evt2','quote_session',%s,NOW()-interval '1 day')
+               RETURNING id
+           )
+           INSERT INTO topic_entries(topic_id,source_qa_id,timestamp)
+               SELECT %s, id, NOW()-interval '1 day' FROM q""",
+        (label, label, tid),
+    )
+    with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+        assert legacy_user_quotes(cur, [tid]) == {}
+    change("DELETE FROM topic_entries WHERE topic_id=%s AND source_qa_id=%s", (tid, qid))
+    with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+        assert legacy_user_quotes(cur, [tid])[tid, cid].qa_id != qid
+
+
+def test_pg_legacy_quote_optional_lookup_does_not_abort_timeline(pg_pool, quote_source, monkeypatch):
+    from v3core import topic_evidence
+    from v3core.topic_v2 import query_topic_claims_timeline
+
+    def broken(cur, topics):
+        cur.execute("SELECT 1/0")
+
+    tid, cid, _, _, _ = quote_source
+    monkeypatch.setattr(topic_evidence, "legacy_user_quotes", broken)
+    with pg_pool.lease() as lease:
+        conn = lease.connection
+        prior = conn.autocommit
+        conn.autocommit = False
+        try:
+            result = query_topic_claims_timeline(conn, tid, include_user_quotes=True)
+            row = next(c for c in result["claims"] if c["claim_id"] == cid)
+            assert "user_quote" not in row
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                assert cur.fetchone() == (1,)
+        finally:
+            conn.rollback()
+            conn.autocommit = prior
