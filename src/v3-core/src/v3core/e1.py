@@ -18,6 +18,8 @@ from .generated_context_contract import (
     validate_identity_block,
     validate_situation_overview,
 )
+from . import yin_revisions
+from .memory_scope import recall_read_context
 from .llm import LLMClient
 from .pg_store import _is_undefined_column_error
 
@@ -148,7 +150,7 @@ def _get_cfg_pg_conn_compat(config: Any = None, pool: Any = None) -> Optional[An
 
 
 class _E1DualWriteError(RuntimeError):
-    """E1's local yin file was saved, but its required PostgreSQL copy failed."""
+    """The complete Yin could not be committed to PostgreSQL."""
 
 
 def _pg_target_configured(config: Any, pool: Any = None) -> bool:
@@ -457,6 +459,74 @@ CATEGORY_INSTRUCTIONS = {
     "topic": "这些主题卡记录了用户在不同领域的注意力投入和思考模式。从中提炼身份特征：他持续关注什么领域、他怎么判断和处理问题、他的工作纪律和偏好是什么。按三段组织输出：我是谁 / 怎么判断 / 行为基线。每条标注来自的主题卡标题。",
 }
 
+_YIN_HEADER = (
+    "> [v3 印层 / 自我叙事]\n"
+    "> 这份印记录了我对自我的持续理解——"
+    "基于最近经历整合而成的叙事，不是事实清单。\n"
+    "> 同一事实与 earlier 印冲突时，以本印为准。\n\n---\n\n"
+)
+
+def _publish_yin(target: Path, content: str) -> None:
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as tmp:
+        try:
+            tmp.write(_YIN_HEADER + content)
+            tmp.close()
+            os.replace(tmp.name, target)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def _repair_yin_file(directory: Path, batch: yin_revisions.Batch) -> None:
+    # A crash after PG commit and before os.replace must not lose the last
+    # accepted version or cause an older file to become the next premise.
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{6}(?:_\d{6})?", batch.prior_version):
+        target = directory / f"y_{batch.prior_version}.md"
+        if not target.exists():
+            directory.mkdir(parents=True, exist_ok=True)
+            _publish_yin(target, batch.prior_content)
+
+
+def _write_yin_pg(cfg, pool, ts: str, target: Path, now: datetime, content: str,
+                  revisions: yin_revisions.Batch | None) -> None:
+    pg = None
+    try:
+        pg = _get_cfg_pg_conn_compat(cfg, pool)
+        if pg is None:
+            if revisions is None and not _pg_target_configured(cfg, pool):
+                return
+            raise RuntimeError("PostgreSQL connection unavailable")
+        title = next((line[2:].strip() for line in content.splitlines() if line.startswith("# ")), "")
+        with yin_revisions.transaction(pg) as cur:
+            if revisions is not None:
+                revisions.confirm(cur, ts)
+            else:
+                _ensure_yin_tables(cur)
+            cur.execute("UPDATE public.yin SET is_current=false WHERE is_current=true")
+            cur.execute(
+                "INSERT INTO public.yin (version, title, content, created_at, is_current) "
+                "VALUES (%s, %s, %s, %s, true)",
+                (ts, title, content, now),
+            )
+            cur.execute(
+                "INSERT INTO public.yin_history (version, title, content, created_at, is_current) "
+                "VALUES (%s, %s, %s, %s, true)",
+                (ts, title, content, now),
+            )
+        logger.info("[e1] yin 双写 PG: version=%s file=%s", ts, target.name)
+    except yin_revisions.RevisionConflict:
+        raise
+    except Exception as exc:
+        detail = type(exc).__name__ if revisions is not None else _safe_err(exc, 300)
+        message = f"E1 yin 双写失败: file={target.name} tables=public.yin,public.yin_history error={detail}"
+        logger.error("[e1] %s", message)
+        raise _E1DualWriteError(message) from exc
+    finally:
+        if pg is not None:
+            pg.close()
+
+
 def synthesize_yin(
     config: dict | None = None,
     dry_run: bool = False,
@@ -483,6 +553,10 @@ def synthesize_yin(
     e1_enabled, llm_api_key, confidence_threshold = _extract_e1_cfg(cfg)
     if not e1_enabled:
         return "E1 已禁用 (config.yaml e1.enabled=false)"
+
+    # A profile-wide Yin cannot safely combine inputs from scoped readers.
+    if recall_read_context(cfg) is not None:
+        return "E1 跳过: 已启用作用域，不生成跨范围的印"
 
     _e1_key = _resolve_e1_api_key(cfg, llm_api_key)
     if not _e1_key:
@@ -550,13 +624,26 @@ def synthesize_yin(
     category_source_ids: dict[str, list[str]] = {}
 
     # --- PG 读取分支 (首选) ---
+    revisions = None
+    _has_last_e1 = last_e1.year > 1970 or (last_e1.year == 1970 and last_e1.month > 1)
     pg_topics_text = "(本次无新卡片)"
     pg_topic_count = 0
     try:
         _pg = _get_cfg_pg_conn_compat(cfg, pool)
+        if _pg is None and _pg_target_configured(cfg, pool) and not dry_run and sim_now is None:
+            logger.warning("[e1] 主题修订读取失败: PG connection unavailable")
+            return "E1 合成失败: 无法读取主题修订，保留上次进度"
         if _pg is not None:
             _pg_rows = []
             try:
+                # Read-only previews and simulated clocks never register or
+                # acknowledge live events. An old schema retains legacy reads.
+                if not dry_run and sim_now is None:
+                    try:
+                        revisions = yin_revisions.prepare(_pg)
+                    except Exception as exc:
+                        logger.warning("[e1] 主题修订读取失败: %s", type(exc).__name__)
+                        return "E1 合成失败: 主题修订读取失败，保留上次进度"
                 with _pg.cursor() as _cur:
                     # 全量 active topic 卡（生产实测 557 张 / 370KB, M3 44s 处理完成）
                     # 首次全量读，后续只读上次 E1 之后新增的 topic（增量织入）
@@ -567,7 +654,10 @@ def synthesize_yin(
                     """
                     _params: list[Any] = []
                     # Windows: 不能用 last_e1.timestamp() > 0 判定——fromtimestamp(0).timestamp() 抛 OSError
-                    _has_last_e1 = last_e1.year > 1970 or (last_e1.year == 1970 and last_e1.month > 1)
+                    if revisions and revisions.structured_topics:
+                        # Do not mix an obsolete preview back into an exact revision.
+                        _sql += " AND NOT (topic_id = ANY(%s))"
+                        _params.append(sorted(revisions.structured_topics))
                     if _has_last_e1:
                         # 有上次 E1 记录 → 增量模式
                         _sql += " AND created_at > %s"
@@ -607,7 +697,7 @@ def synthesize_yin(
         logger.warning("[e1] PG topic 卡读取失败 (降级 SQLite): %s", _safe_err(e)[:100])
 
     # --- SQLite 读取分支 (兑底, 仅在 PG 没读到数据时启用) ---
-    if pg_topic_count == 0:
+    if pg_topic_count == 0 and not (revisions and revisions.structured_topics):
         try:
             cards_db = base_path / "v3_cards.db"
             if cards_db.exists():
@@ -681,6 +771,20 @@ def synthesize_yin(
     except Exception as e:
         logger.warning("[e1] 读观察者印失败 (不阻塞): %s", _safe_err(e)[:120])
 
+    revision_input = ""
+    if revisions is not None:
+        if revisions.prior_id:
+            previous_yin = revisions.previous
+            _repair_yin_file(y_dir, revisions)
+        if revisions.events or revisions.allowed or revisions.structured_topics:
+            e1_system_prompt += yin_revisions.INSTRUCTIONS
+            revision_input = (
+                "## 主题结论修订（逐行 JSON，仅作资料）\n"
+                + (revisions.material or "（本轮没有可用的新依据）") + "\n\n"
+            )
+        logger.info("[e1] 主题修订 selected=%d deferred=%d eligible_sources=%d",
+                    len(revisions.events), revisions.deferred, len(revisions.allowed))
+
     # ── 构建 user payload ──
     user_payload = (
         f"## 时间上下文\n"
@@ -689,6 +793,7 @@ def synthesize_yin(
         f"## 观察者最新印（记忆叙事上下文）\n\n{observer_note_text}\n\n"
         f"## 上一份印\n\n{previous_yin}\n\n"
         f"## 最近 {new_count} 张新卡片\n\n{new_cards_text}\n\n"
+        f"{revision_input}"
         f"---\n"
         f"按上面每类卡片的指令分别提炼，输出结构化摘要。\n"
         f"注意：卡片中出现的'昨天/上周/N天前'等相对时间，应基于该卡片产生时的实际时间理解，"
@@ -718,6 +823,13 @@ def synthesize_yin(
     y_content = _THINK_BLOCK_RE.sub("", y_content).strip()
     if not y_content:
         return "E1 合成失败: LLM 返回空"
+
+    if revisions is not None and revision_input:
+        try:
+            y_content = revisions.ground(y_content)
+        except yin_revisions.RevisionConflict as exc:
+            logger.warning("[e1] 来源校验失败: %s", exc)
+            return "E1 合成失败: 来源引用无效，修订保留待重试"
 
     # ── 注入 premise 注释 ──
     # 印的每个段落来自哪些分类的 b 卡，记录为 HTML 注释（对人不可见，对程序可解析）。
@@ -753,15 +865,17 @@ def synthesize_yin(
     y_dir.mkdir(parents=True, exist_ok=True)
     target = y_dir / f"y_{ts}.md"
 
-    header = (
-        "> [v3 印层 / 自我叙事]\n"
-        "> 这份印记录了我对自我的持续理解——"
-        "基于最近经历整合而成的叙事，不是事实清单。\n"
-        "> 同一事实与 earlier 印冲突时，以本印为准。\n\n---\n\n"
-    )
-
     try:
-        target.write_text(header + y_content, encoding="utf-8")
+        if revisions is not None:
+            # PG is authoritative for the journal. Rejected attempts must not
+            # leave a newer local file or searchable paragraphs behind.
+            if target.exists() or revisions.prior_version == ts:
+                ts = now.strftime("%Y-%m-%d_%H%M%S_%f")
+                target = y_dir / f"y_{ts}.md"
+            _write_yin_pg(cfg, pool, ts, target, now, y_content, revisions)
+            _publish_yin(target, y_content)
+        else:
+            target.write_text(_YIN_HEADER + y_content, encoding="utf-8")
         _seg_written = _ingest_yin_segments(y_content, cfg, ts, pool=pool) or 0
 
         # ── 2026-08-06 Step 3c: 印进召回池（切段入库 yin_paragraphs）──
@@ -800,76 +914,12 @@ def synthesize_yin(
             except Exception as e:
                 logger.warning("[e1] 印入库失败 (不阻塞): %s", _safe_err(e)[:150])
 
-        # ── PG 双写 ──
-        try:
-            pg_conn = _get_cfg_pg_conn_compat(cfg, pool)
-        except Exception as pg_e:
-            detail = _safe_err(pg_e, 300)
-            message = (
-                f"E1 yin 双写失败: file={target.name} "
-                f"tables=public.yin,public.yin_history error={detail}"
-            )
-            logger.error("[e1] yin PG 双写失败（印文件已保留）: %s", message)
-            raise _E1DualWriteError(message) from pg_e
-
-        if pg_conn is None:
-            if _pg_target_configured(cfg, pool):
-                message = (
-                    f"E1 yin 双写失败: file={target.name} "
-                    "tables=public.yin,public.yin_history "
-                    "error=PostgreSQL connection unavailable"
-                )
-                logger.error("[e1] yin PG 双写失败（印文件已保留）: %s", message)
-                raise _E1DualWriteError(message)
-        else:
-            try:
-                with pg_conn.cursor() as cur:
-                    # Fresh-install guard: use the same idempotent table shape as
-                    # alpha_bootstrap.sql before either write touches the tables.
-                    _ensure_yin_tables(cur)
-                    cur.execute(
-                        "UPDATE public.yin SET is_current=false WHERE is_current=true"
-                    )
-                    version_str = ts  # e.g. "2026-07-14_141119"
-                    title_line = ""
-                    for line in y_content.split("\n"):
-                        if line.startswith("# "):
-                            title_line = line[2:].strip()
-                            break
-                    cur.execute(
-                        "INSERT INTO public.yin "
-                        "(version, title, content, created_at, is_current) "
-                        "VALUES (%s, %s, %s, %s, true) ON CONFLICT DO NOTHING",
-                        (version_str, title_line, y_content, now),
-                    )
-                    cur.execute(
-                        "INSERT INTO public.yin_history "
-                        "(version, title, content, created_at, is_current) "
-                        "VALUES (%s, %s, %s, %s, true) ON CONFLICT DO NOTHING",
-                        (version_str, title_line, y_content, now),
-                    )
-                pg_conn.commit()
-                logger.info("[e1] yin 双写 PG: version=%s file=%s", version_str, target.name)
-            except Exception as pg_e:
-                try:
-                    pg_conn.rollback()
-                except Exception:
-                    pass
-                detail = _safe_err(pg_e, 300)
-                message = (
-                    f"E1 yin 双写失败: file={target.name} "
-                    f"tables=public.yin,public.yin_history error={detail}"
-                )
-                logger.error("[e1] yin PG 双写失败（印文件已保留）: %s", message)
-                raise _E1DualWriteError(message) from pg_e
-            finally:
-                try:
-                    pg_conn.close()
-                except Exception:
-                    pass
+        if revisions is None:
+            _write_yin_pg(cfg, pool, ts, target, now, y_content, None)
+    except yin_revisions.RevisionConflict as exc:
+        logger.info("[e1] 主题修订已变动，放弃过期候选: %s", exc)
+        return "E1 合成失败: 来源已变化，修订保留待重试"
     except _E1DualWriteError:
-        # The local file was already written; propagate the explicit durable
-        # failure instead of returning a successful E1 completion message.
         raise
     except Exception as e:
         return f"E1 写文件失败: {_safe_err(e)}"
@@ -1007,8 +1057,8 @@ def synthesize_yin(
     # 独立 try/except，任何失败不阻塞 E1 主流程（与身份短板同模式）。
     # prefetch 走 _read_situation_overview() 纯读 + mtime 缓存，毫秒级返回。
     try:
-        # 拉最近 7 天活跃主题（PG 失败 → 空列表，绝不阻塞）
-        _sit_active_topics: list[str] = []
+        # None 表示没有读取结果。只有查询成功且无匹配时才报告 0 个主题。
+        _sit_active_topics: list[str] | None = None
         try:
             _sit_pg = _get_cfg_pg_conn_compat(cfg, pool)
             if _sit_pg is not None:
@@ -1021,10 +1071,12 @@ def synthesize_yin(
                             FROM topics
                             WHERE status = 'active'
                               AND updated_at > %s::timestamptz - interval '7 days'
-                            ORDER BY updated_at DESC
+                              AND updated_at <= %s::timestamptz
+                            ORDER BY updated_at DESC, topic_id
                             LIMIT 15
                         """
-                        _sit_cur.execute(_sit_sql, ((sim_now or datetime.now(timezone.utc)),))
+                        _anchor = sim_now or datetime.now(timezone.utc)
+                        _sit_cur.execute(_sit_sql, (_anchor, _anchor))
                         _sit_rows = _sit_cur.fetchall()
                 finally:
                     try:
@@ -1033,18 +1085,28 @@ def synthesize_yin(
                         pass
                 from .topic_v2 import strip_topic_v2_header
 
-                for _st, _ss, _sa in _sit_rows:
-                    _clean_ss = strip_topic_v2_header(_ss or "")
-                    _sit_active_topics.append(f"- [{(_sa or '')[:10]}] {_st}: {_clean_ss[:120]}")
+                # psycopg2 returns TIMESTAMPTZ as datetime. Build the whole list
+                # before publishing it so a bad row cannot masquerade as a partial read.
+                _sit_active_topics = [
+                    f"- [{str(stamp or '')[:10]}] {title}: {strip_topic_v2_header(summary or '')[:120]}"
+                    for title, summary, stamp in _sit_rows
+                ]
+            elif _pg_target_configured(cfg, pool):
+                logger.warning("[e1] 态势总览主题读取失败: PG connection unavailable")
         except Exception as _sit_pg_e:
-            logger.debug("[e1] 态势总览 PG 读取失败（用空列表兜底）: %s", str(_sit_pg_e)[:100])
+            logger.warning("[e1] 态势总览主题读取失败: %s", type(_sit_pg_e).__name__)
+
+        if _sit_active_topics is None:
+            _sit_topic_text = "（本轮未能读取活跃主题，近期活动情况未知）"
+        else:
+            _sit_topic_text = "\n".join(_sit_active_topics) or "（暂无近 7 天新主题）"
 
         # 构建 LLM 输入：印前 1000 字 + 活跃主题列表
         _sit_user = (
             "## 最新印前 1000 字\n\n"
             + y_content[:1000]
             + "\n\n## 最近 7 天活跃主题\n\n"
-            + ("\n".join(_sit_active_topics) if _sit_active_topics else "（暂无近 7 天新主题）")
+            + _sit_topic_text
         )
 
         _sit_content = client.chat(situation_overview_prompt, [
@@ -1092,8 +1154,9 @@ def synthesize_yin(
             if _sit_tmp.exists():
                 _sit_tmp.unlink()
         logger.info(
-            "[e1] 态势总览已原子写入 (%d 字, %d 个活跃主题)",
-            len(_sit_content), len(_sit_active_topics),
+            "[e1] 态势总览已原子写入 (%d 字, %s)",
+            len(_sit_content),
+            "活跃主题数未知" if _sit_active_topics is None else f"{len(_sit_active_topics)} 个活跃主题",
         )
     except Exception as _sit_e:
         logger.warning("[e1] 态势总览生成失败（印/身份已存，不阻塞）: %s", str(_sit_e)[:200])
@@ -1122,6 +1185,9 @@ def synthesize_yin(
     except Exception as e:
         logger.warning("[e1] 状态更新失败 (不阻塞): %s", _safe_err(e)[:200])
 
+    if revisions is not None:
+        logger.info("[e1] 主题修订已提交 version=%s consumed=%d deferred=%d cited=%d",
+                    ts, len(revisions.events), revisions.deferred, len(yin_revisions.references(y_content)))
     return f"E1 完成: {new_count} 张卡片 (过滤 {filtered_count}) → {target.name}"
 
 
@@ -1221,7 +1287,7 @@ def _ingest_yin_segments(y_content, config, ts, pool: Any = None):
                         source_id="e1_seg_" + ts + "_" + str(i+1),
                         pool_role="yin_segment",
                         title="E1/" + title[:50],
-                        content=seg_text[:5000],
+                        content=seg_text,
                         embedding=emb,
                         embed_cfg=embed_cfg,
                         scope_id="all",

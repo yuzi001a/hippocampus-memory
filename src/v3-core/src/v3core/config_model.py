@@ -349,6 +349,8 @@ class V3Config:
                 "rerank": self.rerank.to_legacy_dict() if self.rerank else {},
             },
         }
+        if self.body and (self.body.agent_id or self.body.project_id):
+            out["body"] = asdict(self.body)
         if self.inject:
             out["inject"] = copy.deepcopy(self.inject)
         return out

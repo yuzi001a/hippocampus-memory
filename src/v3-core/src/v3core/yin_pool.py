@@ -119,8 +119,10 @@ def ingest_yin(yin_content: str, yin_version: str, pg, embed_cfg: dict | None = 
         logger.warning("yin_pool: 清理旧段失败: %s", str(e)[:120])
 
     # embedding + 写入（每段一次 embedding 调用——失败跳过该段）
+    from .yin_revisions import paragraph_text
     written = 0
     for title, body in sections:
+        body = paragraph_text(body, 6000)
         emb_text = None
         if embed_cfg is not None:
             # Each paragraph's embedding is DERIVED; the paragraph text is the asset.
@@ -156,7 +158,7 @@ def ingest_yin(yin_content: str, yin_version: str, pg, embed_cfg: dict | None = 
                             "INSERT INTO yin_paragraphs (yin_version, section, content, "
                             "embedding, embed_model) "
                             "VALUES (%s, %s, %s, %s::vector, %s)",
-                            (yin_version, title, body[:6000], emb_text, fp),
+                            (yin_version, title, body, emb_text, fp),
                         )
                     except Exception as _e_ins:
                         from .pg_store import _is_undefined_column_error
@@ -175,7 +177,7 @@ def ingest_yin(yin_content: str, yin_version: str, pg, embed_cfg: dict | None = 
                                 "INSERT INTO yin_paragraphs (yin_version, section, content, "
                                 "embedding) "
                                 "VALUES (%s, %s, %s, %s::vector)",
-                                (yin_version, title, body[:6000], emb_text),
+                                (yin_version, title, body, emb_text),
                             )
                         else:
                             raise
@@ -183,7 +185,7 @@ def ingest_yin(yin_content: str, yin_version: str, pg, embed_cfg: dict | None = 
                     cur.execute(
                         "INSERT INTO yin_paragraphs (yin_version, section, content) "
                         "VALUES (%s, %s, %s)",
-                        (yin_version, title, body[:6000]),
+                        (yin_version, title, body),
                     )
             written += 1
         except ValueError:
@@ -254,4 +256,11 @@ def search_yin(query_emb: list[float] | None, keyword: str = "", pg=None, limit:
         raise
     except Exception as e:
         logger.warning("yin_pool: 召回失败: %s", str(e)[:150])
-    return out
+    from .yin_revisions import filter_recalled
+    try:
+        return filter_recalled(conn, out)
+    except PrefetchDeadlineExceeded:
+        raise
+    except Exception as exc:
+        logger.warning("yin_pool: 来源校验失败: %s", type(exc).__name__)
+        return [hit for hit in out if "【依据" not in (hit.get("content") or "")]

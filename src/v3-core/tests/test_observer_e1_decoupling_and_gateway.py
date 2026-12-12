@@ -8,8 +8,10 @@ import ast
 import json
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import requests
@@ -406,11 +408,15 @@ def test_e1_resolve_api_key_provider_agnostic(
     )
 
 
+@pytest.mark.parametrize("situation_read", ["rows", "empty", "error", "unavailable"])
 def test_e1_synthesize_yin_routes_non_minimax_and_strips_topic_v2_header(
     clean_llm_env: None,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    situation_read: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level("INFO", logger="v3core.e1")
     captured_requests: list[dict[str, Any]] = []
     valid_identity = (
         "我是一位长期协同工程架构师，专注记忆系统稳定性与测试闭环。"
@@ -476,7 +482,14 @@ def test_e1_synthesize_yin_routes_non_minimax_and_strips_topic_v2_header(
                 )
                 if "created_at" in low:
                     return [("调度器升级", body, "2026-11-28")]
-                return [("调度器升级", body)]
+                if situation_read == "error":
+                    raise RuntimeError("private-database-detail")
+                if situation_read == "empty":
+                    return []
+                return [
+                    ("最近的主题", body, datetime(2026, 11, 28, 10, tzinfo=timezone.utc)),
+                    ("另一个主题", "状态确认", "2026-11-27T13:55:00Z"),
+                ]
             return []
 
         def fetchone(self):
@@ -502,7 +515,14 @@ def test_e1_synthesize_yin_routes_non_minimax_and_strips_topic_v2_header(
             pass
 
     fake_pg = _FakePg()
-    monkeypatch.setattr(e1_mod, "_get_cfg_pg_conn_compat", lambda cfg, pool=None: fake_pg)
+
+    def connect(cfg, pool=None):
+        # Lose the connection after the main Yin and identity calls have succeeded.
+        if len(captured_requests) == 2 and situation_read == "unavailable":
+            return None
+        return fake_pg
+
+    monkeypatch.setattr(e1_mod, "_get_cfg_pg_conn_compat", connect)
 
     cfg = {
         "basePath": str(tmp_path),
@@ -520,6 +540,48 @@ def test_e1_synthesize_yin_routes_non_minimax_and_strips_topic_v2_header(
     assert len(captured_requests) == 3
     assert all(r["url"] == "https://api.deepseek.com/v1/chat/completions" for r in captured_requests)
     assert captured_requests[-1]["json"].get("max_tokens") == e1_mod.SITUATION_OVERVIEW_MAX_OUTPUT_TOKENS
+    _, heading, situation = captured_requests[-1]["json"]["messages"][-1]["content"].partition(
+        "## 最近 7 天活跃主题"
+    )
+    assert heading
+    if situation_read == "rows":
+        assert "- [2026-11-28] 最近的主题: 调度器升级为 Event-Scheduler-V2" in situation
+        assert "- [2026-11-27] 另一个主题: 状态确认" in situation
+        assert "2 个活跃主题" in caplog.text
+    elif situation_read == "empty":
+        assert "暂无近 7 天新主题" in situation
+        assert "0 个活跃主题" in caplog.text
+    else:
+        assert "未能读取" in situation
+        assert "暂无近 7 天新主题" not in situation
+        assert "0 个活跃主题" not in caplog.text
+        assert "活跃主题数未知" in caplog.text
+        expected = "RuntimeError" if situation_read == "error" else "PG connection unavailable"
+        assert expected in caplog.text
+        assert "private-database-detail" not in caplog.text
     assert not any(_TOPIC_DML_RE.search(sql) for sql in fake_pg.sqls)
     assert (tmp_path / "identity_block.md").exists()
     assert (tmp_path / "situation_overview.md").exists()
+
+
+def test_observer_inflation_logs_the_length_used_for_the_trigger(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="v3core.observer")
+    lease = MagicMock()
+    cur = lease.connection.cursor.return_value.__enter__.return_value
+    cur.fetchone.side_effect = [(0, 0, None), (42, "v2", 8101), None]
+    cur.fetchall.return_value = []
+    service = MagicMock()
+    service.run_business_locked.return_value = {"ran": True}
+    observer_mod._observe_worker(
+        {
+            "state_path": str(tmp_path / "state.json"),
+            "observer": {"observer_e1_before_run": True, "inflation_threshold": 8000},
+        },
+        "",
+        _pinned_lease=lease,
+        _e1_service=service,
+    )
+    service.run_business_locked.assert_called_once()
+    assert "观察者印 8101 字 > 阈值 8000" in caplog.text

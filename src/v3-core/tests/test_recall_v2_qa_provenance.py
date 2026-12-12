@@ -74,9 +74,9 @@ from v3core.types import RecallHit  # noqa: E402
 class _SmartStubCursor:
     """DB-API cursor that returns rows ONLY for the QA-vector query.
 
-    The QA-vector SQL is the only ``SELECT`` whose text contains both
-    ``embedding <=>`` (the cosine distance operator) AND ``AS cosine``
-    (the cosine projection alias).  Every other query the legacy
+    Other vector lanes also project cosine distance. Match the QA table
+    as well so a delivery or a note cannot receive the synthetic QA.
+    Every other query the legacy
     ``recall_pool`` issues — ``count(*) FROM qa_pairs``, the
     keyword+QA ``ILIKE`` scan, the ``topic_blocks`` SQLite fallback
     via ``_lease_pg_connection``, etc. — returns ``[]`` from
@@ -92,7 +92,8 @@ class _SmartStubCursor:
 
     def _is_qa_vector_query(self) -> bool:
         return (
-            "AS cosine" in self._last_sql
+            "FROM qa_pairs" in self._last_sql
+            and "AS cosine" in self._last_sql
             and "embedding <=>" in self._last_sql
         )
 

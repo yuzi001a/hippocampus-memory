@@ -4682,6 +4682,11 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
             cur.execute("DELETE FROM public.derived_memory_invalidations")
             cur.execute("DELETE FROM public.memory_relations")
             cur.execute("DELETE FROM public.explicit_memories")
+            # An unconsumed correction outlives the card it invalidates. Only
+            # remove this fixture's events, not other topics' pending work.
+            cur.execute("SELECT to_regclass('public.yin_topic_revisions')")
+            if cur.fetchone()[0]:
+                cur.execute("DELETE FROM public.yin_topic_revisions WHERE topic_id = 't_v490_bloat'")
             cur.execute("DELETE FROM public.qa_pairs WHERE id IN (9001, 9002)")
             lease.connection.commit()
 

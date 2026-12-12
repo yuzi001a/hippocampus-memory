@@ -190,6 +190,7 @@ def test_capabilities_shape_and_no_release_tag_leak():
     assert caps["capabilities"] == {
         "events": "v1", "prefetch": "v1", "tools": "v1",
         "source_read": "v1", "status": "v1",
+        "crl": "v1", "checkpoints": "v1", "scopes": "v1", "configurable_dim": "v1",
     }
     # 不许把 release tag 硬编码进 core，也不许提前声明未实现能力
     assert "0.2.2" not in blob

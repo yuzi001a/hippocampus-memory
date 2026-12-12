@@ -68,7 +68,10 @@ QA_CHUNKS_ARTIFACT = "qa_embedding_chunks.sql"
 #: Derived tables whose absence affects one feature. The observation indexer
 #: owns ``note_segments``. The explicit chunk table is installed by an additive
 #: upgrade and is required only for indexing and recalling long passages.
-OPTIONAL_TABLES: tuple[str, ...] = ("note_segments", "explicit_memory_embedding_chunks")
+# Unmigrated profiles keep the legacy E1 read path until the journal exists.
+OPTIONAL_TABLES: tuple[str, ...] = (
+    "note_segments", "explicit_memory_embedding_chunks", "yin_topic_revisions",
+)
 
 #: Columns a live durability path writes unconditionally. Losing any of these
 #: turns every flush into a failed INSERT — the production failure mode — so a

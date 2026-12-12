@@ -257,6 +257,14 @@ def pg_store(pg_pool: PgPool) -> PgEmbedStore:
 def _cleanup_pg_rows(pool: PgPool) -> None:
     with pool.lease() as lease:
         cur = lease.connection.cursor()
+        cur.execute("SELECT to_regclass('public.yin_topic_revisions')")
+        if cur.fetchone()[0]:
+            cur.execute(
+                "DELETE FROM public.yin_topic_revisions WHERE topic_id LIKE %s OR topic_id LIKE %s",
+                (_EXTRA_TOPIC_PREFIX + "%", _TOPIC_PREFIX + "%"),
+            )
+        cur.execute("DELETE FROM public.topic_claim_evidence WHERE topic_id LIKE %s", (_EXTRA_TOPIC_PREFIX + "%",))
+        cur.execute("DELETE FROM public.topic_claims WHERE topic_id LIKE %s", (_EXTRA_TOPIC_PREFIX + "%",))
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
         cur.execute(
             "DELETE FROM public.topics WHERE topic_id LIKE %s OR topic_id LIKE %s",
@@ -516,6 +524,14 @@ def test_pg_e1_synthesize_yin_via_gateway_reads_clean_topics_and_never_mutates(
             )
         cur.execute(
             """
+            INSERT INTO public.topics (topic_id, title, summary, updated_at)
+            VALUES (%s, 'future-only', 'outside-window', NOW() + interval '1 day'),
+                   (%s, 'expired-only', 'outside-window', NOW() - interval '8 days')
+            """,
+            (f"{_EXTRA_TOPIC_PREFIX}future", f"{_EXTRA_TOPIC_PREFIX}expired"),
+        )
+        cur.execute(
+            """
             INSERT INTO public.observation_notes (version, content, embedding, embed_model, created_at)
             VALUES ('v1', %s, %s::vector, 'bge-m3', NOW())
             """,
@@ -535,6 +551,10 @@ def test_pg_e1_synthesize_yin_via_gateway_reads_clean_topics_and_never_mutates(
     assert "E1 完成" in res or "y_" in res
     assert len(captured_llm) == 3
     assert all(req["url"] == "https://api.deepseek.com/v1/chat/completions" for req in captured_llm)
+    # Verify the real TIMESTAMPTZ rows reached the overview request, not just the file write.
+    _, heading, active = seen_prompts[-1].partition("## 最近 7 天活跃主题")
+    assert heading and "调度器升级-A" in active and "调度器升级-B" in active
+    assert "outside-window" not in active
 
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
@@ -753,3 +773,281 @@ def test_pg_full_pipeline_topic_v2_observer_e1_freshness_preserved(
     for active in (active_qa_sid, fresh_topic_sid, obs_note_sid):
         if active in ranked_ids and stale_qa_sid in ranked_ids:
             assert ranked_ids.index(active) < ranked_ids.index(stale_qa_sid), f"{active} vs {stale_qa_sid}: {ranked_ids}"
+
+
+def _write_revision(pool, suffix, label, *, previous=None, padding=0):
+    from v3core import topic_v2 as tv
+    from v3core.yin_revisions import transaction
+
+    tid = _EXTRA_TOPIC_PREFIX + suffix
+    text = f"当前选择 {label}，仅用于日常情况，紧急情况除外。"
+    qid = _insert_qa(
+        pool,
+        source_id=_QA_PREFIX + label,
+        session_id="revision",
+        turn_id=1,
+        question=text,
+        answer="已了解",
+        ts=datetime.now(timezone.utc),
+    )
+    claim = tv.TopicClaim("claim_" + label, text, evidence_qa_ids=[qid])
+    dossier = tv.TopicDossier(topic_id=tid, title="同名主题", current_claims=[claim])
+    if padding:
+        dossier.current_claims.insert(
+            0, tv.TopicClaim("padding_" + suffix, "背景" * padding, kind="legacy_seed")
+        )
+    if previous:
+        dossier.superseded_claims.append(
+            tv.SupersededClaim(
+                claim_id=previous.claim_id,
+                text=previous.text,
+                evidence_qa_ids=previous.evidence_qa_ids,
+                replaced_by_claim_id=claim.claim_id,
+                reason="更正",
+            )
+        )
+    with pool.lease() as lease, transaction(lease.connection) as cur:
+        cur.execute(
+            "INSERT INTO topics(topic_id,title,body,created_at) VALUES (%s,%s,%s,NOW()-interval '30 days') "
+            "ON CONFLICT(topic_id) DO UPDATE SET body=excluded.body,updated_at=NOW()",
+            (tid, dossier.title, dossier.render_current_body()),
+        )
+        tv._sync_dossiers_to_pg_claims(cur, [dossier])
+    return claim
+
+
+def _revision_rows(pool):
+    with pool.lease() as lease, lease.connection.cursor() as cur:
+        cur.execute(
+            "SELECT revision_id,claim_id,revision_kind,qa_ids,consumed_version "
+            "FROM yin_topic_revisions WHERE topic_id LIKE %s ORDER BY revision_id",
+            (_EXTRA_TOPIC_PREFIX + "%",),
+        )
+        return cur.fetchall()
+
+
+def _revision_client(monkeypatch, cfg, generate):
+    _install_stubs(monkeypatch, cfg)
+
+    def chat(self, system, messages, **kwargs):
+        if system == e1_mod.IDENTITY_SHORT_PROMPT:
+            return "我会根据可复核的事实更新判断。"
+        if system == e1_mod.SITUATION_OVERVIEW_PROMPT:
+            return "## 活跃主题\n新的方向。\n## 当前关注与待办\n复查。\n## 状态速记\n待确认。"
+        return "## 怎么判断\n- " + _MARKER + " " + generate(messages[0]["content"])
+
+    monkeypatch.setattr(e1_mod.LLMClient, "chat", chat)
+
+
+def test_pg_yin_revision_reaches_prompt_and_invalidates_only_the_old_judgment(
+    pg_pool, pg_store, tmp_path, monkeypatch
+):
+    from v3core.yin_pool import search_yin
+
+    cfg = _test_pg_dict_config(tmp_path)
+    first = _write_revision(pg_pool, "a", "OLD_MARKER")
+    _write_revision(pg_pool, "b", "STABLE_MARKER")
+    old, stable = _revision_rows(pg_pool)
+    prompts = []
+
+    def generate(user):
+        prompts.append(user)
+        if len(prompts) == 1:
+            return (
+                "STABLE_POLICY "
+                + f"【依据:R{stable[0]}】\n- OLD_POLICY "
+                # This line used to lose its trailing reference at 5,000/6,000 chars.
+                + "复核。" * 2100
+                + f"【依据:R{old[0]}】"
+            )
+        return f"NEW_POLICY【依据:R{new_ref}】"
+
+    _revision_client(monkeypatch, cfg, generate)
+    assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    assert "OLD_MARKER" in prompts[0]
+    assert all(row[-1] for row in _revision_rows(pg_pool))
+
+    core = v3core.V3Core.__new__(v3core.V3Core)
+    core._pg = pg_store
+    core._pg_pool = pg_pool
+    vec = _EMBED_FN("STABLE_POLICY")
+    before = core._recall_yin_segments("q", {}, q_emb=vec)
+    assert f"【依据:R{old[0]}】" in before and "OLD_POLICY" in before
+
+    fresh = _write_revision(pg_pool, "a", "NEW_MARKER", previous=first, padding=400)
+    events = [r for r in _revision_rows(pg_pool) if not r[-1]]
+    assert {e[2] for e in events} == {"active", "retired"}
+    new_ref = next(e[0] for e in events if e[2] == "active")
+    with pg_pool.lease() as lease:
+        rows = search_yin(None, keyword="STABLE_POLICY", pg=lease.connection)
+        assert rows and "OLD_POLICY" not in rows[0]["content"]
+        assert "STABLE_POLICY" in rows[0]["content"]
+
+    # Automatic injection bypasses search_yin. Exercise both PostgreSQL
+    # effective-pool queries and inspect exactly what the renderer returns.
+    injected = core._recall_yin_segments("q", {}, q_emb=vec)
+    assert "STABLE_POLICY" in injected and "OLD_POLICY" not in injected
+    literal = f"{_MARKER} quoted notation 【依据:R{old[0]}】"
+    with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+        cur.execute(
+            "INSERT INTO observation_notes (version,content,embedding) VALUES (%s,%s,%s::vector)",
+            ("oepg_literal", literal, _vec_literal(vec)),
+        )
+        lease.connection.commit()
+    mixed = pg_store.search_effective(vec, limit=10)
+    assert any(h["content"] == literal for h in mixed)
+    assert any("STABLE_POLICY" in h["content"] for h in mixed)
+    assert all("OLD_POLICY" not in h["content"] for h in mixed)
+    assert all("is_yin" not in h for h in mixed)
+
+    assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    assert fresh.text in prompts[-1] and "背景" not in prompts[-1]
+    assert "OLD_POLICY" not in prompts[-1] and first.text not in prompts[-1]
+    assert "STABLE_POLICY" in prompts[-1]
+    assert '"successor":"claim_NEW_MARKER"' in prompts[-1]
+    with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+        cur.execute("SELECT version,content FROM yin WHERE is_current")
+        version, text = cur.fetchone()
+        assert f"NEW_POLICY【依据:R{new_ref}】" in text
+        cur.execute(
+            "SELECT claim_id,qa_ids,consumed_version FROM yin_topic_revisions WHERE revision_id=%s",
+            (new_ref,),
+        )
+        assert cur.fetchone() == (fresh.claim_id, fresh.evidence_qa_ids, version)
+
+
+def test_pg_yin_rejects_invented_source_and_concurrent_change_then_retries(
+    pg_pool, tmp_path, monkeypatch
+):
+    cfg = _test_pg_dict_config(tmp_path)
+    old = _write_revision(pg_pool, "a", "FIRST")
+    ref = _revision_rows(pg_pool)[0][0]
+    _revision_client(monkeypatch, cfg, lambda _: "不存在【依据:R999999999】")
+    assert "来源引用无效" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    assert _revision_rows(pg_pool)[0][-1] is None
+
+    def concurrent(_):
+        _write_revision(pg_pool, "a", "LATER", previous=old)
+        return f"旧结论【依据:R{ref}】"
+
+    _revision_client(monkeypatch, cfg, concurrent)
+    assert "来源已变化" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    assert not list((tmp_path / "y").glob("*.md"))
+    assert not (tmp_path / "state.json").exists()
+    rows = _revision_rows(pg_pool)
+    assert all(row[-1] is None for row in rows)
+    ref = next(r[0] for r in rows if r[1] == "claim_LATER")
+    observed = []
+
+    def retry(prompt):
+        observed.append(prompt)
+        return f"最新【依据:R{ref}】"
+
+    _revision_client(monkeypatch, cfg, retry)
+    assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    assert "当前选择 FIRST" not in observed[0] and "当前选择 LATER" in observed[0]
+    assert all(row[-1] for row in _revision_rows(pg_pool))
+
+
+def test_pg_yin_receipts_rollback_and_do_not_ack_unseen_commits(pg_pool, tmp_path, monkeypatch):
+    from v3core import yin_revisions as rev
+
+    cfg = _test_pg_dict_config(tmp_path)
+    _write_revision(pg_pool, "a", "SEEN")
+    with pg_pool.lease() as lease:
+        batch = rev.prepare(lease.connection)
+        assert lease.connection.autocommit
+        _write_revision(pg_pool, "b", "UNSEEN")
+        with pytest.raises(RuntimeError, match="abort"):
+            with rev.transaction(lease.connection) as cur:
+                batch.confirm(cur, "interrupted")
+                raise RuntimeError("abort")
+        assert all(not r[-1] for r in _revision_rows(pg_pool))
+        with rev.transaction(lease.connection) as cur:
+            batch.confirm(cur, "seen-only")
+        with pytest.raises(rev.RevisionConflict):
+            with rev.transaction(lease.connection) as cur:
+                batch.confirm(cur, "duplicate")
+    assert [r[-1] for r in _revision_rows(pg_pool)] == ["seen-only", None]
+    _revision_client(monkeypatch, cfg, lambda _: "无长期结论【来源未确认】")
+    preview = e1_mod.synthesize_yin(cfg, dry_run=True, pool=pg_pool)
+    assert "DRY RUN" in preview
+    assert [r[-1] for r in _revision_rows(pg_pool)] == ["seen-only", None]
+
+
+def test_pg_yin_budget_retry_and_same_topic_maintenance(pg_pool, tmp_path, monkeypatch):
+    from v3core import yin_revisions as rev
+
+    _write_revision(pg_pool, "a", "OVERSIZE" * 100)
+    _write_revision(pg_pool, "b", "FITS")
+    rows = _revision_rows(pg_pool)
+    with pg_pool.lease() as lease:
+        conn = lease.connection
+        with rev.transaction(conn) as cur:
+            cur.execute(
+                "UPDATE topics SET updated_at=NOW(), embed_model='refreshed' WHERE topic_id=%s",
+                (_EXTRA_TOPIC_PREFIX + "b",),
+            )
+            rev.record_changes(cur, [_EXTRA_TOPIC_PREFIX + "b"])
+        assert _revision_rows(pg_pool) == rows
+        with monkeypatch.context() as m:
+            m.setattr(rev, "MAX_CHARS", 400)
+            batch = rev.prepare(conn)
+            assert batch.events == (rows[1][0],) and batch.deferred == 1
+            assert "OVERSIZE" not in batch.material and "紧急情况除外" in batch.material
+            with rev.transaction(conn) as cur:
+                batch.confirm(cur, "fits")
+        retry = rev.prepare(conn)
+        assert retry.events == (rows[0][0],)
+        assert "OVERSIZE" * 100 in retry.material
+        with rev.transaction(conn) as cur:
+            cur.execute(
+                "DELETE FROM topic_claim_evidence WHERE topic_id=%s", (_EXTRA_TOPIC_PREFIX + "b",)
+            )
+            rev.record_changes(cur, [_EXTRA_TOPIC_PREFIX + "b"])
+        changed = rev.prepare(conn)
+        assert '"state":"unsupported"' in changed.material
+        assert rows[1][0] not in changed.allowed
+        assert "当前选择 FITS" not in changed.material
+
+
+def test_pg_yin_preserves_intermediate_events_and_recovers_missing_mirror(
+    pg_pool, tmp_path, monkeypatch
+):
+    from v3core import yin_revisions as rev
+
+    tid = _EXTRA_TOPIC_PREFIX + "a"
+    _write_revision(pg_pool, "a", "RESTORE")
+    with pg_pool.lease() as lease:
+        conn = lease.connection
+        for status in ("archived", "active"):
+            with rev.transaction(conn) as cur:
+                cur.execute("UPDATE topics SET status=%s WHERE topic_id=%s", (status, tid))
+                rev.record_changes(cur, [tid])
+        events = _revision_rows(pg_pool)
+        assert [e[2] for e in events] == ["active", "inactive", "active"]
+        assert rev.prepare(conn).allowed == {events[-1][0]}
+
+    cfg = _test_pg_dict_config(tmp_path)
+    observed = []
+
+    def respond(user):
+        observed.append(user)
+        return f"可以沿用【依据:R{events[-1][0]}】"
+
+    _revision_client(monkeypatch, cfg, respond)
+    with monkeypatch.context() as m:
+
+        def fail_publish(*args):
+            raise OSError("interrupted after commit")
+
+        m.setattr(e1_mod, "_publish_yin", fail_publish)
+        assert "写文件失败" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    receipts = _revision_rows(pg_pool)
+    assert all(e[-1] for e in receipts)
+    prior_file = tmp_path / "y" / f"y_{receipts[0][-1]}.md"
+    assert not prior_file.exists()
+    assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+    assert prior_file.is_file() and "可以沿用" in prior_file.read_text(encoding="utf-8")
+    assert "可以沿用" in observed[1] and "当前选择 RESTORE" not in observed[1]
+    assert _revision_rows(pg_pool) == receipts
