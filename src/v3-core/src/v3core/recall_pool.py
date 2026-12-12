@@ -2668,6 +2668,15 @@ def _recall_pool_impl(
     original_query = query
     scoped = limits_recall(read_context)
     explicit_reader = read_context if read_context is not None else ReadContext()
+    if not scoped and include_topic and limit > 0:
+        fact = direct_user_fact(query, pg, config, deadline=deadline)
+        if fact is not None:
+            _probe(trace, "lane_start", "topic")
+            _probe(trace, "lane_candidates", "topic", [fact.source_id])
+            _probe(trace, "candidate_kind", fact.source_id, "topic")
+            _probe(trace, "lane_finish", "topic", candidate_count=1)
+            _probe(trace, "final_position", fact.source_id, 1)
+            return [fact], False
     if scoped:
         # Other lanes, including cached and legacy variants, do not carry
         # authoritative project ownership. Admit only explicit memories.
@@ -4897,6 +4906,19 @@ _CHAIN_ANCHOR_TOP_N = 1
 _CHAIN_CARDS_TOP_N = 5
 # Trace count -- how many raw dialogues per card
 _CHAIN_TRACES_PER_CARD = 2
+
+
+def direct_user_fact(query, pg, config, *, deadline=None):
+    """Only unscoped, direct questions with a verified active user claim qualify."""
+    from .user_facts import fact_query
+
+    request = fact_query(query)
+    if (not request or pg is None or recall_read_context(config) is not None
+            or recall_read_context(getattr(pg, "_config", None)) is not None
+            or not _resolve_topic_v2_mode(config) or not _resolve_claim_aware_topic_recall(config)):
+        return None
+    from .claim_recall import read_user_fact
+    return read_user_fact(pg, *request, deadline=deadline)
 
 
 def _resolve_topic_v2_mode(config) -> bool:

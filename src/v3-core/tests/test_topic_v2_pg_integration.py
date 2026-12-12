@@ -5133,3 +5133,99 @@ def test_pg_topic_in_place_declaration_does_not_leak_into_old_cutoff(pg_pool, tm
     assert withheld["error_code"] == "TOPIC_HISTORY_INDETERMINATE"
     assert "归档系统" not in str(withheld)
     assert "claims" not in withheld
+
+
+def test_pg_user_statements_survive_late_replay_and_cold_recall(
+    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path, monkeypatch,
+):
+    from v3core._deadline import PrefetchDeadline
+    from v3core.recall_pool import recall_pool, direct_user_fact
+    from v3core.user_facts import TOPIC_PREFIX
+
+    now = datetime.now(timezone.utc) - timedelta(days=10)
+    tid = TOPIC_PREFIX + "residence"
+
+    def turn(i, text, answer="知道了。"):
+        return _insert_qa(
+            pg_pool, source_id=f"{_QA_PREFIX}personal_{i}", session_id=f"s_{i}",
+            turn_id=1, question=text, answer=answer, ts=now + timedelta(days=i),
+        )
+
+    def maintain(i):
+        # A separate empty mirror directory for every invocation.
+        return consolidate_pg_incremental(
+            pg_store, embed_fn=_EMBED_FN, llm_fn=lambda _: pytest.fail("unexpected model call"),
+            state_dir=tmp_path / f"cold-{i}", backfill_history=(i == 1),
+        )
+
+    def cold_core():
+        core = v3core.V3Core.__new__(v3core.V3Core)
+        core.config = from_legacy_dict(_default_pg_dict_config(tmp_path))
+        core._pg = PgEmbedStore(config=core.config, pool=pg_pool)
+        core._pg_pool = pg_pool
+        core._pg_was_connected = True
+        return core
+
+    monkeypatch.setattr(v3core, "call_query_embedding", lambda q, *a, **kw: _EMBED_FN(q))
+    first = turn(1, "我住在上海。")
+    workplace = turn(2, "我在北京工作。")
+    assert maintain(1)["created_topics"] == 2
+    assert "上海" in cold_core().build_memory_context("我现在住在哪？")
+    moved = turn(3, "我从上海搬到杭州了。", "你还是住在上海。")
+    assert maintain(2)["superseded_claims"] == 1
+    current = cold_core().build_memory_context("我现在住在哪？")
+    assert "杭州" in current and "上海" not in current and f"qa_{moved}" in current
+    corrected = turn(4, "更正一下，我住在宁波。", "你住在上海。")
+    echo = turn(5, "我住在哪里？", "你住在上海。")
+    receipt = maintain(3)
+    assert receipt["new_last_qa_id"] == echo and receipt["superseded_claims"] == 1
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("UPDATE public.topic_v2_state SET reprocess_qa_ids=%s::jsonb WHERE state_key='default'",
+                    (json.dumps([moved]),))
+        lease.connection.commit()
+    assert maintain(4)["reprocessed_qa_ids"] == [moved]
+    core = cold_core()
+    query = "我现在住在哪里？"
+    blocks = [
+        core.build_memory_context(query, session_id="fresh", deadline=PrefetchDeadline(budget_s=5)),
+        core.prefetch_to_context_block(query),
+        core.prefetch(query, limit=1)[0]["content"],
+    ]
+    for block in blocks:
+        assert "宁波" in block and f"qa_{corrected}" in block
+        assert "上海" not in block and "杭州" not in block and "北京" not in block
+    assert core.prefetch_to_context_block(query, max_chars=5) == ""
+    historical = core.build_memory_context("我以前住在哪里？")
+    assert f"qa_{first}" in historical and "曾经有效" in historical and "上海" in historical
+    assert "已纠正的误述" in historical and "杭州" in historical
+    work = core.build_memory_context("我在哪工作？")
+    assert f"qa_{workplace}" in work and "北京" in work and "宁波" not in work
+    scoped = {"body": {"project_id": "alpha"}}
+    assert direct_user_fact(query, pg_store, scoped) is None
+    hits, _ = recall_pool(query, config=scoped, pg=pg_store)
+    assert all(h.kind != "topic" for h in hits)
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        cur.execute("""
+            SELECT c.status, e.qa_id FROM public.topic_claims c
+              JOIN public.topic_claim_evidence e ON e.claim_id = c.claim_id
+             WHERE c.topic_id=%s AND e.relation='supports' ORDER BY e.qa_id
+        """, (tid,))
+        assert cur.fetchall() == [("superseded", first), ("superseded", moved), ("active", corrected)]
+        cur.execute("SELECT answer FROM qa_pairs WHERE id=%s", (echo,))
+        assert cur.fetchone()[0] == "你住在上海。"
+        cur.execute("""
+            INSERT INTO public.derived_memory_invalidations
+                (invalidation_id, correction_id, derived_kind, derived_id, source_memory_id, state)
+            VALUES ('tv2_fact_invalid', 'tv2_fact_correction', 'topic', %s, 'old', 'stale')
+        """, (tid,))
+        lease.connection.commit()
+    try:
+        assert direct_user_fact(query, pg_store, core.config) is None
+    finally:
+        with pg_pool.lease() as lease:
+            lease.connection.cursor().execute(
+                "DELETE FROM public.derived_memory_invalidations WHERE invalidation_id='tv2_fact_invalid'"
+            )
+            lease.connection.commit()

@@ -35,6 +35,36 @@ When `prefetch.topic_v2_mode` is enabled:
 3. On current-state queries: demotes `superseded_qas` and older derived `note`/`yin` layers strictly below active evidence, breaking remaining QA ties by recency.
 4. On retrospective queries (`is_historical_trace_query`, e.g. *"以前为什么放弃..."* / *"Why did we drop..."*): preserves raw historical QA evidence and suppresses recency decay.
 
+### User statements and corrections (4.18.0)
+
+Within a single-user, unscoped Topic V2 store, the consolidator can recognize a
+short self-report about residence, workplace, default editor, browser or reply
+language. Each property has its own topic. The extractor reads only the user
+side of the QA. It runs before the model and records the QA ID as evidence.
+An explicit change retires the previous value. A correction marks the earlier
+statement as erroneous. Another mention of the same value adds evidence.
+Conflicting values without a clear change, mismatched predecessors, late
+older events and replayed QAs leave the current claim alone.
+
+Direct questions such as “我现在住在哪里？” and “我以前住在哪里？” read the
+committed claim and check it against the original user text. A verified answer
+uses the full context budget for that question without adding conversation
+tails, guesses or unrelated first-round notes. A historical answer can show up
+to four linked predecessors with changes distinguished from mistakes.
+If there is no verified answer, ordinary retrieval still applies. Broad or
+compound questions still use the standard retrieval pipeline.
+
+The feature assumes one person per unscoped store. It does not infer ownership
+across projects or agents. Scoped profiles keep the explicit-memory read
+boundary. There is no automatic scan of old conversations, schema change or
+rewrite of explicit memories, Observer notes or Yin paragraphs.
+
+For other topics a model-proposed `correct` update must quote the user, extract
+the new conclusion from that quote and identify active claims shown in the
+chosen topic. The original conversation remains available even when the
+proposal is skipped. This guard does not verify every model-generated
+technical decision or summary.
+
 ## 3. Verified Benchmark Results
 
 ### Offline Ablation (`eval.topic_ablation_bench`, 18 scenarios / 5 categories)

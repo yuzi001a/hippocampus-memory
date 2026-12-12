@@ -232,6 +232,84 @@ def _cjk_bigrams(text: str) -> set[str]:
     return out
 
 
+def read_user_fact(pg: Any, key: str, historical: bool, *, deadline=None):
+    """Resolve an exact self-query from committed claims and their user-side evidence.
+
+    Read the active topic, suppression and source in one snapshot. An unrelated
+    assistant reply to the same QA must not be rendered as part of the answer.
+    """
+    from ._deadline import bind_store_deadline
+    from .types import RecallHit
+    from .user_facts import CORRECTED, TITLES, TOPIC_PREFIX, parse_statement
+
+    tid = TOPIC_PREFIX + key
+    try:
+        with _pg_conn(bind_store_deadline(pg, deadline)) as conn:
+            if conn is None:
+                return None
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT c.claim_id, c.claim_text, c.status, c.supersede_reason,
+                           src.qa_id, q.question, c.replaced_by_claim_id, c.kind
+                      FROM public.topic_claims c
+                      JOIN public.topics t ON t.topic_id = c.topic_id AND t.status = 'active'
+                      LEFT JOIN LATERAL (
+                          SELECT e.qa_id FROM public.topic_claim_evidence e
+                           WHERE e.claim_id = c.claim_id AND e.topic_id = c.topic_id
+                             AND e.relation = 'supports'
+                           ORDER BY e.qa_id DESC LIMIT 1
+                      ) src ON true
+                      LEFT JOIN public.qa_pairs q ON q.id = src.qa_id
+                     WHERE c.topic_id = %s
+                       AND (c.status = 'active' OR (%s AND c.status = 'superseded'))
+                       AND NOT EXISTS (
+                           SELECT 1 FROM public.derived_memory_invalidations i
+                            WHERE i.derived_kind = 'topic' AND i.derived_id = c.topic_id
+                       )
+                     ORDER BY (c.status = 'active') DESC, src.qa_id DESC
+                     LIMIT 5
+                """, (tid, historical))
+                rows = cur.fetchall()
+    except PrefetchDeadlineExceeded:
+        raise
+    except Exception as exc:
+        logger.debug("user fact lookup unavailable: %s", type(exc).__name__)
+        return None
+
+    if sum(row[2] == "active" for row in rows) != 1:
+        return None
+    current, history, lines = [], [], []
+    successor = ""
+    for cid, text, status, reason, qid, question, replaced_by, kind in rows:
+        source = parse_statement(question or "")
+        if kind != "user_fact" or not source or source.key != key or text != source.text:
+            break
+        item = {"claim_id": cid, "claim_text": text, "kind": kind, "status": status,
+                "evidence_qa_ids": [int(qid)]}
+        if status == "active":
+            current.append(item)
+            label = "当前，用户自述"
+        else:
+            if replaced_by != successor:
+                break
+            item["supersede_reason"] = reason
+            history.append(item)
+            label = "已纠正的误述，不能当作历史事实" if reason == CORRECTED else "曾经有效，已变更"
+        lines.append(f"[{label}] {text} [证据: qa_{qid}]")
+        successor = cid
+    if not current:
+        return None
+    if historical and not history:
+        lines.append("尚无可核实的更早记录。")
+    body = "\n".join(lines)
+    hit = RecallHit(source_id="topic_" + tid, title=TITLES[key], kind="topic",
+                    content=body, content_preview=body[:200], category="topic", rrf_score=1.0)
+    hit.active_claims = current
+    hit.superseded_claims = history
+    hit.temporal_intent = "historical" if historical else "latest"
+    return hit
+
+
 def fetch_claims_for_topics(
     pg: Any,
     topic_ids: Sequence[str],

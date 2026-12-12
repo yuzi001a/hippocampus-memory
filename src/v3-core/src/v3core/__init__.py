@@ -3519,6 +3519,11 @@ class V3Core:
                         if outer_token is not None:
                             outer_token.close()
                     if hits:
+                        from .user_facts import fact_query
+                        if len(hits) == 1 and fact_query(query) and any(
+                            c.get("kind") == "user_fact" for c in (getattr(hits[0], "active_claims", None) or ())
+                        ):
+                            return format_scoped_recall([hits[0].to_dict()], max_chars, config=config)
                         parts: list[str] = []
                         # 2026-08-09 (t6 围栏): 注入引导段 — 只做中性描述 + 诚实性约束
                         # 2026-08-11 修正: 原"可能包含答案线索，请从中寻找"是评测引导词(评测集答案必然在历史里=泄露测试结构),
@@ -4274,6 +4279,15 @@ class V3Core:
                 return self.prefetch_to_context_block(
                     query, session_id, deadline=deadline, read_context=read_context
                 )
+            # A direct self-query can be answered from committed user evidence
+            # alone. Leave the session's first-round notes and tail for the next
+            # ordinary query so old assistant guesses cannot contradict it.
+            from .user_facts import fact_query
+            if fact_query(query):
+                from .recall_pool import direct_user_fact
+                fact = direct_user_fact(query, self.pg, self.config, deadline=deadline)
+                if fact is not None:
+                    return format_scoped_recall([fact.to_dict()], config=self.config)
             if strategy is not None:
                 # 临时策略, 不影响 injector 内部缓存
                 inj = MemoryInjector(self, strategy=strategy)

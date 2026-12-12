@@ -45,6 +45,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .memory_scope import recall_read_context
+from .user_facts import CORRECTED, FACT_TOPICS, TOPIC_PREFIX, TITLES, UserFact, fact_query, parse_statement
+
 logger = logging.getLogger("v3core.topic_v2")
 
 
@@ -81,6 +84,10 @@ _CORRECT_EN_RE = re.compile(
     re.I,
 )
 
+_UNSAFE_CORRECTION_RE = re.compile(
+    r"[?？“”\x22]|假如|如果|假设|比如|是否|建议|举例|他说|她说|\b(?:if|suppose|example)\b", re.I,
+)
+
 # General bilingual historical postmortem patterns.
 _HIST_ZH_RE = re.compile(
     r"因为\s*(?P<old>[A-Za-z0-9_.-]+|\S+?)\s+(?P<reason>[^，。,;\n]+?)\s*[，,]\s*(?:因此|所以).{0,16}(?:下线|放弃|淘汰|移除|停用)"
@@ -115,15 +122,18 @@ _PHASE1_SYSTEM_PROMPT = (
     '  "topic_title": "简短主题名",\n'
     '  "update_type": "add" | "problem" | "evolve" | "correct" | "historical_note" | "skip",\n'
     '  "claim_text": "当前生效的简洁结论，仅写新状态，不要把已废弃旧方案写进来",\n'
-    '  "replaces_claim_ids": ["若 evolve/correct，可选填被替代的旧 claim_id 列表"],\n'
+    '  "replaces_claim_ids": ["correct 必填，evolve 优先填写被替代的候选 claim_id"],\n'
     '  "replaces_text": "若 update_type 为 evolve/correct/historical_note，填写被替代或已下线的旧方案标识",\n'
     '  "reason": "变更/替代/下线原因",\n'
+    '  "user_evidence": "correct 时逐字引用 question 内用户明确纠正的完整原句，claim_text 必须截取其中的新结论原文，其他情况留空",\n'
     '  "effective_at": "可选 ISO-8601 时间戳；仅当对话明确给出具体生效日期或「从今天起/即日起/effective immediately」时填写，不确定必须留空",\n'
     '  "keywords": ["关键词1", "关键词2"]\n'
     "}\n"
     "规则：1) 发生 A->B 演进或纠正时必须标为 evolve/correct，优先填写 replaces_claim_ids 并填 replaces_text；\n"
     "2) 回溯历史下线原因时标为 historical_note，不得污染当前结论；\n"
-    "3) claim_text 只陈述真实明确信息，不杜撰；\n"
+    "3) 区分 question 用户原话和 answer 助手回复。助手猜测、建议、复述不构成用户确认，不能作为用户事实。\n"
+    "用户纠正原有错误用 correct，必须 attach 并给出被更正的准确 claim_id 和 user_evidence。"
+    "原事实曾经成立、后来变化用 evolve。条件、假设、反问、引用他人、未采纳的建议不得覆盖旧事实。\n"
     "4) 若当前 QA 只是零碎上下文或子模块代号、缺乏独立主题价值，优先 attach 到最相关的候选主题或 skip，避免拆出碎小主题；\n"
     '5) effective_at 严禁猜测或编造；无明确生效时间时必须留空 ""。'
     'action 为 skip 时，update_type 必须同样是 "skip"（其余字段留空或省略），不要填 add 等变更类型。\n'
@@ -178,7 +188,7 @@ def _extract_tokens(text: str) -> set[str]:
 class TopicClaim:
     claim_id: str
     text: str
-    kind: str = "fact"  # fact | decision | rule | problem | legacy_seed
+    kind: str = "fact"  # fact | user_fact | decision | rule | problem | legacy_seed
     evidence_qa_ids: list[int] = field(default_factory=list)
     updated_at: str = ""
     effective_at: str = ""
@@ -1128,7 +1138,9 @@ class TopicConsolidatorV2:
         top_k_candidates: int = 5,
         embed_model: str = "",
         auto_effective_at: bool = False,
+        allow_user_facts: bool = True,
     ) -> None:
+        self.allow_user_facts = allow_user_facts
         self.embed_fn = embed_fn
         self.llm_fn = llm_fn
         self.top_k_candidates = max(int(top_k_candidates), 1)
@@ -1259,6 +1271,42 @@ class TopicConsolidatorV2:
         note, _failed = self._distill_qa_with_status(qa, dossiers)
         return note
 
+    def _user_fact_note(
+        self, fact: UserFact, dossiers: Sequence[TopicDossier], qa_id: int, ts: str,
+    ) -> Phase1Note | None:
+        """Resolve a single property without letting the answer choose its target."""
+        tid = TOPIC_PREFIX + fact.key
+        target = next((d for d in dossiers if d.topic_id == tid), None)
+        prior = None
+        if qa_id <= 0 or not fact.value:
+            return None
+        if target is not None:
+            if target.status != "active" or len(target.current_claims) != 1:
+                return None
+            prior = target.current_claims[0]
+            # Reprocessing an old QA after a late assistant completion must
+            # never roll back a newer statement, even on a cold PG reload.
+            if prior.kind != "user_fact" or not prior.claim_id or qa_id <= target.last_evidence_qa_id:
+                return None
+            latest, received = _parse_iso_ts(prior.updated_at), _parse_iso_ts(ts)
+            if latest and (not received or received < latest):
+                return None
+            if fact.previous and prior.text != UserFact(fact.key, fact.previous).text:
+                return None
+        change = "add"
+        if prior and prior.text != fact.text:
+            if fact.change == "add":
+                # A different value alone does not prove the previous one ended.
+                return None
+            change = fact.change
+        return Phase1Note(
+            action="attach" if prior else "create", target_topic_id=tid,
+            topic_title=TITLES[fact.key], update_type=change, claim_text=fact.text,
+            replaces_claim_ids=(prior.claim_id,) if prior and change != "add" else (),
+            replaces_text="", reason=CORRECTED if change == "correct" else "用户自述状态变更",
+            keywords=[TITLES[fact.key]], evidence_qa_id=qa_id, timestamp=ts,
+        )
+
     def _distill_qa_with_status(
         self,
         qa: Mapping[str, Any],
@@ -1272,12 +1320,22 @@ class TopicConsolidatorV2:
         if not question and not answer:
             return None, False
 
+        fact = parse_statement(question)
+        if fact is not None:
+            if not self.allow_user_facts:
+                return None, False
+            return self._user_fact_note(fact, dossiers, qa_id, ts), False
+        if fact_query(question) is not None:
+            # Asking about a remembered fact cannot confirm the assistant's reply.
+            return None, False
+
         qa_text = f"{question}\n{answer}".strip()
         qa_emb = qa.get("embedding")
         if qa_emb is None:
             qa_emb = self.embed_fn(qa_text)
         candidates = route_candidate_topics(
-            qa_emb, dossiers, top_k=self.top_k_candidates, query_text=qa_text
+            qa_emb, [d for d in dossiers if d.topic_id not in FACT_TOPICS],
+            top_k=self.top_k_candidates, query_text=qa_text
         )
 
         if self.llm_fn is not None:
@@ -1418,6 +1476,8 @@ class TopicConsolidatorV2:
 
         valid_ids = {d.topic_id for _, d in candidates}
         target_id = str(data.get("target_topic_id") or "").strip()
+        if action != "attach":
+            target_id = ""  # Reserved fact topics can only be created from user input.
         if action == "attach" and target_id not in valid_ids:
             self._last_llm_failure_kind = "deterministic"
             logger.warning(
@@ -1458,7 +1518,7 @@ class TopicConsolidatorV2:
                         update_type,
                     )
                     return None
-                if update_type in ("evolve", "correct") and not (rep_ids or replaces_text):
+                if update_type == "evolve" and not (rep_ids or replaces_text):
                     self._last_llm_failure_kind = "deterministic"
                     logger.warning(
                         "topic_v2: Phase 1 %s JSON missing replaces_claim_ids/replaces_text for qa_id=%s",
@@ -1467,10 +1527,26 @@ class TopicConsolidatorV2:
                     )
                     return None
 
+        if update_type == "correct":
+            # A generated answer is not authority to retire another claim.
+            # Consume unsupported proposals without retrying a valid QA forever.
+            quote = data.get("user_evidence")
+            visible_ids = {
+                c["claim_id"] for d in cand_desc if d["topic_id"] == target_id
+                for c in d["active_claims"] if c["claim_id"]
+            }
+            if (not isinstance(quote, str) or len(quote.strip()) < 2 or quote.strip() not in question
+                    or _UNSAFE_CORRECTION_RE.search(question)
+                    or not claim_text or claim_text not in _clean_clause(quote)
+                    or not rep_ids or not set(rep_ids) <= visible_ids):
+                logger.info("topic_v2: skipped ungrounded correction qa_id=%s", qa_id)
+                return Phase1Note("skip", "", "", "skip", "", "", "", [], qa_id, ts)
+
         eff_at = ""
         if self.auto_effective_at and action != "skip":
-            grounded_eff = extract_explicit_effective_at(f"{question}\n{answer}", anchor_ts=ts)
-            if not grounded_eff and claim_text:
+            source_text = question if update_type == "correct" else f"{question}\n{answer}"
+            grounded_eff = extract_explicit_effective_at(source_text, anchor_ts=ts)
+            if not grounded_eff and claim_text and update_type != "correct":
                 grounded_eff = extract_explicit_effective_at(claim_text, anchor_ts=ts)
             llm_eff = _normalize_effective_at(str(data.get("effective_at") or ""), anchor_ts=ts)
             if grounded_eff:
@@ -1508,11 +1584,11 @@ class TopicConsolidatorV2:
         )
 
         # 1. Explicit bilingual user correction / rule override (checked before evolve).
-        m_corr = _CORRECT_ZH_RE.search(answer) or _CORRECT_EN_RE.search(answer)
-        if m_corr:
+        m_corr = _CORRECT_ZH_RE.search(question) or _CORRECT_EN_RE.search(question)
+        if m_corr and not _UNSAFE_CORRECTION_RE.search(question):
             old_tok = _clean_clause(m_corr.group("old"))
             new_rule = _clean_clause(m_corr.group("new"))
-            target = self._pick_target_candidate(qa_text, candidates, replaces_text=old_tok)
+            target = self._pick_target_candidate(question, candidates, replaces_text=old_tok)
             new_codes = _ASCII_CODE_TOKEN_RE.findall(new_rule)
             prefix = target.title if target else title_hint
             return Phase1Note(
@@ -1526,7 +1602,7 @@ class TopicConsolidatorV2:
                 keywords=new_codes,
                 evidence_qa_id=qa_id,
                 timestamp=ts,
-                effective_at=det_eff,
+                effective_at=extract_explicit_effective_at(question, anchor_ts=ts) if self.auto_effective_at else "",
             )
 
         # 2. Explicit A -> B architecture/decision evolution.
@@ -1658,6 +1734,7 @@ class TopicConsolidatorV2:
         if note.timestamp:
             target.last_evidence_at = note.timestamp
 
+        user_fact = target.topic_id in FACT_TOPICS
         if note.update_type in ("evolve", "correct"):
             new_cid = f"c_{note.evidence_qa_id}_{len(target.current_claims) + len(target.superseded_claims) + 1}"
             replaces_id_set = {cid.strip() for cid in note.replaces_claim_ids if cid.strip()}
@@ -1721,7 +1798,7 @@ class TopicConsolidatorV2:
                     TopicClaim(
                         claim_id=new_cid,
                         text=note.claim_text,
-                        kind="rule" if note.update_type == "correct" else "decision",
+                        kind="user_fact" if user_fact else ("rule" if note.update_type == "correct" else "decision"),
                         evidence_qa_ids=[note.evidence_qa_id],
                         updated_at=note.timestamp,
                         effective_at=note.effective_at,
@@ -1768,7 +1845,7 @@ class TopicConsolidatorV2:
                         TopicClaim(
                             claim_id=new_cid,
                             text=note.claim_text,
-                            kind="problem" if note.update_type == "problem" else "fact",
+                            kind="user_fact" if user_fact else ("problem" if note.update_type == "problem" else "fact"),
                             evidence_qa_ids=[note.evidence_qa_id] if note.evidence_qa_id > 0 else [],
                             updated_at=note.timestamp,
                             effective_at=note.effective_at,
@@ -3118,6 +3195,8 @@ def _consolidate_pg_incremental_locked(
             llm_fn=llm_fn,
             embed_model=eff_embed_model,
             auto_effective_at=bool(auto_effective_at),
+            # QA rows do not carry a trusted project/agent owner.
+            allow_user_facts=recall_read_context(getattr(pg, "_config", None)) is None,
         )
         mirror_status = "ok"
         reembedded_dossiers: set[str] = set()

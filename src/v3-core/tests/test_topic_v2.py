@@ -798,3 +798,88 @@ def test_topic_v2_supersedes_old_claim_with_parenthetical_reason():
     assert report.superseded_claims == 1
     assert any("Event-Scheduler-V2" in c.text for c in dossiers[0].current_claims)
     assert any("Cron-Worker-V1" in s.text for s in dossiers[0].superseded_claims)
+
+
+def test_user_facts_require_statements_and_preserve_independent_subjects():
+    from v3core.user_facts import TOPIC_PREFIX, fact_query, parse_statement
+
+    calls = []
+
+    def llm(messages):
+        payload = json.loads(messages[-1]["content"])
+        assert not any(t["topic_id"].startswith(TOPIC_PREFIX) for t in payload["candidate_topics"])
+        calls.append(payload["qa_id"])
+        return '{"action":"skip"}'
+
+    def qa(i, question, answer="收到。"):
+        return {"id": i, "question": question, "answer": answer, "timestamp": _utc(30-i)}
+
+    processor = TopicConsolidatorV2(embed_fn=embed_text, llm_fn=llm)
+    qas = [
+        qa(1, "我在上海工作。"),
+        qa(2, "我住在苏州。"),
+        qa(3, "我已经搬到杭州了。", "明白，你住在北京。"),
+        qa(4, "我现在住在哪儿？", "你住在北京。"),
+        qa(5, "我住在南京。"),  # conflicting assertion without an explicit transition
+        qa(6, "我从北京搬到广州了。"),  # wrong predecessor
+        qa(7, "我不是住在杭州，而是住在宁波。"),
+        qa(8, "我现在住在宁波。"),  # another witness, no extra version
+        qa(9, "我的默认编辑器是 VS Code。"),
+        qa(10, "我的默认编辑器改成 Vim了。"),
+        qa(11, "我想问个问题。", "我已经搬到北京了。"),
+    ]
+    dossiers, report = processor.consolidate_qa_stream(qas)
+    assert calls == [11]
+    scoped = TopicConsolidatorV2(embed_fn=embed_text, allow_user_facts=False)
+    assert scoped.distill_qa(qas[0], []) is None
+    assert report.superseded_claims == 3 and not report.failed_qa_ids
+    facts = {d.topic_id.removeprefix(TOPIC_PREFIX): d for d in dossiers}
+    assert set(facts) == {"residence", "workplace", "editor"}
+    assert facts["workplace"].current_claims[0].text.endswith("上海")
+    assert facts["editor"].current_claims[0].text.endswith("Vim")
+    home = facts["residence"]
+    assert len(home.current_claims) == 1 and home.current_claims[0].text.endswith("宁波")
+    assert home.current_claims[0].evidence_qa_ids == [7, 8]
+    assert [c.evidence_qa_ids for c in home.superseded_claims] == [[2], [3]]
+    assert "变更" in home.superseded_claims[0].reason
+    assert "纠正" in home.superseded_claims[1].reason
+    assert "北京" not in home.render_current_body()
+    replay, _ = processor.consolidate_qa_stream(
+        [qas[2], {**qa(12, "我现在住在青岛。"), "timestamp": _utc(60)}],
+        existing_dossiers=dossiers, allow_update_existing_qa=True,
+    )
+    assert [d.to_dict() for d in replay] == [d.to_dict() for d in dossiers]
+    for text in ("我想搬到北京。", "我住在上海吗？", "假如我搬到北京", "我住在上海的朋友",
+                 "我现在住在杭州出差", "他说我住在北京。", "我以前住在北京。",
+                 "I might move to London.", "I live in London?", "我住在杭州，帮我订票。"):
+        assert parse_statement(text) is None, text
+    assert parse_statement("I moved from Boston to New York.").value == "New York"
+    assert parse_statement("我以前住在成都，现在搬到西安了。").previous == "成都"
+    assert fact_query("Where did I live?") == ("residence", True)
+    assert fact_query("我现在住在哪里，工作在哪里？") is None
+
+
+def test_automatic_correction_must_be_grounded_in_user_text_and_shown_claims():
+    from v3core.topic_v2 import TopicClaim
+
+    d = TopicDossier(topic_id="tv2_rules", title="发布规则", current_claims=[
+        TopicClaim(claim_id="old", text="使用包分发", evidence_qa_ids=[1]),
+        TopicClaim(claim_id="sibling", text="保留备份", evidence_qa_ids=[1]),
+    ])
+    question = "更正一下，发布只拉取源码。"
+    proposal = dict(action="attach", update_type="correct", target_topic_id=d.topic_id,
+                    claim_text="发布只拉取源码", user_evidence=question, replaces_claim_ids=["old"])
+    qa = {"id": 2, "timestamp": _utc(1), "question": question, "answer": "今后还要重启。"}
+    for changes in ({"user_evidence": qa["answer"]}, {"claim_text": "今后还要重启"},
+                    {"replaces_claim_ids": ["old", "unknown"]}, {"user_evidence": ""}):
+        processor = TopicConsolidatorV2(embed_fn=embed_text, llm_fn=lambda _: json.dumps({**proposal, **changes}))
+        out, result = processor.consolidate_qa_stream([qa], [d])
+        assert result.max_qa_id == 2 and not result.failed_qa_ids and result.skipped_qas == 1
+        assert out[0].to_dict() == d.to_dict()
+    processor = TopicConsolidatorV2(embed_fn=embed_text, llm_fn=lambda _: json.dumps(proposal))
+    out, result = processor.consolidate_qa_stream([qa], [d])
+    assert result.superseded_claims == 1
+    assert [c.text for c in out[0].current_claims] == ["保留备份", "发布只拉取源码"]
+    offline = TopicConsolidatorV2(embed_fn=embed_text)
+    note = offline.distill_qa({**qa, "question": "发布规则是什么？", "answer": "禁止包分发，必须拉取源码。"}, [d])
+    assert note.update_type != "correct"
