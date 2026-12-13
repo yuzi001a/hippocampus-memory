@@ -58,7 +58,6 @@ if str(REPO_SRC) not in sys.path:
 import psycopg2  # noqa: E402
 from v3core.memory_scope import ReadContext  # noqa: E402
 from v3core.pg_pool import PgPool  # noqa: E402
-from v3core.pg_store import PgEmbedStore  # noqa: E402
 from v3core.revision_guard import (  # noqa: E402
     encode_misstatement_reason,
     filter_stale_checkpoint,
@@ -171,9 +170,8 @@ def test_m3_pg16_temporal_aba_misstatement_known_at_and_scope():
             _cleanup(conn)
 
 
-def test_m3_pg16_post_commit_invalidation_cache_reset_and_mixed_fallback(tmp_path):
+def test_m3_pg16_post_commit_invalidation_cache_reset_and_mixed_fallback():
     pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
-    store = PgEmbedStore({"basePath": str(tmp_path), "storage": {"pg": {}}}, pool=pool)
     pool._prefetch_qa_snapshot_cache = {"version": (1, 1), "rows": [("cached",)]}
     with _REAL_CONNECT(_TEST_DSN) as conn:
         _cleanup(conn)
@@ -181,6 +179,7 @@ def test_m3_pg16_post_commit_invalidation_cache_reset_and_mixed_fallback(tmp_pat
             sess = _PREFIX + "s1"
             qa_id = 99101
             qa_other = 99102
+            qa_valid = 99103
             topic_id = _PREFIX + "t1"
             mem_old = _PREFIX + "m_old"
             mem_new = _PREFIX + "m_new"
@@ -189,8 +188,13 @@ def test_m3_pg16_post_commit_invalidation_cache_reset_and_mixed_fallback(tmp_pat
                 cur.execute(
                     "INSERT INTO public.qa_pairs (id, source_id, session_id, question, answer, scope, project_id) "
                     "VALUES (%s, %s, %s, 'q_a', 'a_a', 'project', %s), "
-                    "       (%s, %s, %s, 'q_b', 'a_b', 'project', %s) ON CONFLICT (id) DO NOTHING",
-                    (qa_id, f"qa_sync/pi/{sess}/e1", sess, _PREFIX + "pa", qa_other, f"qa_sync/pi/{sess}/e2", sess, _PREFIX + "pb"),
+                    "       (%s, %s, %s, 'q_b', 'a_b', 'project', %s), "
+                    "       (%s, %s, %s, 'q_c', 'a_c', 'project', %s) ON CONFLICT (id) DO NOTHING",
+                    (
+                        qa_id, f"qa_sync/pi/{sess}/e1", sess, _PREFIX + "pa",
+                        qa_other, f"qa_sync/pi/{sess}/e2", sess, _PREFIX + "pb",
+                        qa_valid, f"qa_sync/pi/{sess}/e3", sess, _PREFIX + "pa",
+                    ),
                 )
                 cur.execute(
                     "INSERT INTO public.explicit_memories (memory_id, title, content, category, status, provenance) "
@@ -225,7 +229,7 @@ def test_m3_pg16_post_commit_invalidation_cache_reset_and_mixed_fallback(tmp_pat
                 cur.execute(
                     "INSERT INTO public.observation_notes (version, content, source_qa_range) "
                     "VALUES (%s, 'mixed note', int8range(%s, %s, '[]'))",
-                    (_PREFIX + "v1", qa_id, qa_id),
+                    (_PREFIX + "v1", qa_id, qa_valid),
                 )
                 cur.execute(
                     "INSERT INTO public.yin_paragraphs (yin_version, section, content) "
@@ -240,13 +244,19 @@ def test_m3_pg16_post_commit_invalidation_cache_reset_and_mixed_fallback(tmp_pat
                 revision_id=cor_id,
                 memory_id=mem_old,
                 topic_id=topic_id,
-                affected_qa_ids=[qa_id, qa_other],
+                affected_qa_ids=[qa_id, qa_other, qa_valid],
                 reader=ReadContext(project_id=_PREFIX + "pa"),
             )
+            assert rep1["propagation"]["derived_propagation"] == "applied"
+            assert rep1["propagation"]["status"] == "PROPAGATION_APPLIED"
             assert rep1["caches_cleared"]["qa_snapshot"] is True
             assert pool._prefetch_qa_snapshot_cache["rows"] is None
             assert topic_id in rep1["suppressed_ids"]["topic"]
-            assert rep1["fallback_raw_qa_ids"] == [qa_id]  # qa_other (proj-b) blocked!
+            assert rep1["suppressed_ids"]["observer_note"]
+            assert rep1["mixed_summary_avoided"]
+            # Invalidated qa_id (99101) is not resurrected and cross-project qa_other (99102) is blocked;
+            # only unaffected authorized raw qa_valid (99103) is returned.
+            assert rep1["fallback_raw_qa_ids"] == [qa_valid]
 
             # Idempotent replay -> 0 new sidecar rows
             rep2 = track_post_commit_revision(
@@ -254,10 +264,11 @@ def test_m3_pg16_post_commit_invalidation_cache_reset_and_mixed_fallback(tmp_pat
                 revision_id=cor_id,
                 memory_id=mem_old,
                 topic_id=topic_id,
-                affected_qa_ids=[qa_id],
+                affected_qa_ids=[qa_id, qa_valid],
                 reader=ReadContext(project_id=_PREFIX + "pa"),
             )
-            assert rep2["propagation"]["propagation_state"] == "deduplicated"
+            assert rep2["propagation"]["derived_propagation"] == "deduplicated"
+            assert rep2["propagation"]["status"] == "PROPAGATION_DEDUPLICATED"
 
             # Stale checkpoint referencing invalidated topic is detected
             stale_cp = {"checkpoint_id": "cp_m3", "summary": f"continue {topic_id}"}
