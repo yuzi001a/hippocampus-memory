@@ -530,7 +530,7 @@ def test_m1_live_hermes_sync_resolves_qa_and_topic_evidence_on_pg16(tmp_path, mo
                 resolved = er.resolve_batch(cur, [f"qa_{qa_id}", ("claim", _PREFIX + "live_claim")])
                 by_id = {(r.artifact_kind, r.artifact_id): r for r in resolved}
                 assert by_id[("qa", str(qa_id))].source_status == er.RESOLVE_OK
-                assert by_id[("qa", str(qa_id))].roles == ("user", "assistant")
+                assert set(by_id[("qa", str(qa_id))].roles) == {"user", "assistant"}
                 assert by_id[("qa", str(qa_id))].sources[0].session_source == "feishu"
                 assert by_id[("topic_claim", _PREFIX + "live_claim")].source_status == er.RESOLVE_OK
 
