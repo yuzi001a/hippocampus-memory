@@ -128,15 +128,15 @@ def test_resolve_batch_preserves_order_and_handles_explicit_memory_conflicts():
             ]
         if "FROM public.memory_relations" in sql:
             return []
+        if "HAVING COUNT(DISTINCT q.id) > 1" in sql:
+            return []
         if "FROM public.conversation_stream s" in sql and "GROUP BY s.id" in sql:
             return [(100, "user", "pi", "s1", "e1", [11])]
-        if "FROM public.qa_pairs q" in sql and "JOIN public.conversation_stream s" in sql:
+        if "JOIN public.qa_pairs q ON q.source_id = v.source_id" in sql:
             return [(10, 99, "pi", "s1", "e0", "user", "tui", now), (11, 100, "pi", "s1", "e1", "user", "tui", now)]
         if "FROM public.qa_pairs q" in sql:
             return [(10, "qa_sync/pi/s1/e0", "s1", "ok", now, []), (11, "qa_sync/pi/s1/e1", "s1", "ok", now, [])]
         if "FROM public.derived_memory_invalidations" in sql:
-            return []
-        if "HAVING COUNT(DISTINCT q.id) > 1" in sql:
             return []
         if "FROM public.observation_notes" in sql:
             return [(5, "v1", True, now)]
