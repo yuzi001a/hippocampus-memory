@@ -122,9 +122,9 @@ def test_resolve_batch_preserves_order_and_handles_explicit_memory_conflicts():
             return [(True,)]
         if "FROM public.explicit_memories" in sql:
             return [
-                ("mem_proj", {"scope": "project", "project_id": "p1", "source_qa_id": 10}, "active", now, now),
+                ("mem_proj", {"scope": "project", "project_id": "p1", "source_qa_id": "10"}, "active", now, now),
                 ("mem_bad", {"scope": "project"}, "active", now, now),
-                ("mem_conflict", {"scope": "global", "source_conversation_stream_id": 100, "source_qa_id": 10}, "active", now, now),
+                ("mem_conflict", {"scope": "global", "source_conversation_stream_id": "100", "source_qa_id": "10"}, "active", now, now),
             ]
         if "FROM public.memory_relations" in sql:
             return []

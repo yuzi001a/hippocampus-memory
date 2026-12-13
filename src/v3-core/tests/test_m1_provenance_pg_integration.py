@@ -84,6 +84,7 @@ _REAL_CONNECT = _resolve_real_connect()
 
 
 def _cleanup(conn) -> None:
+    conn.rollback()
     with conn.cursor() as cur:
         cur.execute("DELETE FROM public.yin_topic_revisions WHERE topic_id LIKE %s", (_PREFIX + "%",))
         cur.execute("DELETE FROM public.yin_paragraphs WHERE yin_version LIKE %s", (_PREFIX + "%",))
@@ -228,7 +229,7 @@ def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
                         (source_id, host, session_id, trigger_event_id, trigger_kind, content, event_ids)
                     VALUES
                         (%s, 'pi', %s, 'ev_b1', 'ASYNC_BOUNDARY', %s, '["ev_d1"]'::jsonb),
-                        (%s, 'pi', %s, 'ev_b1', 'ASYNC_BOUNDARY', %s, '["ev_d1","ev_missing"]'::jsonb)
+                        (%s, 'pi', %s, 'ev_b_missing', 'ASYNC_BOUNDARY', %s, '["ev_d1","ev_missing"]'::jsonb)
                     """,
                     (
                         deliv_ok,
@@ -254,7 +255,7 @@ def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
                     (
                         _PREFIX + "mem_proj",
                         secret_marker,
-                        json.dumps({"scope": "project", "project_id": "proj-1", "source_qa_id": qa_sync_id}),
+                        json.dumps({"scope": "project", "project_id": "proj-1", "source_qa_id": str(qa_sync_id)}),
                         _PREFIX + "mem_leg",
                         secret_marker,
                         json.dumps({"host": "pi"}),
@@ -269,8 +270,8 @@ def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
                         json.dumps(
                             {
                                 "scope": "global",
-                                "source_conversation_stream_id": s_u1,
-                                "source_qa_id": qa_import_id,
+                                "source_conversation_stream_id": str(s_u1),
+                                "source_qa_id": str(qa_import_id),
                             }
                         ),
                     ),
