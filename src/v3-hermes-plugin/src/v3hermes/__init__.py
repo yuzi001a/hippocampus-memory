@@ -13,6 +13,8 @@ from pathlib import Path
 
 logger = logging.getLogger("v3hermes")
 
+HERMES_HOST = "hermes"
+
 # ── Self-bootstrap: 从 hermes venv 借第三方依赖 ──
 _V3_REQUIRED = ("numpy", "requests", "psycopg2", "pgvector", "yaml")
 _VENV_CANDIDATES = (
@@ -188,6 +190,7 @@ class V3HermesProvider(MemoryProvider):
         self._hermes_home: str = ""
         self._profile: str = "default"
         self._platform: str = "cli"
+        self._live_session_source: str = ""
         self._agent_context: str = "primary"
         # Retained lifecycle hooks update the current session binding explicitly.
         self._current_session_id: str = ""
@@ -386,7 +389,13 @@ class V3HermesProvider(MemoryProvider):
             try:
                 self._hermes_home = str(kwargs.get("hermes_home", "") or "")
                 self._profile = str(kwargs.get("profile", "default") or "default")
+                raw_platform = kwargs.get("platform")
                 self._platform = kwargs.get("platform", "cli")
+                self._live_session_source = (
+                    str(raw_platform).strip().lower()
+                    if raw_platform is not None and str(raw_platform).strip()
+                    else ""
+                )
                 self._agent_context = kwargs.get("agent_context", "primary")
 
                 if self._agent_context not in ("primary", "cli"):
@@ -904,6 +913,20 @@ class V3HermesProvider(MemoryProvider):
                 with self._summary_lock:
                     self._summary_enqueued_jobs.discard(job_id)
 
+    def _enrich_sync_messages(self, messages: list) -> list:
+        """Shallow-copy messages and attach truthful host session_source if absent."""
+        live_ss = str(getattr(self, "_live_session_source", "") or "").strip()
+        out: list = []
+        for msg in messages:
+            if not isinstance(msg, dict):
+                out.append(msg)
+                continue
+            item = dict(msg)
+            if live_ss and not str(item.get("session_source") or "").strip() and not str(item.get("source") or "").strip():
+                item["session_source"] = live_ss
+            out.append(item)
+        return out
+
     def sync_turn(self, user_content: str, assistant_content: str, *,
                    session_id: str = "", messages: list | None = None) -> None:
         """sync_turn — live buffer enqueue + 计数触发摘要"""
@@ -925,8 +948,15 @@ class V3HermesProvider(MemoryProvider):
             if assistant_content:
                 msgs.append({"role": "assistant", "content": assistant_content})
             messages = msgs
+        enriched = self._enrich_sync_messages(messages)
         if self._core:
-            self._core.sync_turn(session_id, messages)
+            try:
+                self._core.sync_turn(session_id, enriched, host=HERMES_HOST)
+            except TypeError as exc:
+                if "host" in str(exc) and "unexpected keyword" in str(exc):
+                    self._core.sync_turn(session_id, enriched)
+                else:
+                    raise
 
         # 消息计数 — 每 SUMMARY_THRESHOLD 条调一次摘要
         if not session_id:

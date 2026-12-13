@@ -436,11 +436,13 @@ class PgEmbedStore:
             # INSERT binds it as NULL in that case (see
             # _insert_message_with_identity).
             _host_turn = str(metadata.get("host_turn_id") or "").strip()
+            _session_source = str(metadata.get("session_source") or "").strip()
             if _host and session_id and _event:
                 _inserted = self._insert_message_with_identity(
                     cur, session_id, role, content, turn_id,
                     metadata.get("timestamp"), tc_json, tr_json,
-                    emb_str, _host, _event, _host_turn)
+                    emb_str, _host, _event, _host_turn,
+                    session_source=_session_source)
                 conn.commit()
                 return _inserted
             # Normalize all supported input forms before binding to timestamptz.
@@ -559,16 +561,10 @@ class PgEmbedStore:
     #: means a partial upgrade window (code new, schema SQL not yet applied);
     #: it justifies dropping ONLY this column, never the F2 identity.
     _HOST_TURN_COLUMN = "host_turn_id"
+    _OPTIONAL_PROVENANCE_COLUMNS = ("host_turn_id", "session_source")
 
-    def _is_missing_host_turn_column_error(self, err: Exception) -> bool:
-        """True only for SQLSTATE 42703 undefined_column on ``host_turn_id``.
-
-        Postgres reports undefined_column with SQLSTATE 42703 and the missing
-        name quoted in the message; both are required so an unrelated missing
-        column (or any other SQL error) is never mistaken for the partial
-        upgrade window. Mirrors :meth:`_is_f2_preschema_error`'s SQLSTATE-first
-        detection. Never logs the statement or its parameters.
-        """
+    @staticmethod
+    def _extract_sqlstate(err: Exception) -> str:
         sqlstate = getattr(err, "sqlstate", None) or ""
         diag = getattr(err, "diag", None)
         if not sqlstate and diag is not None:
@@ -576,16 +572,29 @@ class PgEmbedStore:
         if not sqlstate:
             pgcode = getattr(type(err), "pgcode", None)
             sqlstate = pgcode if isinstance(pgcode, str) else ""
-        if sqlstate != "42703":
-            return False
-        return f'"{self._HOST_TURN_COLUMN}"' in str(err)
+        return sqlstate
+
+    def _is_missing_host_turn_column_error(self, err: Exception) -> bool:
+        """True only for SQLSTATE 42703 undefined_column on ``host_turn_id``."""
+        return self._missing_optional_provenance_column(err, (self._HOST_TURN_COLUMN,)) is not None
+
+    def _missing_optional_provenance_column(self, err: Exception, active_cols) -> str | None:
+        """Return the active optional provenance column missing in a partial upgrade (42703)."""
+        if self._extract_sqlstate(err) != "42703":
+            return None
+        msg = str(err)
+        for col in active_cols:
+            if f'"{col}"' in msg:
+                return col
+        return None
 
     def _insert_message_with_identity(self, cur, session_id: str, role: str,
                                       content: str, turn_id,
                                       timestamp, tc_json: str, tr_json: str,
                                       emb_str: str | None,
                                       host: str, event_id: str,
-                                      host_turn_id: str = "") -> bool:
+                                      host_turn_id: str = "",
+                                      session_source: str = "") -> bool:
         """Atomic insert-if-absent for one canonical (host, session, event).
 
         Returns True when the row was freshly inserted, False when the
@@ -593,170 +602,113 @@ class PgEmbedStore:
         the partial unique index arbiter makes concurrent writers collapse
         to a single row.
 
-        Old-schema tolerance: an install that has not run the F2 upgrade has
-        neither the identity columns nor the partial arbiter index. The
-        identity INSERT then fails and the LEGACY shape is used so the source
-        row is still preserved — but only after ROLLBACK. An error in
-        PostgreSQL aborts the transaction, so running the fallback on the
-        aborted cursor raised 25P02 ("current transaction is aborted") and
-        the source row was lost, i.e. the tolerance defeated its own purpose.
-
-        On the old schema the *idempotency* guarantee is unavailable: there is
-        no arbiter, so a repeated (host, session, event) inserts a second row.
-        The fallback's contract is "do not lose the source", not "be
-        idempotent"; the upgrade restores both. Callers that need the
-        canonical guarantee must require the F2 schema.
-
-        Only :meth:`_is_f2_preschema_error` justifies the fallback; anything
-        else re-raises with the transaction left to the caller's lease.
+        Partial-upgrade tolerance: an install whose schema SQL has not yet
+        added optional provenance columns (``host_turn_id`` /
+        ``session_source``) rejects only that column with SQLSTATE 42703.
+        We roll back, drop only that missing column, and retry the same F2
+        atomic ``ON CONFLICT`` INSERT. If the F2 identity columns or arbiter
+        index themselves are absent, fall through to the pre-F2 legacy path.
         """
         ts_value = _normalize_timestamp(timestamp)
-        # P0-A: bind host_turn_id only when present; empty provenance is stored
-        # as NULL (the partial index ignores NULL rows).
-        _ht_value = host_turn_id or None
-        if emb_str:
-            _stmt = """
-                        INSERT INTO conversation_stream
-                            (session_id, role, content, trigger, turn_id, timestamp, source,
-                             embedding, tool_calls, tool_results, host, event_id, host_turn_id)
-                        VALUES (%s, %s, %s, 'live_buffer', %s,
-                                COALESCE(%s::timestamptz, NOW()), 'live_buffer',
-                                %s::vector, %s::jsonb, %s::jsonb, %s, %s, %s)
-                        ON CONFLICT (host, session_id, event_id)
-                        WHERE host IS NOT NULL AND session_id IS NOT NULL AND event_id IS NOT NULL
-                        DO NOTHING RETURNING id
-                    """
-            _params = (session_id, role, content, turn_id, ts_value,
-                       emb_str, tc_json, tr_json, host, event_id, _ht_value)
-            # The same identity INSERT WITHOUT the P0-A provenance column; used
-            # only by the partial-upgrade fallback below so the F2 atomic
-            # guarantee is retained when the schema SQL has not yet run.
-            _stmt_no_ht = """
-                        INSERT INTO conversation_stream
-                            (session_id, role, content, trigger, turn_id, timestamp, source,
-                             embedding, tool_calls, tool_results, host, event_id)
-                        VALUES (%s, %s, %s, 'live_buffer', %s,
-                                COALESCE(%s::timestamptz, NOW()), 'live_buffer',
-                                %s::vector, %s::jsonb, %s::jsonb, %s, %s)
-                        ON CONFLICT (host, session_id, event_id)
-                        WHERE host IS NOT NULL AND session_id IS NOT NULL AND event_id IS NOT NULL
-                        DO NOTHING RETURNING id
-                    """
-        else:
-            _stmt = """
-                        INSERT INTO conversation_stream
-                            (session_id, role, content, trigger, turn_id, timestamp, source,
-                             tool_calls, tool_results, host, event_id, host_turn_id)
-                        VALUES (%s, %s, %s, 'live_buffer', %s,
-                                COALESCE(%s::timestamptz, NOW()), 'live_buffer',
-                                %s::jsonb, %s::jsonb, %s, %s, %s)
-                        ON CONFLICT (host, session_id, event_id)
-                        WHERE host IS NOT NULL AND session_id IS NOT NULL AND event_id IS NOT NULL
-                        DO NOTHING RETURNING id
-                    """
-            _params = (session_id, role, content, turn_id, ts_value,
-                       tc_json, tr_json, host, event_id, _ht_value)
-            _stmt_no_ht = """
-                        INSERT INTO conversation_stream
-                            (session_id, role, content, trigger, turn_id, timestamp, source,
-                             tool_calls, tool_results, host, event_id)
-                        VALUES (%s, %s, %s, 'live_buffer', %s,
-                                COALESCE(%s::timestamptz, NOW()), 'live_buffer',
-                                %s::jsonb, %s::jsonb, %s, %s)
-                        ON CONFLICT (host, session_id, event_id)
-                        WHERE host IS NOT NULL AND session_id IS NOT NULL AND event_id IS NOT NULL
-                        DO NOTHING RETURNING id
-                    """
-        _params_no_ht = _params[:-1]
-        try:
-            cur.execute(_stmt, _params)
-        except Exception as _e:
-            # Partial-upgrade tolerance (P0-A host_turn_id): an install whose
-            # schema SQL has not yet added the provenance column rejects ONLY
-            # that column (42703 with the quoted name). Roll back and retry the
-            # SAME F2 identity INSERT without it — canonical idempotency is
-            # kept, only provenance is dropped. If that retry also fails, its
-            # error falls through to the existing pre-F2 / legacy handling
-            # below, whose trigger and order are unchanged.
-            if self._is_missing_host_turn_column_error(_e):
-                _conn = getattr(cur, "connection", None)
-                if _conn is None:
-                    raise
-                try:
-                    _conn.rollback()
-                except Exception as _rb:
-                    raise RuntimeError(
-                        "cannot roll back after the host_turn_id fallback was "
-                        f"required; the source row was NOT written: {_safe_err(_rb)}"
-                    ) from _e
-                logger.warning(
-                    "insert_message host_turn_id fallback (partial upgrade): %s "
-                    "— canonical identity retained, host-turn provenance "
-                    "UNAVAILABLE until the upgrade is applied",
-                    _safe_err(_e)[:160])
-                try:
-                    cur.execute(_stmt_no_ht, _params_no_ht)
-                except Exception as _e2:
-                    _e = _e2
-                else:
-                    try:
-                        _row = cur.fetchone()
-                    except Exception:
-                        _row = None
-                    return _row is not None
-            # Old-schema tolerance (mirrors the embed_model fallback style):
-            # an install that has not run the F2 upgrade has no host/event_id
-            # columns or partial index.  Fall back to the legacy shape so the
-            # source row is still preserved; the upgrade restores the full
-            # atomic guarantee.  Anything else re-raises.
-            if not self._is_f2_preschema_error(_e):
-                raise
-            # The failed statement left the transaction aborted — without this
-            # the legacy INSERT below fails with 25P02 and the source row is
-            # lost.  Roll back first, then re-insert.  Only the error is
-            # logged: never the statement and never the bound params (they
-            # carry user content).
-            conn = getattr(cur, "connection", None)
-            if conn is None:
-                raise
-            logger.warning(
-                "insert_message identity fallback (pre-F2 schema): %s "
-                "— source row preserved, canonical idempotency UNAVAILABLE "
-                "until the F2 upgrade is applied",
-                _safe_err(_e)[:160])
-            try:
-                conn.rollback()
-            except Exception as _rb:
-                raise RuntimeError(
-                    "cannot roll back after the pre-F2 identity fallback was "
-                    f"required; the source row was NOT written: {_safe_err(_rb)}"
-                ) from _e
+        opt_values = {
+            "host_turn_id": host_turn_id or None,
+            "session_source": session_source or None,
+        }
+        opt_cols = list(self._OPTIONAL_PROVENANCE_COLUMNS)
+
+        def _build_identity_insert(active_opt_cols: list[str]) -> tuple[str, tuple]:
+            cols = ["session_id", "role", "content", "trigger", "turn_id", "timestamp", "source"]
+            vals = ["%s", "%s", "%s", "'live_buffer'", "%s", "COALESCE(%s::timestamptz, NOW())", "'live_buffer'"]
+            params: list[Any] = [session_id, role, content, turn_id, ts_value]
             if emb_str:
-                cur.execute("""
-                    INSERT INTO conversation_stream
-                        (session_id, role, content, trigger, turn_id, timestamp, source,
-                         embedding, tool_calls, tool_results)
-                    VALUES (%s, %s, %s, 'live_buffer', %s,
-                            COALESCE(%s::timestamptz, NOW()), 'live_buffer',
-                            %s::vector, %s::jsonb, %s::jsonb)
-                """, (session_id, role, content, turn_id, ts_value,
-                      emb_str, tc_json, tr_json))
-            else:
-                cur.execute("""
-                    INSERT INTO conversation_stream
-                        (session_id, role, content, trigger, turn_id, timestamp, source,
-                         tool_calls, tool_results)
-                    VALUES (%s, %s, %s, 'live_buffer', %s,
-                            COALESCE(%s::timestamptz, NOW()), 'live_buffer',
-                            %s::jsonb, %s::jsonb)
-                """, (session_id, role, content, turn_id, ts_value,
-                      tc_json, tr_json))
-            return True
+                cols.append("embedding")
+                vals.append("%s::vector")
+                params.append(emb_str)
+            cols.extend(["tool_calls", "tool_results", "host", "event_id", *active_opt_cols])
+            vals.extend(["%s::jsonb", "%s::jsonb", "%s", "%s", *(["%s"] * len(active_opt_cols))])
+            params.extend([tc_json, tr_json, host, event_id, *(opt_values[c] for c in active_opt_cols)])
+            stmt = f"""
+                        INSERT INTO conversation_stream
+                            ({", ".join(cols)})
+                        VALUES ({", ".join(vals)})
+                        ON CONFLICT (host, session_id, event_id)
+                        WHERE host IS NOT NULL AND session_id IS NOT NULL AND event_id IS NOT NULL
+                        DO NOTHING RETURNING id
+                    """
+            return stmt, tuple(params)
+
+        last_err: Exception | None = None
+        while True:
+            _stmt, _params = _build_identity_insert(opt_cols)
+            try:
+                cur.execute(_stmt, _params)
+                try:
+                    _row = cur.fetchone()
+                except Exception:
+                    _row = None
+                return _row is not None
+            except Exception as _e:
+                last_err = _e
+                _missing = self._missing_optional_provenance_column(_e, opt_cols)
+                if _missing is not None:
+                    _conn = getattr(cur, "connection", None)
+                    if _conn is None:
+                        raise
+                    try:
+                        _conn.rollback()
+                    except Exception as _rb:
+                        raise RuntimeError(
+                            f"cannot roll back after the {_missing} fallback was "
+                            f"required; the source row was NOT written: {_safe_err(_rb)}"
+                        ) from _e
+                    logger.warning(
+                        "insert_message %s fallback (partial upgrade): %s "
+                        "— canonical identity retained, provenance "
+                        "UNAVAILABLE until the upgrade is applied",
+                        _missing, _safe_err(_e)[:160],
+                    )
+                    opt_cols.remove(_missing)
+                    continue
+                break
+        assert last_err is not None
+        if not self._is_f2_preschema_error(last_err):
+            raise last_err
+        conn = getattr(cur, "connection", None)
+        if conn is None:
+            raise last_err
+        logger.warning(
+            "insert_message identity fallback (pre-F2 schema): %s "
+            "— source row preserved, canonical idempotency UNAVAILABLE "
+            "until the F2 upgrade is applied",
+            _safe_err(last_err)[:160])
         try:
-            _row = cur.fetchone()
-        except Exception:
-            _row = None
-        return _row is not None
+            conn.rollback()
+        except Exception as _rb:
+            raise RuntimeError(
+                "cannot roll back after the pre-F2 identity fallback was "
+                f"required; the source row was NOT written: {_safe_err(_rb)}"
+            ) from last_err
+        if emb_str:
+            cur.execute("""
+                INSERT INTO conversation_stream
+                    (session_id, role, content, trigger, turn_id, timestamp, source,
+                     embedding, tool_calls, tool_results)
+                VALUES (%s, %s, %s, 'live_buffer', %s,
+                        COALESCE(%s::timestamptz, NOW()), 'live_buffer',
+                        %s::vector, %s::jsonb, %s::jsonb)
+            """, (session_id, role, content, turn_id, ts_value,
+                  emb_str, tc_json, tr_json))
+        else:
+            cur.execute("""
+                INSERT INTO conversation_stream
+                    (session_id, role, content, trigger, turn_id, timestamp, source,
+                     tool_calls, tool_results)
+                VALUES (%s, %s, %s, 'live_buffer', %s,
+                        COALESCE(%s::timestamptz, NOW()), 'live_buffer',
+                        %s::jsonb, %s::jsonb)
+            """, (session_id, role, content, turn_id, ts_value,
+                  tc_json, tr_json))
+        return True
 
     def _fire_topics_commit(self, on_topics_commit=None) -> None:
         cb = on_topics_commit

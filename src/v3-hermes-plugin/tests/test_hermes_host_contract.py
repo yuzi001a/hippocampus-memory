@@ -725,3 +725,118 @@ def test_initialize_spawns_context_bound_background_warmup_once_per_runtime(monk
     provider3.shutdown()
 
 
+# ── M1-2: Hermes live sync_turn passes host="hermes" + session_source ──────
+
+def test_hermes_sync_turn_passes_host_and_session_source_without_mutating_caller():
+    calls: list[tuple] = []
+
+    class _Core:
+        def sync_turn(self, session_id, messages=None, host=None):
+            calls.append((session_id, messages, host))
+            return {"ok": True}
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = _Core()
+    provider._live_session_source = "feishu"
+
+    raw_msgs = [
+        {"id": "u1", "role": "user", "content": "你好"},
+        {"id": "a1", "role": "assistant", "content": "你好！", "session_source": "desktop"},
+    ]
+    provider.sync_turn("你好", "你好！", session_id="s-hermes-1", messages=raw_msgs)
+
+    assert len(calls) == 1
+    sid, sent, host = calls[0]
+    assert sid == "s-hermes-1"
+    assert host == "hermes"
+    assert sent[0]["session_source"] == "feishu"
+    assert sent[1]["session_source"] == "desktop"
+    assert "session_source" not in raw_msgs[0]
+
+
+def test_hermes_sync_turn_falls_back_for_legacy_core_without_host_kwarg():
+    calls: list[tuple] = []
+
+    class _LegacyCore:
+        def sync_turn(self, session_id, messages):
+            calls.append((session_id, messages))
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = _LegacyCore()
+    provider.sync_turn("hi", "hello", session_id="s-leg")
+
+    assert len(calls) == 1
+    assert calls[0][0] == "s-leg"
+    assert "session_source" not in calls[0][1][0]
+
+
+def test_hermes_sync_turn_propagates_internal_type_error():
+    class _BrokenCore:
+        def sync_turn(self, session_id, messages=None, host=None):
+            raise TypeError("internal type mismatch")
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = _BrokenCore()
+    with pytest.raises(TypeError, match="internal type mismatch"):
+        provider.sync_turn("hi", "hello", session_id="s-err")
+
+
+def test_hermes_sync_turn_real_core_produces_canonical_qa_and_session_source(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core({"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pending: flushed_qa.append((sid, dict(pending))) or True)
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = core
+    provider._live_session_source = "tui"
+
+    provider.sync_turn(
+        "Q1", "A1",
+        session_id="s-canon",
+        messages=[
+            {"id": "u1", "role": "user", "content": "Q1", "turn_id": "t1"},
+            {"id": "a1", "role": "assistant", "content": "A1", "turn_id": "t1"},
+        ],
+    )
+    provider.sync_turn(
+        "Q2", "A2",
+        session_id="s-canon",
+        messages=[
+            {"id": "u1", "role": "user", "content": "Q1", "turn_id": "t1"},
+            {"id": "a1", "role": "assistant", "content": "A1", "turn_id": "t1"},
+            {"id": "u2", "role": "user", "content": "Q2", "turn_id": "t2"},
+        ],
+    )
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    assert len(captured_meta) == 3
+    assert all(m.get("host") == "hermes" for m in captured_meta)
+    assert all(m.get("session_source") == "tui" for m in captured_meta)
+    assert len(flushed_qa) == 1
+    sid, pend = flushed_qa[0]
+    assert core._qa_source_id(sid, pend["q_turn"], pend["q_msg_id"], host=pend["host"]) == "qa_sync/hermes/s-canon/u1"
+    assert pend["a_event_ids"] == ["a1"]
+
+
+

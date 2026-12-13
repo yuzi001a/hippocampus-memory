@@ -83,6 +83,7 @@ class V3SessionContext:
     #      Context itself is brand-new (new session id, fresh Core, or
     #      explicit discard by the caller).
     synced_message_ids: set[str] = field(default_factory=set)
+    synced_message_attributions: dict[str, tuple[str, str, str]] = field(default_factory=dict)
 
     # P0-A (2026-10-04): in-process memo for late assistant QA derivation.
     #

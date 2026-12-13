@@ -8,7 +8,7 @@ import queue
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 
 try:
@@ -34,6 +34,48 @@ from .config import resolve_config, _resolve_data_dir
 # ── LiveBuffer (实时 ingest) ──
 
 _LEGACY_HOST = "legacy"
+
+
+def _normalize_attribution(attr: Any) -> tuple[str, str, str]:
+    """Normalize trusted attribution to ``(scope, project_id, agent_id)``."""
+    if attr is None:
+        return ("", "", "")
+    if isinstance(attr, Mapping):
+        scope = str(attr.get("scope") or "").strip().lower()
+        project_id = str(attr.get("project_id") or "").strip()
+        agent_id = str(attr.get("agent_id") or "").strip()
+        return (scope, project_id, agent_id)
+    if isinstance(attr, (tuple, list)):
+        scope = str(attr[0] or "").strip().lower() if len(attr) > 0 else ""
+        project_id = str(attr[1] or "").strip() if len(attr) > 1 else ""
+        agent_id = str(attr[2] or "").strip() if len(attr) > 2 else ""
+        return (scope, project_id, agent_id)
+    return ("", "", "")
+
+
+def _attribution_dict(attr: tuple[str, str, str]) -> dict[str, str]:
+    """Return compact non-empty attribution dict (empty when unscoped)."""
+    out: dict[str, str] = {}
+    if attr[0]:
+        out["scope"] = attr[0]
+    if attr[1]:
+        out["project_id"] = attr[1]
+    if attr[2]:
+        out["agent_id"] = attr[2]
+    return out
+
+
+def _attributions_conflict(
+    incoming: tuple[str, str, str],
+    existing: tuple[str, str, str],
+) -> bool:
+    """True when two normalized attributions disagree (fail-closed)."""
+    return incoming != existing
+
+
+def _identity_key(host: str, session_id: str, msg_id: str) -> tuple[str, str, str]:
+    host_key = str(host or "").strip() or _LEGACY_HOST
+    return (host_key, str(session_id or ""), str(msg_id or ""))
 
 LIVE_BATCH = 8
 LIVE_FLUSH_SEC = 30.0
@@ -75,6 +117,7 @@ class LiveBuffer:
         # disk remain the authoritative cross-process record; this set
         # is the in-process idempotency cache.
         self._pending_jobs: set[str] = set()
+        self._pending_identities: dict[tuple[str, str, str], tuple[str, str, str]] = {}
         self._pending_jobs_lock = threading.Lock()
 
         # 从 config 提取 (V3Config / dict / None)
@@ -122,15 +165,16 @@ class LiveBuffer:
 
     def enqueue(self, session_id: str, msg_id: str, content: str = '', role: str = '',
                 turn_id: str = '', timestamp=None, tool_calls=None, tool_results=None,
-                host: str = '', host_turn: str = '') -> bool | None:
+                host: str = '', host_turn: str = '', session_source: str = '',
+                attribution: Any = None) -> bool | None:
         """Enqueue a live message.
 
         Return contract (2026-09-07 compression-aware durability, B + C):
           * ``True``  — accepted: durable marker written and (when writer
             is running) the item has been queued for PG insert.
-          * ``False`` — explicitly rejected: fence closed / no durable
-            marker / no fallback.  Caller MUST treat this as "not yet
-            accepted" and retry the next sync.
+          * ``False`` — explicitly rejected: fence closed / attribution
+            conflict / no durable marker / no fallback. Caller MUST treat
+            this as "not yet accepted" and retry or surface conflict.
           * ``None``  — legacy accepted (backward-compatible).  Pre-C
             callers and ``MagicMock`` instances that don't implement the
             bool return contract still get this value, which Python
@@ -152,12 +196,21 @@ class LiveBuffer:
             timestamp = _parse_msg_timestamp(timestamp)
         except (ImportError, AttributeError):
             pass
-        # P0-A: host_turn (the caller's host turn_id) is the 10th element — it
-        # rides the durable marker so a restart replays the same provenance.
+        norm_ss = str(session_source or '').strip()
+        norm_attr = _normalize_attribution(attribution)
+        # P0-A: host_turn is element 9; M1-2: session_source is 10, attribution is 11.
         item = (session_id, msg_id, content, role, turn_id, timestamp, tool_calls,
-                tool_results, str(host or ''), str(host_turn or ''))
-        # Cross-process accepted/pending identity gate: do this before
+                tool_results, str(host or ''), str(host_turn or ''),
+                norm_ss, norm_attr)
+        # Cross-process accepted/pending/conflict identity gate: do this before
         # computing or persisting a new content-sensitive job id.
+        st = self.event_status(
+            session_id, msg_id, host=str(host or ''), item=item, attribution=norm_attr
+        )
+        if st == "conflict":
+            return False
+        if st in ("durable", "pending"):
+            return True
         if self.has_durable_marker(session_id, msg_id, content, role, turn_id,
                                    timestamp, tool_calls, tool_results,
                                    host=str(host or '')):
@@ -170,8 +223,12 @@ class LiveBuffer:
             job_id = None
         # In-process dedupe: if same job is already pending in this
         # LiveBuffer instance, treat as already accepted and return True.
+        ident_key = _identity_key(str(host or ''), session_id, msg_id)
         if job_id is not None:
             with self._pending_jobs_lock:
+                existing_attr = self._pending_identities.get(ident_key)
+                if existing_attr is not None and _attributions_conflict(norm_attr, existing_attr):
+                    return False
                 if job_id in self._pending_jobs:
                     return True
         # durable outbox first: atomic temp+flush+fsync+replace
@@ -213,6 +270,7 @@ class LiveBuffer:
         if job_id is not None:
             with self._pending_jobs_lock:
                 self._pending_jobs.add(job_id)
+                self._pending_identities[ident_key] = norm_attr
         with self._lock:
             if self._writer is None or not self._writer.is_alive():
                 # do not restart if fenced/closed
@@ -228,6 +286,8 @@ class LiveBuffer:
             if job_id is not None:
                 with self._pending_jobs_lock:
                     self._pending_jobs.discard(job_id)
+                    if self._pending_identities.get(ident_key) == norm_attr:
+                        self._pending_identities.pop(ident_key, None)
             return False
         return True
     
@@ -281,32 +341,61 @@ class LiveBuffer:
         return dirp / f"{self._live_identity_id(session_id, msg_id)}.json"
 
     def event_status(self, session_id: str, msg_id: str, host: str = "",
-                     item=None) -> str:
+                     item=None, attribution: Any = None) -> str:
         """Durable ingest status for one canonical event identity.
 
-        * ``durable`` — accepted tombstone exists (PG ack already happened);
+        * ``durable``  — accepted tombstone exists (PG ack already happened);
           survives a process restart.
-        * ``pending`` — durable outbox marker exists, PG write not yet acked.
-          Requires the full item (the pending identity is content-sensitive).
-        * ``absent``  — no durable trace.
-
-        This is the probe callers use so correctness never depends on
-        in-process counters or the message buffer.
+        * ``pending``  — durable outbox marker exists, PG write not yet acked.
+        * ``conflict`` — same canonical ``(host, session_id, event_id)``
+          exists with a conflicting trusted attribution.
+        * ``absent``   — no durable trace.
         """
         if not session_id or not msg_id:
             return "absent"
+        incoming_attr = _normalize_attribution(
+            attribution
+            if attribution is not None
+            else (item[11] if item is not None and len(item) > 11 else None)
+        )
         try:
             path = self._live_accepted_path(str(session_id), str(msg_id), host)
             if path is not None and path.exists():
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    existing_attr = _normalize_attribution(data.get("attribution"))
+                except Exception:
+                    if any(incoming_attr):
+                        return "conflict"
+                    return "durable"
+                if _attributions_conflict(incoming_attr, existing_attr):
+                    return "conflict"
                 return "durable"
         except Exception:
             return "absent"
+        ident_key = _identity_key(host, str(session_id), str(msg_id))
+        with self._pending_jobs_lock:
+            pending_attr = self._pending_identities.get(ident_key)
+        if pending_attr is not None:
+            if _attributions_conflict(incoming_attr, pending_attr):
+                return "conflict"
+            return "pending"
         if item is None:
             return "absent"
         try:
             job_id = self._live_job_id(item)
             dirp = self._live_pending_dir()
-            if dirp is not None and (dirp / f"{job_id}.json").exists():
+            pfile = (dirp / f"{job_id}.json") if dirp is not None else None
+            if pfile is not None and pfile.exists():
+                try:
+                    data = json.loads(pfile.read_text(encoding="utf-8"))
+                    existing_attr = _normalize_attribution(data.get("attribution"))
+                except Exception:
+                    if any(incoming_attr):
+                        return "conflict"
+                    return "pending"
+                if _attributions_conflict(incoming_attr, existing_attr):
+                    return "conflict"
                 return "pending"
         except Exception:
             pass
@@ -331,6 +420,10 @@ class LiveBuffer:
                        # identity it guards stays readable (existence of the
                        # file is still the only signal readers rely on).
                        "host": str(host or "")}
+            _attr = _normalize_attribution(item[11]) if len(item) > 11 else ("", "", "")
+            _attr_dict = _attribution_dict(_attr)
+            if _attr_dict:
+                payload["attribution"] = _attr_dict
             with self._durability_lock:
                 # F2-D: mkdir the directory the FILE actually lands in. A real
                 # host resolves to ``accepted_live_buffer/<host>/<ident>.json``,
@@ -412,6 +505,12 @@ class LiveBuffer:
             _item_host_turn = str(item[9]).strip() if len(item) > 9 and item[9] else ""
             if _item_host_turn:
                 _payload["ht"] = _item_host_turn
+            _item_ss = str(item[10]).strip() if len(item) > 10 and item[10] else ""
+            if _item_ss:
+                _payload["ss"] = _item_ss
+            _item_attr = _normalize_attribution(item[11]) if len(item) > 11 else ("", "", "")
+            if any(_item_attr):
+                _payload["attr"] = list(_item_attr)
             payload = json.dumps(_payload, sort_keys=True, ensure_ascii=False, default=str)
             return hashlib.sha256(payload.encode("utf-8")).hexdigest()
         except Exception:
@@ -449,6 +548,13 @@ class LiveBuffer:
             _ht = str(item[9]).strip() if len(item) > 9 and item[9] else ""
             if _ht:
                 payload["host_turn"] = _ht
+            _ss = str(item[10]).strip() if len(item) > 10 and item[10] else ""
+            if _ss:
+                payload["session_source"] = _ss
+            _attr = _normalize_attribution(item[11]) if len(item) > 11 else ("", "", "")
+            _attr_dict = _attribution_dict(_attr)
+            if _attr_dict:
+                payload["attribution"] = _attr_dict
             with self._durability_lock:
                 dirp.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -494,8 +600,13 @@ class LiveBuffer:
             # enqueue of the same job (e.g. from a re-sync after the
             # writer drained) is treated as a real delta, not a duplicate.
             try:
+                _host = str(item[8]) if len(item) > 8 and item[8] else ""
+                _sid = str(item[0]) if len(item) > 0 else ""
+                _mid = str(item[1]) if len(item) > 1 else ""
+                _ident = _identity_key(_host, _sid, _mid)
                 with self._pending_jobs_lock:
                     self._pending_jobs.discard(job_id)
+                    self._pending_identities.pop(_ident, None)
             except Exception:
                 pass
         except Exception:
@@ -535,8 +646,10 @@ class LiveBuffer:
                     # written before P0-A have no key and recover as "" (unknown),
                     # exactly as before.
                     host_turn = str(data.get("host_turn") or "")
+                    session_source = str(data.get("session_source") or "").strip()
+                    attribution = _normalize_attribution(data.get("attribution"))
                     item = (session_id, msg_id, content, role, turn_id, ts, tc, tr,
-                            host, host_turn)
+                            host, host_turn, session_source, attribution)
                     # 2026-09-07 (C): register the recovered job into the
                     # in-process pending set so the same LiveBuffer
                     # instance does not double-enqueue it.  The durable
@@ -544,8 +657,10 @@ class LiveBuffer:
                     # in-memory set is the same-process dedupe.
                     try:
                         rid = data.get("job_id") or self._live_job_id(item)
+                        ident_key = _identity_key(host, session_id, msg_id)
                         with self._pending_jobs_lock:
                             self._pending_jobs.add(rid)
+                            self._pending_identities[ident_key] = attribution
                     except Exception:
                         pass
                     # direct put without re-persist
@@ -913,6 +1028,9 @@ class LiveBuffer:
             _flush_host_turn = str(item[9]).strip() if len(item) > 9 and item[9] else ""
             if _flush_host_turn:
                 metadata["host_turn_id"] = _flush_host_turn
+            _flush_ss = str(item[10]).strip() if len(item) > 10 and item[10] else ""
+            if _flush_ss:
+                metadata["session_source"] = _flush_ss
             if msg_id:
                 metadata["event_id"] = msg_id
             # check fence before PG lease

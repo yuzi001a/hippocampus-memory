@@ -314,11 +314,71 @@ class _Handler(BaseHTTPRequestHandler):
                 return value
         return None
 
+    def _resolve_trusted_event_binding(
+        self,
+        body: dict,
+        *,
+        session_id: str,
+        event_host: str,
+        legacy_host: bool,
+    ) -> tuple[str, dict[str, str] | None, tuple[int, str] | None]:
+        """Bind incoming event attribution against the trusted bridge profile.
+
+        Returns ``(bound_host, trusted_attribution_or_None, error_tuple_or_None)``.
+        When the bridge profile configures ``project_id`` or ``agent_id``,
+        conflicting request fields fail closed with HTTP 403 and omitted fields
+        are filled from the trusted profile. Unscoped profiles preserve request
+        fields as untrusted metadata only.
+        """
+        from .memory_scope import VALID_SCOPES, ReadContext
+
+        raw_scope = str(body.get("scope") or "").strip().lower()
+        if raw_scope and raw_scope not in VALID_SCOPES:
+            return event_host, None, (400, "invalid scope")
+
+        configured = ReadContext.from_config(
+            getattr(self.core, "config", None), session_id=session_id
+        )
+        bound_host = event_host
+        if configured.host:
+            if not legacy_host and event_host != configured.host:
+                return event_host, None, (403, "host conflicts with the bridge profile")
+            if legacy_host:
+                bound_host = configured.host
+
+        req_project = str(body.get("project_id") or "").strip()
+        req_agent = str(body.get("agent_id") or "").strip()
+        profile_scoped = bool(configured.project_id or configured.agent_id)
+        if not profile_scoped:
+            return bound_host, None, None
+
+        if req_project and req_project != configured.project_id:
+            return bound_host, None, (403, "scope conflicts with the bridge profile")
+        if req_agent and req_agent != configured.agent_id:
+            return bound_host, None, (403, "scope conflicts with the bridge profile")
+        if raw_scope == "global":
+            return bound_host, None, (403, "scope conflicts with the bridge profile")
+        if raw_scope == "project" and not configured.project_id:
+            return bound_host, None, (403, "scope conflicts with the bridge profile")
+        if raw_scope == "agent" and not configured.agent_id:
+            return bound_host, None, (403, "scope conflicts with the bridge profile")
+
+        eff_scope = raw_scope or ("project" if configured.project_id else "agent")
+        return (
+            bound_host,
+            {
+                "scope": eff_scope,
+                "project_id": configured.project_id,
+                "agent_id": configured.agent_id,
+            },
+            None,
+        )
+
     def _handle_events(self, body: dict) -> None:
         # B01: canonical event identity = (host, session_id, event_id).
         # ``msg_id`` stays a legacy alias for ``event_id``; ``host`` missing
         # means the historical namespace, so old clients keep working.
-        from .bridge_contract import ack_from_receipt, normalize_event
+        from .bridge_contract import STATUS_CONFLICT, ack_from_receipt, normalize_event
 
         try:
             event = normalize_event(body)
@@ -328,7 +388,17 @@ class _Handler(BaseHTTPRequestHandler):
 
         session_id = event["session_id"]
         msg_id = event["event_id"]
-        host = event["host"]
+        host, trusted_attr, bind_err = self._resolve_trusted_event_binding(
+            body,
+            session_id=session_id,
+            event_host=event["host"],
+            legacy_host=bool(event.get("legacy_host")),
+        )
+        if bind_err is not None:
+            code, err_msg = bind_err
+            self._send_json(code, {"ok": False, "error": err_msg})
+            return
+
         content = event["content"]
         role = event["role"]
         turn_id = body.get("turn_id", "")
@@ -364,10 +434,17 @@ class _Handler(BaseHTTPRequestHandler):
                 msg["turn_id"] = str(turn_id)
             if timestamp is not None:
                 msg["timestamp"] = timestamp
-            for field_name in ("parent_event_id", "project_id", "agent_id", "branch_id"):
+            for field_name in ("parent_event_id", "project_id", "agent_id", "branch_id", "session_source", "scope"):
                 value = body.get(field_name)
                 if value not in (None, ""):
                     msg[field_name] = value
+            if trusted_attr is not None:
+                msg["_trusted_attribution"] = trusted_attr
+                msg["scope"] = trusted_attr["scope"]
+                if trusted_attr["project_id"]:
+                    msg["project_id"] = trusted_attr["project_id"]
+                if trusted_attr["agent_id"]:
+                    msg["agent_id"] = trusted_attr["agent_id"]
 
             lock = getattr(self, "buffer_lock", None)
             with (lock if lock is not None else contextlib.nullcontext()):
@@ -379,6 +456,22 @@ class _Handler(BaseHTTPRequestHandler):
 
             receipt = self.core.sync_turn(session_id, session_snapshot, host=host)
             status = self._event_status_from_receipt(receipt, msg_id)
+            if status == STATUS_CONFLICT:
+                with (lock if lock is not None else contextlib.nullcontext()):
+                    sess_msgs = self.msg_buffer.get(session_id)
+                    if isinstance(sess_msgs, list):
+                        for idx in range(len(sess_msgs) - 1, -1, -1):
+                            if sess_msgs[idx] is msg:
+                                sess_msgs.pop(idx)
+                                break
+                ack = ack_from_receipt({
+                    "status": STATUS_CONFLICT,
+                    "event_id": msg_id,
+                    "host": host,
+                    "error": "event identity conflicts with existing attribution",
+                })
+                self._send_json(409, ack)
+                return
             ack = ack_from_receipt({
                 "status": status,
                 "event_id": msg_id,
@@ -497,6 +590,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "session_id is required"})
             return
         try:
+            from .memory_scope import ReadContext
+
+            configured = ReadContext.from_config(
+                getattr(self.core, "config", None), session_id=session_id
+            )
             fields = {
                 k: body[k]
                 for k in ("goal", "summary", "decisions", "completed_steps",
@@ -504,6 +602,19 @@ class _Handler(BaseHTTPRequestHandler):
                           "agent_id", "project_id", "scope")
                 if k in body and body[k] is not None
             }
+            if configured.project_id or configured.agent_id:
+                req_project = str(fields.get("project_id") or "").strip()
+                req_agent = str(fields.get("agent_id") or "").strip()
+                req_scope = str(fields.get("scope") or "").strip().lower()
+                if ((req_project and req_project != configured.project_id)
+                        or (req_agent and req_agent != configured.agent_id)
+                        or req_scope == "global"):
+                    self._send_json(403, {"ok": False, "error": "scope conflicts with the bridge profile"})
+                    return
+                if configured.project_id and "project_id" not in fields:
+                    fields["project_id"] = configured.project_id
+                if configured.agent_id and "agent_id" not in fields:
+                    fields["agent_id"] = configured.agent_id
             res = self.core.save_session_checkpoint(
                 session_id,
                 messages=body.get("messages"),
@@ -519,6 +630,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _handle_get_checkpoints(self) -> None:
         from urllib.parse import parse_qs, urlparse
+        from .memory_scope import ReadContext
 
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
@@ -530,6 +642,16 @@ class _Handler(BaseHTTPRequestHandler):
         if not session_id:
             self._send_json(400, {"ok": False, "error": "session_id query parameter is required"})
             return
+        configured = ReadContext.from_config(
+            getattr(self.core, "config", None), session_id=session_id
+        )
+        if configured.project_id or configured.agent_id:
+            if ((project_id and project_id != configured.project_id)
+                    or (agent_id and agent_id != configured.agent_id)):
+                self._send_json(403, {"ok": False, "error": "scope conflicts with the bridge profile"})
+                return
+            project_id = project_id or configured.project_id
+            agent_id = agent_id or configured.agent_id
         try:
             if limit_raw:
                 items = self.core.list_session_checkpoints(session_id, limit=int(limit_raw))
