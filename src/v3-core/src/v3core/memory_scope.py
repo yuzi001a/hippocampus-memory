@@ -402,6 +402,110 @@ def pg_advisory_lock(pg: Any, lock_key: str, *, strict: bool = False):
                 pass
 
 
+def read_context_cache_key(reader: ReadContext | None) -> tuple:
+    """Stable cache-key component isolating recall caches by ReadContext."""
+    if reader is None:
+        return ("unscoped",)
+    return (
+        reader.project_id,
+        reader.agent_id,
+        reader.session_id,
+        reader.host,
+        reader.include_scopes,
+        bool(reader.unrestricted),
+    )
+
+
+def _is_real_pg_cursor(cur: Any) -> bool:
+    """Return True only when ``cur`` wraps a real psycopg/psycopg2 cursor."""
+    seen: set[int] = set()
+    obj = cur
+    while obj is not None and id(obj) not in seen:
+        seen.add(id(obj))
+        cls = type(obj)
+        mod = getattr(cls, "__module__", "") or ""
+        if mod.startswith("unittest.mock"):
+            return False
+        if mod == "psycopg" or mod.startswith("psycopg.") or mod.startswith("psycopg2"):
+            return True
+        nxt = None
+        for attr in ("_cursor", "_cur"):
+            candidate = getattr(obj, attr, None)
+            if candidate is not None and candidate is not obj:
+                nxt = candidate
+                break
+        if nxt is None:
+            return False
+        obj = nxt
+    return False
+
+
+def has_table_scope_columns(cur: Any, table: str) -> bool:
+    """Return True only when ``public.<table>`` has scope/project_id/agent_id."""
+    if not _is_real_pg_cursor(cur):
+        return False
+    try:
+        cur.execute(
+            """
+            SELECT (
+                SELECT count(*) FROM pg_attribute
+                 WHERE attrelid = to_regclass('public.' || %s)
+                   AND attname IN ('scope', 'project_id', 'agent_id')
+                   AND NOT attisdropped
+            ) = 3
+            """,
+            (str(table),),
+        )
+        row = cur.fetchone()
+        return bool(row and row[0] is True)
+    except Exception:
+        conn = getattr(cur, "connection", None)
+        if conn is not None and getattr(conn, "autocommit", None) is not True:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return False
+
+
+def qa_scope_sql_filter(reader: ReadContext | None, *, alias: str = "") -> tuple[str, tuple[Any, ...]]:
+    """Build a parameterized SQL predicate enforcing QA visibility for ``reader``.
+
+    Unscoped readers (``reader is None``) see only NULL/empty/``global`` rows.
+    Restricted scoped readers NEVER see NULL/empty legacy rows.
+    """
+    p = f"{alias}." if alias else ""
+    if reader is None:
+        return (
+            f"({p}scope IS NULL OR btrim({p}scope) = '' OR lower(btrim({p}scope)) = 'global')",
+            (),
+        )
+    allowed = set(reader.include_scopes) if reader.include_scopes is not None else set(VALID_SCOPES)
+    if reader.unrestricted:
+        if reader.include_scopes is None:
+            return ("TRUE", ())
+        if not allowed:
+            return ("FALSE", ())
+        return (f"lower(btrim(COALESCE({p}scope, ''))) = ANY(%s)", (sorted(allowed),))
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if "global" in allowed:
+        clauses.append(f"lower(btrim({p}scope)) = 'global'")
+    if "project" in allowed and reader.project_id:
+        clauses.append(f"(lower(btrim({p}scope)) = 'project' AND {p}project_id = %s)")
+        params.append(reader.project_id)
+    if "agent" in allowed and reader.agent_id:
+        clauses.append(f"(lower(btrim({p}scope)) = 'agent' AND {p}agent_id = %s)")
+        params.append(reader.agent_id)
+    if "session" in allowed and reader.session_id:
+        clauses.append(f"(lower(btrim({p}scope)) = 'session' AND {p}session_id = %s)")
+        params.append(reader.session_id)
+    if not clauses:
+        return ("FALSE", ())
+    return ("(" + " OR ".join(clauses) + ")", tuple(params))
+
+
 __all__ = [
     "VALID_SCOPES",
     "DEFAULT_SCOPE",
@@ -412,4 +516,7 @@ __all__ = [
     "can_mutate",
     "filter_items_by_scope",
     "pg_advisory_lock",
+    "read_context_cache_key",
+    "has_table_scope_columns",
+    "qa_scope_sql_filter",
 ]

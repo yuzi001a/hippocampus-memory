@@ -292,9 +292,11 @@ jobs:
               tests/test_topic_ablation_bench.py \
               tests/test_embedding_policy_guard.py \
               tests/test_schema_packaged_parity.py \
+              tests/test_schema_contract.py \
               tests/test_yin_revisions.py \
               tests/test_m1_evidence_resolver.py \
               tests/test_m1_write_attribution.py \
+              tests/test_m1_isolation_matrix.py \
               tests/test_continuity_trajectory.py \
               tests/test_yin_continuity.py \
               tests/test_observer_e1_decoupling_and_gateway.py \

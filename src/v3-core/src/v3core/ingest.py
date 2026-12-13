@@ -1031,6 +1031,14 @@ class LiveBuffer:
             _flush_ss = str(item[10]).strip() if len(item) > 10 and item[10] else ""
             if _flush_ss:
                 metadata["session_source"] = _flush_ss
+            _flush_attr = _normalize_attribution(item[11]) if len(item) > 11 else ("", "", "")
+            if any(_flush_attr):
+                metadata["_trusted_attribution"] = True
+                metadata["scope"] = _flush_attr[0]
+                if _flush_attr[1]:
+                    metadata["project_id"] = _flush_attr[1]
+                if _flush_attr[2]:
+                    metadata["agent_id"] = _flush_attr[2]
             if msg_id:
                 metadata["event_id"] = msg_id
             # check fence before PG lease
@@ -1048,11 +1056,34 @@ class LiveBuffer:
                     acked_items.append(item)
                     break
                 except Exception as _e:
-                    # A semantic-identity duplicate is durable success, not a failure: the
-                    # same (host, session, role, timestamp, content) row is already stored,
-                    # so retrying can never succeed.  Acking instead of retrying is what
-                    # lets the stale pending markers drain.
-                    from .pg_store import is_semantic_duplicate_error
+                    from .pg_store import (
+                        AttributionConflictError,
+                        ScopeSchemaRequiredError,
+                        is_semantic_duplicate_error,
+                    )
+
+                    if isinstance(_e, AttributionConflictError):
+                        logger.warning(
+                            "LiveBuffer flush attribution conflict (dropping pending marker without tombstone): %s",
+                            _safe_err(_e)[:160],
+                        )
+                        try:
+                            dirp = self._live_pending_dir()
+                            if dirp is not None:
+                                (dirp / f"{self._live_job_id(item)}.json").unlink(missing_ok=True)
+                            ident = _identity_key(_flush_host, session_id, msg_id)
+                            with self._pending_jobs_lock:
+                                self._pending_jobs.discard(self._live_job_id(item))
+                                self._pending_identities.pop(ident, None)
+                        except Exception:
+                            pass
+                        break
+                    if isinstance(_e, ScopeSchemaRequiredError):
+                        logger.warning(
+                            "LiveBuffer flush deferred (scope schema required; marker retained): %s",
+                            _safe_err(_e)[:160],
+                        )
+                        break
 
                     if is_semantic_duplicate_error(_e):
                         deduped += 1

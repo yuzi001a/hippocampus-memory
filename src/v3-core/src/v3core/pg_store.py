@@ -160,6 +160,14 @@ def _is_undefined_column_error(err: Exception) -> bool:
 _CONVERSATION_SEMANTIC_UNIQ = "conversation_stream_semantic_uniq"
 
 
+class AttributionConflictError(RuntimeError):
+    """Raised when an existing canonical row has a conflicting attribution."""
+
+
+class ScopeSchemaRequiredError(RuntimeError):
+    """Raised when a scoped write targets a table missing scope columns."""
+
+
 def is_semantic_duplicate_error(exc: BaseException) -> bool:
     """True when ``exc`` is the semantic-identity index rejecting an already-durable row.
 
@@ -437,12 +445,22 @@ class PgEmbedStore:
             # _insert_message_with_identity).
             _host_turn = str(metadata.get("host_turn_id") or "").strip()
             _session_source = str(metadata.get("session_source") or "").strip()
+            _scope = ""
+            _project_id = ""
+            _agent_id = ""
+            if metadata.get("_trusted_attribution") is True:
+                _scope = str(metadata.get("scope") or "").strip().lower()
+                _project_id = str(metadata.get("project_id") or "").strip()
+                _agent_id = str(metadata.get("agent_id") or "").strip()
             if _host and session_id and _event:
                 _inserted = self._insert_message_with_identity(
                     cur, session_id, role, content, turn_id,
                     metadata.get("timestamp"), tc_json, tr_json,
                     emb_str, _host, _event, _host_turn,
-                    session_source=_session_source)
+                    session_source=_session_source,
+                    scope=_scope,
+                    project_id=_project_id,
+                    agent_id=_agent_id)
                 conn.commit()
                 return _inserted
             # Normalize all supported input forms before binding to timestamptz.
@@ -594,7 +612,10 @@ class PgEmbedStore:
                                       emb_str: str | None,
                                       host: str, event_id: str,
                                       host_turn_id: str = "",
-                                      session_source: str = "") -> bool:
+                                      session_source: str = "",
+                                      scope: str = "",
+                                      project_id: str = "",
+                                      agent_id: str = "") -> bool:
         """Atomic insert-if-absent for one canonical (host, session, event).
 
         Returns True when the row was freshly inserted, False when the
@@ -602,14 +623,26 @@ class PgEmbedStore:
         the partial unique index arbiter makes concurrent writers collapse
         to a single row.
 
-        Partial-upgrade tolerance: an install whose schema SQL has not yet
-        added optional provenance columns (``host_turn_id`` /
-        ``session_source``) rejects only that column with SQLSTATE 42703.
-        We roll back, drop only that missing column, and retry the same F2
-        atomic ``ON CONFLICT`` INSERT. If the F2 identity columns or arbiter
-        index themselves are absent, fall through to the pre-F2 legacy path.
+        When trusted scope attribution is supplied, ``scope`` / ``project_id``
+        / ``agent_id`` are mandatory columns (never silently dropped) and an
+        existing row with a conflicting attribution raises
+        :class:`AttributionConflictError`.
         """
         ts_value = _normalize_timestamp(timestamp)
+        scope_n = str(scope or "").strip().lower()
+        pid_n = str(project_id or "").strip()
+        aid_n = str(agent_id or "").strip()
+        has_scope = bool(scope_n or pid_n or aid_n)
+        if has_scope:
+            from .memory_scope import MemoryScope
+
+            MemoryScope(
+                scope=scope_n,
+                project_id=pid_n,
+                agent_id=aid_n,
+                session_id=session_id,
+            ).validate()
+
         opt_values = {
             "host_turn_id": host_turn_id or None,
             "session_source": session_source or None,
@@ -627,6 +660,10 @@ class PgEmbedStore:
             cols.extend(["tool_calls", "tool_results", "host", "event_id", *active_opt_cols])
             vals.extend(["%s::jsonb", "%s::jsonb", "%s", "%s", *(["%s"] * len(active_opt_cols))])
             params.extend([tc_json, tr_json, host, event_id, *(opt_values[c] for c in active_opt_cols)])
+            if has_scope:
+                cols.extend(["scope", "project_id", "agent_id"])
+                vals.extend(["%s", "%s", "%s"])
+                params.extend([scope_n, pid_n or None, aid_n or None])
             stmt = f"""
                         INSERT INTO conversation_stream
                             ({", ".join(cols)})
@@ -646,9 +683,40 @@ class PgEmbedStore:
                     _row = cur.fetchone()
                 except Exception:
                     _row = None
-                return _row is not None
+                if _row is not None:
+                    return True
+                if has_scope:
+                    cur.execute(
+                        "SELECT COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
+                        "FROM conversation_stream WHERE host = %s AND session_id = %s AND event_id = %s LIMIT 1",
+                        (host, session_id, event_id),
+                    )
+                    ex_row = cur.fetchone()
+                    if ex_row is not None:
+                        ex_tuple = (
+                            str(ex_row[0] or "").strip().lower(),
+                            str(ex_row[1] or "").strip(),
+                            str(ex_row[2] or "").strip(),
+                        )
+                        if ex_tuple != (scope_n, pid_n, aid_n):
+                            raise AttributionConflictError(
+                                "existing conversation_stream row has conflicting attribution"
+                            )
+                return False
+            except AttributionConflictError:
+                raise
             except Exception as _e:
                 last_err = _e
+                if has_scope and self._missing_optional_provenance_column(_e, ("scope", "project_id", "agent_id")) is not None:
+                    _conn = getattr(cur, "connection", None)
+                    if _conn is not None:
+                        try:
+                            _conn.rollback()
+                        except Exception:
+                            pass
+                    raise ScopeSchemaRequiredError(
+                        "conversation_stream scope columns missing; run m1_scope_attribution migration"
+                    ) from _e
                 _missing = self._missing_optional_provenance_column(_e, opt_cols)
                 if _missing is not None:
                     _conn = getattr(cur, "connection", None)
@@ -671,7 +739,7 @@ class PgEmbedStore:
                     continue
                 break
         assert last_err is not None
-        if not self._is_f2_preschema_error(last_err):
+        if has_scope or not self._is_f2_preschema_error(last_err):
             raise last_err
         conn = getattr(cur, "connection", None)
         if conn is None:

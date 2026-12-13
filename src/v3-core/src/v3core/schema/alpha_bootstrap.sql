@@ -256,6 +256,9 @@ CREATE INDEX IF NOT EXISTS conversation_stream_session_source_idx
     ON public.conversation_stream (host, session_source)
     WHERE session_source IS NOT NULL;
 
+-- M1-3 additive scope/attribution columns (nullable, no historic backfill).
+-- >>> ALPHA_BOOTSTRAP_INCLUDE: schema/m1_scope_attribution.sql <<<
+
 -- -----------------------------------------------------------------------------
 -- topics — observer topic card (replaces the archived v3_cards). Evidence:
 -- pg_store.insert_card INSERT (topic_id, title, summary, body, keywords,

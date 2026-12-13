@@ -198,6 +198,7 @@ class PrefetchConfig:
     warmup_on_init: bool = True
     warmup_budget_seconds: float = DEFAULT_WARMUP_BUDGET_SECONDS
     claim_aware_topic_recall: bool = True
+    scoped_qa_recall: bool = False
 
 
 @dataclass
@@ -432,6 +433,20 @@ def resolve_topic_v2_auto_effective_at(cfg: Any = None) -> bool:
     return False
 
 
+def resolve_scoped_qa_recall(cfg: Any = None) -> bool:
+    """Resolve boolean ``prefetch.scoped_qa_recall`` opt-in flag (default ``False``)."""
+    if cfg is None:
+        return False
+    pf = cfg.get("prefetch") if isinstance(cfg, Mapping) else getattr(cfg, "prefetch", None)
+    if isinstance(pf, Mapping) and "scoped_qa_recall" in pf and pf.get("scoped_qa_recall") is not None:
+        return _coerce_bool(pf.get("scoped_qa_recall"), False)
+    if pf is not None and not isinstance(pf, Mapping) and hasattr(pf, "scoped_qa_recall"):
+        raw = getattr(pf, "scoped_qa_recall", None)
+        if raw is not None:
+            return _coerce_bool(raw, False)
+    return False
+
+
 def from_legacy_dict(src: dict | None) -> V3Config:
     """从历史 raw dict (config.yaml + defaults merged) 构造 V3Config.
 
@@ -618,6 +633,7 @@ def from_legacy_dict(src: dict | None) -> V3Config:
                 DEFAULT_WARMUP_BUDGET_SECONDS,
             )
         ),
+        scoped_qa_recall=_coerce_bool(prefetch_raw.get("scoped_qa_recall"), False),
         claim_aware_topic_recall=_coerce_bool(prefetch_raw.get("claim_aware_topic_recall"), True),
     )
 

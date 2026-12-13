@@ -543,3 +543,184 @@ def test_m1_live_hermes_sync_resolves_qa_and_topic_evidence_on_pg16(tmp_path, mo
             pool.shutdown()
             _cleanup(conn)
 
+
+def test_m1_pg16_full_isolation_matrix(tmp_path, monkeypatch):
+    """End-to-end PG16 isolation matrix: scoped writes, cross-process conflict,
+    opt-in scoped QA recall, unscoped leak prevention, and global consolidation guard.
+    """
+    from v3core import V3Core, evidence_resolver as er, recall_pool
+    from v3core.ingest import LiveBuffer
+    from v3core.memory_scope import ReadContext, has_table_scope_columns, qa_scope_sql_filter
+    from v3core.pg_pool import PgPool
+    from v3core.pg_store import AttributionConflictError, PgEmbedStore
+
+    base_a = tmp_path / "a"
+    base_b = tmp_path / "b"
+    cfg_a = {"basePath": str(base_a), "body": {"project_id": _PREFIX + "pa", "agent_id": _PREFIX + "aa", "host": "pi"}}
+    cfg_b = {"basePath": str(base_b), "body": {"project_id": _PREFIX + "pb", "agent_id": _PREFIX + "ab", "host": "pi"}}
+
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), min_connections=1, max_connections=2)
+    store = PgEmbedStore(cfg_a, pool=pool)
+    core_a = V3Core(effective_config=cfg_a, pg_pool=pool)
+    core_b = V3Core(effective_config=cfg_b, pg_pool=pool)
+    core_a._pg = store
+    core_b._pg = store
+    buf_a = LiveBuffer(pg=store, config=cfg_a)
+    buf_b = LiveBuffer(pg=store, config=cfg_b)
+    monkeypatch.setattr(buf_a, "_start_writer", lambda: None)
+    monkeypatch.setattr(buf_b, "_start_writer", lambda: None)
+    core_a._live_buffer = buf_a
+    core_b._live_buffer = buf_b
+
+    sess_shared = _PREFIX + "iso_s1"
+    sess_priv = _PREFIX + "iso_s_priv"
+    with closing(_REAL_CONNECT(_TEST_DSN)) as conn:
+        _cleanup(conn)
+        try:
+            # 1. Scoped writes into proj-a and proj-b (plus legacy NULL QA & global QA)
+            ra = core_a.sync_turn(
+                sess_shared,
+                [
+                    {"id": _PREFIX + "u_pa", "role": "user", "content": "shared_kw alpha_secret", "turn_id": "1"},
+                    {"id": _PREFIX + "a_pa", "role": "assistant", "content": "alpha_reply", "turn_id": "1"},
+                ],
+                host="pi",
+            )
+            assert ra["ok"] is True and ra["accepted"] == [_PREFIX + "u_pa", _PREFIX + "a_pa"]
+            buf_a._flush(items=[buf_a._q.get_nowait(), buf_a._q.get_nowait()])
+            pa_pend = core_a._get_context_pending(core_a.get_session_context(sess_shared), "pi")
+            core_a._flush_pending_qa(sess_shared, pa_pend)
+
+            # Same-project replay -> duplicate
+            ra_dup = core_a.sync_turn(
+                sess_shared,
+                [{"id": _PREFIX + "u_pa", "role": "user", "content": "shared_kw alpha_secret", "turn_id": "1"}],
+                host="pi",
+            )
+            assert ra_dup["duplicate"] == [_PREFIX + "u_pa"]
+
+            # Cross-process conflict: core_b (separate tmp_path) reuses (pi, sess_shared, u_pa) with proj-b -> conflict!
+            rb_conf = core_b.sync_turn(
+                sess_shared,
+                [{"id": _PREFIX + "u_pa", "role": "user", "content": "shared_kw alpha_secret", "turn_id": "1"}],
+                host="pi",
+            )
+            assert rb_conf["ok"] is False and rb_conf["conflict"] == [_PREFIX + "u_pa"]
+            with pytest.raises(AttributionConflictError):
+                store.insert_message(
+                    f"live/{sess_shared}/{_PREFIX}u_pa", "shared_kw alpha_secret",
+                    metadata={
+                        "session_id": sess_shared, "role": "user", "host": "pi",
+                        "event_id": _PREFIX + "u_pa", "_trusted_attribution": True,
+                        "scope": "project", "project_id": _PREFIX + "pb",
+                    },
+                )
+
+            # Cross-host same session_id & event_id -> isolated (dsh vs pi)
+            rb_dsh = core_b.sync_turn(
+                sess_shared,
+                [
+                    {"id": _PREFIX + "u_pa", "role": "user", "content": "shared_kw beta_secret", "turn_id": "1"},
+                    {"id": _PREFIX + "a_pb", "role": "assistant", "content": "beta_reply", "turn_id": "1"},
+                ],
+                host="dsh",
+            )
+            assert rb_dsh["ok"] is True and rb_dsh["accepted"] == [_PREFIX + "u_pa", _PREFIX + "a_pb"]
+            buf_b._flush(items=[buf_b._q.get_nowait(), buf_b._q.get_nowait()])
+            pb_pend = core_b._get_context_pending(core_b.get_session_context(sess_shared), "dsh")
+            core_b._flush_pending_qa(sess_shared, pb_pend)
+
+            # Session-scoped row + legacy NULL-scope row + global QA row
+            with conn.cursor() as cur:
+                assert has_table_scope_columns(cur, "qa_pairs") is True
+                assert has_table_scope_columns(cur, "conversation_stream") is True
+                cur.execute(
+                    "INSERT INTO public.qa_pairs (source_id, session_id, question, answer, scope) "
+                    "VALUES (%s, %s, 'shared_kw global_fact', 'global_ans', 'global') RETURNING id",
+                    (f"qa_sync/pi/{sess_priv}/{_PREFIX}g1", sess_priv),
+                )
+                qa_global = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO public.qa_pairs (source_id, session_id, question, answer) "
+                    "VALUES (%s, %s, 'shared_kw legacy_null_fact', 'legacy_ans') RETURNING id",
+                    (f"qa_sync/pi/{sess_priv}/{_PREFIX}leg1", sess_priv),
+                )
+                qa_legacy = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO public.qa_pairs (source_id, session_id, question, answer, scope) "
+                    "VALUES (%s, %s, 'shared_kw session_only_fact', 'sess_ans', 'session') RETURNING id",
+                    (f"qa_sync/pi/{sess_priv}/{_PREFIX}sess1", sess_priv),
+                )
+                qa_sess = int(cur.fetchone()[0])
+            conn.commit()
+
+            # 2. Unscoped recall sees ONLY legacy NULL + global, never proj-a/proj-b/session
+            unscoped_hits, _ = recall_pool.recall_pool(
+                "shared_kw", limit=20, pg=store,
+                config={"basePath": str(base_a), "prefetch": {"include_topic": False, "include_yin": False, "include_notes": False, "include_message_vector": False}},
+                include_topic=False, include_yin=False, include_notes=False, include_message_vector=False,
+                include_card_vector=False,
+            )
+            unscoped_contents = "\n".join(h.content for h in unscoped_hits)
+            assert "legacy_null_fact" in unscoped_contents
+            assert "global_fact" in unscoped_contents
+            assert "alpha_secret" not in unscoped_contents
+            assert "beta_secret" not in unscoped_contents
+            assert "session_only_fact" not in unscoped_contents
+
+            # 3. Scoped recall default (scoped_qa_recall=False) -> no QA hits
+            r_pa = ReadContext(project_id=_PREFIX + "pa", agent_id=_PREFIX + "aa", session_id=sess_shared)
+            scoped_off, _ = recall_pool.recall_pool(
+                "shared_kw", limit=20, pg=store,
+                config={"basePath": str(base_a), "body": cfg_a["body"], "prefetch": {"scoped_qa_recall": False}},
+                read_context=r_pa, include_card_vector=False,
+            )
+            assert all(h.kind != "qa" for h in scoped_off)
+
+            # 4. Opt-in scoped_qa_recall=True -> sees ONLY proj-a + global (not proj-b, not legacy NULL, not other session)
+            scoped_on, _ = recall_pool.recall_pool(
+                "shared_kw", limit=20, pg=store,
+                config={"basePath": str(base_a), "body": cfg_a["body"], "prefetch": {"scoped_qa_recall": True}},
+                read_context=r_pa, include_card_vector=False,
+            )
+            scoped_contents = "\n".join(h.content for h in scoped_on)
+            assert "alpha_secret" in scoped_contents
+            assert "global_fact" in scoped_contents
+            assert "beta_secret" not in scoped_contents
+            assert "legacy_null_fact" not in scoped_contents
+            assert "session_only_fact" not in scoped_contents
+
+            # 5. Session overlap: reader in sess_priv sees session_only_fact
+            r_priv = ReadContext(project_id=_PREFIX + "pa", agent_id=_PREFIX + "aa", session_id=sess_priv)
+            priv_hits, _ = recall_pool.recall_pool(
+                "shared_kw", limit=20, pg=store,
+                config={"basePath": str(base_a), "body": cfg_a["body"], "prefetch": {"scoped_qa_recall": True}},
+                read_context=r_priv, include_card_vector=False,
+            )
+            assert "session_only_fact" in "\n".join(h.content for h in priv_hits)
+
+            # 6. Evidence resolver verifies proj-a QA & flags stream/QA mismatch
+            with conn.cursor() as cur:
+                cur.execute("SELECT id FROM public.qa_pairs WHERE session_id=%s AND source_id LIKE 'qa_sync/pi/%%'", (sess_shared,))
+                qa_pa_id = int(cur.fetchone()[0])
+                res_ok = er.resolve_batch(cur, [f"qa_{qa_pa_id}", f"qa_{qa_legacy}"])
+                by_id = {(r.artifact_kind, r.artifact_id): r for r in res_ok}
+                assert by_id[("qa", str(qa_pa_id))].scoped_read_allowed is True
+                assert by_id[("qa", str(qa_pa_id))].egress_allowed is False
+                assert by_id[("qa", str(qa_legacy))].scope.status == er.SCOPE_MISSING
+                assert by_id[("qa", str(qa_legacy))].scoped_read_allowed is False
+
+                # Global consolidation SQL filter excludes proj-a/proj-b
+                g_sql, _ = qa_scope_sql_filter(None)
+                cur.execute(f"SELECT id FROM public.qa_pairs WHERE id IN (%s, %s, %s) AND {g_sql}", (qa_pa_id, qa_global, qa_legacy))
+                kept_ids = {int(r[0]) for r in cur.fetchall()}
+                assert kept_ids == {qa_global, qa_legacy}
+        finally:
+            for c in (core_a, core_b):
+                if c._qa_flush_timer is not None:
+                    c._qa_flush_timer.cancel()
+            buf_a.shutdown(timeout=0.2)
+            buf_b.shutdown(timeout=0.2)
+            pool.shutdown()
+            _cleanup(conn)
+
