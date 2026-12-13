@@ -163,10 +163,10 @@ flowchart TD
 
 1. 在 [eval](../src/v3-core/eval) 加独立的对话轨迹入口，测试数据只用合成或明确获准并脱敏的案例。先各取十类一对，加一对互补片段和一对旧库兼容案例。输出运行清单、逐案 JSONL、差分表和按首个断点分组的失败清单。
 2. 复用 [RecallTrace](../src/v3-core/src/v3core/recall_v2/trace.py) 的候选、融合、重排、最终位置与注入事件。以完整调用链补测“片段在父文档尾部”“重排第 30 席”“第 8 至 12 位前后”“预览上限与总预算不同”。默认只出脱敏 ID、计数、原因和用时，正文断言在测试进程内完成。探针签名失配、某路抛错和真正零命中分开记录。
-3. 用独立提交清理 [4.18.0 的画像特判](https://github.com/yuzi001a/hippocampus-memory/pull/116)。先冻结老库样本，再停用 [固定字段解析](../src/v3-core/src/v3core/user_facts.py)、`_user_fact_note` 的特定写法及 `direct_user_fact` 在 [Core](../src/v3-core/src/v3core/__init__.py)、[召回池](../src/v3-core/src/v3core/recall_pool.py) 等入口的提前返回。保留通用的用户引文、唯一目标与旧事件重放保护，并用非画像样本补测。仅存在于原分支的防护先抽出测试再迁移。
+3. 用独立提交清理 [4.18.0 的画像特判](https://github.com/yuzi001a/hippocampus-memory/pull/116)。先冻结老库样本，再停用 [固定字段解析](https://github.com/yuzi001a/hippocampus-memory/blob/022fd0f51d58ab0afb6236c10b890bdc229b00c0/src/v3-core/src/v3core/user_facts.py)、`_user_fact_note` 的特定写法及 `direct_user_fact` 在 [Core](../src/v3-core/src/v3core/__init__.py)、[召回池](../src/v3-core/src/v3core/recall_pool.py) 等入口的提前返回。保留通用的用户引文、唯一目标与旧事件重放保护，并用非画像样本补测。仅存在于原分支的防护先抽出测试再迁移。
 4. 对既存 `tv2_user_fact_*` 记录保留来源、历史读取和原范围，禁止自动删除、写回 USER.md 或回放历史。测试旧结论不再绕过正常筛选、旧主题不被误并入其他项目、首次会话上下文不被提前截断。清理单独比较，避免把行为变化归给后续算法。
 
-**首个可合并 PR** 只做 12 对样本、轨迹回放与失败分类。已知失败要可重现且有预期原因。第二个 PR 才移除画像路径。两者均不要求生产重启。
+**4.21.0 进度**　[回放工具](../src/v3-core/eval/continuity/README.md)和[旧画像处理](YIN-REVISIONS.zh-CN.md)在同一 PR 中按独立提交保留。前者可独立运行，无需重启生产。当前只验证到宿主记忆上下文。真实模型行动、入库权限矩阵和跨版本质量差异仍待验证。
 
 一条拟议的评测清单示例如下。轨迹和打分标签分文件存放，运行时只给宿主输入原始事件与末轮请求。标签由评测进程持有，不能出现在模型输入、检索词或预置记忆中。
 

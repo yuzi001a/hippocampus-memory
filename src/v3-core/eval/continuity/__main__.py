@@ -23,6 +23,9 @@ PINS = {
     "C": "022fd0f51d58ab0afb6236c10b890bdc229b00c0",
 }
 ARMS = "ABCD"
+# All four layer arms use one checkout, one QA snapshot and the same
+# optional native search. Empty tuple = candidate with QA only.
+LAYERS = {"A": (), "B": ("topic",), "C": ("yin",), "D": ("topic", "yin")}
 
 
 def digest(value):
@@ -77,7 +80,7 @@ def invoke(hermes, plugin, payload, timeout):
         request = {**payload, "checkout": str(plugin) if plugin else None}
         try:
             proc = subprocess.run(
-                [sys.executable, "-B", str(HERE / "worker.py")], cwd=home, env=safe, text=True,
+                [sys.executable, "-B", str(HERE / "worker.py")], cwd=home, env=safe, text=True, check=False,
                 input=json.dumps(request), capture_output=True, timeout=timeout, encoding="utf-8",
             )
             if proc.returncode:
@@ -145,6 +148,7 @@ def score(result, label, budget, *, plugin):
     elif stale:
         failure = "old_text_present"
     return {
+        "layers": result.get("layers", {}), "probe": result.get("probe"),
         "observed": True, "first_break": failure, "delivered": delivered, "stages": stages,
         "old_text_present": stale, "ineligible": blocked, "duplicate_exposure": duplicate,
         "silent": silent, "chars": len(context), "positions": probes, "prefetch_ms": result.get("prefetch_ms"),
@@ -159,11 +163,45 @@ def summarize(rows):
         "scheduled": len(rows), "observed": sum(r["observed"] for r in rows),
         "required": sum(r["needs_evidence"] for r in rows),
         "delivered": sum(r["delivered"] is True for r in rows),
+        "layers": {
+            name: {stage: sum(layer[stage] for layer in layers)
+                   for stage in ("candidate", "selected", "formatted")}
+            for name in ("topic", "yin")
+            if (layers := [r["layers"][name] for r in rows if name in r.get("layers", {})])
+        },
         "failure_counts": dict(Counter(r["first_break"] for r in rows if r["first_break"])),
         "prefetch_p50_ms": latencies[math.ceil(len(latencies) / 2) - 1] if latencies else None,
         "prefetch_p95_ms": latencies[math.ceil(len(latencies) * 0.95) - 1] if latencies else None,
         "paired_decision_rate": None, "model_cost": None, "actual_model_request": None,
     }
+
+
+def compare_layers(rows):
+    """Matched evidence coverage before and after the native search fallback."""
+    cases = defaultdict(dict)
+    for row in rows:
+        if row["needs_evidence"]:
+            cases[row["variant"]][row["arm"]] = row
+    comparisons = {}
+    for left, right in ("AB", "CD", "AC", "BD", "AD"):
+        stages = {}
+        for stage in ("formatted", "delivered"):
+            changes = Counter()
+            for group in cases.values():
+                a, b = group.get(left), group.get(right)
+                if not a or not b or a["input_hash"] != b["input_hash"]:
+                    continue
+                if not all(r["observed"] and not r.get("probe") for r in (a, b)):
+                    continue
+                before, after = (r["stages"][stage] if stage == "formatted" else r[stage] for r in (a, b))
+                if before is not None and after is not None:
+                    changes[before, after] += 1
+            stages[stage] = {
+                "compared": sum(changes.values()), "unavailable": len(cases) - sum(changes.values()),
+                "gained": changes[False, True], "lost": changes[True, False],
+            }
+        comparisons[f"{left}_to_{right}"] = stages
+    return comparisons
 
 
 def judge(rows, labels, predictions):
@@ -199,6 +237,8 @@ def write_report(out, meta, rows):
             failures[r["first_break"]].append(r["key"])
         by_case[r["variant"]][r["arm"]] = r["first_break"] or "context_ok"
     meta["summary"] = {arm: summarize([r for r in rows if r["arm"] == arm]) for arm in ARMS}
+    if meta.get("mode") == "layers":
+        meta["coverage_changes"] = compare_layers(rows)
     for name, data in (("manifest", meta), ("failures", failures)):
         (out / f"{name}.json").write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     with (out / "cases.jsonl").open("w", encoding="utf-8") as f:
@@ -213,8 +253,11 @@ def write_report(out, meta, rows):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("hermes", "b", "c", "out"):
+    for arg in ("hermes", "out"):
         parser.add_argument("--" + arg, required=True, type=Path)
+    parser.add_argument("--layers", action="store_true", help="compare QA ± topic ± Yin using D only")
+    parser.add_argument("--b", type=Path)
+    parser.add_argument("--c", type=Path)
     parser.add_argument("--d", default=DEFAULT_D, type=Path)
     parser.add_argument("--budget", type=int, default=900)
     parser.add_argument("--jobs", type=int, default=2)
@@ -224,14 +267,24 @@ def main(argv=None):
     parser.add_argument("--ratings", type=Path, help="external blind judgements, JSONL id/action/answer_ok")
     if (opt := parser.parse_args(argv)).budget < 1 or not 1 <= opt.jobs <= 8 or opt.timeout < 1:
         parser.error("positive budget and timeout; 1..8 jobs")
+    if opt.layers and (opt.b or opt.c):
+        parser.error("--layers uses only --d, omit --b and --c")
+    if not opt.layers and not (opt.b and opt.c):
+        parser.error("version comparison requires --b and --c")
     inputs, labels = fixtures()
-    roots = {"hermes": opt.hermes.resolve(), "B": opt.b.resolve(), "C": opt.c.resolve(), "D": opt.d.resolve()}
+    roots = {"hermes": opt.hermes.resolve(), "D": opt.d.resolve()}
+    if not opt.layers:
+        roots.update(B=opt.b.resolve(), C=opt.c.resolve())
     meta = {"inputs": digest(inputs), "rubric": digest(labels), "budget_chars": opt.budget, "refs": {},
             "model": None, "tool_policy": "native profile + one bounded keyword search",
             "layer": "Hermes memory manager + fixed QA snapshot (not model or ingestion)",
             "synthetic_scorer": "topic_ablation_bench.embed_text", "jobs": opt.jobs,
             "timeout_seconds": opt.timeout, "gain_gate_pp": 5, "confidence_lower_bound": 0,
             "p95_growth_cap_pct": 10, "release_verified": False}
+    meta["mode"] = "layers" if opt.layers else "versions"
+    if opt.layers:
+        meta["layer"] = "Hermes memory manager + QA + controlled extracts (no generation or ingestion)"
+        meta["arms"] = {arm: ["qa", *extras] for arm, extras in LAYERS.items()}
     for key, path in roots.items():
         try:
             meta["refs"][key] = checkout(path, PINS.get(key), permit_dirty=key == "D" and opt.dev)
@@ -242,10 +295,12 @@ def main(argv=None):
         story, side, arm = job
         payload = {**expand(story, side), "budget": opt.budget}
         start = time.perf_counter()
-        if not meta["refs"]["hermes"] or (arm != "A" and not meta["refs"][arm]):
+        ref = "D" if opt.layers else arm
+        if not meta["refs"]["hermes"] or (ref != "A" and not meta["refs"][ref]):
             result = {"error": "unavailable_checkout"}
         else:
-            result = invoke(roots["hermes"], roots.get(arm), payload, opt.timeout)
+            request = {**payload, "layers": LAYERS[arm]} if opt.layers else payload
+            result = invoke(roots["hermes"], roots.get(ref), request, opt.timeout)
         elapsed = round((time.perf_counter() - start) * 1000, 3)
         label = labels[story["id"]]["variants"][side]
         variant = story["id"] + str(side)
@@ -255,7 +310,7 @@ def main(argv=None):
             "request_id": ticket, "_prompt": task if ticket and opt.blind else None,
             "key": f"{variant}:{arm}", "variant": variant, "arm": arm, "wall_ms": elapsed,
             "input_hash": digest(payload), "needs_evidence": bool(label["required"]),
-            **score(result, label, opt.budget, plugin=arm != "A"),
+            **score(result, label, opt.budget, plugin=ref != "A"),
         }
 
     jobs = [(story, side, arm) for story in inputs for side in range(2) for arm in ARMS]

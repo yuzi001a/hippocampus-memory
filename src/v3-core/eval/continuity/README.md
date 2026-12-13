@@ -52,3 +52,41 @@ distinguish preview clipping from the actual budget. The companion tests
 exercise the 30th slot and positions 8–12 (plus 13 as a negative control).
 The 12 stories are exposed development examples, not a held-out sample;
 do not claim statistical superiority from them.
+
+## Within-version comparison
+
+    python -m eval.continuity --layers --hermes /clean/hermes-agent \
+      --d /clean/candidate --budget 900 --jobs 2 --out /tmp/continuity-layers-900
+
+Check `manifest.json` for the mode before comparing letters. In `layers`
+mode all four arms use D, with the same history, request, native search
+policy and total budget. Omit the two historical version arguments.
+
+| Arm | QA | Topic | Yin |
+| --- | --- | --- | --- |
+| A | yes | | |
+| B | yes | yes | |
+| C | yes | | yes |
+| D | yes | yes | yes |
+
+The optional topic holds the last user turn in ingestion order, including
+any long suffix. The Yin paragraph holds the first user turn, marked as an
+earlier premise to recheck. It stays fixed across both endings. These simple
+extracts isolate transport and budget competition. Neither extract reads
+the query, label or assistant reply. They deliberately retain out-of-order,
+withdrawn and foreign inputs for the same pressure tests as the QA fixture.
+There is no inference of validity, no E1 generation and no model authorization.
+
+`summary.*.layers` counts trace candidates, selected hits and complete units
+in the actual provider block. Yin also has an independent paragraph read
+during injection. Selection and rendering can differ in either direction.
+The formatted count looks for the layer's own unit, so a matching sentence
+in another QA or native search result cannot stand in for that layer.
+
+`coverage_changes` compares matched variants requiring evidence. A→B and
+C→D add the topic. A→C and B→D add Yin. A→D adds both. Each comparison
+separates gains and losses in the plugin block (`formatted`) from those
+after native search (`delivered`). Missing, mismatched, failed-probe or
+unmeasured comparisons count as `unavailable`. Negative cases and all
+failures remain in the report. Phrase coverage alone does not establish
+currency, permission, action quality or a production improvement.

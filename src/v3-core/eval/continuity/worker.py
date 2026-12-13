@@ -56,7 +56,21 @@ def archive(events, query):
         db.close()
 
 
-def run_plugin(events, query, budget, checkout):
+def snapshots(events, layers, bench):
+    """Deterministic extracts only. No query, assistant text, labels or model."""
+    topics, paragraphs = [], []
+    # Deliberately retain raw pressure cases, exactly like the QA fixture.
+    # Ingestion order is not effective time. No inference of current truth.
+    if "topic" in layers and events:
+        body = render(events[-1])
+        topics.append(bench._make_topic("snapshot", "最近一次记录", body, body, []))
+    if "yin" in layers and len(events) > 1:
+        # Fixed across both endings, including cases where the prior is stale.
+        paragraphs.append(bench._make_yin("早期记录", "待复核的旧依据：" + render(events[0])))
+    return topics, paragraphs
+
+
+def run_plugin(events, query, budget, checkout, layers=None):
     from agent.memory_manager import MemoryManager
     from eval import topic_ablation_bench as bench
     import v3core
@@ -70,15 +84,22 @@ def run_plugin(events, query, budget, checkout):
         if not Path(module.__file__).resolve().is_relative_to(Path(checkout).resolve()):
             raise RuntimeError("arm checkout mismatch")
 
+    topics, paragraphs = snapshots(events, layers or (), bench)
     pg = bench._AblationFakePg(
         qa_pairs=[bench._make_qa(i, 100 - event.get("day", i), render(event),
                                  event.get("reply", ""), f"s{i}")
                   for i, event in enumerate(events, 1)],
-        topics=[], observation_notes=[],
+        topics=topics, observation_notes=[], yin_paragraphs=paragraphs,
     )
     # The deterministic fixture implements the direct-connection SQL protocol,
     # not production pool snapshot SQL. Do not silently test a zero-row fake.
     pg.pool = None
+    if layers is not None:
+        # The injector reads Yin independently of the fused hits. Reuse its
+        # real store method over the offline SQL fixture, including its limit.
+        from v3core.pg_store import PgEmbedStore
+        pg.search_effective = PgEmbedStore.search_effective.__get__(pg)
+
     cfg = {
         "basePath": str(Path.cwd() / "core"),
         "inject": {"max_chars": budget},
@@ -87,7 +108,7 @@ def run_plugin(events, query, budget, checkout):
             "rerank": {"endpoint": "http://127.0.0.1:0"},
         },
         "prefetch": {"dual_path": True, "include_message_vector": False,
-                     "include_notes": False, "include_yin": False, "include_topic": False},
+                     "include_notes": False, "include_yin": bool(paragraphs), "include_topic": bool(topics)},
     }
     core = v3core.V3Core(effective_config=from_legacy_dict(cfg))
     core._pg = pg
@@ -100,6 +121,7 @@ def run_plugin(events, query, budget, checkout):
                        budget_ms=8000, limit=8, max_chars=budget)
     trace = RecallTrace(query_context=ctx, query_plan=build_default_query_plan(ctx))
     rerank_docs, selected, called, errors = [], [], [], []
+    selected_ids = set()
     original = rp.recall_pool
 
     def observed(*args, **kwargs):
@@ -113,6 +135,7 @@ def run_plugin(events, query, budget, checkout):
             raise
         if failed:
             errors.append("lane_exception")
+        selected_ids.update(h.source_id for h in hits)
         selected.extend(h.content or h.content_preview or "" for h in hits)
         return hits, failed
 
@@ -139,6 +162,19 @@ def run_plugin(events, query, budget, checkout):
     candidate_ids = {str(s.source_id) for s in snaps}
     candidates = [render(event) + "\n" + event.get("reply", "")
                   for i, event in enumerate(events, 1) if f"qa_{i}" in candidate_ids]
+    coverage = {}
+    for name, source_id, body, unit in [
+        *(("topic", "topic_" + t["topic_id"], t["body"], f"━━━ {t['title']} ━━━\n{t['body']}")
+          for t in topics),
+        *(("yin", f"yin:{y['yin_version']}#{y['section']}", y["content"], "  " + y["content"])
+          for y in paragraphs),
+    ]:
+        if source_id in candidate_ids:
+            candidates.append(body)
+        coverage[name] = {
+            "candidate": source_id in candidate_ids, "selected": source_id in selected_ids,
+            "formatted": unit in block,
+        }
     positions = [
         [s.pre_fusion_position, s.post_fusion_position, s.rerank_input_position, s.final_position]
         for s in snaps
@@ -149,6 +185,7 @@ def run_plugin(events, query, budget, checkout):
         errors.append("probe_unobserved")
     manager.shutdown_all()
     return {
+        "layers": coverage,
         "positions": positions if called else None, "candidates": candidates if called else None,
         "rerank": rerank_docs or None, "selected": selected if called else None,
         "formatted": block, "probe": errors[0] if errors else None,
@@ -160,7 +197,8 @@ def trial(data):
     events = data["events"]
     budget, query = data["budget"], data["query"]
     notes, search = archive(events, query)
-    plugin = run_plugin(events, query, budget, data["checkout"]) if data.get("checkout") else {}
+    plugin = (run_plugin(events, query, budget, data["checkout"], data.get("layers"))
+              if data.get("checkout") else {})
     units = notes + ([plugin["formatted"]] if plugin.get("formatted") else [])
     for item in search:
         if len("\n\n".join([*units, item])) <= budget:
