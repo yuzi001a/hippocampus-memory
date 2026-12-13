@@ -19,6 +19,7 @@ from .generated_context_contract import (
     validate_situation_overview,
 )
 from . import yin_revisions
+from .topic_evidence import LEGACY_PROFILE_PREFIX
 from .memory_scope import recall_read_context
 from .llm import LLMClient
 from .pg_store import _is_undefined_column_error
@@ -651,8 +652,9 @@ def synthesize_yin(
                         SELECT title, COALESCE(body, ''), created_at
                         FROM topics
                         WHERE status = 'active' AND body IS NOT NULL AND length(body) > 50
+                          AND NOT starts_with(topic_id, %s)
                     """
-                    _params: list[Any] = []
+                    _params: list[Any] = [LEGACY_PROFILE_PREFIX]
                     # Windows: 不能用 last_e1.timestamp() > 0 判定——fromtimestamp(0).timestamp() 抛 OSError
                     if revisions and revisions.structured_topics:
                         # Do not mix an obsolete preview back into an exact revision.
@@ -705,8 +707,9 @@ def synthesize_yin(
                 _c = _e1_s3.connect(str(cards_db))
                 # 全量 topic（与 PG 分支一致）
                 _sql = '''SELECT title, content, tags, updated_at FROM cards
-                    WHERE category = 'topic' AND content IS NOT NULL AND length(content) > 50'''
-                _params_sqlite: list[Any] = []
+                    WHERE category = 'topic' AND content IS NOT NULL AND length(content) > 50
+                      AND source_id NOT GLOB ? AND source_id NOT GLOB ?'''
+                _params_sqlite: list[Any] = [LEGACY_PROFILE_PREFIX + "*", "topic/" + LEGACY_PROFILE_PREFIX + "*"]
                 if _has_last_e1:
                     _sql += ' AND updated_at > ?'
                     _params_sqlite.append(last_e1.isoformat())
@@ -1070,13 +1073,14 @@ def synthesize_yin(
                             SELECT title, COALESCE(summary, ''), updated_at
                             FROM topics
                             WHERE status = 'active'
+                              AND NOT starts_with(topic_id, %s)
                               AND updated_at > %s::timestamptz - interval '7 days'
                               AND updated_at <= %s::timestamptz
                             ORDER BY updated_at DESC, topic_id
                             LIMIT 15
                         """
                         _anchor = sim_now or datetime.now(timezone.utc)
-                        _sit_cur.execute(_sit_sql, (_anchor, _anchor))
+                        _sit_cur.execute(_sit_sql, (LEGACY_PROFILE_PREFIX, _anchor, _anchor))
                         _sit_rows = _sit_cur.fetchall()
                 finally:
                     try:
@@ -1210,7 +1214,8 @@ def _match_topics_by_embedding(seg_emb, top_k: int = 3, threshold: float = 0.55,
                     with conn.cursor() as cur:
                         cur.execute(
                             "SELECT topic_id, embedding FROM topics "
-                            "WHERE status='active' AND embedding IS NOT NULL"
+                            "WHERE status='active' AND embedding IS NOT NULL AND NOT starts_with(topic_id, %s)",
+                            (LEGACY_PROFILE_PREFIX,),
                         )
                         rows = cur.fetchall()
         finally:

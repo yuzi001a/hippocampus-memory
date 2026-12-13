@@ -40,13 +40,12 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .memory_scope import recall_read_context
-from .user_facts import CORRECTED, FACT_TOPICS, TOPIC_PREFIX, TITLES, UserFact, fact_query, parse_statement
+from .topic_evidence import LEGACY_PROFILE_PREFIX as _LEGACY_PROFILE_PREFIX
 
 logger = logging.getLogger("v3core.topic_v2")
 
@@ -215,6 +214,15 @@ class TopicClaim:
             updated_at=str(data.get("updated_at") or ""),
             effective_at=str(data.get("effective_at") or ""),
         )
+
+
+def _matches_claim(claim: TopicClaim, incoming: str) -> bool:
+    # The legacy seeder splits on 。 and drops that delimiter. Nothing else
+    # (in particular no substring of a rule) establishes a match.
+    text = claim.text.strip()
+    return incoming == text or (
+        claim.kind == "legacy_seed" and not text.endswith("。") and incoming == text + "。"
+    )
 
 
 @dataclass
@@ -1138,9 +1146,7 @@ class TopicConsolidatorV2:
         top_k_candidates: int = 5,
         embed_model: str = "",
         auto_effective_at: bool = False,
-        allow_user_facts: bool = True,
     ) -> None:
-        self.allow_user_facts = allow_user_facts
         self.embed_fn = embed_fn
         self.llm_fn = llm_fn
         self.top_k_candidates = max(int(top_k_candidates), 1)
@@ -1271,42 +1277,6 @@ class TopicConsolidatorV2:
         note, _failed = self._distill_qa_with_status(qa, dossiers)
         return note
 
-    def _user_fact_note(
-        self, fact: UserFact, dossiers: Sequence[TopicDossier], qa_id: int, ts: str,
-    ) -> Phase1Note | None:
-        """Resolve a single property without letting the answer choose its target."""
-        tid = TOPIC_PREFIX + fact.key
-        target = next((d for d in dossiers if d.topic_id == tid), None)
-        prior = None
-        if qa_id <= 0 or not fact.value:
-            return None
-        if target is not None:
-            if target.status != "active" or len(target.current_claims) != 1:
-                return None
-            prior = target.current_claims[0]
-            # Reprocessing an old QA after a late assistant completion must
-            # never roll back a newer statement, even on a cold PG reload.
-            if prior.kind != "user_fact" or not prior.claim_id or qa_id <= target.last_evidence_qa_id:
-                return None
-            latest, received = _parse_iso_ts(prior.updated_at), _parse_iso_ts(ts)
-            if latest and (not received or received < latest):
-                return None
-            if fact.previous and prior.text != UserFact(fact.key, fact.previous).text:
-                return None
-        change = "add"
-        if prior and prior.text != fact.text:
-            if fact.change == "add":
-                # A different value alone does not prove the previous one ended.
-                return None
-            change = fact.change
-        return Phase1Note(
-            action="attach" if prior else "create", target_topic_id=tid,
-            topic_title=TITLES[fact.key], update_type=change, claim_text=fact.text,
-            replaces_claim_ids=(prior.claim_id,) if prior and change != "add" else (),
-            replaces_text="", reason=CORRECTED if change == "correct" else "用户自述状态变更",
-            keywords=[TITLES[fact.key]], evidence_qa_id=qa_id, timestamp=ts,
-        )
-
     def _distill_qa_with_status(
         self,
         qa: Mapping[str, Any],
@@ -1320,28 +1290,41 @@ class TopicConsolidatorV2:
         if not question and not answer:
             return None, False
 
-        fact = parse_statement(question)
-        if fact is not None:
-            if not self.allow_user_facts:
-                return None, False
-            return self._user_fact_note(fact, dossiers, qa_id, ts), False
-        if fact_query(question) is not None:
-            # Asking about a remembered fact cannot confirm the assistant's reply.
-            return None, False
-
         qa_text = f"{question}\n{answer}".strip()
         qa_emb = qa.get("embedding")
         if qa_emb is None:
             qa_emb = self.embed_fn(qa_text)
         candidates = route_candidate_topics(
-            qa_emb, [d for d in dossiers if d.topic_id not in FACT_TOPICS],
+            qa_emb, [d for d in dossiers if not d.topic_id.startswith(_LEGACY_PROFILE_PREFIX)],
             top_k=self.top_k_candidates, query_text=qa_text
         )
 
         if self.llm_fn is not None:
             note = self._distill_with_llm(qa_id, question, answer, ts, candidates)
-            return (note, note is None)
-        return self._distill_deterministic(qa_id, question, answer, ts, qa_text, candidates), False
+            if note is None:
+                return None, True
+        else:
+            note = self._distill_deterministic(qa_id, question, answer, ts, qa_text, candidates)
+
+        # Keep the selected topic and operation. An acknowledgement or a
+        # shortened summary can lose the exception in a verbatim restatement.
+        # Only the complete user turn can identify a seed; Phase 2 still
+        # rejects ambiguous matches and Yin verifies the canonical user event.
+        if (
+            note.action == "attach" and note.update_type in ("add", "problem")
+            and note.claim_text
+            and (_TRIVIAL_NOISE_RE.fullmatch(note.claim_text) or note.claim_text in question)
+        ):
+            target = next((d for _, d in candidates if d.topic_id == note.target_topic_id), None)
+            matches = [c for c in target.current_claims if _matches_claim(c, question)] if target else []
+            if any(c.kind == "legacy_seed" for c in matches):
+                if len(matches) != 1:
+                    return None, False
+                # Use the seed spelling so the second ambiguity check also
+                # sees ordinary claims without the trailing delimiter.
+                effective = extract_explicit_effective_at(question, anchor_ts=ts) if self.auto_effective_at else ""
+                note = replace(note, claim_text=matches[0].text, effective_at=effective)
+        return note, False
 
     def _select_active_claims_for_prompt(
         self,
@@ -1477,7 +1460,7 @@ class TopicConsolidatorV2:
         valid_ids = {d.topic_id for _, d in candidates}
         target_id = str(data.get("target_topic_id") or "").strip()
         if action != "attach":
-            target_id = ""  # Reserved fact topics can only be created from user input.
+            target_id = ""  # A model cannot assign IDs to new topics.
         if action == "attach" and target_id not in valid_ids:
             self._last_llm_failure_kind = "deterministic"
             logger.warning(
@@ -1538,7 +1521,7 @@ class TopicConsolidatorV2:
             if (not isinstance(quote, str) or len(quote.strip()) < 2 or quote.strip() not in question
                     or _UNSAFE_CORRECTION_RE.search(question)
                     or not claim_text or claim_text not in _clean_clause(quote)
-                    or not rep_ids or not set(rep_ids) <= visible_ids):
+                    or len(set(rep_ids)) != 1 or not set(rep_ids) <= visible_ids):
                 logger.info("topic_v2: skipped ungrounded correction qa_id=%s", qa_id)
                 return Phase1Note("skip", "", "", "skip", "", "", "", [], qa_id, ts)
 
@@ -1724,6 +1707,9 @@ class TopicConsolidatorV2:
         if note.action == "skip" or note.update_type == "skip":
             return None
 
+        # Also enforce this at the write boundary for replayed/staged notes.
+        if note.target_topic_id.startswith(_LEGACY_PROFILE_PREFIX):
+            return None
         target: TopicDossier | None = None
         if note.action == "attach" and note.target_topic_id:
             for d in dossiers:
@@ -1733,6 +1719,8 @@ class TopicConsolidatorV2:
 
         if target is None:
             tid = note.target_topic_id or _slugify_topic_id(note.topic_title, note.evidence_qa_id)
+            if tid.startswith(_LEGACY_PROFILE_PREFIX):
+                return None
             while any(d.topic_id == tid for d in dossiers):
                 tid = f"{tid}_n"
             target = TopicDossier(
@@ -1759,7 +1747,7 @@ class TopicConsolidatorV2:
             for claim in selected:
                 old_ts, incoming_ts = _parse_iso_ts(claim.updated_at), _parse_iso_ts(note.timestamp)
                 if (max(claim.evidence_qa_ids, default=0) >= note.evidence_qa_id
-                        or (old_ts and incoming_ts and incoming_ts < old_ts)):
+                        or (old_ts and (not incoming_ts or incoming_ts < old_ts))):
                     return None
 
         if note.evidence_qa_id > target.last_evidence_qa_id:
@@ -1767,7 +1755,6 @@ class TopicConsolidatorV2:
         if note.timestamp:
             target.last_evidence_at = note.timestamp
 
-        user_fact = target.topic_id in FACT_TOPICS
         if note.update_type in ("evolve", "correct"):
             new_cid = f"c_{note.evidence_qa_id}_{len(target.current_claims) + len(target.superseded_claims) + 1}"
             replaces_id_set = {cid.strip() for cid in note.replaces_claim_ids if cid.strip()}
@@ -1831,7 +1818,7 @@ class TopicConsolidatorV2:
                     TopicClaim(
                         claim_id=new_cid,
                         text=note.claim_text,
-                        kind="user_fact" if user_fact else ("rule" if note.update_type == "correct" else "decision"),
+                        kind="rule" if note.update_type == "correct" else "decision",
                         evidence_qa_ids=[note.evidence_qa_id],
                         updated_at=note.timestamp,
                         effective_at=note.effective_at,
@@ -1864,7 +1851,8 @@ class TopicConsolidatorV2:
             if note.claim_text:
                 # A short phrase cannot support the conditions or negation
                 # around it. Never attach to the first of several equal claims.
-                matches = [c for c in target.current_claims if note.claim_text.strip() == c.text.strip()]
+                incoming = note.claim_text.strip()
+                matches = [c for c in target.current_claims if _matches_claim(c, incoming)]
                 if len(matches) == 1:
                     c = matches[0]
                     if note.evidence_qa_id > 0 and note.evidence_qa_id not in c.evidence_qa_ids:
@@ -1878,7 +1866,7 @@ class TopicConsolidatorV2:
                         TopicClaim(
                             claim_id=new_cid,
                             text=note.claim_text,
-                            kind="user_fact" if user_fact else ("problem" if note.update_type == "problem" else "fact"),
+                            kind="problem" if note.update_type == "problem" else "fact",
                             evidence_qa_ids=[note.evidence_qa_id] if note.evidence_qa_id > 0 else [],
                             updated_at=note.timestamp,
                             effective_at=note.effective_at,
@@ -1934,9 +1922,20 @@ class TopicConsolidatorV2:
         deterministic_failed_qa_ids: list[int] = []
         truncation_failed_qa_ids: list[int] = []
 
+        # A late assistant reply must not re-distill archived profile
+        # evidence into a new general topic. Filter only exact source IDs.
+        archived = {
+            qid for d in dossiers if d.topic_id.startswith(_LEGACY_PROFILE_PREFIX)
+            for claim in (*d.current_claims, *d.superseded_claims)
+            for qid in claim.evidence_qa_ids if qid > 0
+        }
         for qa in ordered:
             qid = int(qa.get("id") or 0)
             processed += 1
+            if qid in archived:
+                skipped += 1
+                max_qa_id = max(max_qa_id, qid)
+                continue
             note, failed = self._distill_qa_with_status(qa, dossiers)
             if failed:
                 skipped += 1
@@ -3231,8 +3230,6 @@ def _consolidate_pg_incremental_locked(
             llm_fn=llm_fn,
             embed_model=eff_embed_model,
             auto_effective_at=bool(auto_effective_at),
-            # QA rows do not carry a trusted project/agent owner.
-            allow_user_facts=recall_read_context(getattr(pg, "_config", None)) is None,
         )
         mirror_status = "ok"
         reembedded_dossiers: set[str] = set()
@@ -3425,11 +3422,13 @@ def _consolidate_pg_incremental_locked(
         claims_store = "pg" if (has_pg_claims and has_pg_state) else "degraded"
         before_map = {d.topic_id: d.to_dict() for d in dossiers}
 
-        # Re-embed ALL loaded or freshly migrated legacy dossiers whose model fingerprint does
+        # Do not re-create claims or send a frozen profile to an embedding endpoint.
+        claims_backfill_ids = {tid for tid in claims_backfill_ids if not tid.startswith(_LEGACY_PROFILE_PREFIX)}
+        # Re-embed eligible dossiers whose model fingerprint does
         # not match the active model BEFORE consolidating new QAs or stamping PG metadata.
         if eff_embed_model:
             for d in dossiers:
-                if d.embed_model != eff_embed_model:
+                if not d.topic_id.startswith(_LEGACY_PROFILE_PREFIX) and d.embed_model != eff_embed_model:
                     new_emb = embed_fn(d.embedding_text())
                     if new_emb:
                         d.embedding = new_emb

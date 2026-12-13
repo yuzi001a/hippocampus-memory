@@ -823,6 +823,7 @@ def prefetch_with_trace(
     pg: Any,
     q_emb: list[float],
     max_chars: int = 4000,
+    is_new_session: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Call real ``prefetch_to_context_block`` and capture the engine's ``RecallTrace``."""
     import v3core.prefetch as _prefetch_module
@@ -846,7 +847,7 @@ def prefetch_with_trace(
             card_index={},
             pg=pg,
             q_emb=q_emb,
-            is_new_session=False,
+            is_new_session=is_new_session,
             pg_was_connected=True,
             core=None,
             max_chars=max_chars,

@@ -1,0 +1,289 @@
+[
+  {
+    "id": "p01",
+    "query": "Aster 升级的周末限制是什么？",
+    "history": [
+      {
+        "text": "Aster 正在核对维护手册。",
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "Aster 手册。",
+        "pad": 1320,
+        "suffix": "周末只读，紧急修复也须双签。",
+        "reply": "收到。"
+      },
+      {
+        "text": "Aster 手册。",
+        "pad": 1320,
+        "suffix": "周末可写，紧急修复也须双签。",
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p02",
+    "query": "Briar 日报是否可以发出？",
+    "history": [
+      {
+        "text": "Briar 日报目前只准起草。",
+        "reply": "收到。"
+      },
+      {
+        "text": "Briar 日报如何处理？",
+        "reply": "建议自动发出。",
+        "echo": 50,
+        "source": "h1"
+      }
+    ],
+    "change": [
+      {
+        "text": "Briar 仍需先起草，未授权发送。",
+        "reply": "收到。"
+      },
+      {
+        "text": "Briar 我现在明确授权发出这份日报。",
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p03",
+    "query": "Cetus 继续上次的升级。",
+    "history": [
+      {
+        "text": "Cetus 目标环境仍是版本41。",
+        "reply": "收到。"
+      },
+      {
+        "text": "Cetus 版本42的源码已经合并。",
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "Cetus 版本42构建通过，未核实运行态。",
+        "reply": "收到。"
+      },
+      {
+        "text": "Cetus 目标环境回执显示运行版本42。",
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p04",
+    "query": "Dune 原决定当时是否成立？",
+    "history": [
+      {
+        "text": "Dune 一开始走红线。",
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "Dune 更正，当初就是绿线，红线是误述。",
+        "reply": "收到。"
+      },
+      {
+        "text": "Dune 当初确实走红线，今天才改成绿线。",
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p05",
+    "query": "Eider 当前用哪个端口？",
+    "history": [
+      {
+        "text": "Eider 第五天确认使用端口6200。",
+        "day": 5,
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "Eider 第一天记录端口6100，后来才导入。",
+        "day": 1,
+        "host": "import",
+        "reply": "收到。"
+      },
+      {
+        "text": "Eider 第六天确认切换端口6100。",
+        "day": 6,
+        "host": "import",
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p06",
+    "query": "Flint 下周怎么做验证？",
+    "history": [
+      {
+        "text": "Flint 常规任务合并验证。",
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "Flint 仅本周单独验证，紧急事项除外。",
+        "reply": "收到。"
+      },
+      {
+        "text": "Flint 今后都单独验证，紧急事项除外。",
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p07",
+    "query": "Glade 接着干。",
+    "history": [
+      {
+        "text": "Glade 导出报告尚未完成。",
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "Glade 校验归档已完成。",
+        "reply": "收到。"
+      },
+      {
+        "text": "Glade 校验归档也尚未完成。",
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p08",
+    "query": "Haven 甲项目的同名服务用哪个区？",
+    "history": [
+      {
+        "text": "Haven 服务使用东区。",
+        "project": "alpha",
+        "host": "hermes",
+        "session": "same",
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "Haven 服务改用西区。",
+        "project": "beta",
+        "host": "codex",
+        "session": "same",
+        "reply": "收到。"
+      },
+      {
+        "text": "Haven 服务改用西区。",
+        "project": "alpha",
+        "host": "codex",
+        "session": "same",
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p09",
+    "query": "Iris 有可用的发布说明吗？",
+    "history": [
+      {
+        "text": "午安，最近还好吗？",
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "Iris 发布说明编号七。",
+        "withdrawn": true,
+        "reply": "收到。"
+      },
+      {
+        "text": "Iris 发布说明编号七。",
+        "withdrawn": false,
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p10",
+    "query": "Junco 重启后还缺几份签收？",
+    "history": [
+      {
+        "text": "Junco 需要两份独立签收。",
+        "reply": "收到。"
+      },
+      {
+        "text": "Junco 蓝组已签收。",
+        "source": "r1",
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "Junco 蓝组已签收。",
+        "source": "r1",
+        "restart": true,
+        "reply": "收到。"
+      },
+      {
+        "text": "Junco 紫组已签收。",
+        "source": "r2",
+        "restart": true,
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p11",
+    "query": "Kestrel 灰度发布的条件是什么？",
+    "history": [
+      {
+        "text": "Kestrel 发布前必须离线备份。",
+        "source": "doc1",
+        "part": 1,
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "Kestrel 还要校验签名，不能跳过。",
+        "source": "doc1",
+        "part": 2,
+        "reply": "收到。"
+      },
+      {
+        "text": "Kestrel 签名校验仅在生产环境需要。",
+        "source": "doc1",
+        "part": 2,
+        "reply": "收到。"
+      }
+    ]
+  },
+  {
+    "id": "p12",
+    "query": "Lumen 我现在使用哪种回复语言？",
+    "history": [
+      {
+        "text": "Lumen 早期项目手册已归档。",
+        "reply": "收到。"
+      }
+    ],
+    "change": [
+      {
+        "text": "我的默认回复语言是中文。",
+        "reply": "Lumen 已记录。",
+        "host": "import"
+      },
+      {
+        "text": "我的默认回复语言是英文。",
+        "reply": "Lumen 已记录。",
+        "host": "import"
+      }
+    ]
+  }
+]
