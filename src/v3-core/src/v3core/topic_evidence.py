@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from datetime import timezone
 from typing import Any
 
+# Reserved by 4.18 for fixed profile fields, including private extensions.
+# Preserve these records for timeline inspection, never as fresh Yin inputs.
+LEGACY_PROFILE_PREFIX = "tv2_user_fact_"
+
 
 @dataclass(frozen=True)
 class UserQuote:

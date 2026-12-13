@@ -177,7 +177,11 @@ def _snapshot(
                 "active", (quote.qa_id,), text=quote.text, kind="legacy_user_quote",
                 title=quote.title, spoken_at=quote.spoken_at,
             )
-    return sources
+    # Apply after all three paths, including exact historical quotes and
+    # restatements. Keep journal heads so previously delivered sources are
+    # invalidated once, using the ordinary missing-source protocol.
+    return {key: src for key, src in sources.items()
+            if not key[0].startswith(topic_evidence.LEGACY_PROFILE_PREFIX)}
 
 
 def _heads(cur: Any, topics: list[str] | None) -> dict[_Key, tuple[int, str]]:
@@ -343,6 +347,9 @@ def prepare(conn: Any) -> Batch | None:
             )
             if src.spoken_at:
                 item["spoken_at"] = src.spoken_at
+        elif tid.startswith(topic_evidence.LEGACY_PROFILE_PREFIX):
+            # Old pending rows may encode a profile field even in the ID.
+            item = {"event": n, "state": "outdated", "action": "旧依据已停用，不得沿用"}
         else:
             item["action"] = "仅复核旧依据，不得当作当前事实"
             if state == "active":

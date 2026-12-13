@@ -1510,3 +1510,62 @@ def test_pg_raw_qa_restatement_flows_through_both_phases_to_yin(pg_pool, quote_s
         assert [(row["claim"], row["kind"], row["qa_ids"], row["text"]) for row in items] == [
             (cid, "legacy_user_restatement", [qid], label),
         ]
+
+
+def test_pg_frozen_profile_retirement_revokes_old_citations_and_hides_previews(
+    pg_pool, tmp_path, monkeypatch,
+):
+    """Upgrade a previously cited field, an unseen event and a card without claims."""
+    from v3core import yin_revisions as rev
+
+    cfg = _test_pg_dict_config(tmp_path)
+    _write_revision(pg_pool, "normal", "NORMAL")
+    stable = _revision_rows(pg_pool)[0][0]
+    tids = ["tv2_user_fact_oepg_" + name for name in ("consumed", "pending", "preview")]
+    prompts = []
+
+    def chat(self, system, messages, **kwargs):
+        prompts.append(messages[0]["content"])
+        if system == e1_mod.IDENTITY_SHORT_PROMPT:
+            return "我会根据可复核的事实更新判断。"
+        if system == e1_mod.SITUATION_OVERVIEW_PROMPT:
+            return "## 活跃主题\n新的方向。\n## 当前关注与待办\n复查。\n## 状态速记\n待确认。"
+        return f"## 怎么判断\n- {_MARKER} 保留【依据:R{stable}】"
+
+    _install_stubs(monkeypatch, cfg)
+    monkeypatch.setattr(e1_mod.LLMClient, "chat", chat)
+    try:
+        with pg_pool.lease() as lease, rev.transaction(lease.connection) as cur:
+            for tid in tids:
+                cur.execute("INSERT INTO topics(topic_id,title,body,summary) VALUES (%s,%s,%s,%s)",
+                            (tid, "FROZEN_TITLE", "FROZEN_BODY" * 9, "FROZEN_SUMMARY"))
+            cur.execute("UPDATE yin_topic_revisions SET consumed_version='old', consumed_at=NOW() "
+                        "WHERE revision_id=%s", (stable,))
+            cur.execute(
+                "INSERT INTO yin_topic_revisions(topic_id,claim_id,revision_kind,fingerprint,"
+                "consumed_version,consumed_at) VALUES (%s,'FROZEN_ID','active','fp','old',NOW()),"
+                "(%s,'FROZEN_ID','active','fp',NULL,NULL) RETURNING revision_id", tuple(tids[:2]))
+            old, pending = (row[0] for row in cur.fetchall())
+            content = (f"- {_MARKER} KEEP【依据:R{stable}】\n"
+                       f"- FROZEN_POLICY【依据:R{old}】\n- FROZEN_MIX【依据:R{stable},R{old}】")
+            cur.execute("INSERT INTO yin(version,content,is_current) VALUES ('old',%s,TRUE)", (content,))
+        with pg_pool.lease() as lease:
+            filtered = rev.filter_recalled(lease.connection, [{"content": content}])
+            assert filtered == [{"content": content.splitlines()[0]}]
+            batch = rev.prepare(lease.connection)
+            assert batch.allowed == {stable} and pending in batch.events
+            assert "KEEP" in batch.previous and "FROZEN" not in batch.previous + batch.material
+            assert not any(tid in batch.material for tid in tids)
+            with pytest.raises(rev.RevisionConflict):
+                batch.ground(f"- replay【依据:R{old}】")
+
+        assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+        assert len(prompts) == 3 and "KEEP" in prompts[0] and "同名主题" in prompts[-1]
+        assert all("FROZEN" not in p for p in prompts)
+        with pg_pool.lease() as lease:
+            again = rev.prepare(lease.connection)
+            assert not again.events and again.allowed == {stable}
+    finally:
+        with pg_pool.lease() as lease, rev.transaction(lease.connection) as cur:
+            cur.execute("DELETE FROM yin_topic_revisions WHERE topic_id = ANY(%s)", (tids,))
+            cur.execute("DELETE FROM topics WHERE topic_id = ANY(%s)", (tids,))

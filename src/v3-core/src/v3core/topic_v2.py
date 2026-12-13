@@ -45,9 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-# 4.18 wrote profile topics under fixed IDs. Treat the whole prefix as
-# read-only compatibility data, including IDs from private/older builds.
-_LEGACY_PROFILE_PREFIX = "tv2_user_fact_"
+from .topic_evidence import LEGACY_PROFILE_PREFIX as _LEGACY_PROFILE_PREFIX
 
 logger = logging.getLogger("v3core.topic_v2")
 

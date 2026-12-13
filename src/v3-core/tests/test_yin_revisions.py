@@ -99,3 +99,25 @@ def test_audit_fails_closed_before_reading_data_and_redacts_errors(monkeypatch, 
     assert audit.main() == 1
     captured = capsys.readouterr()
     assert "RuntimeError" in captured.out and "private" not in captured.out and not captured.err
+
+
+def test_e1_sqlite_preview_excludes_only_reserved_profile_ids(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    with closing(sqlite3.connect(tmp_path / "v3_cards.db")) as conn:
+        conn.execute("CREATE TABLE cards (source_id TEXT, category TEXT, title TEXT, content TEXT, "
+                     "tags TEXT, updated_at TEXT)")
+        for key in ("tv2_user_fact_private", "topic/tv2_user_fact_private", "tv2XuserXfactXnormal"):
+            conn.execute("INSERT INTO cards VALUES (?, 'topic', ?, ?, '[]', '2026-01-01')",
+                         (key, key, "tv2_user_fact_ is ordinary text in this technical note."))
+        conn.commit()
+    monkeypatch.setattr(e1, "DeepStore", lambda cfg: SimpleNamespace(base=tmp_path))
+    monkeypatch.setattr(e1, "_get_cfg_pg_conn_compat", lambda *a: None)
+    # Keep the visible title inside the first 300 characters of the dry-run preview.
+    monkeypatch.setattr(e1, "CATEGORY_INSTRUCTIONS", {})
+    cfg = {"e1": {"enabled": True}, "llm": {"api_key": "test"}}
+    preview = e1.synthesize_yin(cfg, dry_run=True)
+    assert "新卡片数: 1" in preview and "tv2XuserXfactXnormal" in preview
+    assert "tv2_user_fact_private" not in preview

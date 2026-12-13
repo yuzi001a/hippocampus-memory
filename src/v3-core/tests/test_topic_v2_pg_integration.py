@@ -5168,6 +5168,14 @@ def test_pg_frozen_profile_readable_not_redistilled_or_privileged(
                         (d.topic_id, d.title, d.summary, r["body"], d.keywords, d.status,
                          _vec_literal(r["embedding"])))
         _sync_dossiers_to_pg_claims(cur, docs)
+        # Both the incremental writer and the scheduled reconciliation used
+        # to register all five frozen 4.18 fields as fresh E1 evidence.
+        from v3core import yin_revisions as rev
+
+        frozen_ids = [d.topic_id for d in docs]
+        cur.execute("SELECT count(*) FROM yin_topic_revisions WHERE topic_id = ANY(%s)", (frozen_ids,))
+        assert cur.fetchone() == (0,)
+        assert not rev._snapshot(cur, frozen_ids)
         lease.connection.commit()
 
     cfg = _default_pg_dict_config(tmp_path)
