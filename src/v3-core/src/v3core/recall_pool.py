@@ -1624,9 +1624,8 @@ def _topic_snapshot_load(pg, pool, cursor, version, config=None):
                 body.lower(),
                 [k.lower() for k in kw_list],
             ))
-        # Atomic visibility: assign rows & scope_key first, then version last.
+        # Atomic visibility: assign rows first, then version last.
         cache["rows"] = prepped
-        cache["scope_key"] = scope_key
         cache["version"] = version
         return cache
 
@@ -1707,7 +1706,15 @@ def _topic_snapshot_lookup(snapshot, terms, *, limit):
     return main_rows, rare_rows
 
 
-def _qa_legacy_keyword_lookup(cursor, term, limit, *, tail_quota=0) -> list:
+def _qa_legacy_keyword_lookup(
+    cursor,
+    term,
+    limit,
+    *,
+    tail_quota=0,
+    scope_clause: str = "",
+    scope_params: tuple[Any, ...] = (),
+) -> list:
     """Legacy single-term QA fallback: head cap ``limit`` + tail ``tail_quota``.
 
     Extracted verbatim from the old per-term fallback SQL so it can be
@@ -1721,13 +1728,15 @@ def _qa_legacy_keyword_lookup(cursor, term, limit, *, tail_quota=0) -> list:
     """
     head = max(int(limit or 0), 0)
     tail = _clamp_qa_tail_quota(tail_quota)
+    scope_and = f"AND {scope_clause} " if scope_clause else ""
     cursor.execute(
         "SELECT id, timestamp, question, answer FROM qa_pairs "
         "WHERE (question ILIKE %s OR answer ILIKE %s) "
         "AND answer IS NOT NULL "
         "AND session_id NOT LIKE '%%.trajectory%%' "
+        f"{scope_and}"
         "ORDER BY id ASC LIMIT %s",
-        [f'%{term}%', f'%{term}%', head + tail],
+        [f'%{term}%', f'%{term}%', *scope_params, head + tail],
     )
     return list(cursor.fetchall())
 
@@ -1865,8 +1874,6 @@ def _combined_topic_rare_keyword_lookup(cursor, terms: list[str], limit: int) ->
     params: list[Any] = []
     for index, term in enumerate(terms):
         params.extend((index, term))
-    if scope_clause and scope_params:
-        params.extend(scope_params)
     params.append(max(int(limit), 1))
     cursor.execute(sql, params)
     return [tuple(row[1:]) for row in cursor.fetchall()]
@@ -3441,6 +3448,8 @@ def _recall_pool_impl(
                                             _pg_cur, _term,
                                             limit=_limit,
                                             tail_quota=_qa_tail_quota,
+                                            scope_clause=_unscoped_qa_clause,
+                                            scope_params=_unscoped_qa_params,
                                         )
                                     except PrefetchDeadlineExceeded:
                                         raise

@@ -389,39 +389,47 @@ def _scope_from_columns(
     agent_id: Any,
     session_id: Any,
     *,
+    host: Any = "",
     reason_missing: str = "missing_scope",
 ) -> ScopeAttribution:
     sc = str(scope_val or "").strip().lower()
     pid = str(project_id or "").strip()
     aid = str(agent_id or "").strip()
     sid = str(session_id or "").strip()
+    hst = str(host or "").strip()
     if not sc:
         if pid or aid:
             return ScopeAttribution(
-                status="invalid",
-                scope=None,
+                status=SCOPE_INVALID,
+                scope="",
                 project_id=pid,
                 agent_id=aid,
+                host=hst,
+                session_id=sid,
                 reason="missing_scope_with_owner",
             )
         return _missing_scope(reason_missing)
     try:
         from .memory_scope import MemoryScope
 
-        ms = MemoryScope(scope=sc, project_id=pid, agent_id=aid, session_id=sid).validate()
+        ms = MemoryScope(scope=sc, project_id=pid, agent_id=aid, host=hst, session_id=sid).validate()
         return ScopeAttribution(
-            status="verified",
+            status=SCOPE_VERIFIED,
             scope=ms.scope,
             project_id=ms.project_id,
             agent_id=ms.agent_id,
+            host=ms.host,
+            session_id=ms.session_id,
             reason="scope_columns_verified",
         )
     except Exception:
         return ScopeAttribution(
-            status="invalid",
+            status=SCOPE_INVALID,
             scope=sc,
             project_id=pid,
             agent_id=aid,
+            host=hst,
+            session_id=sid,
             reason="invalid_scope_columns",
         )
 
@@ -586,8 +594,11 @@ def _resolve_qas_map(
             h.stream_id in ambiguous_stream_ids for h in user_hits
         )
         qa_scope = (
-            _scope_from_columns(row[6], row[7], row[8], session_id)
-            if caps.get("qa_pairs.scope")
+            _scope_from_columns(
+                row[6], row[7], row[8], session_id,
+                host=user_hits[0].host if len(user_hits) == 1 else "",
+            )
+            if caps.get("qa_pairs.scope") and len(row) >= 9
             else _missing_scope("no_scope_column")
         )
         scope_conflict = False
@@ -608,10 +619,12 @@ def _resolve_qas_map(
         elif scope_conflict:
             status, reason = SOURCE_IDENTITY_CONFLICT, "qa_stream_scope_conflict"
             qa_scope = ScopeAttribution(
-                status="conflict",
+                status=SCOPE_CONFLICT,
                 scope=qa_scope.scope,
                 project_id=qa_scope.project_id,
                 agent_id=qa_scope.agent_id,
+                host=qa_scope.host,
+                session_id=qa_scope.session_id,
                 reason="qa_stream_scope_conflict",
             )
         elif is_ambig:

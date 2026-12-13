@@ -655,7 +655,7 @@ def test_m1_pg16_full_isolation_matrix(tmp_path, monkeypatch):
             conn.commit()
 
             # 2. Unscoped recall sees ONLY legacy NULL + global, never proj-a/proj-b/session
-            unscoped_hits = recall_pool.recall_pool(
+            unscoped_hits, _ = recall_pool.recall_pool(
                 "shared_kw", limit=20, pg=store,
                 config={"basePath": str(base_a), "prefetch": {"include_topic": False, "include_yin": False, "include_notes": False, "include_message_vector": False}},
                 include_topic=False, include_yin=False, include_notes=False, include_message_vector=False,
@@ -670,7 +670,7 @@ def test_m1_pg16_full_isolation_matrix(tmp_path, monkeypatch):
 
             # 3. Scoped recall default (scoped_qa_recall=False) -> no QA hits
             r_pa = ReadContext(project_id=_PREFIX + "pa", agent_id=_PREFIX + "aa", session_id=sess_shared)
-            scoped_off = recall_pool.recall_pool(
+            scoped_off, _ = recall_pool.recall_pool(
                 "shared_kw", limit=20, pg=store,
                 config={"basePath": str(base_a), "body": cfg_a["body"], "prefetch": {"scoped_qa_recall": False}},
                 read_context=r_pa, include_card_vector=False,
@@ -678,7 +678,7 @@ def test_m1_pg16_full_isolation_matrix(tmp_path, monkeypatch):
             assert all(h.kind != "qa" for h in scoped_off)
 
             # 4. Opt-in scoped_qa_recall=True -> sees ONLY proj-a + global (not proj-b, not legacy NULL, not other session)
-            scoped_on = recall_pool.recall_pool(
+            scoped_on, _ = recall_pool.recall_pool(
                 "shared_kw", limit=20, pg=store,
                 config={"basePath": str(base_a), "body": cfg_a["body"], "prefetch": {"scoped_qa_recall": True}},
                 read_context=r_pa, include_card_vector=False,
@@ -692,7 +692,7 @@ def test_m1_pg16_full_isolation_matrix(tmp_path, monkeypatch):
 
             # 5. Session overlap: reader in sess_priv sees session_only_fact
             r_priv = ReadContext(project_id=_PREFIX + "pa", agent_id=_PREFIX + "aa", session_id=sess_priv)
-            priv_hits = recall_pool.recall_pool(
+            priv_hits, _ = recall_pool.recall_pool(
                 "shared_kw", limit=20, pg=store,
                 config={"basePath": str(base_a), "body": cfg_a["body"], "prefetch": {"scoped_qa_recall": True}},
                 read_context=r_priv, include_card_vector=False,

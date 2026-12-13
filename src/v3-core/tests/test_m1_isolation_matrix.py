@@ -214,7 +214,8 @@ def test_rerank_egress_allowlist_against_local_mock_endpoint():
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     try:
-        reader = ReadContext(project_id="proj-a", agent_id="ag-1", session_id="s-1")
+        proj_reader = ReadContext(project_id="proj-a")
+        mixed_reader = ReadContext(project_id="proj-a", agent_id="ag-1", session_id="s-1")
         proj_hit = RecallHit(
             source_id="qa_1", title="t", content_preview="p", content="secret proj qa",
             category="qa", tags=[], kind="qa",
@@ -226,15 +227,16 @@ def test_rerank_egress_allowlist_against_local_mock_endpoint():
             memory_scope=MemoryScope(scope="session", session_id="s-1"),
         )
         # Default allowed_scopes (only global) -> blocks project QA egress
-        assert _rerank_allowed([proj_hit], {}, reader) is False
-        assert _rerank_allowed([proj_hit], {"allowed_scopes": ("global",)}, reader) is False
-        # Explicit project allowlist -> permits project QA, still blocks mixed session hit
-        assert _rerank_allowed([proj_hit], {"allowed_scopes": ("global", "project")}, reader) is True
-        assert _rerank_allowed([proj_hit, sess_hit], {"allowed_scopes": ("global", "project")}, reader) is False
+        assert _rerank_allowed([proj_hit], {}, proj_reader) is False
+        assert _rerank_allowed([proj_hit], {"allowed_scopes": ("global",)}, proj_reader) is False
+        # Explicit project allowlist -> permits project QA, still blocks mixed session hit or mixed reader
+        assert _rerank_allowed([proj_hit], {"allowed_scopes": ("global", "project")}, proj_reader) is True
+        assert _rerank_allowed([proj_hit, sess_hit], {"allowed_scopes": ("global", "project")}, proj_reader) is False
+        assert _rerank_allowed([proj_hit], {"allowed_scopes": ("global", "project")}, mixed_reader) is False
         assert hits_seen == []
 
         import urllib.request
-        if _rerank_allowed([proj_hit], {"allowed_scopes": ("global", "project")}, reader):
+        if _rerank_allowed([proj_hit], {"allowed_scopes": ("global", "project")}, proj_reader):
             req = urllib.request.Request(
                 f"http://127.0.0.1:{server.server_address[1]}/rerank",
                 data=json.dumps({"query": "q", "documents": [proj_hit.content]}).encode("utf-8"),

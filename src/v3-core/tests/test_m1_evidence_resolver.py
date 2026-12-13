@@ -135,7 +135,7 @@ def test_resolve_batch_preserves_order_and_handles_explicit_memory_conflicts():
         if "JOIN public.qa_pairs q ON q.source_id = v.source_id" in sql:
             return [(10, 99, "pi", "s1", "e0", "user", "tui", now), (11, 100, "pi", "s1", "e1", "user", "tui", now)]
         if "FROM public.qa_pairs q" in sql:
-            return [(10, "qa_sync/pi/s1/e0", "s1", "ok", now, []), (11, "qa_sync/pi/s1/e1", "s1", "ok", now, [])]
+            return [(10, "qa_sync/pi/s1/e0", "s1", "ok", now, [], None, None, None), (11, "qa_sync/pi/s1/e1", "s1", "ok", now, [], None, None, None)]
         if "FROM public.derived_memory_invalidations" in sql:
             return []
         if "FROM public.observation_notes" in sql:

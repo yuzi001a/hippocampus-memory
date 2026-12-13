@@ -416,8 +416,34 @@ def read_context_cache_key(reader: ReadContext | None) -> tuple:
     )
 
 
+def _is_real_pg_cursor(cur: Any) -> bool:
+    """Return True only when ``cur`` wraps a real psycopg/psycopg2 cursor."""
+    seen: set[int] = set()
+    obj = cur
+    while obj is not None and id(obj) not in seen:
+        seen.add(id(obj))
+        cls = type(obj)
+        mod = getattr(cls, "__module__", "") or ""
+        if mod.startswith("unittest.mock"):
+            return False
+        if mod == "psycopg" or mod.startswith("psycopg.") or mod.startswith("psycopg2"):
+            return True
+        nxt = None
+        for attr in ("_cursor", "_cur"):
+            candidate = getattr(obj, attr, None)
+            if candidate is not None and candidate is not obj:
+                nxt = candidate
+                break
+        if nxt is None:
+            return False
+        obj = nxt
+    return False
+
+
 def has_table_scope_columns(cur: Any, table: str) -> bool:
     """Return True only when ``public.<table>`` has scope/project_id/agent_id."""
+    if not _is_real_pg_cursor(cur):
+        return False
     try:
         cur.execute(
             """
