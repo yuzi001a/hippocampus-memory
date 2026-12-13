@@ -51,3 +51,11 @@ python -B src/v3-core/scripts/m1_provenance_audit.py
 脚本会在 `REPEATABLE READ READ ONLY` 事务中验证 `SHOW transaction_read_only = 'on'` 后输出聚合 JSON（不含任何原文、标题、ID、路径或连接串）：
 - `schema_capabilities`：确认当前库已启用哪些表与增量列（`host` / `event_id` / `session_source` / `merged_event_ids` 等）。
 - `materials`：分别统计 `conversation_stream`、`qa_pairs`、`assistant_deliveries`、`explicit_memories`、`topic_claims`、`topics`、`observation_notes`、`yin`、`yin_paragraphs`、`session_checkpoints` 的可回溯比例、角色分布、跨宿主 `session_id` 碰撞与作用域覆盖率。
+
+---
+
+## 4. M1-2 写入侧来源修复与可信归属边界
+
+- **Hermes 实时规范写入**（[v3hermes/__init__.py](../src/v3-hermes-plugin/src/v3hermes/__init__.py)）：`V3HermesProvider.sync_turn()` 显式传 `host="hermes"`，并在消息未携带 `session_source` 时透传初始化时捕获的真实宿主平台标识（浅拷贝，不篡改调用方入参），使实时 QA 生成规范 `qa_sync/hermes/<session_id>/<event_id>` 并保留 `merged_event_ids`。
+- **实时 `session_source` 落库与部分升级容错**（[ingest.py](../src/v3-core/src/v3core/ingest.py)、[pg_store.py](../src/v3-core/src/v3core/pg_store.py)）：`LiveBuffer` 12 元组在持久化 marker 与 `_flush` metadata 中携带 `session_source` 与可信归属；`PgEmbedStore._insert_message_with_identity()` 写入 `conversation_stream.session_source`，并在部分升级库缺 `host_turn_id` 或 `session_source`（SQLSTATE `42703`）时仅降级缺失列、保留 `ON CONFLICT` 原子幂等。
+- **HTTP Bridge 可信绑定与冲突拒绝**（[serve.py](../src/v3-core/src/v3core/serve.py)、[bridge_contract.py](../src/v3-core/src/v3core/bridge_contract.py)）：当 Bridge profile 配置了 `body.project_id` / `body.agent_id` / `body.host` 时，`/events` 与 `/checkpoints` 拒绝冲突声明（HTTP `403`）并自动补齐缺省绑定；未绑定 profile 保持原有无特权来源元数据兼容语义。同一 `(host, session_id, event_id)` 若携带与已接受/待写记录冲突的可信归属，服务端返回 `status="conflict"`（HTTP `409`），绝不返回另一项目的成功回执。

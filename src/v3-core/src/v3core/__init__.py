@@ -12,7 +12,7 @@ import re
 import logging
 import threading
 import time
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -4763,6 +4763,35 @@ class V3Core:
         wake_ev = self._ensure_topic_v2_worker()
         wake_ev.set()
 
+    def _resolve_msg_trusted_attribution(self, msg: dict) -> tuple[str, str, str]:
+        """Return normalized trusted ``(scope, project_id, agent_id)`` for one event.
+
+        Only ``serve.py``'s validated ``_trusted_attribution`` or this Core's
+        bound ``ReadContext.from_config(...)`` can grant attribution; request
+        fields alone on an unscoped profile stay ``("", "", "")``.
+        """
+        raw = msg.get("_trusted_attribution") if isinstance(msg, Mapping) else None
+        if isinstance(raw, Mapping):
+            return (
+                str(raw.get("scope") or "").strip().lower(),
+                str(raw.get("project_id") or "").strip(),
+                str(raw.get("agent_id") or "").strip(),
+            )
+        cfg = getattr(self, "_config", None) or getattr(self, "config", None)
+        configured = ReadContext.from_config(cfg)
+        if not configured.project_id and not configured.agent_id:
+            return ("", "", "")
+        req_scope = str(msg.get("scope") or "").strip().lower() if isinstance(msg, Mapping) else ""
+        if req_scope == "session":
+            eff_scope = "session"
+        elif req_scope == "agent" and configured.agent_id:
+            eff_scope = "agent"
+        elif configured.project_id:
+            eff_scope = "project"
+        else:
+            eff_scope = "agent"
+        return (eff_scope, configured.project_id, configured.agent_id)
+
     def _enqueue_live_message_status(self, session_id: str, msg_id: str,
                                      content: str, role: str, turn_id: str,
                                      timestamp=None, tool_calls=None,
@@ -4770,34 +4799,50 @@ class V3Core:
                                      item=None) -> str:
         """Accept a live message and report WHICH state held.
 
-        Returns ``duplicate`` / ``accepted`` / ``rejected``.  ``duplicate``
-        is not an error — the canonical identity is already durable — but
-        the caller MUST NOT re-derive QA for it: that is exactly what
-        produced post-restart duplicate QA rows.
+        Returns ``duplicate`` / ``accepted`` / ``conflict`` / ``rejected``.
         """
         live = self.live_buffer
-        # P0-A: the canonical item carries the host turn at slot 9 (10-tuple).
-        # Forward it to LiveBuffer.enqueue so the source row can record
-        # host_turn_id; absent/legacy callers resolve to "".
         _host_turn = ""
+        _session_source = ""
+        _attribution = None
         try:
             if item is not None and len(item) > 9:
                 _host_turn = str(item[9] or "")
+            if item is not None and len(item) > 10:
+                _session_source = str(item[10] or "")
+            if item is not None and len(item) > 11:
+                _attribution = item[11]
         except Exception:
             _host_turn = ""
+            _session_source = ""
+            _attribution = None
         probe = getattr(live, "event_status", None)
         if callable(probe):
+            _state = None
             try:
                 if item is not None:
-                    _state = probe(session_id, msg_id, host=host, item=item)
+                    _state = probe(
+                        session_id, msg_id, host=host, item=item,
+                        attribution=_attribution,
+                    )
                 else:
-                    _state = probe(session_id, msg_id, host=host)
+                    _state = probe(
+                        session_id, msg_id, host=host,
+                        attribution=_attribution,
+                    )
+            except TypeError:
+                try:
+                    if item is not None:
+                        _state = probe(session_id, msg_id, host=host, item=item)
+                    else:
+                        _state = probe(session_id, msg_id, host=host)
+                except Exception:
+                    _state = None
             except Exception:
                 _state = None
+            if _state == "conflict":
+                return "conflict"
             if _state in ("durable", "pending"):
-                # durable = PG 已 ack；pending = durable outbox 标记已存在但尚未 ack。
-                # 两种情况都表示"这个身份服务端已经收下过"，因此对调用方都是
-                # duplicate，且都绝不能再次派生 QA（重启后重复 QA 的根因）。
                 return "duplicate"
         checker = getattr(live, "has_durable_marker", None)
         if callable(checker):
@@ -4823,15 +4868,35 @@ class V3Core:
                 tool_results=tool_results or [],
                 host=host or "",
                 host_turn=_host_turn,
+                session_source=_session_source,
+                attribution=_attribution,
             )
         except TypeError:
-            _ok = live.enqueue(
-                session_id, msg_id, content, role, turn_id,
-                timestamp=timestamp,
-                tool_calls=tool_calls or [],
-                tool_results=tool_results or [],
-            )
-        return "rejected" if _ok is False else "accepted"
+            try:
+                _ok = live.enqueue(
+                    session_id, msg_id, content, role, turn_id,
+                    timestamp=timestamp,
+                    tool_calls=tool_calls or [],
+                    tool_results=tool_results or [],
+                    host=host or "",
+                    host_turn=_host_turn,
+                )
+            except TypeError:
+                _ok = live.enqueue(
+                    session_id, msg_id, content, role, turn_id,
+                    timestamp=timestamp,
+                    tool_calls=tool_calls or [],
+                    tool_results=tool_results or [],
+                )
+        if _ok is False:
+            if callable(probe):
+                try:
+                    if probe(session_id, msg_id, host=host, item=item, attribution=_attribution) == "conflict":
+                        return "conflict"
+                except Exception:
+                    pass
+            return "rejected"
+        return "accepted"
 
     def _enqueue_live_message(self, session_id: str, msg_id: str,
                               content: str, role: str, turn_id: str,
@@ -4896,6 +4961,7 @@ class V3Core:
             "host": _call_host or _BC_LEGACY_HOST,
             "accepted": [],
             "duplicate": [],
+            "conflict": [],
             "rejected": [],
             "incomplete": [],
             "held": [],
@@ -4947,6 +5013,7 @@ class V3Core:
         #      so re-sync of the same snapshot is a clean no-op.
         #   4. At end of snapshot: ``synced_message_ids |= processed_this_call``.
         processed_this_call: set[str] = set()
+        processed_attributions: dict[str, tuple[str, str, str]] = {}
         source_ingest_failed = False
         # P0-C1 (2026-10-04) §4: snapshot-local task structure.
         # ``_struct_anchor`` is the most recent REAL_USER row seen anywhere in
@@ -5033,7 +5100,19 @@ class V3Core:
                         f"{_open_delivery.content}\n{_content}"
                         if _open_delivery.content else _content
                     )
+            _msg_session_source = str(msg.get("session_source") or msg.get("source") or "").strip()
+            _msg_attr = self._resolve_msg_trusted_attribution(msg)
             if cursor_key in prior_seen or cursor_key in processed_this_call:
+                prev_attr = processed_attributions.get(
+                    cursor_key,
+                    getattr(context, "synced_message_attributions", {}).get(cursor_key, ("", "", "")),
+                )
+                if _msg_attr != prev_attr:
+                    source_ingest_failed = True
+                    _receipt["ok"] = False
+                    _receipt["conflict"].append(key)
+                    _receipt["events"][key] = "conflict"
+                    continue
                 # Already accepted in a prior sync or earlier in this snapshot — historical replay
                 # within the same session must NOT re-enqueue (I3, I6).
                 # Also record in processed_this_call so a replay of this
@@ -5043,7 +5122,9 @@ class V3Core:
                 _receipt["duplicate"].append(key)
                 _receipt["events"][key] = "duplicate"
                 processed_this_call.add(cursor_key)
+                processed_attributions[cursor_key] = _msg_attr
                 continue
+            processed_attributions[cursor_key] = _msg_attr
             # NON-LIVE-SYNC-BY-DESIGN: Hermes compression may inject a
             # synthetic user turn tagged ``_todo_snapshot_synthetic=True``
             # as part of the rolling compactor's todo snapshot.  This is
@@ -5122,7 +5203,8 @@ class V3Core:
                 _b_role = _assistant_delivery.host_event_role(_kind)
                 _b_item = (session_id, key, _content, _b_role, session_turn,
                            _b_ts, [], [], _row_host,
-                           str(msg.get("turn_id") or ""))
+                           str(msg.get("turn_id") or ""),
+                           _msg_session_source, _msg_attr)
                 try:
                     _b_status = self._enqueue_live_message_status(
                         session_id, key, _content, _b_role, session_turn,
@@ -5136,6 +5218,11 @@ class V3Core:
                     )
                     _b_status = "rejected"
                 _receipt["events"][key] = _b_status
+                if _b_status == "conflict":
+                    source_ingest_failed = True
+                    _receipt["ok"] = False
+                    _receipt["conflict"].append(key)
+                    continue
                 if _b_status == "rejected":
                     source_ingest_failed = True
                     _receipt["ok"] = False
@@ -5147,6 +5234,7 @@ class V3Core:
                 else:
                     _receipt["accepted"].append(key)
                 processed_this_call.add(cursor_key)
+                processed_attributions[cursor_key] = _msg_attr
                 continue
             # Source acceptance is complete for normal user/assistant messages.
             # Do not let provider limits delete raw experience or manufacture
@@ -5160,7 +5248,8 @@ class V3Core:
             _msg_host = str(msg.get("host") or _call_host or "").strip()
             _msg_item = (session_id, msg_id, content, role, session_turn,
                          _msg_ts, _msg_tools, _msg_tool_results, _msg_host,
-                         str(msg.get("turn_id") or ""))
+                         str(msg.get("turn_id") or ""),
+                         _msg_session_source, _msg_attr)
 
 
             # ── Phase v4: 就地 QA 配对 ──
@@ -5176,6 +5265,11 @@ class V3Core:
                     item=_msg_item,
                 )
                 _receipt["events"][msg_id] = _status
+                if _status == "conflict":
+                    source_ingest_failed = True
+                    _receipt["ok"] = False
+                    _receipt["conflict"].append(msg_id)
+                    continue
                 if _status == "rejected":
                     source_ingest_failed = True
                     _receipt["ok"] = False
@@ -5186,6 +5280,7 @@ class V3Core:
                     # 源层已 durable: 不重复派生 QA —— 重启后重复的根治点.
                     _receipt["duplicate"].append(msg_id)
                     processed_this_call.add(cursor_key)
+                    processed_attributions[cursor_key] = _msg_attr
                     continue
                 _receipt["accepted"].append(msg_id)
                 # 新 user 来了 → 上一回合结束, flush 该 host 的 pending (若有)
@@ -5243,6 +5338,7 @@ class V3Core:
                 with self._qa_lock:
                     self._set_context_pending(context, _p_host, pending)
                 processed_this_call.add(cursor_key)
+                processed_attributions[cursor_key] = _msg_attr
                 continue
             elif role == "assistant":
                 _status = self._enqueue_live_message_status(
@@ -5252,6 +5348,11 @@ class V3Core:
                     item=_msg_item,
                 )
                 _receipt["events"][msg_id] = _status
+                if _status == "conflict":
+                    source_ingest_failed = True
+                    _receipt["ok"] = False
+                    _receipt["conflict"].append(msg_id)
+                    continue
                 if _status == "rejected":
                     source_ingest_failed = True
                     _receipt["ok"] = False
@@ -5404,8 +5505,13 @@ class V3Core:
                 item=_msg_item,
             )
             _receipt["events"][msg_id] = _status
-            # truthful contract: explicit rejected => NOT accepted, retry
-            # next sync, do NOT mark processed.  duplicate => already durable.
+            # truthful contract: explicit rejected/conflict => NOT accepted,
+            # do NOT mark processed.  duplicate => already durable.
+            if _status == "conflict":
+                source_ingest_failed = True
+                _receipt["ok"] = False
+                _receipt["conflict"].append(msg_id)
+                continue
             if _status == "rejected":
                 source_ingest_failed = True
                 _receipt["ok"] = False
@@ -5416,11 +5522,16 @@ class V3Core:
             else:
                 _receipt["accepted"].append(msg_id)
             processed_this_call.add(cursor_key)
+            processed_attributions[cursor_key] = _msg_attr
         # End-of-snapshot cursor commit (A): ONLY now do we advance the
         # authoritative delta cursor.  Until this point, ``prior_seen``
         # is what the algorithm consults for "already accepted".
         with self._qa_lock:
             context.synced_message_ids.update(processed_this_call)
+            if hasattr(context, "synced_message_attributions"):
+                for _ck in processed_this_call:
+                    if _ck in processed_attributions:
+                        context.synced_message_attributions[_ck] = processed_attributions[_ck]
         # ── P0-C2: persist derived autonomous deliveries (idempotent) ──
         # Only derive when every source enqueue in this snapshot succeeded or
         # was already durable.  Otherwise retry the whole snapshot later; a

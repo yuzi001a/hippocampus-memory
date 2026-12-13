@@ -18,6 +18,7 @@ STATUS_ACCEPTED = "accepted"
 STATUS_DUPLICATE = "duplicate"
 STATUS_RETRYABLE = "retryable"
 STATUS_FAILED = "failed"
+STATUS_CONFLICT = "conflict"
 
 # Declared capabilities: only what actually exists today.  Do NOT declare
 # automatic_recall / correction / multi_agent_share — those are not B01.
@@ -38,6 +39,8 @@ CAPABILITIES: dict[str, str] = {
 _OPTIONAL_FIELDS = (
     "project_id",
     "agent_id",
+    "scope",
+    "session_source",
     "turn_id",
     "parent_event_id",
     "branch_id",
@@ -128,7 +131,7 @@ def ack_from_receipt(receipt: dict) -> dict:
     """
     receipt = receipt or {}
     status = _non_empty(receipt.get("status")) or STATUS_FAILED
-    if status not in (STATUS_ACCEPTED, STATUS_DUPLICATE, STATUS_RETRYABLE, STATUS_FAILED):
+    if status not in (STATUS_ACCEPTED, STATUS_DUPLICATE, STATUS_RETRYABLE, STATUS_FAILED, STATUS_CONFLICT):
         status = STATUS_FAILED
     ack = {
         "ok": status in (STATUS_ACCEPTED, STATUS_DUPLICATE),
@@ -141,6 +144,9 @@ def ack_from_receipt(receipt: dict) -> dict:
     source_id = receipt.get("source_id")
     if source_id:
         ack["source_id"] = source_id
+    err = receipt.get("error")
+    if isinstance(err, str) and err.strip():
+        ack["error"] = err.strip()
     return ack
 
 
@@ -175,6 +181,7 @@ __all__ = [
     "STATUS_DUPLICATE",
     "STATUS_RETRYABLE",
     "STATUS_FAILED",
+    "STATUS_CONFLICT",
     "CAPABILITIES",
     "normalize_event",
     "event_identity",
