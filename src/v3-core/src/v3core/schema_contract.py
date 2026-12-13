@@ -256,7 +256,8 @@ class SchemaContract:
             if table in missing_t:
                 out[table] = ["<table missing>"]
                 continue
-            cols = [c for c in missing_columns.get(table, ())]
+            required_w = set(WRITE_REQUIRED_COLUMNS.get(table, ()))
+            cols = [c for c in missing_columns.get(table, ()) if not required_w or c in required_w]
             if cols:
                 out[table] = cols
         return out

@@ -28,7 +28,12 @@ from .embedding import (
     get_embed_fingerprint, get_embed_profile, EmbedProfile,
 )
 from .prefetch import format_scoped_recall, prefetch_to_context_block
-from .memory_scope import ReadContext, recall_read_context
+from .memory_scope import (
+    MemoryScope,
+    ReadContext,
+    has_table_scope_columns,
+    recall_read_context,
+)
 from ._deadline import (
     DEFAULT_WARMUP_BUDGET_SECONDS,
     PREFETCH_CONNECT_TIMEOUT_SECONDS,
@@ -4491,6 +4496,8 @@ class V3Core:
             return False
         cfg_v2 = getattr(self, "_config", None) or getattr(self, "config", None)
         if not self._is_topic_v2_enabled(cfg_v2):
+            return
+        if recall_read_context(cfg_v2) is not None:
             return False
         wake_ev = getattr(self, "_topic_v2_wake", None)
         worker = getattr(self, "_topic_v2_worker", None)
@@ -4760,6 +4767,8 @@ class V3Core:
         cfg_v2 = getattr(self, "_config", None) or getattr(self, "config", None)
         if not self._is_topic_v2_enabled(cfg_v2):
             return
+        if recall_read_context(cfg_v2) is not None:
+            return
         wake_ev = self._ensure_topic_v2_worker()
         wake_ev.set()
 
@@ -4791,6 +4800,51 @@ class V3Core:
         else:
             eff_scope = "agent"
         return (eff_scope, configured.project_id, configured.agent_id)
+
+    def _check_pg_event_attribution_conflict(
+        self,
+        host: str,
+        session_id: str,
+        event_id: str,
+        attr: tuple[str, str, str],
+    ) -> str | None:
+        """Check durable PG truth for cross-process scoped attribution conflicts."""
+        if not any(attr):
+            return None
+        pg = getattr(self, "_pg", None)
+        if pg is None:
+            return None
+        host_key = str(host or "").strip() or "legacy"
+        try:
+            with _lease_pg_store(pg) as conn:
+                if not conn:
+                    return None
+                with conn.cursor() as cur:
+                    try:
+                        cur.execute("SELECT to_regclass('public.conversation_stream')")
+                        trow = cur.fetchone()
+                        if not trow or not trow[0]:
+                            return None
+                    except Exception:
+                        return None
+                    if not has_table_scope_columns(cur, "conversation_stream"):
+                        return "schema_required"
+                    cur.execute(
+                        "SELECT COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
+                        "FROM conversation_stream WHERE host = %s AND session_id = %s AND event_id = %s LIMIT 1",
+                        (host_key, session_id, event_id),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        return None
+                    existing = (
+                        str(row[0] or "").strip().lower(),
+                        str(row[1] or "").strip(),
+                        str(row[2] or "").strip(),
+                    )
+                    return "durable" if existing == attr else "conflict"
+        except Exception:
+            return None
 
     def _enqueue_live_message_status(self, session_id: str, msg_id: str,
                                      content: str, role: str, turn_id: str,
@@ -4843,6 +4897,16 @@ class V3Core:
             if _state == "conflict":
                 return "conflict"
             if _state in ("durable", "pending"):
+                return "duplicate"
+        if isinstance(_attribution, (tuple, list)) and any(_attribution):
+            _pg_state = self._check_pg_event_attribution_conflict(
+                host, session_id, msg_id, tuple(_attribution)
+            )
+            if _pg_state == "conflict":
+                return "conflict"
+            if _pg_state == "schema_required":
+                return "rejected"
+            if _pg_state == "durable":
                 return "duplicate"
         checker = getattr(live, "has_durable_marker", None)
         if callable(checker):
@@ -5330,6 +5394,12 @@ class V3Core:
                     "tool_results": [],
                     "a_event_ids": [],
                 }
+                if any(_msg_attr):
+                    pending["attribution"] = {
+                        "scope": _msg_attr[0],
+                        "project_id": _msg_attr[1],
+                        "agent_id": _msg_attr[2],
+                    }
                 try:
                     _receipt["source_ids"][msg_id] = self._qa_source_id(
                         session_id, session_turn, msg_id, host=_msg_host)
@@ -5388,6 +5458,14 @@ class V3Core:
                             _hold_orphan = True
                         elif pending is None:
                             _no_pending = True
+                        elif isinstance(pending, dict) and any(pending.get("attribution") or ()) and (
+                            _msg_attr != (
+                                str((pending.get("attribution") or {}).get("scope") or "").strip().lower(),
+                                str((pending.get("attribution") or {}).get("project_id") or "").strip(),
+                                str((pending.get("attribution") or {}).get("agent_id") or "").strip(),
+                            )
+                        ):
+                            _hold_orphan = True
                         else:
                             # 累加 a (可能有多个 assistant 段落, 用换行合并)
                             if pending["a"]:
@@ -5428,7 +5506,14 @@ class V3Core:
                         pending_turn_id=(pending or {}).get("q_event_turn") if isinstance(pending, dict) else None,
                         pending_has_answer=bool((pending or {}).get("a")) if isinstance(pending, dict) else False,
                     )
-                    if _pairing == "append" and pending is not None:
+                    if _pairing == "append" and pending is not None and (
+                        not (isinstance(pending, dict) and pending.get("attribution"))
+                        or _msg_attr == (
+                            str((pending.get("attribution") or {}).get("scope") or "").strip().lower(),
+                            str((pending.get("attribution") or {}).get("project_id") or "").strip(),
+                            str((pending.get("attribution") or {}).get("agent_id") or "").strip(),
+                        )
+                    ):
                         _members = pending.get("a_event_ids")
                         if not isinstance(_members, list):
                             _members = []
@@ -6188,6 +6273,16 @@ class V3Core:
             _pending_host = str((pending or {}).get("host") or "").strip()
         except Exception:
             _pending_host = ""
+        from .ingest import _normalize_attribution
+        p_attr = _normalize_attribution((pending or {}).get("attribution"))
+        has_scope = any(p_attr)
+        if has_scope:
+            MemoryScope(
+                scope=p_attr[0],
+                project_id=p_attr[1],
+                agent_id=p_attr[2],
+                session_id=session_id,
+            ).validate()
         source_id = self._qa_source_id(session_id, q_turn, q_msg_id, host=_pending_host)
 
         parsed_q_ts = _parse_msg_timestamp(pending.get("q_ts"))
@@ -6416,13 +6511,41 @@ class V3Core:
                                 ),
                             )
 
-                    cur.execute(
-                        "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
-                        "WHERE source_id=%s LIMIT 1",
-                        (source_id,),
-                    )
-                    existing = cur.fetchone()
-                    if existing is None:
+                    if has_scope and not has_table_scope_columns(cur, "qa_pairs"):
+                        logger.warning(
+                            "_flush_pending_qa deferred: qa_pairs scope columns missing "
+                            "(run m1_scope_attribution migration; marker retained)"
+                        )
+                        should_ack = False
+                        return
+                    if has_scope:
+                        cur.execute(
+                            "SELECT id, (embedding IS NOT NULL), COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
+                            "FROM qa_pairs WHERE source_id=%s LIMIT 1",
+                            (source_id,),
+                        )
+                        existing = cur.fetchone()
+                        if existing is not None:
+                            ex_attr = (
+                                str(existing[2] or "").strip().lower(),
+                                str(existing[3] or "").strip(),
+                                str(existing[4] or "").strip(),
+                            )
+                            if ex_attr != p_attr:
+                                logger.warning(
+                                    "_flush_pending_qa attribution conflict on source_id=%s; marker retained",
+                                    source_id,
+                                )
+                                should_ack = False
+                                return
+                    else:
+                        cur.execute(
+                            "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
+                            "WHERE source_id=%s LIMIT 1",
+                            (source_id,),
+                        )
+                        existing = cur.fetchone()
+                    if existing is None and not has_scope:
                         cur.execute(
                             "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
                             "WHERE session_id=%s AND question=%s AND answer=%s LIMIT 1",
@@ -6468,16 +6591,24 @@ class V3Core:
                         repair_committed = True
                         should_ack = repair_committed
                         return
+                    if has_scope:
+                        _scope_cols = ", scope, project_id, agent_id"
+                        _scope_vals = ", %s, %s, %s"
+                        _scope_params = (p_attr[0], p_attr[1] or None, p_attr[2] or None)
+                    else:
+                        _scope_cols = ""
+                        _scope_vals = ""
+                        _scope_params = ()
                     if emb_str:
                         cur.execute(
-                            """
+                            f"""
                             INSERT INTO qa_pairs
                                 (source_id, session_id, turn_id, question, answer,
                                  tool_calls, tool_results, timestamp, source, embedding, embed_model,
-                                 merged_event_ids, created_at)
+                                 merged_event_ids{_scope_cols}, created_at)
                             VALUES (%s, %s, %s, %s, %s,
                                     %s::jsonb, %s::jsonb, %s, %s, %s::vector, %s,
-                                    %s::jsonb, NOW())
+                                    %s::jsonb{_scope_vals}, NOW())
                             ON CONFLICT (source_id) DO NOTHING
                             """,
                             (
@@ -6487,18 +6618,19 @@ class V3Core:
                                 timestamp, "live_sync",
                                 emb_str, fp,
                                 json.dumps(pending.get("a_event_ids") or [], ensure_ascii=False),
+                                *_scope_params,
                             ),
                         )
                     else:
                         cur.execute(
-                            """
+                            f"""
                             INSERT INTO qa_pairs
                                 (source_id, session_id, turn_id, question, answer,
                                  tool_calls, tool_results, timestamp, source,
-                                 merged_event_ids, created_at)
+                                 merged_event_ids{_scope_cols}, created_at)
                             VALUES (%s, %s, %s, %s, %s,
                                     %s::jsonb, %s::jsonb, %s, %s,
-                                    %s::jsonb, NOW())
+                                    %s::jsonb{_scope_vals}, NOW())
                             ON CONFLICT (source_id) DO NOTHING
                             """,
                             (
@@ -6507,6 +6639,7 @@ class V3Core:
                                 json.dumps(pending.get("tool_results") or [], ensure_ascii=False),
                                 timestamp, "live_sync",
                                 json.dumps(pending.get("a_event_ids") or [], ensure_ascii=False),
+                                *_scope_params,
                             ),
                         )
                     if pending_long_chunks:

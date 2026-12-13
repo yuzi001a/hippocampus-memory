@@ -59,3 +59,13 @@ python -B src/v3-core/scripts/m1_provenance_audit.py
 - **Hermes 实时规范写入**（[v3hermes/__init__.py](../src/v3-hermes-plugin/src/v3hermes/__init__.py)）：`V3HermesProvider.sync_turn()` 显式传 `host="hermes"`，并在消息未携带 `session_source` 时透传初始化时捕获的真实宿主平台标识（浅拷贝，不篡改调用方入参），使实时 QA 生成规范 `qa_sync/hermes/<session_id>/<event_id>` 并保留 `merged_event_ids`。
 - **实时 `session_source` 落库与部分升级容错**（[ingest.py](../src/v3-core/src/v3core/ingest.py)、[pg_store.py](../src/v3-core/src/v3core/pg_store.py)）：`LiveBuffer` 12 元组在持久化 marker 与 `_flush` metadata 中携带 `session_source` 与可信归属；`PgEmbedStore._insert_message_with_identity()` 写入 `conversation_stream.session_source`，并在部分升级库缺 `host_turn_id` 或 `session_source`（SQLSTATE `42703`）时仅降级缺失列、保留 `ON CONFLICT` 原子幂等。
 - **HTTP Bridge 可信绑定与冲突拒绝**（[serve.py](../src/v3-core/src/v3core/serve.py)、[bridge_contract.py](../src/v3-core/src/v3core/bridge_contract.py)）：当 Bridge profile 配置了 `body.project_id` / `body.agent_id` / `body.host` 时，`/events` 与 `/checkpoints` 拒绝冲突声明（HTTP `403`）并自动补齐缺省绑定；未绑定 profile 保持原有无特权来源元数据兼容语义。同一 `(host, session_id, event_id)` 若携带与已接受/待写记录冲突的可信归属，服务端返回 `status="conflict"`（HTTP `409`），绝不返回另一项目的成功回执。
+
+---
+
+## 5. M1-3 增量范围迁移、PG 持久化冲突门禁与隔离矩阵
+
+- **独立可预览增量迁移**（[m1_scope_attribution.sql](../src/v3-core/schema/m1_scope_attribution.sql)）：为 `conversation_stream` 与 `qa_pairs` 增加可空 `scope` / `project_id` / `agent_id` 列及部分索引，通过 `ALPHA_BOOTSTRAP_INCLUDE` 单源内联到 `alpha_bootstrap.sql` 与 `upgrade_v0_2.sql`；历史 `NULL` 行保持原样，禁止推断为 `global`。
+- **PG 落库与跨进程冲突拒绝**（[pg_store.py](../src/v3-core/src/v3core/pg_store.py)、[v3core/__init__.py](../src/v3-core/src/v3core/__init__.py)）：仅可信绑定写入 `scope` / `project_id` / `agent_id`；缺列触发 `ScopeSchemaRequiredError`（fail-closed 不降级丢失范围），同 `(host, session_id, event_id)` 跨范围写入触发 `AttributionConflictError` / `status="conflict"`（HTTP `409`）。
+- **只读解析、按类开放与隔离矩阵**（[evidence_resolver.py](../src/v3-core/src/v3core/evidence_resolver.py)、[recall_pool.py](../src/v3-core/src/v3core/recall_pool.py)、[memory_scope.py](../src/v3-core/src/v3core/memory_scope.py)）：
+  - `evidence_resolver` 校验 `qa_pairs` 与 `conversation_stream` 范围一致性，不一致时标记 `SOURCE_IDENTITY_CONFLICT` 并拒绝读取与外发。
+  - 新增 `prefetch.scoped_qa_recall`（默认 `false`），按先证明来源与范围、后放开召回的顺序受控开放；未绑定读取端与全局整合（`observer` / `topic_v2` / `e1`）严格排除带范围行，缓存键纳入 `ReadContext` 隔离热切换，重排外发继续受 `allowed_scopes` 白名单门控。

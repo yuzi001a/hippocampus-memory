@@ -313,6 +313,24 @@ def _schema_capabilities(cur: Any) -> dict[str, bool]:
     else:
         caps["qa_pairs.merged_event_ids"] = False
 
+    for tbl in ("conversation_stream", "qa_pairs"):
+        if caps[tbl]:
+            cur.execute(
+                """
+                SELECT (
+                    SELECT count(*) FROM pg_attribute
+                     WHERE attrelid = to_regclass('public.' || %s)
+                       AND attname IN ('scope', 'project_id', 'agent_id')
+                       AND NOT attisdropped
+                ) = 3
+                """,
+                (tbl,),
+            )
+            row = cur.fetchone()
+            caps[f"{tbl}.scope"] = bool(row and row[0] is True)
+        else:
+            caps[f"{tbl}.scope"] = False
+
     return caps
 
 
@@ -365,6 +383,49 @@ def _canonical_stream_select(caps: dict[str, bool]) -> str:
     )
 
 
+def _scope_from_columns(
+    scope_val: Any,
+    project_id: Any,
+    agent_id: Any,
+    session_id: Any,
+    *,
+    reason_missing: str = "missing_scope",
+) -> ScopeAttribution:
+    sc = str(scope_val or "").strip().lower()
+    pid = str(project_id or "").strip()
+    aid = str(agent_id or "").strip()
+    sid = str(session_id or "").strip()
+    if not sc:
+        if pid or aid:
+            return ScopeAttribution(
+                status="invalid",
+                scope=None,
+                project_id=pid,
+                agent_id=aid,
+                reason="missing_scope_with_owner",
+            )
+        return _missing_scope(reason_missing)
+    try:
+        from .memory_scope import MemoryScope
+
+        ms = MemoryScope(scope=sc, project_id=pid, agent_id=aid, session_id=sid).validate()
+        return ScopeAttribution(
+            status="verified",
+            scope=ms.scope,
+            project_id=ms.project_id,
+            agent_id=ms.agent_id,
+            reason="scope_columns_verified",
+        )
+    except Exception:
+        return ScopeAttribution(
+            status="invalid",
+            scope=sc,
+            project_id=pid,
+            agent_id=aid,
+            reason="invalid_scope_columns",
+        )
+
+
 def _resolve_qas_map(
     cur: Any, qa_ids: Sequence[int], caps: dict[str, bool]
 ) -> dict[int, ResolvedEvidence]:
@@ -374,9 +435,14 @@ def _resolve_qas_map(
         return out
 
     merged_col = "q.merged_event_ids" if caps["qa_pairs.merged_event_ids"] else "'[]'::jsonb"
+    scope_cols = (
+        "q.scope, q.project_id, q.agent_id"
+        if caps.get("qa_pairs.scope")
+        else "NULL::text, NULL::text, NULL::text"
+    )
     cur.execute(
         f"""
-        SELECT q.id, q.source_id, q.session_id, q.answer, q.created_at, {merged_col}
+        SELECT q.id, q.source_id, q.session_id, q.answer, q.created_at, {merged_col}, {scope_cols}
           FROM public.qa_pairs q
          WHERE q.id = ANY(%s)
         """,
@@ -490,6 +556,22 @@ def _resolve_qas_map(
                 for sr in asst_by_tuple.get((host, sess, ev_s), ()):
                     stream_hits.setdefault(qid, []).append(sr)
 
+    stream_scopes: dict[int, tuple[str, str, str]] = {}
+    if caps.get("conversation_stream.scope") and stream_hits:
+        all_sids = sorted({h.stream_id for hits in stream_hits.values() for h in hits})
+        if all_sids:
+            cur.execute(
+                "SELECT id, COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
+                "FROM public.conversation_stream WHERE id = ANY(%s)",
+                (all_sids,),
+            )
+            for r in cur.fetchall():
+                stream_scopes[int(r[0])] = (
+                    str(r[1] or "").strip().lower(),
+                    str(r[2] or "").strip(),
+                    str(r[3] or "").strip(),
+                )
+
     for qid in ids:
         row = qa_rows.get(qid)
         if row is None:
@@ -503,8 +585,35 @@ def _resolve_qas_map(
         is_ambig = len(user_hits) > 1 or any(
             h.stream_id in ambiguous_stream_ids for h in user_hits
         )
+        qa_scope = (
+            _scope_from_columns(row[6], row[7], row[8], session_id)
+            if caps.get("qa_pairs.scope")
+            else _missing_scope("no_scope_column")
+        )
+        scope_conflict = False
+        if caps.get("conversation_stream.scope") and user_hits:
+            qa_tuple = (
+                str(qa_scope.scope or "").strip().lower(),
+                str(qa_scope.project_id or "").strip(),
+                str(qa_scope.agent_id or "").strip(),
+            )
+            for uh in user_hits:
+                st_tuple = stream_scopes.get(uh.stream_id)
+                if st_tuple is not None and any(st_tuple) and any(qa_tuple) and st_tuple != qa_tuple:
+                    scope_conflict = True
+                    break
+
         if fmt == "missing":
             status, reason = NO_SOURCE, "missing_qa_source_id"
+        elif scope_conflict:
+            status, reason = SOURCE_IDENTITY_CONFLICT, "qa_stream_scope_conflict"
+            qa_scope = ScopeAttribution(
+                status="conflict",
+                scope=qa_scope.scope,
+                project_id=qa_scope.project_id,
+                agent_id=qa_scope.agent_id,
+                reason="qa_stream_scope_conflict",
+            )
         elif is_ambig:
             status, reason = SOURCE_AMBIGUOUS, "ambiguous_qa_stream_mapping"
         elif len(user_hits) == 1:
@@ -513,6 +622,12 @@ def _resolve_qas_map(
             status, reason = SOURCE_NOT_MAPPED, f"unmapped_{fmt}"
         validity = "invalidated" if qid in invalidated else "active"
         roles = tuple(sorted({h.role for h in hits if h.role}))
+        read_ok = (
+            status == RESOLVE_OK
+            and validity == "active"
+            and qa_scope.status == "verified"
+        )
+        egress_ok = read_ok and qa_scope.scope == "global"
         out[qid] = ResolvedEvidence(
             artifact_kind="qa",
             artifact_id=str(qid),
@@ -523,10 +638,10 @@ def _resolve_qas_map(
             validity_status=validity,
             recorded_at=_iso_utc(row[4]),
             relations=(),
-            scope=_missing_scope("no_scope_column"),
+            scope=qa_scope,
             reason=reason,
-            scoped_read_allowed=False,
-            egress_allowed=False,
+            scoped_read_allowed=read_ok,
+            egress_allowed=egress_ok,
         )
     return out
 
@@ -1356,6 +1471,36 @@ def _audit_conversation_stream(cur: Any, caps: dict[str, bool]) -> dict[str, Any
         )
         collisions = int(cur.fetchone()[0])
 
+    scope_counts = {
+        "verified": 0,
+        "legacy_unscoped": 0,
+        "missing": total,
+        "invalid": 0,
+        "conflict": 0,
+    }
+    if caps.get("conversation_stream.scope"):
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE (
+                    lower(btrim(COALESCE(scope, ''))) = 'global'
+                    OR (lower(btrim(COALESCE(scope, ''))) = 'project' AND btrim(COALESCE(project_id, '')) <> '')
+                    OR (lower(btrim(COALESCE(scope, ''))) = 'agent' AND btrim(COALESCE(agent_id, '')) <> '')
+                    OR (lower(btrim(COALESCE(scope, ''))) = 'session' AND btrim(COALESCE(session_id, '')) <> '')
+                )),
+                COUNT(*) FILTER (WHERE btrim(COALESCE(scope, '')) = '' AND btrim(COALESCE(project_id, '')) = '' AND btrim(COALESCE(agent_id, '')) = '')
+              FROM public.conversation_stream
+            """
+        )
+        s_ver, s_miss = [int(x) for x in cur.fetchone()]
+        scope_counts = {
+            "verified": s_ver,
+            "legacy_unscoped": 0,
+            "missing": s_miss,
+            "invalid": max(0, total - s_ver - s_miss),
+            "conflict": 0,
+        }
+
     return {
         "total": total,
         "with_real_host": int(row[1]),
@@ -1377,13 +1522,7 @@ def _audit_conversation_stream(cur: Any, caps: dict[str, bool]) -> dict[str, Any
             "other": int(row[14]),
         },
         "cross_host_session_id_collisions": collisions,
-        "scope_attribution": {
-            "verified": 0,
-            "legacy_unscoped": 0,
-            "missing": total,
-            "invalid": 0,
-            "conflict": 0,
-        },
+        "scope_attribution": scope_counts,
     }
 
 
@@ -1477,6 +1616,28 @@ def _audit_qa_pairs(cur: Any, caps: dict[str, bool]) -> dict[str, Any] | None:
         )
         inv_cnt = int(cur.fetchone()[0])
 
+    qa_scope_counts = {"verified": 0, "missing": total, "invalid": 0}
+    if caps.get("qa_pairs.scope"):
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE (
+                    lower(btrim(COALESCE(scope, ''))) = 'global'
+                    OR (lower(btrim(COALESCE(scope, ''))) = 'project' AND btrim(COALESCE(project_id, '')) <> '')
+                    OR (lower(btrim(COALESCE(scope, ''))) = 'agent' AND btrim(COALESCE(agent_id, '')) <> '')
+                    OR (lower(btrim(COALESCE(scope, ''))) = 'session' AND btrim(COALESCE(session_id, '')) <> '')
+                )),
+                COUNT(*) FILTER (WHERE btrim(COALESCE(scope, '')) = '' AND btrim(COALESCE(project_id, '')) = '' AND btrim(COALESCE(agent_id, '')) = '')
+              FROM public.qa_pairs
+            """
+        )
+        q_ver, q_miss = [int(x) for x in cur.fetchone()]
+        qa_scope_counts = {
+            "verified": q_ver,
+            "missing": q_miss,
+            "invalid": max(0, total - q_ver - q_miss),
+        }
+
     return {
         "total": total,
         "with_answer": with_ans,
@@ -1490,7 +1651,7 @@ def _audit_qa_pairs(cur: Any, caps: dict[str, bool]) -> dict[str, Any] | None:
         },
         "with_assistant_event_ids": with_merged,
         "invalidated": inv_cnt,
-        "scope_attribution": {"missing": total},
+        "scope_attribution": qa_scope_counts,
     }
 
 

@@ -3352,12 +3352,19 @@ def _consolidate_pg_incremental_locked(
                     cur, conn, dossiers_path, consolidator, has_pg_claims=has_pg_claims
                 )
 
+                from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
+                _tv2_scope_and = ""
+                if has_table_scope_columns(cur, "qa_pairs"):
+                    _tv2_sc_sql, _ = qa_scope_sql_filter(None)
+                    _tv2_scope_and = f" AND {_tv2_sc_sql}"
+
                 due_reprocess_ids = [rid for rid in reprocess_qa_ids if rid <= last_qa_id][: max(int(batch_limit), 1)]
                 if due_reprocess_ids:
                     cur.execute(
                         "SELECT id, timestamp, question, answer FROM qa_pairs "
                         "WHERE id = ANY(%s) "
                         "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%' "
+                        f"{_tv2_scope_and} "
                         "ORDER BY id ASC",
                         (due_reprocess_ids,),
                     )
@@ -3385,6 +3392,7 @@ def _consolidate_pg_incremental_locked(
                     "SELECT id, timestamp, question, answer FROM qa_pairs "
                     "WHERE id > %s "
                     "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%' "
+                    f"{_tv2_scope_and} "
                     "ORDER BY id ASC LIMIT %s",
                     (last_qa_id, max(int(batch_limit), 1)),
                 )

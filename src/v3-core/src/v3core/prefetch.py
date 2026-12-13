@@ -4,7 +4,12 @@ import json
 import logging
 from typing import Any
 from .types import DEFAULT_CATEGORIES
-from .memory_scope import ReadContext, recall_read_context
+from .memory_scope import (
+    ReadContext,
+    has_table_scope_columns,
+    qa_scope_sql_filter,
+    recall_read_context,
+)
 from ._deadline import PrefetchDeadlineExceeded, bind_store_deadline, coerce_deadline
 from .recall_v2.contracts import DropReasonCode, CandidateEventType
 
@@ -60,9 +65,13 @@ def _fetch_tail_qas(pg=None, state_path=None, limit: int = 5, deadline=None) -> 
                 with conn.cursor() as cur:
                     if deadline is not None:
                         deadline.check(context="tail QA SQL")
+                    scope_and = ""
+                    if has_table_scope_columns(cur, "qa_pairs"):
+                        scope_sql, _ = qa_scope_sql_filter(None)
+                        scope_and = f" AND {scope_sql}"
                     cur.execute(
                         "SELECT question, answer, session_id FROM qa_pairs "
-                        "WHERE id > %s ORDER BY id LIMIT %s",
+                        f"WHERE id > %s{scope_and} ORDER BY id LIMIT %s",
                         (last_compressed_id, limit),
                     )
                     return [
@@ -88,9 +97,13 @@ def _fetch_tail_qas(pg=None, state_path=None, limit: int = 5, deadline=None) -> 
         with conn.cursor() as cur:
             if deadline is not None:
                 deadline.check(context="legacy tail QA SQL")
+            scope_and = ""
+            if has_table_scope_columns(cur, "qa_pairs"):
+                scope_sql, _ = qa_scope_sql_filter(None)
+                scope_and = f" AND {scope_sql}"
             cur.execute(
                 "SELECT question, answer, session_id FROM qa_pairs "
-                "WHERE id > %s ORDER BY id LIMIT %s",
+                f"WHERE id > %s{scope_and} ORDER BY id LIMIT %s",
                 (last_compressed_id, limit),
             )
             return [

@@ -15,8 +15,16 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 from .types import RecallHit
 from .memory_scope import (
-    MemoryScope, ReadContext, limits_recall, normalize_rerank_scopes, recall_read_context,
+    MemoryScope,
+    ReadContext,
+    has_table_scope_columns,
+    limits_recall,
+    normalize_rerank_scopes,
+    qa_scope_sql_filter,
+    read_context_cache_key,
+    recall_read_context,
 )
+from .config_model import resolve_scoped_qa_recall
 from ._deadline import (
     PrefetchDeadline,
     PrefetchDeadlineExceeded,
@@ -875,6 +883,7 @@ def _qa_snapshot_load(
     config,
     *,
     deadline=None,
+    read_context: ReadContext | None = None,
 ) -> dict | None:
     """Build a pool-owner-scoped, versioned QA snapshot.
 
@@ -892,7 +901,10 @@ def _qa_snapshot_load(
     long prep does not silently overrun the 6.5/8s SLO.  ``PrefetchDeadlineExceeded``
     is propagated unchanged — never swallowed into ``None``.
     """
-    cache = _qa_snapshot_cache_for_pool(pool, version, preserve_on_mismatch=True)
+    scope_key = read_context_cache_key(read_context)
+    cache = _qa_snapshot_cache_for_pool(
+        pool, version, preserve_on_mismatch=True, scope_key=scope_key
+    )
     if cache is None:
         return None
     bound = coerce_deadline(deadline)
@@ -900,13 +912,22 @@ def _qa_snapshot_load(
     cache["lock"] = lock
     with lock:
         cached_ver = cache.get("version")
+        cached_scope = cache.get("scope_key")
         cached_rows = cache.get("rows")
-        if cached_ver == version and cached_rows is not None:
+        if cached_ver == version and cached_scope == scope_key and cached_rows is not None:
             return cache
+
+        has_scope = has_table_scope_columns(cursor, "qa_pairs")
+        scope_sql, scope_params = (
+            qa_scope_sql_filter(read_context) if has_scope else ("", ())
+        )
+        scope_and = f" AND {scope_sql}" if scope_sql else ""
+        scope_where = f" WHERE {scope_sql}" if scope_sql else ""
 
         _check_every = _QA_SNAPSHOT_PREP_CHECK_EVERY
         if (
-            isinstance(cached_rows, list)
+            cached_scope == scope_key
+            and isinstance(cached_rows, list)
             and isinstance(cached_ver, tuple)
             and len(cached_ver) == 2
             and isinstance(version, tuple)
@@ -920,8 +941,8 @@ def _qa_snapshot_load(
                         bound.check(context="qa_snapshot_load delta SELECT")
                     cursor.execute(
                         "SELECT id, timestamp, question, answer, session_id "
-                        "FROM qa_pairs WHERE id > %s ORDER BY id",
-                        (old_max_id,),
+                        f"FROM qa_pairs WHERE id > %s{scope_and} ORDER BY id",
+                        (old_max_id, *scope_params),
                     )
                     delta_raw = list(cursor.fetchall())
                 except PrefetchDeadlineExceeded:
@@ -961,7 +982,8 @@ def _qa_snapshot_load(
             if bound is not None:
                 bound.check(context="qa_snapshot_load SELECT")
             cur.execute(
-                "SELECT id, timestamp, question, answer, session_id FROM qa_pairs"
+                f"SELECT id, timestamp, question, answer, session_id FROM qa_pairs{scope_where}",
+                scope_params,
             )
             raw_rows = list(cur.fetchall())
         except PrefetchDeadlineExceeded:
@@ -990,8 +1012,9 @@ def _qa_snapshot_load(
             a_text = a_raw if a_raw is not None else ""
             s = row[4] if row[4] is not None else ""
             prepped.append((rid, row[1], q, a_raw, s, q.lower(), a_text.lower()))
-        # Atomic visibility: assign rows first, then version last.
+        # Atomic visibility: assign rows & scope_key first, then version last.
         cache["rows"] = prepped
+        cache["scope_key"] = scope_key
         cache["version"] = version
         return cache
 
@@ -1110,7 +1133,13 @@ _QA_SNAPSHOT_SCAN_CHECK_EVERY = 64
 _QA_SNAPSHOT_AUTOMATON_MIN_TERMS = 32
 
 
-def _qa_snapshot_cache_for_pool(pool, version, *, preserve_on_mismatch: bool = False):
+def _qa_snapshot_cache_for_pool(
+    pool,
+    version,
+    *,
+    preserve_on_mismatch: bool = False,
+    scope_key: Any = None,
+):
     """Return a pool-owner-scoped, versioned snapshot cache slot.
 
     Mirrors _qa_keyword_cache_for_pool: stores on the underlying pool object
@@ -1129,13 +1158,16 @@ def _qa_snapshot_cache_for_pool(pool, version, *, preserve_on_mismatch: bool = F
     try:
         cache = getattr(owner, "_prefetch_qa_snapshot_cache", None)
         if not isinstance(cache, dict):
-            cache = {"version": None, "rows": None, "lock": threading.RLock()}
+            cache = {"version": None, "scope_key": scope_key, "rows": None, "lock": threading.RLock()}
             setattr(owner, "_prefetch_qa_snapshot_cache", cache)
         if cache.get("lock") is None:
             cache["lock"] = threading.RLock()
-        if not preserve_on_mismatch and cache.get("version") != version:
+        if not preserve_on_mismatch and (
+            cache.get("version") != version or cache.get("scope_key") != scope_key
+        ):
             # Invalidate. Do not pre-write rows; the load function fills atomically.
             cache["version"] = version
+            cache["scope_key"] = scope_key
             cache["rows"] = None
         return cache
     except Exception:
@@ -1592,8 +1624,9 @@ def _topic_snapshot_load(pg, pool, cursor, version, config=None):
                 body.lower(),
                 [k.lower() for k in kw_list],
             ))
-        # Atomic visibility: assign rows first, then version last.
+        # Atomic visibility: assign rows & scope_key first, then version last.
         cache["rows"] = prepped
+        cache["scope_key"] = scope_key
         cache["version"] = version
         return cache
 
@@ -1707,6 +1740,8 @@ def _combined_qa_keyword_lookup(
     per_term_limit: int,
     freq_limit: int,
     tail_quota: int = 0,
+    scope_clause: str = "",
+    scope_params: tuple[Any, ...] = (),
 ) -> tuple[dict[str, int], list[list[tuple]]]:
     """Return exact term frequencies and per-term QA rows in one SQL round-trip.
 
@@ -1732,6 +1767,7 @@ def _combined_qa_keyword_lookup(
         return {}, []
 
     values_sql = ",".join("(%s, %s)" for _ in terms)
+    scope_and = f" AND {scope_clause}" if scope_clause else ""
     sql = f"""
         WITH term_list(ord, term) AS (VALUES {values_sql}),
         matches AS MATERIALIZED (
@@ -1741,8 +1777,8 @@ def _combined_qa_keyword_lookup(
             CROSS JOIN LATERAL (
                 SELECT id, timestamp, answer, session_id
                 FROM qa_pairs
-                WHERE question ILIKE ('%%' || t.term || '%%')
-                   OR answer ILIKE ('%%' || t.term || '%%')
+                WHERE (question ILIKE ('%%' || t.term || '%%')
+                   OR answer ILIKE ('%%' || t.term || '%%')){scope_and}
             ) AS q
         ),
         stats AS (
@@ -1778,6 +1814,8 @@ def _combined_qa_keyword_lookup(
     params: list[Any] = []
     for index, term in enumerate(terms):
         params.extend((index, term))
+    if scope_clause and scope_params:
+        params.extend(scope_params)
     params.extend((
         int(rare_limit),
         int(per_term_limit),
@@ -1827,6 +1865,8 @@ def _combined_topic_rare_keyword_lookup(cursor, terms: list[str], limit: int) ->
     params: list[Any] = []
     for index, term in enumerate(terms):
         params.extend((index, term))
+    if scope_clause and scope_params:
+        params.extend(scope_params)
     params.append(max(int(limit), 1))
     cursor.execute(sql, params)
     return [tuple(row[1:]) for row in cursor.fetchall()]
@@ -2438,6 +2478,152 @@ def _merge_observation_note_hits(parent_rows, child_rows, *, limit: int) -> list
     return _out
 
 
+def _scoped_qa_invalidation_clause(cur: Any, alias: str = "q") -> str:
+    try:
+        cur.execute("SELECT to_regclass('public.derived_memory_invalidations')")
+        row = cur.fetchone()
+        if row and row[0]:
+            return (
+                f" AND NOT EXISTS ("
+                f"SELECT 1 FROM public.derived_memory_invalidations d "
+                f"WHERE d.canonical_qa_id = {alias}.id)"
+            )
+    except Exception:
+        pass
+    return ""
+
+
+def _search_scoped_qa_keyword(
+    pg: Any,
+    terms: list[str],
+    read_context: ReadContext,
+    limit: int,
+) -> list[tuple[RecallHit, float]]:
+    if pg is None or not terms:
+        return []
+    out: list[tuple[RecallHit, float]] = []
+    with _lease_pg_connection(pg) as conn:
+        if not conn:
+            return out
+        with conn.cursor() as cur:
+            if not has_table_scope_columns(cur, "qa_pairs"):
+                return out
+            scope_sql, scope_params = qa_scope_sql_filter(read_context, alias="q")
+            inv_sql = _scoped_qa_invalidation_clause(cur, alias="q")
+            patterns = [f"%{t}%" for t in terms[:12]]
+            cur.execute(
+                f"""
+                SELECT q.id, q.timestamp, q.question, q.answer, q.session_id,
+                       q.scope, q.project_id, q.agent_id
+                  FROM public.qa_pairs q
+                 WHERE q.answer IS NOT NULL
+                   AND COALESCE(q.session_id, '') NOT LIKE '%%.trajectory%%'
+                   AND (q.source_id LIKE 'qa_sync/%%' OR q.source_id LIKE 'qa_import/%%')
+                   AND {scope_sql}
+                   {inv_sql}
+                   AND (q.question ILIKE ANY(%s) OR q.answer ILIKE ANY(%s))
+                 ORDER BY q.id DESC
+                 LIMIT %s
+                """,
+                (*scope_params, patterns, patterns, max(int(limit), 1)),
+            )
+            for qid, qts, qq, qa_ans, qsess, qscope, qpid, qaid in cur.fetchall():
+                q_str = str(qq or "")
+                a_str = str(qa_ans or "")
+                low = (q_str + "\n" + a_str).lower()
+                matched = sum(1 for t in terms if t.lower() in low)
+                score = min(0.5 + 0.15 * matched, 2.0)
+                qfull = f"[{str(qts or '')}] Q: {q_str}\nA: {a_str}"
+                ms = MemoryScope(
+                    scope=str(qscope or "global").strip().lower(),
+                    project_id=str(qpid or "").strip(),
+                    agent_id=str(qaid or "").strip(),
+                    session_id=str(qsess or "").strip(),
+                )
+                out.append((
+                    RecallHit(
+                        source_id=f"qa_{qid}",
+                        title=q_str[:50],
+                        content_preview=qfull[:500],
+                        content=qfull,
+                        category="qa",
+                        tags=[],
+                        rrf_score=score,
+                        kind="qa",
+                        created_at=str(qts or ""),
+                        memory_scope=ms,
+                    ),
+                    score,
+                ))
+    return out
+
+
+def _search_scoped_qa_vector(
+    pg: Any,
+    q_emb: list[float],
+    read_context: ReadContext,
+    limit: int,
+) -> list[RecallHit]:
+    if pg is None or not q_emb:
+        return []
+    emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
+    out: list[RecallHit] = []
+    with _lease_pg_connection(pg) as conn:
+        if not conn:
+            return out
+        with conn.cursor() as cur:
+            if not has_table_scope_columns(cur, "qa_pairs"):
+                return out
+            scope_sql, scope_params = qa_scope_sql_filter(read_context, alias="q")
+            inv_sql = _scoped_qa_invalidation_clause(cur, alias="q")
+            cur.execute(
+                f"""
+                SELECT q.id, q.timestamp, q.question, q.answer, q.session_id,
+                       q.scope, q.project_id, q.agent_id,
+                       1 - (q.embedding <=> %s::vector) AS cosine
+                  FROM public.qa_pairs q
+                 WHERE q.embedding IS NOT NULL
+                   AND q.answer IS NOT NULL
+                   AND COALESCE(q.session_id, '') NOT LIKE '%%.trajectory%%'
+                   AND (q.source_id LIKE 'qa_sync/%%' OR q.source_id LIKE 'qa_import/%%')
+                   AND {scope_sql}
+                   {inv_sql}
+                 ORDER BY q.embedding <=> %s::vector
+                 LIMIT %s
+                """,
+                (emb_str, *scope_params, emb_str, max(int(limit), 1)),
+            )
+            for qid, qts, qq, qa_ans, qsess, qscope, qpid, qaid, cos in cur.fetchall():
+                sim = float(cos or 0.0)
+                if sim < 0.35:
+                    continue
+                q_str = str(qq or "")
+                a_str = str(qa_ans or "")
+                qfull = f"[{str(qts or '')}] Q: {q_str}\nA: {a_str}"
+                ms = MemoryScope(
+                    scope=str(qscope or "global").strip().lower(),
+                    project_id=str(qpid or "").strip(),
+                    agent_id=str(qaid or "").strip(),
+                    session_id=str(qsess or "").strip(),
+                )
+                out.append(
+                    RecallHit(
+                        source_id=f"qa_{qid}",
+                        title=q_str[:50],
+                        content_preview=qfull[:500],
+                        content=qfull,
+                        category="qa",
+                        tags=[],
+                        cosine=sim,
+                        rrf_score=0.0,
+                        kind="qa",
+                        created_at=str(qts or ""),
+                        memory_scope=ms,
+                    )
+                )
+    return out
+
+
 def recall_pool(
     query,
     card_index=None,
@@ -2830,6 +3016,22 @@ def _recall_pool_impl(
             if not _terms and query.strip():
                 _terms = [query.strip().lower()]
 
+            if scoped and resolve_scoped_qa_recall(config) and _terms and _pg_is_connected(pg, deadline):
+                try:
+                    _sq_kw = _search_scoped_qa_keyword(
+                        pg, _terms, explicit_reader, max(rerank_top_n or 0, limit * 3)
+                    )
+                    for _hit, _sc in _sq_kw:
+                        kw_ids.add(_hit.source_id)
+                        if _hit.source_id in hits:
+                            hits[_hit.source_id].rrf_score = max(hits[_hit.source_id].rrf_score, _sc)
+                        else:
+                            hits[_hit.source_id] = _hit
+                except PrefetchDeadlineExceeded:
+                    raise
+                except Exception as _sq_kw_err:
+                    logger.debug("scoped QA keyword search failed: %s", _safe_err(_sq_kw_err)[:160])
+
             _pg_connected = not scoped and bool(_terms and _pg_is_connected(pg, deadline))
             # 2026-09-02 P1.3.1: snapshot serves the long-query path itself,
             # so do not reserve three QA workers for _qa_prefill_parallel_cache
@@ -2917,7 +3119,12 @@ def _recall_pool_impl(
                                     int(_qa_per_term_limit),
                                     int(_qa_freq_limit),
                                     int(_qa_tail_quota),
+                                    read_context_cache_key(read_context),
                                 )
+                                _unscoped_qa_clause = ""
+                                _unscoped_qa_params: tuple[Any, ...] = ()
+                                if has_table_scope_columns(_pg_cur, "qa_pairs"):
+                                    _unscoped_qa_clause, _unscoped_qa_params = qa_scope_sql_filter(None)
                                 _qa_cache = (
                                     _qa_keyword_cache_for_pool(
                                         _pg_pool,
@@ -2950,6 +3157,7 @@ def _recall_pool_impl(
                                             pg, _pg_pool, _pg_cur,
                                             _total_qa_version, config,
                                             deadline=deadline,
+                                            read_context=read_context,
                                         )
                                         if _snapshot is not None:
                                             # 2026-09-04 P1.3.1: the per-call dict was
@@ -2978,7 +3186,7 @@ def _recall_pool_impl(
                                             _pg_conn.rollback()
                                         except Exception:
                                             pass
-                                if _use_combined_qa and _total_qa_ok and _combined_qa_rows is None:
+                                if _use_combined_qa and _total_qa_ok and _combined_qa_rows is None and not _unscoped_qa_clause:
                                     try:
                                         if _qa_cache is not None:
                                             _term_freq, _combined_qa_rows = _qa_keyword_cache_lookup(
@@ -3019,6 +3227,8 @@ def _recall_pool_impl(
                                             per_term_limit=_qa_per_term_limit,
                                             freq_limit=_qa_freq_limit,
                                             tail_quota=_qa_tail_quota,
+                                            scope_clause=_unscoped_qa_clause,
+                                            scope_params=_unscoped_qa_params,
                                         )
                                     except PrefetchDeadlineExceeded:
                                         raise
@@ -3732,6 +3942,23 @@ def _recall_pool_impl(
             # 2026-08-09: QA 原文向量检索 (措辞不同时兜底: speech vs event)
             # 关键词匹配对措辞敏感 (school event ≠ speech), 向量语义匹配兜住
             # qa_pairs 有 embedding 时, 用 query 向量查 hnsw
+            if scoped and resolve_scoped_qa_recall(config) and q_emb and pg is not None and _pg_is_connected(pg, deadline):
+                try:
+                    for _hit in _search_scoped_qa_vector(
+                        pg, q_emb, explicit_reader, max(rerank_top_n or 0, limit * _vec_mult)
+                    ):
+                        vec_ids.add(_hit.source_id)
+                        _qa_vec_ids_for_probe.append(_hit.source_id)
+                        if _hit.source_id in hits:
+                            if _hit.cosine > hits[_hit.source_id].cosine:
+                                hits[_hit.source_id].cosine = _hit.cosine
+                        else:
+                            hits[_hit.source_id] = _hit
+                except PrefetchDeadlineExceeded:
+                    raise
+                except Exception as _sq_vec_err:
+                    logger.debug("scoped QA vector search failed: %s", _safe_err(_sq_vec_err)[:160])
+
             if not scoped and q_emb and pg is not None and _pg_is_connected(pg, deadline):
                 try:
                     with _lease_pg_connection(pg) as _qa_conn:
@@ -3743,6 +3970,15 @@ def _recall_pool_impl(
                                     _has_qa_chunks = bool((_qa_cur.fetchone() or [None])[0])
                                     _qa_limit = max(rerank_top_n or 0, limit * _vec_mult)
                                     _per_leg_limit = max(_qa_limit * 3, 90)
+                                    _qa_scope_sql = ""
+                                    _qa_scope_params: tuple[Any, ...] = ()
+                                    if has_table_scope_columns(_qa_cur, "qa_pairs"):
+                                        _qa_scope_sql, _qa_scope_params = qa_scope_sql_filter(None)
+                                    _qa_scope_and = f" AND {_qa_scope_sql}" if _qa_scope_sql else ""
+                                    _qa_scope_q_sql, _ = (
+                                        qa_scope_sql_filter(None, alias="q") if _qa_scope_sql else ("", ())
+                                    )
+                                    _qa_scope_q_and = f" AND {_qa_scope_q_sql}" if _qa_scope_q_sql else ""
                                     if _has_qa_chunks:
                                         _qa_sql = (
                                             "WITH qa_base AS ("
@@ -3750,7 +3986,8 @@ def _recall_pool_impl(
                                             " 1 - (embedding <=> %s::vector) AS cosine "
                                             " FROM qa_pairs WHERE embedding IS NOT NULL "
                                             " AND answer IS NOT NULL "
-                                            " AND session_id NOT LIKE '%%.trajectory%%' "
+                                            " AND session_id NOT LIKE '%%.trajectory%%'"
+                                            f"{_qa_scope_and}"
                                             " ORDER BY embedding <=> %s::vector LIMIT %s"
                                             "), chunk_top AS ("
                                             " SELECT qa_id, 1 - (embedding <=> %s::vector) AS cosine "
@@ -3762,6 +3999,7 @@ def _recall_pool_impl(
                                             " JOIN qa_pairs q ON q.id = c.qa_id "
                                             " WHERE q.answer IS NOT NULL "
                                             " AND q.session_id NOT LIKE '%%.trajectory%%'"
+                                            f"{_qa_scope_q_and}"
                                             "), qa_hits AS ("
                                             " SELECT id, timestamp, question, answer, cosine FROM qa_base "
                                             " UNION ALL "
@@ -3771,8 +4009,9 @@ def _recall_pool_impl(
                                             "ORDER BY MAX(cosine) DESC LIMIT %s"
                                         )
                                         _qa_params = (
+                                            _emb_str, *_qa_scope_params, _emb_str, _per_leg_limit,
                                             _emb_str, _emb_str, _per_leg_limit,
-                                            _emb_str, _emb_str, _per_leg_limit,
+                                            *_qa_scope_params,
                                             _qa_limit,
                                         )
                                     else:
@@ -3781,10 +4020,11 @@ def _recall_pool_impl(
                                             " 1 - (embedding <=> %s::vector) AS cosine "
                                             "FROM qa_pairs WHERE embedding IS NOT NULL "
                                             "AND answer IS NOT NULL "
-                                            "AND session_id NOT LIKE '%%.trajectory%%' "
-                                            "ORDER BY embedding <=> %s::vector LIMIT %s"
+                                            "AND session_id NOT LIKE '%%.trajectory%%'"
+                                            f"{_qa_scope_and}"
+                                            " ORDER BY embedding <=> %s::vector LIMIT %s"
                                         )
-                                        _qa_params = (_emb_str, _emb_str, _qa_limit)
+                                        _qa_params = (_emb_str, *_qa_scope_params, _emb_str, _qa_limit)
                                     _qa_cur.execute(_qa_sql, _qa_params)
                                     for _qid, _qts, _qq, _qa, _cos in _qa_cur.fetchall():
                                         _sim = float(_cos or 0)

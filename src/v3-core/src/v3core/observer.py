@@ -4176,8 +4176,13 @@ def _observe_worker(
     _trigger_stats: dict[str, Any] | None = None
     try:
         with pg.cursor() as cur:
+            _scope_and = ""
+            from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
+            if has_table_scope_columns(cur, "qa_pairs"):
+                _sc_sql, _ = qa_scope_sql_filter(None)
+                _scope_and = f" AND {_sc_sql}"
             cur.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS unobs_count,
                        COALESCE(SUM(
                            COALESCE(length(question), 0)
@@ -4187,13 +4192,14 @@ def _observe_worker(
                 FROM qa_pairs
                 WHERE id > %s AND answer IS NOT NULL
                   AND session_id NOT LIKE '%%.trajectory%%'
+                  {_scope_and}
                 """,
                 (last_qa_id,),
             )
             _stats_row = cur.fetchone()
         with pg.cursor() as cur:
             cur.execute(
-                """
+                f"""
                 SELECT session_id,
                        COALESCE(SUM(
                            COALESCE(length(question), 0)
@@ -4202,6 +4208,7 @@ def _observe_worker(
                 FROM qa_pairs
                 WHERE id > %s AND answer IS NOT NULL
                   AND session_id NOT LIKE '%%.trajectory%%'
+                  {_scope_and}
                 GROUP BY session_id
                 """,
                 (last_qa_id,),
@@ -5584,6 +5591,10 @@ def maybe_observe(
     - 手动验证: maybe_observe(dry_run=True)  ← 只看 prompt 是否合理
     """
     import time as _time
+    from .memory_scope import recall_read_context
+
+    if recall_read_context(config) is not None:
+        return
 
     cfg = _load_observer_config()
     if not cfg.get("enabled", False):
@@ -6011,6 +6022,11 @@ def recall_for_new_session(
                     _lease3 = pool.lease(timeout=5)
                     try:
                         with _lease3.connection.cursor() as cur:
+                            from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
+                            _sc_and = ""
+                            if has_table_scope_columns(cur, "qa_pairs"):
+                                _sc_sql, _ = qa_scope_sql_filter(None)
+                                _sc_and = f" AND {_sc_sql}"
                             _like = " OR ".join(
                                 [f"(question ILIKE '%%{_re.escape(k)}%%' OR answer ILIKE '%%{_re.escape(k)}%%')"
                                  for k in _kws[:4]]
@@ -6019,6 +6035,7 @@ def recall_for_new_session(
                                 f"SELECT id, timestamp, question, answer FROM qa_pairs "
                                 f"WHERE ({_like}) AND answer IS NOT NULL "
                                 f"AND session_id NOT LIKE '%%.trajectory%%' "
+                                f"{_sc_and} "
                                 f"ORDER BY id DESC LIMIT {int(top_k)}"
                             )
                             for qid, qts, qq, qa_ans in cur.fetchall():
@@ -6035,6 +6052,11 @@ def recall_for_new_session(
                     _qa_conn = _pg2.connect(_build_pg_dsn(), connect_timeout=3)
                     try:
                         with _qa_conn.cursor() as cur:
+                            from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
+                            _sc_and = ""
+                            if has_table_scope_columns(cur, "qa_pairs"):
+                                _sc_sql, _ = qa_scope_sql_filter(None)
+                                _sc_and = f" AND {_sc_sql}"
                             # psycopg2 execute 总会处理 % → ILIKE 的 % 必须写成 %%
                             _like = " OR ".join(
                                 [f"(question ILIKE '%%{_re.escape(k)}%%' OR answer ILIKE '%%{_re.escape(k)}%%')"
@@ -6044,6 +6066,7 @@ def recall_for_new_session(
                                 f"SELECT id, timestamp, question, answer FROM qa_pairs "
                                 f"WHERE ({_like}) AND answer IS NOT NULL "
                                 f"AND session_id NOT LIKE '%%.trajectory%%' "
+                                f"{_sc_and} "
                                 f"ORDER BY id DESC LIMIT {int(top_k)}"
                             )
                             for qid, qts, qq, qa_ans in cur.fetchall():

@@ -208,6 +208,9 @@ CREATE INDEX IF NOT EXISTS conversation_stream_session_source_idx
     ON public.conversation_stream (host, session_source)
     WHERE session_source IS NOT NULL;
 
+-- M1-3 additive scope/attribution columns (nullable, no historic backfill).
+-- >>> ALPHA_BOOTSTRAP_INCLUDE: schema/m1_scope_attribution.sql <<<
+
 -- >>> ALPHA_BOOTSTRAP_INCLUDE: schema/observation_embedding_chunks.sql <<<
 
 -- -----------------------------------------------------------------------------
