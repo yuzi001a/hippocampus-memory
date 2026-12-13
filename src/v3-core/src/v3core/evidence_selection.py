@@ -156,20 +156,25 @@ def build_rerank_window(
     # If the best match cluster already lies inside the leading slice, keep head.
     head_distinct = {t for s, e, t in hits if e <= cap}
     best_center = hits[0][0]
+    best_cluster_end = hits[0][1]
     best_score = (-1, 0)
     for idx, (s, e, _) in enumerate(hits):
         win_hi = s + body_budget
         cluster_terms: set[str] = set()
         cluster_count = 0
+        cluster_end = e
         for s2, e2, t2 in hits[idx:]:
             if e2 > win_hi:
                 break
             cluster_terms.add(t2)
             cluster_count += 1
+            if e2 > cluster_end:
+                cluster_end = e2
         sc = (len(cluster_terms), cluster_count)
         if sc > best_score:
             best_score = sc
             best_center = s
+            best_cluster_end = cluster_end
 
     if best_score[0] <= len(head_distinct) and all(e <= cap for s, e, _ in hits if s == best_center):
         return RerankWindow(
@@ -182,10 +187,12 @@ def build_rerank_window(
         )
 
     raw_start = max(0, best_center - body_budget // 3)
+    if raw_start + body_budget < best_cluster_end:
+        raw_start = max(0, best_cluster_end - body_budget)
     if raw_start + body_budget > full_len:
         raw_start = max(0, full_len - body_budget)
     win_start = _expand_to_boundary(text, raw_start, forward=False)
-    if best_center - win_start >= body_budget:
+    if best_center - win_start >= body_budget or win_start + body_budget < best_cluster_end:
         win_start = raw_start
     win_end = min(full_len, win_start + body_budget)
     expanded_end = _expand_to_boundary(text, win_end, forward=True)
