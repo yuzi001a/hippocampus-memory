@@ -48,7 +48,7 @@ def test_build_rerank_window_rescues_tail_without_mutating_source():
     assert w_short.clipped is False
     assert w_short.strategy == "full"
 
-    filler = ("常规环境检查与依赖版本登记已完成，无异常记录。" * 80)  # >2000 chars
+    filler = ("常规环境检查与依赖版本登记已完成，无异常记录。" * 110)  # >2500 chars
     long_doc = f"Aster 维护手册开头。\n{filler}\n最终约束：Aster 周末只读，紧急修复也须双签。"
     w_long = build_rerank_window(long_doc, "Aster 周末只读 双签", max_chars=2000)
     assert w_long.clipped is True
@@ -166,8 +166,10 @@ def test_fetch_bounded_complements_enforces_1hop_edges_and_m1_scope():
 
 def test_recall_to_injector_trace_offsets_and_shadow_zero_impact(tmp_path, monkeypatch):
     monkeypatch.setattr("v3core.observer.recall_for_new_session", lambda **kw: None)
+    monkeypatch.setattr("v3core.call_query_embedding", lambda *a, **kw: [0.1, 0.2])
     cfg = {
         "basePath": str(tmp_path),
+        "storage": {"embed": {"endpoint": "http://127.0.0.1:0", "model": "bge-m3"}},
         "inject": {"max_chars": 4000},
         "prefetch": {"m2_shadow_mode": True, "include_topic": False, "include_yin": False, "include_notes": False},
     }

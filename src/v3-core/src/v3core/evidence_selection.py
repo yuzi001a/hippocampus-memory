@@ -578,13 +578,13 @@ class PgBoundedComplementProvider:
             return []
         cur.execute(
             """
-            SELECT r.source_memory_id, r.target_memory_id, r.relation_type,
+            SELECT r.from_memory_id, r.to_memory_id, r.relation_type,
                    e.memory_id, e.title, e.content, e.status, e.provenance
               FROM public.memory_relations r
               JOIN public.explicit_memories e
-                ON (e.memory_id = r.target_memory_id OR e.memory_id = r.source_memory_id)
-             WHERE (r.source_memory_id = ANY(%s) OR r.target_memory_id = ANY(%s))
-               AND r.relation_type IN ('supersedes', 'withdraws', 'corrects')
+                ON (e.memory_id = r.to_memory_id OR e.memory_id = r.from_memory_id)
+             WHERE (r.from_memory_id = ANY(%s) OR r.to_memory_id = ANY(%s))
+               AND r.relation_type IN ('supersedes', 'withdraws')
                AND e.status = 'active'
             """,
             (mem_ids, mem_ids),

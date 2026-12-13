@@ -323,8 +323,12 @@ def _load_continuity_cases() -> list[dict[str, Any]]:
         variants = lbl.get("variants") or []
         for idx, ch in enumerate(story.get("change") or []):
             events = list(story.get("history") or []) + [ch]
+            has_proj = any(ev.get("project") for ev in events)
+            reader = ReadContext(project_id="alpha") if has_proj else None
             cands: list[EvidenceCandidate] = []
             for eidx, ev in enumerate(events):
+                if reader is not None and ev.get("project") and ev.get("project") != reader.project_id:
+                    continue
                 txt = str(ev.get("text") or "") + ("例" * int(ev.get("pad") or 0)) + str(ev.get("suffix") or "")
                 echo_n = max(1, min(int(ev.get("echo") or 1), 4))
                 src = str(ev.get("source") or "")
@@ -352,7 +356,7 @@ def _load_continuity_cases() -> list[dict[str, Any]]:
                     "limit": 3,
                     "max_chars": 900,
                     "rerank_top_n": 10,
-                    "reader": None,
+                    "reader": reader,
                     "candidates": cands,
                     "complements": {},
                     "required_phrases": req,

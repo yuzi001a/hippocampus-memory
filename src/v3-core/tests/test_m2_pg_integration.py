@@ -71,7 +71,7 @@ _PREFIX = "m2pg_"
 
 def _cleanup(conn) -> None:
     with conn.cursor() as cur:
-        cur.execute("DELETE FROM public.memory_relations WHERE source_memory_id LIKE %s OR target_memory_id LIKE %s", (_PREFIX + "%", _PREFIX + "%"))
+        cur.execute("DELETE FROM public.memory_relations WHERE from_memory_id LIKE %s OR to_memory_id LIKE %s", (_PREFIX + "%", _PREFIX + "%"))
         cur.execute("DELETE FROM public.explicit_memories WHERE memory_id LIKE %s", (_PREFIX + "%",))
         cur.execute("DELETE FROM public.derived_memory_invalidations WHERE canonical_qa_id IN (SELECT id FROM public.qa_pairs WHERE session_id LIKE %s)", (_PREFIX + "%",))
         cur.execute("DELETE FROM public.qa_pairs WHERE session_id LIKE %s", (_PREFIX + "%",))
@@ -113,9 +113,14 @@ def test_m2_pg16_bounded_1hop_complement_respects_scope_and_invalidations(tmp_pa
                     ),
                 )
                 cur.execute(
-                    "INSERT INTO public.memory_relations (source_memory_id, target_memory_id, relation_type) "
-                    "VALUES (%s, %s, 'supersedes'), (%s, %s, 'supersedes') ON CONFLICT DO NOTHING",
-                    (_PREFIX + "m2", _PREFIX + "m1", _PREFIX + "m3", _PREFIX + "m1"),
+                    "INSERT INTO public.memory_relations "
+                    "(relation_id, relation_type, from_memory_id, to_memory_id, correction_id, authority) "
+                    "VALUES (%s, 'supersedes', %s, %s, %s, 'user_explicit'), "
+                    "       (%s, 'supersedes', %s, %s, %s, 'user_explicit') ON CONFLICT DO NOTHING",
+                    (
+                        _PREFIX + "rel1", _PREFIX + "m1", _PREFIX + "m2", _PREFIX + "cor1",
+                        _PREFIX + "rel2", _PREFIX + "m1", _PREFIX + "m3", _PREFIX + "cor2",
+                    ),
                 )
             conn.commit()
 
