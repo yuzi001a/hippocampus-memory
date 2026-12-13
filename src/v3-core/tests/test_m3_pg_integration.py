@@ -236,7 +236,7 @@ def test_m3_pg16_post_commit_invalidation_cache_reset_and_mixed_fallback(tmp_pat
 
             # First post-commit run -> propagates invalidations, clears caches, returns scoped raw fallback
             rep1 = track_post_commit_revision(
-                store,
+                pool,
                 revision_id=cor_id,
                 memory_id=mem_old,
                 topic_id=topic_id,
@@ -250,7 +250,7 @@ def test_m3_pg16_post_commit_invalidation_cache_reset_and_mixed_fallback(tmp_pat
 
             # Idempotent replay -> 0 new sidecar rows
             rep2 = track_post_commit_revision(
-                store,
+                pool,
                 revision_id=cor_id,
                 memory_id=mem_old,
                 topic_id=topic_id,
