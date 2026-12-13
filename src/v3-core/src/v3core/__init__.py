@@ -3129,6 +3129,7 @@ class V3Core:
         fast_lane: bool = False,
         record_telemetry: bool = True,
         read_context: ReadContext | None = None,
+        trace: Any = None,
     ):
         """Recall — topic 卡优先，不足时走印→topic→原始对话链式召回"""
         deadline = coerce_deadline(deadline)
@@ -3144,6 +3145,7 @@ class V3Core:
                 fast_lane=fast_lane,
                 record_telemetry=record_telemetry,
                 read_context=read_context,
+                **({"trace": trace} if trace is not None else {}),
             )
 
     def _prefetch_impl(
@@ -3156,6 +3158,7 @@ class V3Core:
         fast_lane: bool = False,
         record_telemetry: bool = True,
         read_context: ReadContext | None = None,
+        trace: Any = None,
     ):
         if read_context is None:
             read_context = recall_read_context(getattr(self, "config", None))
@@ -3252,6 +3255,7 @@ class V3Core:
                     fast_lane=fast_lane,
                     stage_timings=_stage_timings,
                     telemetry_source="",
+                    **({"trace": trace} if trace is not None else {}),
                     **scope_args,
                 )
             except PrefetchDeadlineExceeded:
@@ -3318,7 +3322,7 @@ class V3Core:
                         for s in sup_claims
                         if isinstance(s, dict)
                     ]
-                scoped_memory = read_context is not None and h.kind == "active_memory"
+                scoped_memory = read_context is not None and h.kind in ("active_memory", "qa")
                 if act_claims or sup_claims or scoped_memory:
                     full_content = str(getattr(h, "content", "") or "")
                     if full_content:
@@ -3374,7 +3378,8 @@ class V3Core:
 
     def prefetch_to_context_block(self, query: str, session_id: str = "",
                                     max_chars: int | None = None, *, deadline=None,
-                                    read_context: ReadContext | None = None) -> str:
+                                    read_context: ReadContext | None = None,
+                                    trace: Any = None) -> str:
         """格式化召回为上下文块 — topic 卡优先
 
         session_id 传进来时自动判断是否新 session，新 session 追加尾巴原文补漏。
@@ -3399,8 +3404,8 @@ class V3Core:
                 config, session_id=session_id or getattr(self, "_active_session_id", "")
             )
         if read_context is not None:
-            hits = self.prefetch(query, limit=8, deadline=deadline, read_context=read_context)
-            return format_scoped_recall(hits, max_chars, config=config)
+            hits = self.prefetch(query, limit=8, deadline=deadline, read_context=read_context, trace=trace)
+            return format_scoped_recall(hits, max_chars, config=config, trace=trace)
         dedupe_context = None
         dedupe_snapshot = None
         legacy_given = None
@@ -3514,6 +3519,7 @@ class V3Core:
                             deadline=deadline,
                             rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
                             rerank_cfg=_rerank_cfg,
+                            **({"trace": trace} if trace is not None else {}),
                             # P1.3 + A2 follow-up: own outer-reader token
                             # already admitted above → tell recall_pool so
                             # the prefill worker reservation does not
@@ -3542,6 +3548,7 @@ class V3Core:
                         qa_parts: list[str] = []
                         topic_parts: list[str] = []
                         passage_ids_by_index: dict[int, str] = {}
+                        part_meta: dict[str, tuple[str, str]] = {}
                         try:
                             anchor_parts = self._anchor_expand(query, embed_cfg, q_emb, deadline=deadline)
                         except ValueError:
@@ -3556,8 +3563,9 @@ class V3Core:
                                 continue
                             if h.kind == 'topic':
                                 # v2: QA 引用回填时间戳 — 主题卡 body 的 [5904] → [5904 @2023-04-20]
-                                topic_parts.append(
-                                    f"━━━ {h.title} ━━━\n{self._attach_qa_timestamps(content, deadline=deadline)}")
+                                _t_unit = f"━━━ {h.title} ━━━\n{self._attach_qa_timestamps(content, deadline=deadline)}"
+                                topic_parts.append(_t_unit)
+                                part_meta.setdefault(_t_unit, (h.source_id, h.kind))
                             elif h.kind == 'yin':
                                 # yin 走独立完整段落通道；不混入 QA 配额，避免重复并抢占 QA 预算。
                                 # 最终是否放入由下方完整 unit 预算统一决定，绝不切片。
@@ -3565,10 +3573,13 @@ class V3Core:
                             elif h.kind == 'active_memory':
                                 if getattr(h, "matched_span", None) is not None:
                                     passage_ids_by_index[len(qa_parts)] = h.source_id
-                                qa_parts.append(
-                                    f"[主动记忆] {h.title}\n{content}")
+                                _am_unit = f"[主动记忆] {h.title}\n{content}"
+                                qa_parts.append(_am_unit)
+                                part_meta.setdefault(_am_unit, (h.source_id, h.kind))
                             else:
-                                qa_parts.append(f"[{h.kind}] {content}")
+                                _q_unit = f"[{h.kind}] {content}"
+                                qa_parts.append(_q_unit)
+                                part_meta.setdefault(_q_unit, (h.source_id, h.kind))
                         # 2026-08-16 数量控制 v3 (混合): 数量 N + 每维保底字符 FLOOR 双约束 (先到先停)
                         # 微集实测: 纯数量 6/6/3=61.0%, 4/4/4=62.0%, 均低于字符配额 63.0%
                         # — 纯数量下大卡仍吃总预算(4张大卡=8000)挤掉 QA 兜底。
@@ -3630,7 +3641,12 @@ class V3Core:
                             budget -= len(p) + unit_sep_cost
                         # Try the remaining space before borrowing from the QA
                         # tail. Keep the first selected QA unit in either case.
-                        if passage_ids_by_index and sel_qa.isdisjoint(passage_ids_by_index):
+                        from .config_model import resolve_m2_option
+                        if (
+                            resolve_m2_option(self.config, "m2_qa_tail_reclaim", True)
+                            and passage_ids_by_index
+                            and sel_qa.isdisjoint(passage_ids_by_index)
+                        ):
                             qa_tail = sorted(sel_qa, reverse=True)[:-1]
                             passage_order = sorted(
                                 passage_ids_by_index,
@@ -3737,23 +3753,61 @@ class V3Core:
                                     "prefetch_to_context_block: 跳超额 unit (unit_len=%d, remain=%d)",
                                     unit_len, MAX_INJECT_CHARS - running_len,
                                 )
+                                if trace is not None and unit != prefix:
+                                    _uid, _ = part_meta.get(unit, ("", ""))
+                                    if _uid:
+                                        try:
+                                            fn = getattr(trace, "drop", None)
+                                            if callable(fn):
+                                                fn(_uid, "CHAR_BUDGET", stage="injection")
+                                        except Exception:
+                                            pass
                                 continue
                             chosen.append(unit)
                             running_len += sep_cost + unit_len
                         if not chosen or (all(u == prefix for u in chosen) and not yin_block):
                             return ""
                         block = sep.join(chosen)
+                        _yin_included = False
                         # yin: 已在选择阶段预留，作为一个完整 unit 放入；不再二次计算/切片。
                         if yin_block:
                             sep_cost = len(sep) if block else 0
                             if running_len + sep_cost + len(yin_block) <= MAX_INJECT_CHARS:
                                 block = block + sep + yin_block
                                 running_len += sep_cost + len(yin_block)
+                                _yin_included = True
                             else:
                                 logger.debug(
                                     "prefetch_to_context_block: 预留后的 yin 块仍无法放入 (yin_len=%d, remain=%d)",
                                     len(yin_block), MAX_INJECT_CHARS - running_len,
                                 )
+                        if trace is not None:
+                            _inj_fn = getattr(trace, "injection_position", None)
+                            _inj_done = getattr(trace, "inject", None)
+                            _pos = 0
+                            _off = 0
+                            for _ci, _cunit in enumerate(chosen):
+                                if _ci > 0:
+                                    _off += len(sep)
+                                if _cunit != prefix:
+                                    _pos += 1
+                                    _uid, _ukind = part_meta.get(_cunit, ("anchor", "anchor"))
+                                    if callable(_inj_fn):
+                                        try:
+                                            _inj_fn(_uid, position=_pos, char_offset=_off, char_len=len(_cunit), unit_kind=_ukind)
+                                        except Exception:
+                                            pass
+                                    if _uid and _uid != "anchor" and callable(_inj_done):
+                                        try:
+                                            _inj_done(_uid, char_count=len(_cunit))
+                                        except Exception:
+                                            pass
+                                _off += len(_cunit)
+                            if _yin_included and callable(_inj_fn):
+                                try:
+                                    _inj_fn("yin", position=_pos + 1, char_offset=_off + len(sep), char_len=len(yin_block), unit_kind="yin")
+                                except Exception:
+                                    pass
                         # 2026-08-26: 图谱关联提示已砍 (三轮消融 A−B=+0.010 p≈0.79 不显著,
                         # 语义图与主召回结构性冗余) — 见 docs/graph-ablation-20260825.md。
                         # 表 v3_graph_edges/nodes 保留离线分析用, 召回链路不再注入。

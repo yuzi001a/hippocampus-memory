@@ -738,6 +738,95 @@ class LegacySink:
             return
         self._safe(record, candidate_id, position)
 
+    def candidate_status(
+        self,
+        candidate_id: str,
+        *,
+        source_family: str | None = None,
+        source_status: str | None = None,
+        validity_status: str | None = None,
+        scope_status: str | None = None,
+    ) -> None:
+        if self._trace is None or not candidate_id:
+            return
+        self._ensure_snapshot(candidate_id, lane="vector", source_type="")
+        record = getattr(self._trace, "record_candidate_status", None)
+        if record is None:
+            return
+        self._safe(
+            record,
+            candidate_id,
+            source_family=source_family,
+            source_status=source_status,
+            validity_status=validity_status,
+            scope_status=scope_status,
+        )
+
+    def rerank_window(
+        self,
+        candidate_id: str,
+        *,
+        doc_len: Any = None,
+        full_len: Any = None,
+        clipped: Any = None,
+        window_span: Any = None,
+        strategy: str | None = None,
+    ) -> None:
+        if self._trace is None or not candidate_id:
+            return
+        self._ensure_snapshot(candidate_id, lane="vector", source_type="")
+        record = getattr(self._trace, "record_rerank_window", None)
+        if record is None:
+            return
+        self._safe(
+            record,
+            candidate_id,
+            doc_len=doc_len,
+            full_len=full_len,
+            clipped=clipped,
+            window_span=window_span,
+            strategy=strategy,
+        )
+
+    def injection_position(
+        self,
+        unit_id: str,
+        *,
+        position: int,
+        char_offset: int,
+        char_len: int,
+        unit_kind: str = "",
+    ) -> None:
+        if self._trace is None:
+            return
+        record = getattr(self._trace, "record_injection_position", None)
+        if record is None:
+            return
+        self._safe(
+            record,
+            unit_id,
+            position=position,
+            char_offset=char_offset,
+            char_len=char_len,
+            unit_kind=unit_kind,
+        )
+
+    def shift_injection_offsets(self, delta: int, *, unit_ids: set[str] | None = None) -> None:
+        if self._trace is None:
+            return
+        fn = getattr(self._trace, "shift_injection_offsets", None)
+        if fn is None:
+            return
+        self._safe(fn, delta, unit_ids=unit_ids)
+
+    def shadow_diff(self, name: str, summary: dict[str, Any]) -> None:
+        if self._trace is None:
+            return
+        fn = getattr(self._trace, "record_shadow_diff", None)
+        if fn is None:
+            return
+        self._safe(fn, name, summary)
+
     def warn(self, text: str) -> None:
         if self._trace is None or not text:
             return

@@ -145,7 +145,10 @@ def _kwargs_from_env_dsn(env_dsn: str, args: argparse.Namespace) -> dict[str, An
     # CLI flags override env DSN components.
     for k in ("host", "port", "database", "user", "password"):
         cli_val = getattr(args, k, None)
-        if cli_val not in (None, ""):
+        if k == "port":
+            if cli_val not in (None, "", 0):
+                parsed[k] = int(cli_val)
+        elif cli_val not in (None, ""):
             parsed[k] = cli_val
     _enforce_production_boundary(parsed, args)
     if not parsed.get("password"):

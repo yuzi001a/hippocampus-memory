@@ -166,6 +166,9 @@ def test_resolve_batch_preserves_order_and_handles_explicit_memory_conflicts():
 
 
 def test_m1_audit_script_operational_safety(monkeypatch, capsys):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
     from scripts import m1_provenance_audit as audit
 
     monkeypatch.setattr(audit.sys, "argv", ["m1_provenance_audit.py"])

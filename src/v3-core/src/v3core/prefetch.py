@@ -683,7 +683,7 @@ def _format_unit_lines(r: dict, expand: bool) -> list[str]:
     return lines
 
 def format_scoped_recall(
-    results: list[dict], max_chars: int | None = None, *, config=None,
+    results: list[dict], max_chars: int | None = None, *, config=None, trace: Any = None,
 ) -> str:
     """Fit complete verified units within the caller or profile budget."""
     if max_chars is None:
@@ -691,15 +691,39 @@ def format_scoped_recall(
         max_chars = int((inject or {}).get("max_chars", 10_000))
     remaining = max_chars
     lines = []
+    pos = 0
+    offset = 0
     for hit in results:
         content = hit.get("content") or hit.get("content_preview")
         if not content:
             continue
         line = f"- [{hit.get('title', '')}] {content}"
-        cost = len(line) + bool(lines)
+        sep_cost = 1 if lines else 0
+        cost = len(line) + sep_cost
+        sid = str(hit.get("source_id") or "")
         if cost <= remaining:
+            pos += 1
+            unit_offset = offset + sep_cost
             lines.append(line)
             remaining -= cost
+            offset += cost
+            if trace is not None:
+                try:
+                    inj_pos = getattr(trace, "injection_position", None)
+                    if callable(inj_pos):
+                        inj_pos(sid, position=pos, char_offset=unit_offset, char_len=len(line), unit_kind=str(hit.get("kind") or ""))
+                    inj_fn = getattr(trace, "inject", None)
+                    if sid and callable(inj_fn):
+                        inj_fn(sid, char_count=len(line))
+                except Exception:
+                    pass
+        elif trace is not None and sid:
+            try:
+                drop_fn = getattr(trace, "drop", None)
+                if callable(drop_fn):
+                    drop_fn(sid, "CHAR_BUDGET", stage="injection")
+            except Exception:
+                pass
     return "\n".join(lines)
 
 

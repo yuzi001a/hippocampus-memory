@@ -199,6 +199,14 @@ class PrefetchConfig:
     warmup_budget_seconds: float = DEFAULT_WARMUP_BUDGET_SECONDS
     claim_aware_topic_recall: bool = True
     scoped_qa_recall: bool = False
+    # M2 effective evidence selection (opt-in behavior flags + ablation toggles).
+    m2_shadow_mode: bool = False
+    m2_rerank_window: bool = False
+    m2_source_dedupe: bool = False
+    m2_bounded_complement: bool = False
+    m2_last_slot_rerank: bool = True
+    m2_extra_injection_passage: bool = True
+    m2_qa_tail_reclaim: bool = True
 
 
 @dataclass
@@ -435,16 +443,21 @@ def resolve_topic_v2_auto_effective_at(cfg: Any = None) -> bool:
 
 def resolve_scoped_qa_recall(cfg: Any = None) -> bool:
     """Resolve boolean ``prefetch.scoped_qa_recall`` opt-in flag (default ``False``)."""
-    if cfg is None:
-        return False
+    return resolve_m2_option(cfg, "scoped_qa_recall", False)
+
+
+def resolve_m2_option(cfg: Any = None, name: str = "", default: bool = False) -> bool:
+    """Resolve a boolean ``prefetch.<name>`` option across dict or dataclass configs."""
+    if cfg is None or not name:
+        return bool(default)
     pf = cfg.get("prefetch") if isinstance(cfg, Mapping) else getattr(cfg, "prefetch", None)
-    if isinstance(pf, Mapping) and "scoped_qa_recall" in pf and pf.get("scoped_qa_recall") is not None:
-        return _coerce_bool(pf.get("scoped_qa_recall"), False)
-    if pf is not None and not isinstance(pf, Mapping) and hasattr(pf, "scoped_qa_recall"):
-        raw = getattr(pf, "scoped_qa_recall", None)
+    if isinstance(pf, Mapping) and name in pf and pf.get(name) is not None:
+        return _coerce_bool(pf.get(name), default)
+    if pf is not None and not isinstance(pf, Mapping) and hasattr(pf, name):
+        raw = getattr(pf, name, None)
         if raw is not None:
-            return _coerce_bool(raw, False)
-    return False
+            return _coerce_bool(raw, default)
+    return bool(default)
 
 
 def from_legacy_dict(src: dict | None) -> V3Config:
@@ -635,6 +648,13 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         ),
         scoped_qa_recall=_coerce_bool(prefetch_raw.get("scoped_qa_recall"), False),
         claim_aware_topic_recall=_coerce_bool(prefetch_raw.get("claim_aware_topic_recall"), True),
+        m2_shadow_mode=_coerce_bool(prefetch_raw.get("m2_shadow_mode"), False),
+        m2_rerank_window=_coerce_bool(prefetch_raw.get("m2_rerank_window"), False),
+        m2_source_dedupe=_coerce_bool(prefetch_raw.get("m2_source_dedupe"), False),
+        m2_bounded_complement=_coerce_bool(prefetch_raw.get("m2_bounded_complement"), False),
+        m2_last_slot_rerank=_coerce_bool(prefetch_raw.get("m2_last_slot_rerank"), True),
+        m2_extra_injection_passage=_coerce_bool(prefetch_raw.get("m2_extra_injection_passage"), True),
+        m2_qa_tail_reclaim=_coerce_bool(prefetch_raw.get("m2_qa_tail_reclaim"), True),
     )
 
     # -- Ingest --
