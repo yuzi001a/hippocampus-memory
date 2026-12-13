@@ -189,7 +189,7 @@ def test_events_scoped_profile_binds_and_rejects_conflicts(tmp_path, monkeypatch
         "basePath": str(tmp_path),
         "body": {"project_id": "proj-alpha", "agent_id": "agent-a", "host": "pi"},
     }
-    core = V3Core(cfg)
+    core = V3Core(effective_config=cfg)
     buf = LiveBuffer(pg=None, config=cfg)
     monkeypatch.setattr(buf, "_start_writer", lambda: None)
     core._live_buffer = buf
@@ -247,8 +247,8 @@ def test_events_scoped_profile_binds_and_rejects_conflicts(tmp_path, monkeypatch
 
         # 6. Post-restart conflict against accepted tombstone -> still 409
         item = buf._q.get_nowait()
-        assert buf._persist_live_accepted(item, host="pi") is True
-        core2 = V3Core({"basePath": str(tmp_path), "body": {"project_id": "proj-beta", "agent_id": "agent-a", "host": "pi"}})
+        buf._ack_live_item(item)
+        core2 = V3Core(effective_config={"basePath": str(tmp_path), "body": {"project_id": "proj-beta", "agent_id": "agent-a", "host": "pi"}})
         buf2 = LiveBuffer(pg=None, config=core2.config)
         monkeypatch.setattr(buf2, "_start_writer", lambda: None)
         core2._live_buffer = buf2
@@ -264,7 +264,7 @@ def test_events_scoped_profile_binds_and_rejects_conflicts(tmp_path, monkeypatch
             buf2.shutdown(timeout=0.2)
 
         # 7. Cross-host same (session_id, event_id) -> both accepted
-        core3 = V3Core({"basePath": str(tmp_path), "body": {"project_id": "proj-beta", "agent_id": "agent-a"}})
+        core3 = V3Core(effective_config={"basePath": str(tmp_path), "body": {"project_id": "proj-beta", "agent_id": "agent-a"}})
         buf3 = LiveBuffer(pg=None, config=core3.config)
         monkeypatch.setattr(buf3, "_start_writer", lambda: None)
         core3._live_buffer = buf3

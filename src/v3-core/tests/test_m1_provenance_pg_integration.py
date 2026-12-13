@@ -457,80 +457,89 @@ def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
             _cleanup(conn)
 
 
-def test_m1_live_hermes_sync_resolves_qa_and_topic_evidence_on_pg16(isolated_pg, tmp_path, monkeypatch):
+def test_m1_live_hermes_sync_resolves_qa_and_topic_evidence_on_pg16(tmp_path, monkeypatch):
     from v3core import V3Core, evidence_resolver as er, topic_evidence as te
     from v3core.ingest import LiveBuffer
+    from v3core.pg_pool import PgPool
     from v3core.pg_store import PgEmbedStore
 
-    store = PgEmbedStore({"storage": {"pg": isolated_pg}})
-    core = V3Core({"basePath": str(tmp_path), "storage": {"pg": isolated_pg}})
+    cfg = {"basePath": str(tmp_path)}
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), min_connections=1, max_connections=2)
+    store = PgEmbedStore(cfg, pool=pool)
+    core = V3Core(effective_config=cfg, pg_pool=pool)
     core._pg = store
-    buf = LiveBuffer(pg=store, config={"basePath": str(tmp_path), "storage": {"pg": isolated_pg}})
+    buf = LiveBuffer(pg=store, config=cfg)
     monkeypatch.setattr(buf, "_start_writer", lambda: None)
     core._live_buffer = buf
 
     sess = _PREFIX + "live_hermes_s1"
-    conn = _real_connect(isolated_pg["dsn"])
-    try:
+    with closing(_REAL_CONNECT(_TEST_DSN)) as conn:
         _cleanup(conn)
-        r1 = core.sync_turn(
-            sess,
-            [
-                {"id": _PREFIX + "u1", "role": "user", "content": "我在用 PostgreSQL 16", "turn_id": "t1", "session_source": "feishu"},
-                {"id": _PREFIX + "a1", "role": "assistant", "content": "收到，记下了", "turn_id": "t1", "session_source": "feishu"},
-            ],
-            host="hermes",
-        )
-        assert r1["ok"] is True and r1["accepted"] == [_PREFIX + "u1", _PREFIX + "a1"]
-        drained = []
-        while not buf._q.empty():
-            drained.append(buf._q.get_nowait())
-        buf._flush(items=drained)
-        core._flush_all_pending_qa()
-
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT host, session_source FROM public.conversation_stream WHERE session_id=%s ORDER BY id",
-                (sess,),
+        try:
+            r1 = core.sync_turn(
+                sess,
+                [
+                    {"id": _PREFIX + "u1", "role": "user", "content": "我在用 PostgreSQL 16", "turn_id": "t1", "session_source": "feishu"},
+                    {"id": _PREFIX + "a1", "role": "assistant", "content": "收到，记下了", "turn_id": "t1", "session_source": "feishu"},
+                ],
+                host="hermes",
             )
-            cs_rows = cur.fetchall()
-            assert cs_rows == [("hermes", "feishu"), ("hermes", "feishu")]
+            assert r1["ok"] is True and r1["accepted"] == [_PREFIX + "u1", _PREFIX + "a1"]
+            if core._qa_flush_timer is not None:
+                core._qa_flush_timer.cancel()
+            drained = []
+            while not buf._q.empty():
+                drained.append(buf._q.get_nowait())
+            buf._flush(items=drained)
+            pend = core._get_context_pending(core.get_session_context(sess), "hermes")
+            assert pend is not None
+            core._flush_pending_qa(sess, pend)
 
-            cur.execute(
-                "SELECT id, source_id, merged_event_ids FROM public.qa_pairs WHERE session_id=%s",
-                (sess,),
-            )
-            qa_id, qa_source_id, merged_ids = cur.fetchone()
-            assert qa_source_id == f"qa_sync/hermes/{sess}/{_PREFIX}u1"
-            assert merged_ids == [_PREFIX + "a1"]
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT host, session_source FROM public.conversation_stream WHERE session_id=%s ORDER BY id",
+                    (sess,),
+                )
+                cs_rows = cur.fetchall()
+                assert cs_rows == [("hermes", "feishu"), ("hermes", "feishu")]
 
-            cur.execute(
-                "INSERT INTO public.topics (topic_id, title, status) VALUES (%s, %s, 'active')",
-                (_PREFIX + "live_topic", "PG16"),
-            )
-            cur.execute(
-                "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id) "
-                "VALUES (%s, %s, %s, 'fact', 'active', '')",
-                (_PREFIX + "live_claim", _PREFIX + "live_topic", "我在用 PostgreSQL 16"),
-            )
-            cur.execute(
-                "INSERT INTO public.topic_claim_evidence (topic_id, claim_id, qa_id, relation) VALUES (%s, %s, %s, 'supports')",
-                (_PREFIX + "live_topic", _PREFIX + "live_claim", qa_id),
-            )
-        conn.commit()
+                cur.execute(
+                    "SELECT id, source_id, merged_event_ids FROM public.qa_pairs WHERE session_id=%s",
+                    (sess,),
+                )
+                qa_id, qa_source_id, merged_ids = cur.fetchone()
+                assert qa_source_id == f"qa_sync/hermes/{sess}/{_PREFIX}u1"
+                assert merged_ids == [_PREFIX + "a1"]
 
-        with conn.cursor() as cur:
-            resolved = er.resolve_batch(cur, [f"qa_{qa_id}", ("claim", _PREFIX + "live_claim")])
-            by_id = {(r.artifact_kind, r.artifact_id): r for r in resolved}
-            assert by_id[("qa", str(qa_id))].source_status == er.RESOLVE_OK
-            assert by_id[("qa", str(qa_id))].roles == ("user", "assistant")
-            assert by_id[("qa", str(qa_id))].sources[0].session_source == "feishu"
-            assert by_id[("topic_claim", _PREFIX + "live_claim")].source_status == er.RESOLVE_OK
+                cur.execute(
+                    "INSERT INTO public.topics (topic_id, title, status) VALUES (%s, %s, 'active')",
+                    (_PREFIX + "live_topic", "PG16"),
+                )
+                cur.execute(
+                    "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id) "
+                    "VALUES (%s, %s, %s, 'fact', 'active', '')",
+                    (_PREFIX + "live_claim", _PREFIX + "live_topic", "我在用 PostgreSQL 16"),
+                )
+                cur.execute(
+                    "INSERT INTO public.topic_claim_evidence (topic_id, claim_id, qa_id, relation) VALUES (%s, %s, %s, 'supports')",
+                    (_PREFIX + "live_topic", _PREFIX + "live_claim", qa_id),
+                )
+            conn.commit()
 
-            stmts = te.user_statements(cur, [_PREFIX + "live_topic"])
-            assert (_PREFIX + "live_topic", _PREFIX + "live_claim") in stmts
-    finally:
-        buf.shutdown(timeout=0.2)
-        _cleanup(conn)
-        conn.close()
+            with conn.cursor() as cur:
+                resolved = er.resolve_batch(cur, [f"qa_{qa_id}", ("claim", _PREFIX + "live_claim")])
+                by_id = {(r.artifact_kind, r.artifact_id): r for r in resolved}
+                assert by_id[("qa", str(qa_id))].source_status == er.RESOLVE_OK
+                assert by_id[("qa", str(qa_id))].roles == ("user", "assistant")
+                assert by_id[("qa", str(qa_id))].sources[0].session_source == "feishu"
+                assert by_id[("topic_claim", _PREFIX + "live_claim")].source_status == er.RESOLVE_OK
+
+                stmts = te.user_statements(cur, [_PREFIX + "live_topic"])
+                assert (_PREFIX + "live_topic", _PREFIX + "live_claim") in stmts
+        finally:
+            if core._qa_flush_timer is not None:
+                core._qa_flush_timer.cancel()
+            buf.shutdown(timeout=0.2)
+            pool.shutdown()
+            _cleanup(conn)
 

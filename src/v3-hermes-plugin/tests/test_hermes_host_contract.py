@@ -796,7 +796,7 @@ def test_hermes_sync_turn_real_core_produces_canonical_qa_and_session_source(tmp
             captured_meta.append(dict(metadata or {}))
             return True
 
-    core = V3Core({"basePath": str(tmp_path)})
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
     core._pg = _FakePg()
     buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
     monkeypatch.setattr(buf, "_start_writer", lambda: None)
