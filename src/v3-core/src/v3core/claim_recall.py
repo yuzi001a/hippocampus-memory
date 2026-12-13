@@ -20,6 +20,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from ._deadline import PrefetchDeadlineExceeded, coerce_deadline
+from .memory_scope import ReadContext, limits_recall
+from .revision_guard import is_misstatement_reason
 from .tokenizer import build_query_tokens
 
 logger = logging.getLogger("v3core.claim_recall")
@@ -427,6 +429,10 @@ def select_relevant_claims(
     q_bigrams = _cjk_bigrams(q_str)
     is_temporal = bool(_TEMPORAL_QUERY_RE.search(q_str))
     intent = temporal_intent or classify_temporal_intent(q_str, now=now)
+    if intent.mode in ("time_range", "historical"):
+        active = [c for c in active if str(c.get("kind") or "").lower() != "legacy_seed"]
+        if not active:
+            return []
 
     win_from = _parse_iso_dt(intent.from_ts) if intent.mode == "time_range" else None
     win_to = _parse_iso_dt(intent.to_ts) if intent.mode == "time_range" else None
@@ -602,7 +608,8 @@ def format_claim_enriched_topic_content(
         if sup_at:
             meta_parts.append(f"superseded: {str(sup_at)[:10]}")
         suffix = f" ({'; '.join(meta_parts)})" if meta_parts else ""
-        sup_lines.append(f"- [已替代] {text}{suffix}")
+        tag = "已更正误述" if is_misstatement_reason(reason) else "已替代"
+        sup_lines.append(f"- [{tag}] {text}{suffix}")
 
     if not sup_lines:
         lines: list[str] = []
@@ -675,9 +682,10 @@ def enrich_topic_hits_with_claims(
     max_claims_per_topic: int = 5,
     deadline: Any = None,
     now: datetime | None = None,
+    read_context: ReadContext | None = None,
 ) -> int:
     """Enrich selected ``kind='topic'`` hits with relevant active (or historical) claims."""
-    if pg is None or not hits:
+    if pg is None or not hits or limits_recall(read_context):
         return 0
     topic_hits = [h for h in hits if getattr(h, "kind", "") == "topic"]
     if not topic_hits:

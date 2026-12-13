@@ -1702,6 +1702,7 @@ class TopicConsolidatorV2:
         dossiers: list[TopicDossier],
         *,
         allow_update_existing_qa: bool = False,
+        proposal_verdict: Any = None,
     ) -> TopicDossier | None:
         """Phase 2: Merge delta note into dossiers, separating current vs superseded state."""
         if note.action == "skip" or note.update_type == "skip":
@@ -1749,6 +1750,40 @@ class TopicConsolidatorV2:
                 if (max(claim.evidence_qa_ids, default=0) >= note.evidence_qa_id
                         or (old_ts and (not incoming_ts or incoming_ts < old_ts))):
                     return None
+
+        if proposal_verdict is not None:
+            v_outcome = str(getattr(proposal_verdict, "outcome", "") or "")
+            if not getattr(proposal_verdict, "allowed", False) or v_outcome in (
+                "reject", "keep_context_or_candidate", "preserve_conflict", "link_existing_experience"
+            ):
+                return target
+            if v_outcome == "append_support_source":
+                v_tid = str(getattr(proposal_verdict, "target_claim_id", "") or "")
+                for claim in target.current_claims:
+                    if claim.claim_id == v_tid:
+                        if note.evidence_qa_id > 0 and note.evidence_qa_id not in claim.evidence_qa_ids:
+                            claim.evidence_qa_ids.append(note.evidence_qa_id)
+                        claim.updated_at = note.timestamp or claim.updated_at
+                        break
+                return target
+            if v_outcome in ("record_misstatement_correction", "create_effective_version"):
+                v_tid = str(getattr(proposal_verdict, "target_claim_id", "") or "")
+                v_eff = getattr(proposal_verdict, "effective_at", None)
+                v_reason = str(getattr(proposal_verdict, "supersede_reason", "") or note.reason)
+                note = Phase1Note(
+                    action=note.action,
+                    target_topic_id=note.target_topic_id,
+                    topic_title=note.topic_title,
+                    update_type="correct" if v_outcome == "record_misstatement_correction" else "evolve",
+                    claim_text=note.claim_text,
+                    replaces_text=note.replaces_text,
+                    reason=v_reason,
+                    keywords=note.keywords,
+                    evidence_qa_id=note.evidence_qa_id,
+                    timestamp=note.timestamp,
+                    replaces_claim_ids=(v_tid,) if v_tid else note.replaces_claim_ids,
+                    effective_at=str(v_eff or ""),
+                )
 
         if note.evidence_qa_id > target.last_evidence_qa_id:
             target.last_evidence_qa_id = note.evidence_qa_id
@@ -4754,9 +4789,20 @@ def query_topic_claims_timeline(
     known_at: str | None = None,
     state_dir: str | Path | None = None,
     include_user_quotes: bool = False,
+    read_context: Any = None,
 ) -> dict[str, Any]:
     """Query Topic V2 claims temporally by ``as_of`` or ``[from_ts, to_ts]``."""
     from .active_memory_store import AS_OF_BASES, ERR_INVALID_REQUEST, _parse_as_of
+    from .memory_scope import limits_recall
+    from .revision_guard import is_misstatement_reason
+
+    if read_context is not None and limits_recall(read_context):
+        return {
+            "success": False,
+            "error_code": "SCOPE_UNAUTHORIZED",
+            "error": "unauthorized historical topic read",
+            "claims": [],
+        }
 
     tid = str(topic_id or "").strip().removeprefix("topic_")
     if not tid:
@@ -4915,6 +4961,7 @@ def query_topic_claims_timeline(
                 "effective_at": entry["effective_at"],
                 "status": "superseded" if was_retired else "active",
                 "replaced_by_claim_id": entry["replaced_by_claim_id"] if was_retired else "",
+                "supersede_reason": entry["supersede_reason"] if was_retired else "",
             })
         entries = visible
         by_cid = {entry["claim_id"]: entry for entry in visible}
@@ -4956,7 +5003,14 @@ def query_topic_claims_timeline(
         sup_before: list[dict[str, Any]] = []
         future: list[dict[str, Any]] = []
         indet: list[dict[str, Any]] = []
+        misstated: list[dict[str, Any]] = []
         for e in entries:
+            if e.get("kind") == "legacy_seed":
+                indet.append(e)
+                continue
+            if e.get("status") == "superseded" and is_misstatement_reason(e.get("supersede_reason", "")):
+                misstated.append(e)
+                continue
             start, end, is_indet = _window_for(e)
             if start is not None and start > as_of_dt:
                 future.append(e)
@@ -4972,12 +5026,16 @@ def query_topic_claims_timeline(
             "superseded_before_as_of": sup_before,
             "future_claims": future,
             "indeterminate_claims": indet,
+            "misstated_claims": misstated,
         })
     elif from_dt is not None and to_dt is not None:
         in_iv: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
         indet_iv: list[dict[str, Any]] = []
         for e in entries:
+            if e.get("kind") == "legacy_seed":
+                indet_iv.append(e)
+                continue
             start, end, is_indet = _window_for(e)
             if start is not None and start > to_dt:
                 continue

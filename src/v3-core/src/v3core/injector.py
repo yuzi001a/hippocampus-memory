@@ -503,7 +503,18 @@ class MemoryInjector:
             )
             if cp_id == last_id:
                 return "", ""
+            from .derived_invalidation import DERIVED_KIND_TOPIC
+            from .derived_suppression import read_suppression
+            from .revision_guard import filter_stale_checkpoint
             from .session_checkpoint import SessionCheckpoint
+
+            pg_store = getattr(self._core, "pg", None) or getattr(self._core, "_pg", None)
+            if pg_store is not None:
+                sup = read_suppression(pg_store, DERIVED_KIND_TOPIC)
+                if not sup.degraded and sup.ids:
+                    is_stale, _ = filter_stale_checkpoint(raw, invalidated_topic_ids=sup.ids)
+                    if is_stale:
+                        return "", ""
 
             block = SessionCheckpoint.from_dict(raw).format_context_block(max_chars=1800)
             return (cp_id, block) if block else ("", "")

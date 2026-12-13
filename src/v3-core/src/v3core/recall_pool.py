@@ -5261,7 +5261,9 @@ def _recall_pool_impl(
         try:
             from .claim_recall import enrich_topic_hits_with_claims
 
-            enrich_topic_hits_with_claims(query, final, pg, deadline=deadline)
+            enrich_topic_hits_with_claims(
+                query, final, pg, deadline=deadline, read_context=read_context
+            )
         except PrefetchDeadlineExceeded:
             raise
         except Exception as _ce_exc:

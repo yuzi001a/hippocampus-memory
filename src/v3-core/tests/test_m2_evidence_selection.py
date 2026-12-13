@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+_CORE_ROOT = str(Path(__file__).resolve().parents[1])
+if _CORE_ROOT not in sys.path:
+    sys.path.insert(0, _CORE_ROOT)
 
 from eval.m2_evidence_eval import format_markdown_report, run_m2_evaluation
 from v3core import V3Core

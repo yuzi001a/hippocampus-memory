@@ -298,6 +298,7 @@ jobs:
               tests/test_m1_write_attribution.py \
               tests/test_m1_isolation_matrix.py \
               tests/test_m2_evidence_selection.py \
+              tests/test_m3_revision_and_temporal.py \
               tests/test_continuity_trajectory.py \
               tests/test_yin_continuity.py \
               tests/test_observer_e1_decoupling_and_gateway.py \
@@ -480,7 +481,8 @@ jobs:
               tests/test_topic_v2_pg_integration.py \
               tests/test_observer_e1_pg_integration.py \
               tests/test_m1_provenance_pg_integration.py \
-              tests/test_m2_pg_integration.py
+              tests/test_m2_pg_integration.py \
+              tests/test_m3_pg_integration.py
 
   cross-platform-packaging:
     name: packaging-smoke (${{ matrix.os }})
