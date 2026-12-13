@@ -24,7 +24,16 @@ from .memory_scope import (
     read_context_cache_key,
     recall_read_context,
 )
-from .config_model import resolve_scoped_qa_recall
+from .config_model import resolve_m2_option, resolve_scoped_qa_recall
+from .evidence_selection import (
+    EvidenceCandidate,
+    PgBoundedComplementProvider,
+    build_rerank_window,
+    fetch_bounded_complements,
+    hit_provenance_tuple,
+    run_shadow_comparison,
+    select_effective_evidence,
+)
 from ._deadline import (
     PrefetchDeadline,
     PrefetchDeadlineExceeded,
@@ -411,6 +420,8 @@ def _rerank(
     deadline=None,
     on_input=None,
     on_result=None,
+    on_window=None,
+    window_builder=None,
     candidates: list[RecallHit] | None = None,
 ):
     """Re-rank a bounded candidate list via cross-encoder.
@@ -459,9 +470,29 @@ def _rerank(
         from .rerank import rerank as _rerank_api
         # 2026-08-08: rerank 输入用全文 (content 优先), 不再截 200 字 —
         # rerank 只看 200 字会导致长文档相关性误判 (主体被忽略)
-        documents = [(h.content or h.content_preview or h.title) for h in shortlist]
-        # rerank API 单文档长度限制保护 (一般 512-2048 token), 超长截到 2000 字符
-        documents = [d[:2000] for d in documents]
+        raw_docs = [(h.content or h.content_preview or h.title) for h in shortlist]
+        documents = []
+        for position, (cand, full_doc) in enumerate(zip(shortlist, raw_docs), start=1):
+            full_str = str(full_doc or "")
+            if callable(window_builder):
+                win = window_builder(full_str, query, max_chars=2000)
+                doc_text = win.text[:2000]
+                full_len = win.full_len
+                clipped = win.clipped
+                span = (win.start, win.end)
+                strategy = win.strategy
+            else:
+                doc_text = full_str[:2000]
+                full_len = len(full_str)
+                clipped = full_len > 2000
+                span = (0, len(doc_text))
+                strategy = "head_2000" if clipped else "full"
+            documents.append(doc_text)
+            if callable(on_window):
+                try:
+                    on_window(position, cand, full_len, len(doc_text), clipped, span, strategy)
+                except Exception:
+                    pass
         if callable(on_input):
             for position, candidate in enumerate(shortlist, start=1):
                 try:
@@ -4922,6 +4953,11 @@ def _recall_pool_impl(
     # limit cut) is unchanged.
     scored.sort(key=lambda x: (-x.rrf_score, _stable_identity_key(x)))
 
+    _demoted_sids = (
+        set(_tv2_guard_info.get("demoted_sids") or ())
+        if isinstance(_tv2_guard_info, dict)
+        else set()
+    )
     if trace is not None:
         try:
             for _i, _h in enumerate(scored):
@@ -4932,6 +4968,18 @@ def _recall_pool_impl(
                     pre_fusion_position=_pre_fusion_positions.get(_h.source_id),
                     post_fusion_position=_i + 1,
                     fusion_score=_h.rrf_score,
+                )
+                _fam, _src_st, _val_st, _sc_st = hit_provenance_tuple(
+                    _h, demoted_sids=_demoted_sids
+                )
+                _probe(
+                    trace,
+                    'candidate_status',
+                    _h.source_id,
+                    source_family=_fam,
+                    source_status=_src_st,
+                    validity_status=_val_st,
+                    scope_status=_sc_st,
                 )
         except Exception:
             pass
@@ -4953,7 +5001,12 @@ def _recall_pool_impl(
             and passage.kind == "active_memory"
             and _EXPLICIT_PASSAGE_RERANK_MIN_COSINE <= passage.cosine <= 1.0
         )
-        if rerank_top_n > 1 and strong_passage and all(h is not passage for h in rerank_candidates):
+        if (
+            resolve_m2_option(config, "m2_last_slot_rerank", True)
+            and rerank_top_n > 1
+            and strong_passage
+            and all(h is not passage for h in rerank_candidates)
+        ):
             # Give the best explicit passage one chance to compete for its
             # final position. Keep the fused ranking available for fallback.
             proposed = rerank_candidates[:-1] + [passage]
@@ -4982,6 +5035,18 @@ def _recall_pool_impl(
                     score=score,
                 )
 
+            def _trace_rerank_window(position, candidate, full_len, doc_len, clipped, span, strategy):
+                _probe(
+                    trace,
+                    "rerank_window",
+                    candidate.source_id,
+                    doc_len=doc_len,
+                    full_len=full_len,
+                    clipped=clipped,
+                    window_span=span,
+                    strategy=strategy,
+                )
+
             try:
                 _rerank_parameters = inspect.signature(_rerank).parameters
                 _supports_trace_callbacks = (
@@ -4997,7 +5062,10 @@ def _recall_pool_impl(
                 _rerank_kwargs.update(
                     on_input=_trace_rerank_input,
                     on_result=_trace_rerank_result,
+                    on_window=_trace_rerank_window,
                 )
+        if resolve_m2_option(config, "m2_rerank_window", False):
+            _rerank_kwargs["window_builder"] = build_rerank_window
         if deadline is not None:
             _rerank_kwargs["deadline"] = deadline
         ranked = _rerank(
@@ -5019,7 +5087,12 @@ def _recall_pool_impl(
             except Exception as _tv2_post_exc:
                 logger.debug("topic_v2 post-rerank guard failed (skipped): %s", _safe_err(_tv2_post_exc)[:120])
 
-        if injection_passages is not None and read_context is None and strong_passage:
+        if (
+            resolve_m2_option(config, "m2_extra_injection_passage", True)
+            and injection_passages is not None
+            and read_context is None
+            and strong_passage
+        ):
             extra = _extra_injection_passage(ranked, limit, passage)
             if extra is not None:
                 injection_passages.append(extra)
@@ -5055,7 +5128,89 @@ def _recall_pool_impl(
         except Exception:
             pass
 
+    if trace is not None and resolve_m2_option(config, "m2_shadow_mode", False):
+        try:
+            _shadow_summary = run_shadow_comparison(
+                ranked,
+                query=query,
+                limit=limit,
+                rerank_top_n=rerank_top_n or 30,
+                rerank_window=True,
+                dedupe_sources=True,
+                demoted_sids=_demoted_sids,
+            )
+            _probe(trace, "shadow_diff", "m2_shadow", _shadow_summary)
+        except Exception:
+            pass
+
+    if resolve_m2_option(config, "m2_source_dedupe", False) and ranked:
+        try:
+            _ev_cands = []
+            for _h in ranked:
+                _fam, _src_st, _val_st, _sc_st = hit_provenance_tuple(
+                    _h, demoted_sids=_demoted_sids
+                )
+                _rr = getattr(_h, "rerank_score", None)
+                _ev_cands.append(
+                    EvidenceCandidate(
+                        source_id=_h.source_id,
+                        kind=_h.kind,
+                        content=str(_h.content or _h.content_preview or ""),
+                        score=float(_h.rrf_score or 0.0),
+                        rerank_score=float(_rr) if _rr is not None else None,
+                        source_family=_fam,
+                        source_status=_src_st,
+                        part_key=_h.source_id,
+                        validity_status=_val_st,
+                        scope_status=_sc_st,
+                        is_authoritative=(_h.kind in ("qa", "active_memory")),
+                        payload=_h,
+                    )
+                )
+            _sel_out = select_effective_evidence(
+                _ev_cands, limit=len(_ev_cands), dedupe_sources=True, suppress_stale=False
+            )
+            for _dropped_cand, _drop_reason in _sel_out.dropped:
+                if _drop_reason == "same_source_duplicate":
+                    _probe(trace, "drop", _dropped_cand.source_id, "DUPLICATE", stage="m2_source_dedupe")
+            ranked = [c.payload for c in _sel_out.selected if c.payload is not None]
+        except Exception:
+            pass
+
     final = ranked[:limit]
+    if resolve_m2_option(config, "m2_bounded_complement", False) and pg is not None and final:
+        try:
+            _comp_cands, _ = fetch_bounded_complements(
+                final,
+                reader=read_context,
+                provider=PgBoundedComplementProvider(pg, read_context),
+                max_hops=1,
+                max_complements=2,
+            )
+            for _cc in _comp_cands:
+                _comp_hit = RecallHit(
+                    source_id=_cc.source_id,
+                    title=_cc.title,
+                    content_preview=_cc.content[:300],
+                    content=_cc.content,
+                    category=_cc.kind,
+                    tags=[_cc.edge_kind],
+                    rrf_score=0.0,
+                    kind=_cc.kind,
+                    memory_scope=_cc.memory_scope,
+                )
+                final.append(_comp_hit)
+                _probe(
+                    trace,
+                    "candidate_status",
+                    _comp_hit.source_id,
+                    source_family=_cc.source_family,
+                    source_status="ok",
+                    validity_status=_cc.validity_status,
+                    scope_status="verified" if _cc.memory_scope is not None else "unscoped",
+                )
+        except Exception:
+            pass
     if _timings is not None:
         _timings["rerank_ms"] = (
             round((time.perf_counter() - _t_rr0) * 1000.0, 2)

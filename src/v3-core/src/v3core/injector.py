@@ -169,7 +169,7 @@ class MemoryInjector:
             context = getter(session_id)
         return context if hasattr(context, "injection_dedupe") else None
 
-    def build_context(self, query: str = "", session_id: str = "", *, deadline=None) -> str:
+    def build_context(self, query: str = "", session_id: str = "", *, deadline=None, trace=None) -> str:
         """为当前 query 构建统一注入上下文（含总预算 + 首轮注入）。
 
         流程（设计 3.2）：
@@ -284,6 +284,8 @@ class MemoryInjector:
             }
             if deadline is not None:
                 recall_kwargs["deadline"] = deadline
+            if trace is not None:
+                recall_kwargs["trace"] = trace
             try:
                 recall = self._get_recall(query, **recall_kwargs)
             except PrefetchDeadlineExceeded:
@@ -422,7 +424,35 @@ class MemoryInjector:
                 context.injection_dedupe["first_round_done"] = True
             else:
                 self._first_round_done.add(session_id)
-        return "\n\n".join(chosen)
+        final_text = "\n\n".join(chosen)
+        if trace is not None:
+            shift_fn = getattr(trace, "shift_injection_offsets", None)
+            inj_pos_fn = getattr(trace, "injection_position", None)
+            off = 0
+            for idx, part in enumerate(chosen):
+                if idx > 0:
+                    off += sep_len
+                if recall and part == recall:
+                    if callable(shift_fn) and off > 0:
+                        try:
+                            shift_fn(off)
+                        except Exception:
+                            pass
+                elif callable(inj_pos_fn):
+                    if part == identity:
+                        ukind = "identity"
+                    elif part == situation:
+                        ukind = "situation"
+                    elif checkpoint_block and part == checkpoint_block:
+                        ukind = "checkpoint"
+                    else:
+                        ukind = "first_round"
+                    try:
+                        inj_pos_fn(ukind, position=0, char_offset=off, char_len=len(part), unit_kind=ukind)
+                    except Exception:
+                        pass
+                off += len(part)
+        return final_text
 
     def _order_parts(
         self, identity: str, situation: str, recall: str, first_round_block: str,
@@ -694,7 +724,7 @@ class MemoryInjector:
         self._last_identity_injected = block
         return block
 
-    def _get_recall(self, query: str, session_id: str = "", max_chars: int | None = None, *, deadline=None) -> str:
+    def _get_recall(self, query: str, session_id: str = "", max_chars: int | None = None, *, deadline=None, trace=None) -> str:
         """获取事实回忆，并尽量把调用方上下文预算/会话传给旧实现。"""
         deadline = coerce_deadline(deadline)
         if deadline is not None:
@@ -708,6 +738,8 @@ class MemoryInjector:
                 kwargs["max_chars"] = int(max_chars)
             if deadline is not None:
                 kwargs["deadline"] = deadline
+            if trace is not None:
+                kwargs["trace"] = trace
 
             # 旧 V3Core 可能只支持其中一个 kwarg；先按真实签名过滤，
             # 避免 TypeError 后把两个上下文参数一起丢掉。

@@ -153,7 +153,10 @@ def resolve_dsn(args: argparse.Namespace) -> dict[str, Any]:
         parsed = _parse_dsn(env_dsn)
         for k in ("host", "port", "database", "user", "password"):
             cli_val = getattr(args, k, None)
-            if cli_val not in (None, ""):
+            if k == "port":
+                if cli_val not in (None, "", 0):
+                    parsed[k] = int(cli_val)
+            elif cli_val not in (None, ""):
                 parsed[k] = cli_val
     else:
         raise DSNSafetyError(

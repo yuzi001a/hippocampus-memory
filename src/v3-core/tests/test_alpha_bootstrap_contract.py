@@ -1353,3 +1353,27 @@ class TestBackupScript:
         out = capsys.readouterr().out.strip().splitlines()[-1]
         data = json.loads(out)
         assert data["status"] == "dry_run", f"out={out}"
+
+    def test_env_dsn_preserves_port_when_cli_port_omitted(
+        self, bootstrap_mod, backup_mod, monkeypatch
+    ):
+        env_dsn = "host=127.0.0.1 port=55441 dbname=testdb user=u password=pw"
+        monkeypatch.setenv("V3CORE_BOOTSTRAP_DSN", env_dsn)
+        b_args = argparse.Namespace(
+            dsn="", host="", port=0, database="", user="", password="", allow_production_dsn=False
+        )
+        assert bootstrap_mod.resolve_dsn(b_args)["port"] == 55441
+        b_override = argparse.Namespace(
+            dsn="", host="", port=55442, database="", user="", password="", allow_production_dsn=False
+        )
+        assert bootstrap_mod.resolve_dsn(b_override)["port"] == 55442
+
+        monkeypatch.setenv("V3CORE_BACKUP_DSN", env_dsn)
+        k_args = argparse.Namespace(
+            dsn="", host="", port=0, database="", user="", password="", allow_production_dsn=False
+        )
+        assert backup_mod.resolve_dsn(k_args)["port"] == 55441
+        k_override = argparse.Namespace(
+            dsn="", host="", port=55442, database="", user="", password="", allow_production_dsn=False
+        )
+        assert backup_mod.resolve_dsn(k_override)["port"] == 55442

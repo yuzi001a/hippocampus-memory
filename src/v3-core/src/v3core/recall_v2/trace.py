@@ -166,6 +166,20 @@ class CandidateSnapshot:
     rerank_input_position: Optional[int] = None
     rerank_provider_index: Optional[int] = None
     final_position: Optional[int] = None
+    # ----- M2 provenance, window & host-request injection telemetry (privacy-safe) -----
+    source_family: str = ""
+    source_status: str = ""
+    validity_status: str = ""
+    scope_status: str = ""
+    rerank_doc_len: Optional[int] = None
+    rerank_full_len: Optional[int] = None
+    rerank_clipped: bool = False
+    rerank_window_span: Optional[tuple[int, int]] = None
+    rerank_window_strategy: str = ""
+    injection_position: Optional[int] = None
+    injection_char_offset: Optional[int] = None
+    injection_char_len: Optional[int] = None
+    injection_unit_kind: str = ""
 
     @property
     def lane_vote_count(self) -> int:
@@ -224,6 +238,19 @@ class CandidateSnapshot:
             "rerank_input_position": self.rerank_input_position,
             "rerank_provider_index": self.rerank_provider_index,
             "final_position": self.final_position,
+            "source_family": self.source_family,
+            "source_status": self.source_status,
+            "validity_status": self.validity_status,
+            "scope_status": self.scope_status,
+            "rerank_doc_len": self.rerank_doc_len,
+            "rerank_full_len": self.rerank_full_len,
+            "rerank_clipped": bool(self.rerank_clipped),
+            "rerank_window_span": list(self.rerank_window_span) if self.rerank_window_span is not None else None,
+            "rerank_window_strategy": self.rerank_window_strategy,
+            "injection_position": self.injection_position,
+            "injection_char_offset": self.injection_char_offset,
+            "injection_char_len": self.injection_char_len,
+            "injection_unit_kind": self.injection_unit_kind,
             "text_reference": self.text_reference,
             "timestamp": self.timestamp,
             "scores": {
@@ -286,6 +313,8 @@ class RecallTrace:
         self.events: list[tuple[float, str, str]] = []
         self.stage_transitions: list[StageTransition] = []
         self.drop_events: list[DropEvent] = []
+        self.injection_layout: list[dict[str, Any]] = []
+        self.shadow_diffs: dict[str, dict[str, Any]] = {}
         # G6B CHAR_BUDGET dedupe set: tracks distinct
         # ``(candidate_id, code, stage)`` triples so ``record_drop`` does
         # not double-count duplicate CHAR_BUDGET probes.  Lives on the
@@ -692,6 +721,107 @@ class RecallTrace:
             except (TypeError, ValueError):
                 pass
 
+    def record_candidate_status(
+        self,
+        candidate_id: str,
+        *,
+        source_family: Optional[str] = None,
+        source_status: Optional[str] = None,
+        validity_status: Optional[str] = None,
+        scope_status: Optional[str] = None,
+    ) -> None:
+        """Record privacy-safe M2 provenance, validity & scope state."""
+        with self._lock:
+            snap = self.candidate_snapshots.get(candidate_id)
+            if snap is None:
+                raise KeyError(f"unknown candidate {candidate_id!r}")
+            if source_family is not None:
+                snap.source_family = str(source_family)
+            if source_status is not None:
+                snap.source_status = str(source_status)
+            if validity_status is not None:
+                snap.validity_status = str(validity_status)
+            if scope_status is not None:
+                snap.scope_status = str(scope_status)
+
+    def record_rerank_window(
+        self,
+        candidate_id: str,
+        *,
+        doc_len: Any = None,
+        full_len: Any = None,
+        clipped: Any = None,
+        window_span: Optional[tuple[int, int]] = None,
+        strategy: Optional[str] = None,
+    ) -> None:
+        """Record what slice length & span reached the reranker."""
+        with self._lock:
+            snap = self.candidate_snapshots.get(candidate_id)
+            if snap is None:
+                raise KeyError(f"unknown candidate {candidate_id!r}")
+            if doc_len is not None:
+                snap.rerank_doc_len = int(doc_len)
+            if full_len is not None:
+                snap.rerank_full_len = int(full_len)
+            if clipped is not None:
+                snap.rerank_clipped = bool(clipped)
+            if window_span is not None and len(window_span) == 2:
+                snap.rerank_window_span = (int(window_span[0]), int(window_span[1]))
+            if strategy is not None:
+                snap.rerank_window_strategy = str(strategy)
+
+    def record_injection_position(
+        self,
+        unit_id: str,
+        *,
+        position: int,
+        char_offset: int,
+        char_len: int,
+        unit_kind: str = "",
+    ) -> None:
+        """Record exact 1-based position and character span in the injected request."""
+        with self._lock:
+            pos = int(position)
+            off = max(0, int(char_offset))
+            clen = max(0, int(char_len))
+            ukind = str(unit_kind or "")
+            self.injection_layout.append(
+                {
+                    "unit_id": str(unit_id or ""),
+                    "unit_kind": ukind,
+                    "position": pos,
+                    "char_offset": off,
+                    "char_len": clen,
+                }
+            )
+            snap = self.candidate_snapshots.get(str(unit_id or ""))
+            if snap is not None:
+                snap.injection_position = pos
+                snap.injection_char_offset = off
+                snap.injection_char_len = clen
+                if ukind:
+                    snap.injection_unit_kind = ukind
+
+    def shift_injection_offsets(self, delta: int, *, unit_ids: set[str] | None = None) -> None:
+        """Shift recorded recall injection offsets when placed after host prefix blocks."""
+        d = int(delta)
+        if d == 0:
+            return
+        with self._lock:
+            for item in self.injection_layout:
+                if unit_ids is None or item.get("unit_id") in unit_ids:
+                    item["char_offset"] = max(0, int(item.get("char_offset", 0)) + d)
+            for uid, snap in self.candidate_snapshots.items():
+                if snap.injection_char_offset is not None and (unit_ids is None or uid in unit_ids):
+                    snap.injection_char_offset = max(0, int(snap.injection_char_offset) + d)
+
+    def record_shadow_diff(self, name: str, summary: dict[str, Any]) -> None:
+        """Record a privacy-safe shadow comparison summary."""
+        if not name or not isinstance(summary, dict):
+            return
+        with self._lock:
+            self.shadow_diffs[str(name)] = safe_metadata(summary, include_content=False)
+
     def record_event(self, kind: str, note: str = "") -> None:
         if not kind:
             return
@@ -780,6 +910,8 @@ class RecallTrace:
                 "injection_summary": (
                     self.injection_summary.to_dict() if self.injection_summary is not None else None
                 ),
+                "injection_layout": [dict(item) for item in self.injection_layout],
+                "shadow_diffs": {k: dict(v) for k, v in self.shadow_diffs.items()},
                 "warnings": list(self.warnings),
                 "errors": list(self.errors),
                 "timed_out": self.timed_out,
