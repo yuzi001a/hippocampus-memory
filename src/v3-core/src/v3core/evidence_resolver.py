@@ -397,7 +397,7 @@ def _resolve_qas_map(
         invalidated = {int(r[0]) for r in cur.fetchall() if r and r[0] is not None}
 
     stream_hits: dict[int, list[SourceRef]] = {}
-    qa_siblings: dict[int, set[int]] = {}
+    ambiguous_stream_ids: set[int] = set()
     if caps["conversation_stream"] and caps["conversation_stream.host"] and caps["conversation_stream.event_id"]:
         sel = _canonical_stream_select(caps)
         cur.execute(
@@ -419,20 +419,31 @@ def _resolve_qas_map(
             qid = int(r[0])
             stream_hits.setdefault(qid, []).append(_stream_ref(r[1:]))
 
-        source_ids = sorted({str(r[1] or "") for r in qa_rows.values() if r[1]})
-        if source_ids:
+        user_stream_ids = sorted(
+            {
+                h.stream_id
+                for hits in stream_hits.values()
+                for h in hits
+                if h.role == "user"
+            }
+        )
+        if user_stream_ids:
             cur.execute(
                 """
-                SELECT source_id, array_agg(id)
-                  FROM public.qa_pairs
-                 WHERE source_id = ANY(%s)
-                 GROUP BY source_id
+                SELECT s.id
+                  FROM public.conversation_stream s
+                  JOIN public.qa_pairs q
+                    ON q.source_id IN (
+                         'qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+                         'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id
+                    )
+                 WHERE s.id = ANY(%s)
+                 GROUP BY s.id
+                HAVING COUNT(DISTINCT q.id) > 1
                 """,
-                (source_ids,),
+                (user_stream_ids,),
             )
-            by_sid = {str(r[0]): {int(x) for x in (r[1] or [])} for r in cur.fetchall()}
-            for qid, row in qa_rows.items():
-                qa_siblings[qid] = by_sid.get(str(row[1] or ""), {qid})
+            ambiguous_stream_ids = {int(r[0]) for r in cur.fetchall()}
 
         # Resolve assistant merged_event_ids when canonical user host is known.
         asst_keys: list[tuple[int, str, str, str]] = []
@@ -479,10 +490,12 @@ def _resolve_qas_map(
         fmt = classify_qa_source_id(source_id, session_id)
         hits = stream_hits.get(qid) or []
         user_hits = [h for h in hits if h.role == "user"]
-        siblings = qa_siblings.get(qid) or {qid}
+        is_ambig = len(user_hits) > 1 or any(
+            h.stream_id in ambiguous_stream_ids for h in user_hits
+        )
         if fmt == "missing":
             status, reason = NO_SOURCE, "missing_qa_source_id"
-        elif len(user_hits) > 1 or len(siblings) > 1:
+        elif is_ambig:
             status, reason = SOURCE_AMBIGUOUS, "ambiguous_qa_stream_mapping"
         elif len(user_hits) == 1:
             status, reason = RESOLVE_OK, fmt
@@ -761,7 +774,10 @@ def _resolve_explicit_memories(
         else:
             validity = "active"
 
-        scoped_ok = scope_attr.status in (SCOPE_VERIFIED, SCOPE_LEGACY_UNSCOPED)
+        source_bad = source_status in (SOURCE_AMBIGUOUS, SOURCE_IDENTITY_CONFLICT)
+        scoped_ok = (
+            scope_attr.status in (SCOPE_VERIFIED, SCOPE_LEGACY_UNSCOPED)
+        ) and not source_bad
         egress_ok = scoped_ok and scope_attr.scope == "global"
         out[mid] = ResolvedEvidence(
             artifact_kind="explicit_memory",
@@ -1306,8 +1322,8 @@ def _audit_conversation_stream(cur: Any, caps: dict[str, bool]) -> dict[str, Any
                {ss_expr},
                COUNT(*) FILTER (WHERE role = 'user'),
                COUNT(*) FILTER (WHERE role = 'assistant'),
-               COUNT(*) FILTER (WHERE role LIKE 'host_event:%%'),
-               COUNT(*) FILTER (WHERE role IS NULL OR (role NOT IN ('user', 'assistant') AND role NOT LIKE 'host_event:%%'))
+               COUNT(*) FILTER (WHERE LEFT(COALESCE(role, ''), 11) = 'host_event:'),
+               COUNT(*) FILTER (WHERE role IS NULL OR (role NOT IN ('user', 'assistant') AND LEFT(COALESCE(role, ''), 11) <> 'host_event:'))
           FROM public.conversation_stream
         """,
         params,
@@ -1397,9 +1413,23 @@ def _audit_qa_pairs(cur: Any, caps: dict[str, bool]) -> dict[str, Any] | None:
     if caps["conversation_stream"] and caps["conversation_stream.host"] and caps["conversation_stream.event_id"]:
         cur.execute(
             f"""
-            WITH matches AS (
+            WITH ambiguous_streams AS (
+                SELECT s.id
+                  FROM public.conversation_stream s
+                  JOIN public.qa_pairs q
+                    ON s.role = 'user'
+                   AND {_CANONICAL_STREAM_MATCH_SQL}
+                   AND q.source_id IN (
+                        'qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+                        'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id
+                   )
+                 GROUP BY s.id
+                HAVING COUNT(DISTINCT q.id) > 1
+            ),
+            matches AS (
                 SELECT q.id,
-                       COUNT(s.id) FILTER (WHERE s.role = 'user') AS user_hits
+                       COUNT(s.id) FILTER (WHERE s.role = 'user') AS user_hits,
+                       COALESCE(bool_or(a.id IS NOT NULL), FALSE) AS is_ambig
                   FROM public.qa_pairs q
                   LEFT JOIN public.conversation_stream s
                     ON s.role = 'user'
@@ -1408,21 +1438,14 @@ def _audit_qa_pairs(cur: Any, caps: dict[str, bool]) -> dict[str, Any] | None:
                         'qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
                         'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id
                    )
+                  LEFT JOIN ambiguous_streams a ON a.id = s.id
                  GROUP BY q.id
-            ),
-            dup_sid AS (
-                SELECT source_id
-                  FROM public.qa_pairs
-                 WHERE btrim(COALESCE(source_id, '')) <> ''
-                 GROUP BY source_id
-                HAVING COUNT(*) > 1
             )
-            SELECT COUNT(*) FILTER (WHERE m.user_hits = 1 AND d.source_id IS NULL),
-                   COUNT(*) FILTER (WHERE m.user_hits > 1 OR (m.user_hits >= 1 AND d.source_id IS NOT NULL)),
+            SELECT COUNT(*) FILTER (WHERE m.user_hits = 1 AND NOT m.is_ambig),
+                   COUNT(*) FILTER (WHERE m.user_hits > 1 OR (m.user_hits >= 1 AND m.is_ambig)),
                    COUNT(*) FILTER (WHERE m.user_hits = 0 AND btrim(COALESCE(q.source_id, '')) <> '')
               FROM matches m
               JOIN public.qa_pairs q ON q.id = m.id
-              LEFT JOIN dup_sid d ON d.source_id = q.source_id
             """
         )
         resolvable, ambiguous, unmapped = [int(x) for x in cur.fetchone()]
@@ -1477,17 +1500,21 @@ def _audit_deliveries(cur: Any, caps: dict[str, bool]) -> dict[str, Any] | None:
         }
     stream_counts: dict[tuple[str, str, str], int] = {}
     if caps["conversation_stream"] and caps["conversation_stream.host"] and caps["conversation_stream.event_id"]:
-        cur.execute(
-            """
-            SELECT host, session_id, event_id, COUNT(*)
-              FROM public.conversation_stream
-             WHERE btrim(COALESCE(host, '')) <> ''
-               AND btrim(COALESCE(session_id, '')) <> ''
-               AND btrim(COALESCE(event_id, '')) <> ''
-             GROUP BY host, session_id, event_id
-            """
-        )
-        stream_counts = {(str(h), str(s), str(e)): int(c) for h, s, e, c in cur.fetchall()}
+        hosts = sorted({str(r[1] or "") for r in rows if r[1]})
+        sessions = sorted({str(r[2] or "") for r in rows if r[2]})
+        if hosts and sessions:
+            cur.execute(
+                """
+                SELECT host, session_id, event_id, COUNT(*)
+                  FROM public.conversation_stream
+                 WHERE host = ANY(%s)
+                   AND session_id = ANY(%s)
+                   AND btrim(COALESCE(event_id, '')) <> ''
+                 GROUP BY host, session_id, event_id
+                """,
+                (hosts, sessions),
+            )
+            stream_counts = {(str(h), str(s), str(e)): int(c) for h, s, e, c in cur.fetchall()}
 
     trig_ok = all_ok = partial_ok = unmapped = no_ev = 0
     for _, host, sess, trig, ev_ids in rows:
@@ -1781,9 +1808,17 @@ def _audit_yin(cur: Any, caps: dict[str, bool]) -> dict[str, Any] | None:
             found = {int(r[0]): (str(r[1]), str(r[2]), str(r[3])) for r in cur.fetchall()}
             tids = sorted({v[0] for v in found.values()})
             heads = _rev._heads(cur, tids) if tids else {}
+            claim_status: dict[tuple[str, str], str] = {}
+            if tids and caps["topic_claims"]:
+                cur.execute(
+                    "SELECT topic_id, claim_id, status FROM public.topic_claims WHERE topic_id = ANY(%s)",
+                    (tids,),
+                )
+                claim_status = {(str(t), str(c)): str(st or "") for t, c, st in cur.fetchall()}
             for rid in all_refs:
                 item = found.get(rid)
-                if item and heads.get((item[0], item[1])) == (rid, item[2]):
+                cst = claim_status.get((item[0], item[1]), "active") if item else ""
+                if item and cst == "active" and heads.get((item[0], item[1])) == (rid, item[2]):
                     valid_cites += 1
                 else:
                     invalid_cites += 1
@@ -1833,8 +1868,16 @@ def _audit_yin_paragraphs(cur: Any, caps: dict[str, bool]) -> dict[str, Any] | N
         found = {int(r[0]): (str(r[1]), str(r[2]), str(r[3])) for r in cur.fetchall()}
         tids = sorted({v[0] for v in found.values()})
         heads = _rev._heads(cur, tids) if tids else {}
+        claim_status: dict[tuple[str, str], str] = {}
+        if tids and caps["topic_claims"]:
+            cur.execute(
+                "SELECT topic_id, claim_id, status FROM public.topic_claims WHERE topic_id = ANY(%s)",
+                (tids,),
+            )
+            claim_status = {(str(t), str(c)): str(st or "") for t, c, st in cur.fetchall()}
         for rid, item in found.items():
-            if heads.get((item[0], item[1])) == (rid, item[2]):
+            cst = claim_status.get((item[0], item[1]), "active")
+            if cst == "active" and heads.get((item[0], item[1])) == (rid, item[2]):
                 valid_set.add(rid)
 
     for refs in row_refs:

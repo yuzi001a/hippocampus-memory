@@ -178,8 +178,17 @@ def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
                     """,
                     (_PREFIX + "s2", f"{secret_marker} leg", now),
                 )
+                # Canonical user row shared by both qa_sync and qa_import (ambiguous dual-QA)
+                cur.execute(
+                    """
+                    INSERT INTO public.conversation_stream
+                        (session_id, role, content, host, event_id, session_source, timestamp)
+                    VALUES (%s, 'user', %s, 'pi', 'ev_u_amb', 'tui', %s)
+                    """,
+                    (_PREFIX + "s1", f"{secret_marker} amb", now),
+                )
 
-                # 2. qa_pairs: canonical sync (with merged_event_ids), canonical import, legacy unmapped
+                # 2. qa_pairs: canonical sync (with merged_event_ids), canonical import, legacy unmapped, dual-QA ambiguous
                 cur.execute(
                     """
                     INSERT INTO public.qa_pairs
@@ -219,6 +228,28 @@ def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
                     (f"qa_sync/{_PREFIX}s2/1/ev_leg", _PREFIX + "s2", now),
                 )
                 qa_leg_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    """
+                    INSERT INTO public.qa_pairs
+                        (source_id, session_id, turn_id, question, answer, timestamp)
+                    VALUES (%s, %s, 1, 'q_amb_sync', 'ans_amb', %s)
+                    RETURNING id
+                    """,
+                    (f"qa_sync/pi/{_PREFIX}s1/ev_u_amb", _PREFIX + "s1", now),
+                )
+                qa_amb_sync_id = int(cur.fetchone()[0])
+
+                cur.execute(
+                    """
+                    INSERT INTO public.qa_pairs
+                        (source_id, session_id, turn_id, question, answer, timestamp)
+                    VALUES (%s, %s, 1, 'q_amb_imp', 'ans_amb', %s)
+                    RETURNING id
+                    """,
+                    (f"qa_import/pi/{_PREFIX}s1/ev_u_amb", _PREFIX + "s1", now),
+                )
+                qa_amb_imp_id = int(cur.fetchone()[0])
 
                 # 3. assistant_deliveries: one fully verified, one partial
                 deliv_ok = f"delivery/pi/{_PREFIX}s1/ev_b1"
@@ -373,12 +404,14 @@ def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
                         f"qa_{qa_sync_id}",
                         f"qa_{qa_import_id}",
                         f"qa_{qa_leg_id}",
+                        f"qa_{qa_amb_sync_id}",
+                        f"qa_{qa_amb_imp_id}",
                         deliv_ok,
                         deliv_partial,
-                        _PREFIX + "mem_proj",
-                        _PREFIX + "mem_lcorr",
-                        _PREFIX + "mem_inv",
-                        _PREFIX + "mem_conf",
+                        ("explicit_memory", _PREFIX + "mem_proj"),
+                        ("explicit_memory", _PREFIX + "mem_lcorr"),
+                        ("explicit_memory", _PREFIX + "mem_inv"),
+                        ("explicit_memory", _PREFIX + "mem_conf"),
                         ("claim", _PREFIX + "c_ok"),
                         ("claim", _PREFIX + "c_seed"),
                         ("claim", _PREFIX + "c_dang"),
@@ -392,6 +425,8 @@ def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
             assert {"user", "assistant"} <= set(by_id[("qa", str(qa_sync_id))].roles)
             assert by_id[("qa", str(qa_import_id))].source_status == er.RESOLVE_OK
             assert by_id[("qa", str(qa_leg_id))].source_status == er.SOURCE_NOT_MAPPED
+            assert by_id[("qa", str(qa_amb_sync_id))].source_status == er.SOURCE_AMBIGUOUS
+            assert by_id[("qa", str(qa_amb_imp_id))].source_status == er.SOURCE_AMBIGUOUS
             assert by_id[("assistant_delivery", deliv_ok)].source_status == er.RESOLVE_OK
             assert by_id[("assistant_delivery", deliv_partial)].source_status == er.RESOLVE_PARTIAL
             assert by_id[("explicit_memory", _PREFIX + "mem_proj")].scoped_read_allowed is True
@@ -399,6 +434,8 @@ def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
             assert by_id[("explicit_memory", _PREFIX + "mem_lcorr")].scoped_read_allowed is False
             assert by_id[("explicit_memory", _PREFIX + "mem_inv")].scoped_read_allowed is False
             assert by_id[("explicit_memory", _PREFIX + "mem_conf")].source_status == er.SOURCE_IDENTITY_CONFLICT
+            assert by_id[("explicit_memory", _PREFIX + "mem_conf")].scoped_read_allowed is False
+            assert by_id[("explicit_memory", _PREFIX + "mem_conf")].egress_allowed is False
             assert by_id[("topic_claim", _PREFIX + "c_ok")].source_status == er.RESOLVE_OK
             assert by_id[("topic_claim", _PREFIX + "c_seed")].source_status == er.NO_SOURCE
             assert by_id[("topic_claim", _PREFIX + "c_dang")].source_status == er.SOURCE_NOT_MAPPED
@@ -412,6 +449,7 @@ def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
             assert _PREFIX not in dumped
             assert report["materials"]["conversation_stream"]["cross_host_session_id_collisions"] >= 1
             assert report["materials"]["qa_pairs"]["stream_resolution"]["resolvable"] >= 2
+            assert report["materials"]["qa_pairs"]["stream_resolution"]["ambiguous"] >= 2
             assert report["materials"]["explicit_memories"]["scope_attribution"]["verified"] >= 1
             assert report["materials"]["explicit_memories"]["source_resolution"]["source_identity_conflict"] >= 1
             assert report["materials"]["topic_claims"]["with_dangling_qa"] >= 1

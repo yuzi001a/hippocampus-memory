@@ -136,8 +136,8 @@ def test_resolve_batch_preserves_order_and_handles_explicit_memory_conflicts():
             return [(10, "qa_sync/pi/s1/e0", "s1", "ok", now, []), (11, "qa_sync/pi/s1/e1", "s1", "ok", now, [])]
         if "FROM public.derived_memory_invalidations" in sql:
             return []
-        if "GROUP BY source_id" in sql:
-            return [("qa_sync/pi/s1/e0", [10]), ("qa_sync/pi/s1/e1", [11])]
+        if "HAVING COUNT(DISTINCT q.id) > 1" in sql:
+            return []
         if "FROM public.observation_notes" in sql:
             return [(5, "v1", True, now)]
         return []
@@ -150,7 +150,8 @@ def test_resolve_batch_preserves_order_and_handles_explicit_memory_conflicts():
 
     c_res, n_res, b_res, p_res = out
     assert c_res.source_status == er.SOURCE_IDENTITY_CONFLICT
-    assert c_res.egress_allowed is True
+    assert c_res.scoped_read_allowed is False
+    assert c_res.egress_allowed is False
     assert n_res.source_status == er.RESOLVE_PARTIAL
     assert n_res.reason == "coarse_qa_range"
     assert n_res.scoped_read_allowed is False
