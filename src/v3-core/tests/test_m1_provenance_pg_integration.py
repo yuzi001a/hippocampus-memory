@@ -64,6 +64,25 @@ from v3core import evidence_resolver as er  # noqa: E402
 _PREFIX = "m1prov_"
 
 
+def _resolve_real_connect():
+    try:
+        from psycopg2._psycopg import connect as _real_connect  # type: ignore
+
+        return _real_connect
+    except Exception:
+        pass
+    try:
+        from psycopg2._psycopg import _connect as _real_connect  # type: ignore
+
+        return _real_connect
+    except Exception:
+        pass
+    return psycopg2.connect
+
+
+_REAL_CONNECT = _resolve_real_connect()
+
+
 def _cleanup(conn) -> None:
     with conn.cursor() as cur:
         cur.execute("DELETE FROM public.yin_topic_revisions WHERE topic_id LIKE %s", (_PREFIX + "%",))
@@ -96,10 +115,11 @@ def _cleanup(conn) -> None:
     conn.commit()
 
 
-def test_pg_m1_batch_resolver_and_readonly_audit():
+def test_pg_m1_batch_resolver_and_readonly_audit(monkeypatch):
     now = datetime(2026, 12, 13, 2, 0, tzinfo=timezone.utc)
     secret_marker = "SECRET_PLAINTEXT_MUST_NOT_LEAK"
-    with closing(psycopg2.connect(_TEST_DSN)) as conn:
+    monkeypatch.setattr(m1_audit.psycopg2, "connect", _REAL_CONNECT)
+    with closing(_REAL_CONNECT(_TEST_DSN)) as conn:
         _cleanup(conn)
         try:
             with conn.cursor() as cur:

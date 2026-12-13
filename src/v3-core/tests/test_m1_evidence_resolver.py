@@ -94,10 +94,10 @@ def test_collect_provenance_coverage_handles_missing_tables():
         if "SELECT to_regclass" in sql:
             tbl = params[0]
             return [(tbl,)] if tbl == "public.explicit_memories" else [(None,)]
-        if "FROM public.explicit_memories" in sql:
-            return [("mem_1", {"scope": "project", "project_id": "p1"}, "active")]
         if "SELECT memory_id, provenance, status, created_at, updated_at" in sql:
             return [("mem_1", {"scope": "project", "project_id": "p1"}, "active", now, now)]
+        if "FROM public.explicit_memories" in sql:
+            return [("mem_1", {"scope": "project", "project_id": "p1"}, "active")]
         raise AssertionError(f"Unexpected SQL: {sql}")
 
     report = er.collect_provenance_coverage(_FakeCur(handler))
@@ -130,14 +130,14 @@ def test_resolve_batch_preserves_order_and_handles_explicit_memory_conflicts():
             return []
         if "FROM public.conversation_stream s" in sql and "GROUP BY s.id" in sql:
             return [(100, "user", "pi", "s1", "e1", [11])]
+        if "FROM public.qa_pairs q" in sql and "JOIN public.conversation_stream s" in sql:
+            return [(10, 99, "pi", "s1", "e0", "user", "tui", now), (11, 100, "pi", "s1", "e1", "user", "tui", now)]
         if "FROM public.qa_pairs q" in sql:
-            return [(10, "qa_sync/pi/s1/e0", "s1", "ok", now, [])]
+            return [(10, "qa_sync/pi/s1/e0", "s1", "ok", now, []), (11, "qa_sync/pi/s1/e1", "s1", "ok", now, [])]
         if "FROM public.derived_memory_invalidations" in sql:
             return []
-        if "JOIN public.conversation_stream s" in sql:
-            return [(10, 99, "pi", "s1", "e0", "user", "tui", now)]
         if "GROUP BY source_id" in sql:
-            return [("qa_sync/pi/s1/e0", [10])]
+            return [("qa_sync/pi/s1/e0", [10]), ("qa_sync/pi/s1/e1", [11])]
         if "FROM public.observation_notes" in sql:
             return [(5, "v1", True, now)]
         return []
