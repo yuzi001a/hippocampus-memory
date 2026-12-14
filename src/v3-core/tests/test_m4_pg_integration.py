@@ -84,8 +84,16 @@ def _ensure_task_events_ddl(conn) -> None:
 def _cleanup(conn) -> None:
     conn.rollback()
     with conn.cursor() as cur:
-        cur.execute("DELETE FROM public.memory_relations WHERE from_memory_id LIKE %s OR to_memory_id LIKE %s", (_PREFIX + "%", _PREFIX + "%"))
-        cur.execute("DELETE FROM public.explicit_memories WHERE memory_id LIKE %s", (_PREFIX + "%",))
+        cur.execute(
+            "DELETE FROM public.memory_relations "
+            "WHERE from_memory_id IN (SELECT memory_id FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s) "
+            "   OR to_memory_id IN (SELECT memory_id FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s)",
+            (_PREFIX + "%", _PREFIX + "%", _PREFIX + "%", _PREFIX + "%"),
+        )
+        cur.execute(
+            "DELETE FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s",
+            (_PREFIX + "%", _PREFIX + "%"),
+        )
         cur.execute("DELETE FROM public.session_checkpoints WHERE session_id LIKE %s", (_PREFIX + "%",))
         cur.execute("DELETE FROM public.qa_pairs WHERE session_id LIKE %s", (_PREFIX + "%",))
         cur.execute("DELETE FROM public.conversation_stream WHERE session_id LIKE %s", (_PREFIX + "%",))
@@ -113,36 +121,57 @@ def test_m4_pg16_explicit_memory_group_retry_long_correction_and_isolation():
                 category="decision",
                 title="M4 显式长文决策",
                 content=long_body,
+                memory_id=_PREFIX + "mem_long",
                 provenance={"scope": "project", "project_id": proj_a, "agent_id": "hermes-1", "task_id": _PREFIX + "t1"},
-                writer_context=reader_a,
             )
-            assert r1["success"] is True
-            # Same-scope retry with explicit memory_id or conflicting project fails closed
-            r_conflict = writer.create(
-                category="decision",
-                title="越权写入",
-                content="不应写入",
-                provenance={"scope": "project", "project_id": proj_hidden},
-                writer_context=reader_a,
-            )
-            assert r_conflict["success"] is False
+            assert r1.success is True
 
-            # Explicit correction -> superseded old version stays readable for history, new active in reader_a
-            mem_old = r1["memory_id"]
-            r_cor = writer.correct(
-                old_memory_id=mem_old,
-                new_title="M4 显式更正后决策",
-                new_content="更正后的权威方案",
-                reason="更新验证",
+            # Same-scope idempotent retry -> succeeds without duplicating
+            r_retry = writer.create(
+                category="decision",
+                title="M4 显式长文决策",
+                content=long_body,
+                memory_id=_PREFIX + "mem_long",
+                provenance={"scope": "project", "project_id": proj_a, "agent_id": "hermes-1", "task_id": _PREFIX + "t1"},
+            )
+            assert r_retry.success is True and r_retry.memory_id == r1.memory_id
+
+            # Cross-project correction must fail closed
+            mem_old = r1.memory_id
+            r_denied = writer.correct(
+                mem_old,
+                replacement_content="越权修改",
+                replacement_title="越权",
+                correction_reason="越权测试",
                 authority="user_explicit",
-                provenance={"scope": "project", "project_id": proj_a, "agent_id": "hermes-1"},
-                writer_context=reader_a,
+                actor_agent_id="pi-1",
+                actor_project_id=proj_hidden,
+            )
+            assert r_denied["success"] is False and r_denied["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+            # Authorized correction -> new active version, old preserved verbatim for history
+            r_cor = writer.correct(
+                mem_old,
+                replacement_content="更正后的权威方案",
+                replacement_title="M4 显式更正后决策",
+                correction_reason="更新验证",
+                authority="user_explicit",
+                actor_agent_id="hermes-1",
+                actor_project_id=proj_a,
             )
             assert r_cor["success"] is True
-            res_a = reader.list_active(read_context=reader_a)
-            res_hidden = reader.list_active(read_context=reader_other)
-            assert any(m["memory_id"] == r_cor["new_memory_id"] and m["content"] == "更正后的权威方案" for m in res_a)
-            assert not any(m["memory_id"] == r_cor["new_memory_id"] for m in res_hidden)
+            new_id = r_cor["new_memory_id"]
+
+            res_a = reader.search_keyword("更正后的权威方案", read_context=reader_a)
+            res_hidden = reader.search_keyword("更正后的权威方案", read_context=reader_other)
+            assert any(m["memory_id"] == new_id for m in res_a)
+            assert not any(m["memory_id"] == new_id for m in res_hidden)
+
+            hist = reader.read_version(mem_old, mode="history")
+            assert hist["success"] is True
+            assert hist["memory"]["content"] == long_body
+            cur_v = reader.read_version(mem_old, mode="current")
+            assert cur_v["success"] is True and cur_v["resolved_memory_id"] == new_id
         finally:
             pool.shutdown()
             _cleanup(conn)
@@ -260,7 +289,7 @@ def test_m4_pg16_auto_cross_host_rotation_cache_clear_and_restart(tmp_path):
                 events_seen: list[dict] = []
 
                 class _ServeCore:
-                    config = {"body": {"project_id": proj_a, "host": "pi"}}
+                    config = {"body": {"project_id": proj_a}}
                     pg_pool = fresh_pool
 
                     def sync_turn(self, session_id, msgs, host="legacy"):

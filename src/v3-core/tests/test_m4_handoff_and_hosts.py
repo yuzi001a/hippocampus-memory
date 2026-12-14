@@ -7,7 +7,6 @@ import json
 import sys
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 
 _CORE_ROOT = Path(__file__).resolve().parents[1]
 _CORE_SRC = _CORE_ROOT / "src"
@@ -176,7 +175,7 @@ def test_task_handoff_assembles_five_sections_and_guards_stale_checkpoint_and_sc
         checkpoint_id="cp_bad",
         session_id="s1",
         goal="失效主题引用目标",
-        evidence_refs=["topic_t_invalid"],
+        evidence_refs=["topic:t_invalid"],
         created_at="2026-12-14T11:00:00+00:00",
         project_id="proj-alpha",
         scope="project",
@@ -241,7 +240,7 @@ def test_serve_capability_negotiation_diagnostics_handoff_and_scope_refusal():
         config = {"body": {"project_id": "proj-alpha", "agent_id": "hermes-1", "host": "hermes"}}
 
         def prefetch(self, query, limit=5, read_context=None):
-            return [SimpleNamespace(source_id="qa_1", kind="qa", title="T1", content=f"hit:{query}")]
+            return [{"source_id": "qa_1", "kind": "qa", "title": "T1", "content": f"hit:{query}"}]
 
         def prefetch_to_context_block(self, query, session_id=""):
             return f"legacy:{query}"
