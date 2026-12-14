@@ -839,4 +839,34 @@ def test_hermes_sync_turn_real_core_produces_canonical_qa_and_session_source(tmp
     assert pend["a_event_ids"] == ["a1"]
 
 
+def test_hermes_m4_handoff_crl_shadow_and_scoped_tool_refusal():
+    import json as _json
+
+    class _Core:
+        config = {"body": {"project_id": "proj-alpha", "agent_id": "hermes-1"}}
+        pg_pool = None
+
+        def get_task_handoff(self, task_id="", session_id="", parent_session_id=""):
+            return {"success": True, "block": f"[任务接手摘要] {task_id} ({session_id})"}
+
+        def observe_tool_result(self, tool_name, result, **kwargs):
+            if "shadow" in tool_name:
+                return {"triggered": False, "would_trigger": True, "shadow_only": True, "block": ""}
+            return {"triggered": True, "would_trigger": True, "shadow_only": False, "block": "[CRL 主动回忆] hit"}
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = _Core()
+    provider._current_session_id = "s-m4"
+
+    assert provider.get_task_handoff(task_id="task:m4") == "[任务接手摘要] task:m4 (s-m4)"
+    assert provider.on_tool_result("shadow_tool", "err") == ""
+    assert "[CRL 主动回忆]" in provider.on_tool_result("active_tool", "err")
+
+    denied = _json.loads(
+        provider.handle_tool_call("v3_store", {"project_id": "proj-other", "content": "leak"})
+    )
+    assert denied["success"] is False and denied["error"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+
+
 

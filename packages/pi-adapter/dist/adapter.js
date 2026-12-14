@@ -72,6 +72,7 @@ export class MemoryAdapter {
     this.seen = new Set();          // `${sessionId}::${entryId}` — native identity only
     this.cursors = new Map();       // sessionId -> { index, lastId } incremental anchor
     this.recallArmed = false;        // per-input latch; local control, not an event
+    this.lastRecallDiagnostics = null;
     this.chain = Promise.resolve();  // serial drain
     this.closed = false;
   }
@@ -149,14 +150,18 @@ export class MemoryAdapter {
   #capture(ctx) {
     const sessionId = this.#sessionId(ctx);
     if (!sessionId) return null;
-    const projectId = typeof ctx?.cwd === "string" ? ctx.cwd : "";
+    const projectId = this.config?.projectId || (typeof ctx?.cwd === "string" ? ctx.cwd : "");
+    const agentId = this.config?.agentId || "";
     let entries;
     try { entries = ctx?.sessionManager?.getEntries?.(); } catch { return null; }
     if (!Array.isArray(entries)) return null;
     const events = [];
     for (const entry of entries) {
       const event = mapEntry(entry, { sessionId, projectId });
-      if (event) events.push(event);
+      if (event) {
+        if (agentId) event.agent_id = agentId;
+        events.push(event);
+      }
     }
     return { sessionId, events };
   }
@@ -224,7 +229,18 @@ export class MemoryAdapter {
     return this.#serial(async () => {
       const client = await this.#ensureClient();
       if (!client) return undefined;
-      const result = await client.prefetch(query, sessionId);
+      const caps = this.handshake?.capabilities || {};
+      const includeDiagnostics = Boolean(caps.prefetch_diagnostics);
+      const sendScope = Boolean(caps.scopes) && Boolean(this.config?.projectId || this.config?.agentId);
+      const result = (includeDiagnostics || sendScope)
+        ? await client.prefetch(query, sessionId, {
+            includeDiagnostics,
+            sendScope,
+            projectId: this.config?.projectId,
+            agentId: this.config?.agentId,
+          })
+        : await client.prefetch(query, sessionId);
+      this.lastRecallDiagnostics = result.diagnostics || null;
       if (!result.ok) {
         // One generic warning: no raw error, endpoint or path ever escapes.
         this.warn("hippocampus: recall unavailable; continuing without memory context");
@@ -238,9 +254,26 @@ export class MemoryAdapter {
         this.warn(`hippocampus: recalled block exceeds budget (${result.block.length} > ${budget} chars); skipped`);
         return undefined;
       }
+      const details = { host: HOST_ID, sessionId, chars: result.block.length, budgetChars: budget, origin: "prefetch" };
+      if (result.diagnostics) details.diagnostics = result.diagnostics;
       return { message: { customType: MEMORY_CUSTOM_TYPE, display: false,
         content: `${TEXT_ONLY_NOTE}\n\n${result.block}`,
-        details: { host: HOST_ID, sessionId, chars: result.block.length, budgetChars: budget, origin: "prefetch" } } };
+        details } };
+    });
+  }
+
+  async getHandoff({ taskId = "", sessionId = "", parentSessionId = "" } = {}) {
+    const client = await this.#ensureClient();
+    if (!client) return { ok: false, reason: "unavailable", handoff: null, block: "" };
+    if (!this.handshake?.capabilities?.task_handoff) {
+      return { ok: false, reason: "unsupported", handoff: null, block: "" };
+    }
+    return client.getHandoff({
+      taskId,
+      sessionId,
+      parentSessionId,
+      projectId: this.config?.projectId || "",
+      agentId: this.config?.agentId || "",
     });
   }
 

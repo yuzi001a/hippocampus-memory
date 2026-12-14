@@ -42,16 +42,19 @@ export function normalizeConfig(parsed) {
   // v1 is external-only: this package never starts or owns a core.
   if (parsed.mode !== "external") return { ok: false, reason: "invalid-config" };
   if (!isHttpUrl(parsed.bridgeUrl)) return { ok: false, reason: "invalid-config" };
+  const config = {
+    mode: "external",
+    bridgeUrl: stripSlash(parsed.bridgeUrl),
+    timeoutMs: positiveInt(parsed.timeoutMs, DEFAULT_TIMEOUT_MS),
+    memoryBudgetChars: positiveInt(parsed.memoryBudgetChars, DEFAULT_MEMORY_BUDGET_CHARS),
+    capture: parsed.capture !== false,
+    recall: parsed.recall !== false,
+  };
+  if (typeof parsed.projectId === "string" && parsed.projectId.trim()) config.projectId = parsed.projectId.trim();
+  if (typeof parsed.agentId === "string" && parsed.agentId.trim()) config.agentId = parsed.agentId.trim();
   return {
     ok: true,
-    config: {
-      mode: "external",
-      bridgeUrl: stripSlash(parsed.bridgeUrl),
-      timeoutMs: positiveInt(parsed.timeoutMs, DEFAULT_TIMEOUT_MS),
-      memoryBudgetChars: positiveInt(parsed.memoryBudgetChars, DEFAULT_MEMORY_BUDGET_CHARS),
-      capture: parsed.capture !== false,
-      recall: parsed.recall !== false,
-    },
+    config,
   };
 }
 

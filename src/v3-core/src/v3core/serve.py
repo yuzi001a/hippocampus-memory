@@ -191,6 +191,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "GET /health",
                         "GET /status",
                         "GET /checkpoints",
+                        "GET /handoff",
                         "POST /events",
                         "POST /prefetch",
                         "POST /tool",
@@ -201,6 +202,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/checkpoints" or self.path.startswith("/checkpoints?"):
                 self._handle_get_checkpoints()
+                return
+            if self.path == "/handoff" or self.path.startswith("/handoff?"):
+                self._handle_get_handoff()
                 return
             self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
         except Exception as e:
@@ -491,18 +495,22 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "query is required"})
             return
         session_id = body.get("session_id", "")
+        include_diagnostics = body.get("include_diagnostics") is True
         try:
-            read_ctx = None
-            if any(k in body for k in ("agent_id", "project_id", "include_scopes")):
-                from .memory_scope import VALID_SCOPES, ReadContext
+            from .bridge_contract import BRIDGE_PROTOCOL_VERSION
+            from .memory_scope import VALID_SCOPES, ReadContext
 
+            configured = ReadContext.from_config(getattr(self.core, "config", None), session_id=session_id)
+            caller_scoped = any(k in body for k in ("agent_id", "project_id", "include_scopes"))
+            profile_scoped = bool(configured.project_id or configured.agent_id)
+            read_ctx = None
+            if caller_scoped or profile_scoped:
                 inc = body.get("include_scopes")
                 if inc is not None and (
                     not isinstance(inc, (list, tuple)) or any(scope not in VALID_SCOPES for scope in inc)
                 ):
                     self._send_json(400, {"ok": False, "error": "invalid include_scopes"})
                     return
-                configured = ReadContext.from_config(getattr(self.core, "config", None), session_id=session_id)
                 agent_id = str(body.get("agent_id") or "").strip()
                 project_id = str(body.get("project_id") or "").strip()
                 if ((agent_id and agent_id != configured.agent_id)
@@ -516,13 +524,48 @@ class _Handler(BaseHTTPRequestHandler):
                     host=configured.host,
                     include_scopes=None if inc is None else tuple(inc),
                 )
-            if read_ctx is not None:
-                hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx)
-                from .prefetch import format_scoped_recall
-                block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
+
+            hits: list[Any] = []
+            if read_ctx is not None and callable(getattr(self.core, "prefetch", None)):
+                try:
+                    hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx) or []
+                    from .prefetch import format_scoped_recall
+                    block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
+                except TypeError:
+                    if caller_scoped:
+                        raise
+                    block = self.core.prefetch_to_context_block(query, session_id)
             else:
                 block = self.core.prefetch_to_context_block(query, session_id)
-            self._send_json(200, {"ok": True, "block": block})
+
+            if not include_diagnostics:
+                self._send_json(200, {"ok": True, "block": block})
+                return
+
+            references: list[dict[str, str]] = []
+            for h in hits:
+                sid = str(getattr(h, "source_id", "") or (h.get("source_id") if isinstance(h, dict) else "") or "")
+                kind = str(getattr(h, "kind", "") or (h.get("kind") if isinstance(h, dict) else "") or "")
+                title = str(getattr(h, "title", "") or (h.get("title") if isinstance(h, dict) else "") or "")
+                if sid:
+                    references.append({"sourceId": sid, "kind": kind or "memory", "label": title})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "block": block,
+                    "references": references,
+                    "diagnostics": {
+                        "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                        "scope_bound": profile_scoped,
+                        "project_id": configured.project_id,
+                        "agent_id": configured.agent_id,
+                        "block_chars": len(block),
+                        "hit_count": len(hits),
+                        "empty_reason": "" if block.strip() else "no_matching_evidence",
+                    },
+                },
+            )
         except Exception as e:
             logger.warning("prefetch 失败 (query=%r): %s", query[:50], _safe_err(e))
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
@@ -537,6 +580,34 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "args must be object"})
             return
         try:
+            from .memory_scope import ReadContext
+
+            configured = ReadContext.from_config(getattr(self.core, "config", None))
+            if (configured.project_id or configured.agent_id) and name in (
+                "v3_store", "v3_add", "hm_write", "v3_search", "v3_get", "v3_update", "v3_topic_correct"
+            ):
+                req_project = str(args.get("project_id") or "").strip()
+                req_agent = str(args.get("agent_id") or "").strip()
+                req_scope = str(args.get("scope") or "").strip().lower()
+                if ((req_project and req_project != configured.project_id)
+                        or (req_agent and req_agent != configured.agent_id)
+                        or (name in ("v3_store", "v3_add", "hm_write") and req_scope == "global")):
+                    self._send_json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "scope conflicts with the bridge profile",
+                            "error_code": "SCOPE_OWNERSHIP_CONFLICT",
+                        },
+                    )
+                    return
+                patched = dict(args)
+                if configured.project_id and "project_id" not in patched:
+                    patched["project_id"] = configured.project_id
+                if configured.agent_id and "agent_id" not in patched:
+                    patched["agent_id"] = configured.agent_id
+                args = patched
+
             result = _dispatch_tool(self.core, name, args)
             # 兼容: 有些 handler 返回 str, 有些 dict — 一律包成字符串
             if not isinstance(result, str):
@@ -667,6 +738,52 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "session_id": session_id, "checkpoint": cp})
         except Exception as e:
             logger.warning("GET /checkpoints 失败: %s", _safe_err(e))
+            self._send_json(500, {"ok": False, "error": _safe_err(e)})
+
+    def _handle_get_handoff(self) -> None:
+        from urllib.parse import parse_qs, urlparse
+        from .memory_scope import ReadContext
+
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        task_id = (qs.get("task_id") or [""])[0].strip()
+        session_id = (qs.get("session_id") or [""])[0].strip()
+        parent_session_id = (qs.get("parent_session_id") or [""])[0].strip()
+        project_id = (qs.get("project_id") or [""])[0].strip()
+        agent_id = (qs.get("agent_id") or [""])[0].strip()
+
+        configured = ReadContext.from_config(
+            getattr(self.core, "config", None), session_id=session_id
+        )
+        if configured.project_id or configured.agent_id:
+            if ((project_id and project_id != configured.project_id)
+                    or (agent_id and agent_id != configured.agent_id)):
+                self._send_json(403, {"ok": False, "error": "scope conflicts with the bridge profile"})
+                return
+            read_ctx = configured
+        elif project_id or agent_id or session_id:
+            read_ctx = ReadContext(
+                project_id=project_id,
+                agent_id=agent_id,
+                session_id=session_id,
+            )
+        else:
+            read_ctx = None
+
+        getter = getattr(self.core, "get_task_handoff", None)
+        if not callable(getter):
+            self._send_json(501, {"ok": False, "error": "task_handoff unsupported"})
+            return
+        try:
+            res = getter(
+                task_id=task_id,
+                session_id=session_id,
+                parent_session_id=parent_session_id,
+                read_context=read_ctx,
+            )
+            self._send_json(200, {"ok": True, **res})
+        except Exception as e:
+            logger.warning("GET /handoff 失败: %s", _safe_err(e))
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
 

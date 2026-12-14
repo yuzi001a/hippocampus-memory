@@ -41,6 +41,8 @@ export function loadConfig({ env = process.env, cwd = process.cwd(), readFile = 
   const mode = parsed.mode === "owned" ? "owned" : "external";
   const base = { mode, timeoutMs: positiveInt(parsed.timeoutMs, DEFAULT_TIMEOUT_MS),
     memoryBudgetChars: positiveInt(parsed.memoryBudgetChars, DEFAULT_MEMORY_BUDGET_CHARS) };
+  if (typeof parsed.projectId === "string" && parsed.projectId.trim()) base.projectId = parsed.projectId.trim();
+  if (typeof parsed.agentId === "string" && parsed.agentId.trim()) base.agentId = parsed.agentId.trim();
   if (mode === "external") {
     if (!isHttpUrl(parsed.bridgeUrl)) return { ok: false, path, reason: "invalid-config", config: base };
     return { ok: true, path, config: { ...base, bridgeUrl: stripSlash(parsed.bridgeUrl) } };
@@ -101,22 +103,56 @@ export class BridgeClient {
   // Only an explicit accepted/duplicate ACK counts as transport acceptance.
   async sendEvent(event) {
     try {
-      const { payload } = await this.#request("/events", event);
+      const { status, payload } = await this.#request("/events", event);
       const ok = payload.ok === true && (payload.status === "accepted" || payload.status === "duplicate");
-      return { ok, status: typeof payload.status === "string" ? payload.status : "failed",
-        sourceId: typeof payload.source_id === "string" ? payload.source_id : undefined };
+      const out = {
+        ok,
+        status: typeof payload.status === "string" ? payload.status : "failed",
+        sourceId: typeof payload.source_id === "string" ? payload.source_id : undefined,
+      };
+      if (!ok) {
+        out.httpStatus = status;
+        if (typeof payload.error === "string" && payload.error.trim()) out.error = payload.error.trim().slice(0, 120);
+      }
+      return out;
     } catch {
       return { ok: false, status: "failed" };
     }
   }
 
-  async prefetch(query, sessionId) {
+  async prefetch(query, sessionId, options = {}) {
     try {
-      const { payload } = await this.#request("/prefetch", { query, session_id: sessionId });
+      const body = { query, session_id: sessionId };
+      if (options.includeDiagnostics === true) body.include_diagnostics = true;
+      if (options.sendScope === true) {
+        if (typeof options.projectId === "string" && options.projectId.trim()) body.project_id = options.projectId.trim();
+        if (typeof options.agentId === "string" && options.agentId.trim()) body.agent_id = options.agentId.trim();
+      }
+      const { payload } = await this.#request("/prefetch", body);
       if (payload.ok !== true || typeof payload.block !== "string") return { ok: false, block: "" };
-      return { ok: true, block: payload.block };
+      const out = { ok: true, block: payload.block };
+      if (Array.isArray(payload.references)) out.references = payload.references;
+      if (payload.diagnostics && typeof payload.diagnostics === "object") out.diagnostics = payload.diagnostics;
+      return out;
     } catch {
       return { ok: false, block: "" };
+    }
+  }
+
+  async getHandoff({ taskId = "", sessionId = "", parentSessionId = "", projectId = "", agentId = "" } = {}) {
+    const params = new URLSearchParams();
+    if (taskId) params.set("task_id", taskId);
+    if (sessionId) params.set("session_id", sessionId);
+    if (parentSessionId) params.set("parent_session_id", parentSessionId);
+    if (projectId) params.set("project_id", projectId);
+    if (agentId) params.set("agent_id", agentId);
+    const qs = params.toString();
+    try {
+      const { status, payload } = await this.#request(`/handoff${qs ? `?${qs}` : ""}`);
+      if (payload.ok !== true) return { ok: false, handoff: null, block: "", reason: status === 403 ? "scope-conflict" : "failed" };
+      return { ok: true, handoff: payload.handoff || null, block: typeof payload.block === "string" ? payload.block : "" };
+    } catch {
+      return { ok: false, handoff: null, block: "", reason: "unreachable" };
     }
   }
 

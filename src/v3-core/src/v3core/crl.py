@@ -26,13 +26,15 @@ CRL_EVENT_TYPES: tuple[str, ...] = (
     "EXPLICIT_MEMORY_CUE",
     "TOOL_OBSERVATION",
 )
+CRL_MODES: tuple[str, ...] = ("off", "first_turn_only", "event_driven")
 
 _MAX_SEEN_IDS = 200
 _MAX_FINGERPRINTS = 200
 
 _CONFLICT_RE = re.compile(
     r"(traceback|exception|error:|failed|conflict|mismatch|refused|denied|"
-    r"报错|异常|失败|冲突|不一致|推翻|证伪)",
+    r"oom|pool exhausted|timeout|deadlock|rate limit|503|connection refused|"
+    r"报错|异常|失败|冲突|不一致|推翻|证伪|磁盘满|连接池耗尽|超时|死锁|复发|再次出现|旧事故)",
     re.I,
 )
 _EXPLICIT_CUE_RE = re.compile(
@@ -85,6 +87,8 @@ class RecallPolicy:
     min_query_chars: int = 4
     bypass_events: tuple[str, ...] = ("EXPLICIT_MEMORY_CUE",)
     fast_lane: bool = True
+    mode: str = "event_driven"
+    shadow_only: bool = False
 
 
 @dataclass
@@ -100,10 +104,16 @@ class CRLDecision:
     block: str = ""
     elapsed_ms: float = 0.0
     bypassed_limits: bool = False
+    would_trigger: bool = False
+    shadow_only: bool = False
+    advisory_only: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "triggered": self.triggered,
+            "would_trigger": self.would_trigger,
+            "shadow_only": self.shadow_only,
+            "advisory_only": self.advisory_only,
             "reason": self.reason,
             "event_type": self.event_type,
             "event_id": self.event_id,
@@ -219,13 +229,16 @@ def new_crl_state() -> dict[str, Any]:
     """Create a fresh scalar/list/dict CRL state matching V3SessionContext."""
     return {
         "turn_id": "",
+        "first_turn_id": "",
         "auto_recalls_in_turn": 0,
         "last_recall_ts": 0.0,
         "seen_event_ids": [],
         "injected_fingerprints": [],
+        "shadow_events": [],
         "stats": {
             "evaluated": 0,
             "triggered": 0,
+            "would_trigger": 0,
             "injected": 0,
             "skipped_by_reason": {},
         },
@@ -420,12 +433,17 @@ def policy_from_config(cfg: Any) -> RecallPolicy:
         except (TypeError, ValueError):
             budget_s = 8.0
 
+    raw_mode = str(_get("crl_mode", "event_driven") or "event_driven").strip().lower()
+    mode = raw_mode if raw_mode in CRL_MODES else "event_driven"
+
     return RecallPolicy(
         enabled=bool(_get("crl_enabled", True)),
         max_auto_recalls_per_turn=max(0, int(_get("crl_max_auto_recalls_per_turn", 2))),
         cooldown_seconds=cooldown_s,
         budget_seconds=budget_s,
         fast_lane=bool(_get("crl_fast_lane", True)),
+        mode=mode,
+        shadow_only=bool(_get("crl_shadow_only", False)),
     )
 
 
@@ -468,12 +486,26 @@ class CognitiveRecallLoop:
                 bypassed_limits=bypassed,
             )
 
-        if not self._policy.enabled:
+        if not self._policy.enabled or self._policy.mode == "off":
             return _skip("disabled")
         if event.event_type not in CRL_EVENT_TYPES:
             return _skip("unsupported_event_type")
         if len(query) < self._policy.min_query_chars:
             return _skip("query_too_short")
+
+        if self._policy.mode == "first_turn_only":
+            raw_tidx = (event.metadata or {}).get("turn_index")
+            if raw_tidx is not None:
+                try:
+                    if int(raw_tidx) > 1:
+                        return _skip("first_turn_only_mode")
+                except (TypeError, ValueError):
+                    pass
+            if event.turn_id:
+                if not st.get("first_turn_id"):
+                    st["first_turn_id"] = event.turn_id
+                elif st.get("first_turn_id") != event.turn_id:
+                    return _skip("first_turn_only_mode")
 
         seen_ids = st.setdefault("seen_event_ids", [])
         if event_id in seen_ids:
@@ -542,13 +574,46 @@ class CognitiveRecallLoop:
         if not block:
             return _skip("block_budget_exceeded", bypassed=bypass)
 
+        if self._policy.shadow_only:
+            stats["would_trigger"] = int(stats.get("would_trigger", 0)) + 1
+            shadow_log = st.setdefault("shadow_events", [])
+            shadow_log.append(
+                {
+                    "event_id": event_id,
+                    "event_type": event.event_type,
+                    "turn_id": event.turn_id,
+                    "item_count": len(fresh_items),
+                    "bypassed_limits": bypass,
+                }
+            )
+            if len(shadow_log) > _MAX_SEEN_IDS:
+                del shadow_log[: len(shadow_log) - _MAX_SEEN_IDS]
+            return CRLDecision(
+                triggered=False,
+                would_trigger=True,
+                shadow_only=True,
+                advisory_only=True,
+                reason="shadow_would_trigger",
+                event_type=event.event_type,
+                event_id=event_id,
+                query=query,
+                items=[],
+                block="",
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                bypassed_limits=bypass,
+            )
+
         for item in fresh_items:
             _append_bounded(fingerprints, _item_fingerprint(item), _MAX_FINGERPRINTS)
 
         stats["triggered"] = int(stats.get("triggered", 0)) + 1
+        stats["would_trigger"] = int(stats.get("would_trigger", 0)) + 1
         stats["injected"] = int(stats.get("injected", 0)) + len(fresh_items)
         return CRLDecision(
             triggered=True,
+            would_trigger=True,
+            shadow_only=False,
+            advisory_only=True,
             reason="ok",
             event_type=event.event_type,
             event_id=event_id,
@@ -560,8 +625,23 @@ class CognitiveRecallLoop:
         )
 
 
+def authorize_action_from_memory(
+    *,
+    historical_approval: bool,
+    current_host_authorized: bool,
+) -> dict[str, Any]:
+    """Enforce that historical memory authorization never replaces current host authorization."""
+    if current_host_authorized:
+        return {"allowed": True, "reason": "ok"}
+    return {
+        "allowed": False,
+        "reason": "HISTORICAL_AUTH_NOT_CURRENT" if historical_approval else "CURRENT_AUTH_REQUIRED",
+    }
+
+
 __all__ = [
     "CRL_EVENT_TYPES",
+    "CRL_MODES",
     "CognitiveEvent",
     "RecallPolicy",
     "CRLDecision",
@@ -569,6 +649,7 @@ __all__ = [
     "InMemoryRetriever",
     "V3CoreMemoryRetriever",
     "CognitiveRecallLoop",
+    "authorize_action_from_memory",
     "detect_from_tool_observation",
     "detect_from_text",
     "new_crl_state",

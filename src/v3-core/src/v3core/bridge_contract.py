@@ -30,6 +30,8 @@ CAPABILITIES: dict[str, str] = {
     "status": "v1",
     "crl": "v1",
     "checkpoints": "v1",
+    "task_handoff": "v1",
+    "prefetch_diagnostics": "v1",
     "scopes": "v1",
     "configurable_dim": "v1",
 }

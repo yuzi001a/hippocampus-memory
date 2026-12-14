@@ -1752,6 +1752,40 @@ class V3Core:
         )
         return cp.to_dict() if cp is not None else None
 
+    def get_task_handoff(
+        self,
+        task_id: str = "",
+        *,
+        session_id: str = "",
+        parent_session_id: str = "",
+        read_context=None,
+        text_candidates=(),
+    ) -> dict[str, Any]:
+        """Assemble a scoped M4 task handoff packet from task events, checkpoints, and reliable evidence."""
+        from .memory_scope import ReadContext
+        from .task_handoff import build_task_handoff_from_store
+
+        sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
+        ctx = self.get_session_context(sid, create=False) if sid else None
+        eff_parent = str(parent_session_id or (getattr(ctx, "parent_session_id", "") if ctx else "") or "").strip()
+        eff_reader = read_context or ReadContext.from_config(
+            getattr(self, "_config", None), session_id=sid
+        )
+        packet = build_task_handoff_from_store(
+            self._checkpoint_pg_target(),
+            task_id=str(task_id or "").strip(),
+            session_id=sid,
+            parent_session_id=eff_parent,
+            read_context=eff_reader,
+            state_dir=self._checkpoint_state_dir(),
+            text_candidates=text_candidates,
+        )
+        return {
+            "success": True,
+            "handoff": packet.to_dict(),
+            "block": packet.format_handoff_block(),
+        }
+
     def list_session_checkpoints(
         self,
         session_id: str = "",
