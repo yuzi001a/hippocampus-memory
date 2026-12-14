@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,27 @@ def _marker_count(directory: Path | None) -> int | None:
         return 0
     except OSError:
         return None
+
+
+def _oldest_marker_age_s(directory: Path | None, *, now_ts: float | None = None) -> float | None:
+    if directory is None:
+        return None
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    oldest_mtime: float | None = None
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
+                    mt = entry.stat(follow_symlinks=False).st_mtime
+                    if oldest_mtime is None or mt < oldest_mtime:
+                        oldest_mtime = mt
+    except FileNotFoundError:
+        return 0.0
+    except OSError:
+        return None
+    if oldest_mtime is None:
+        return 0.0
+    return round(max(0.0, ref_now - oldest_mtime), 2)
 
 
 def _timestamp(value: Any) -> str | None:
@@ -125,8 +147,12 @@ def collect_pipeline_progress(
     source because a pending marker can coexist with a committed row.
     """
     journal = base_path / "j" if base_path is not None else None
-    live = _marker_count(journal / "pending_live_buffer" if journal is not None else None)
-    pending_qa = _marker_count(journal / "pending_qa" if journal is not None else None)
+    live_dir = journal / "pending_live_buffer" if journal is not None else None
+    pending_qa_dir = journal / "pending_qa" if journal is not None else None
+    live = _marker_count(live_dir)
+    live_age_s = _oldest_marker_age_s(live_dir)
+    pending_qa = _marker_count(pending_qa_dir)
+    pending_qa_age_s = _oldest_marker_age_s(pending_qa_dir)
     observer_last_qa, observer_updated_at = _observer_cursor(base_path, config)
     observer_backlog = None
     if observer_last_qa is not None:
@@ -167,7 +193,10 @@ def collect_pipeline_progress(
             topic_state = saved_topic_state
 
     return {
-        "received": {"pending_live_markers": live},
+        "received": {
+            "pending_live_markers": live,
+            "oldest_pending_live_age_s": live_age_s,
+        },
         "durably_stored": {
             "conversation_stream": raw_messages,
             "explicit_memories": explicit_total,
@@ -175,6 +204,7 @@ def collect_pipeline_progress(
         },
         "processed": {
             "pending_qa_markers": pending_qa,
+            "oldest_pending_qa_age_s": pending_qa_age_s,
             "qa_pairs": qa_total,
             "observation_notes": note_total,
             "observer": {
@@ -198,5 +228,12 @@ def collect_pipeline_progress(
             "topics": _coverage(topic_considered, topic_embedded),
             "explicit_memories": _coverage(explicit_considered, explicit_embedded),
             "assistant_deliveries": _coverage(delivery_considered, delivery_embedded),
+        },
+        "accounting": {
+            "markers_and_rows_may_overlap": True,
+            "non_additive_pairs": [
+                ["received.pending_live_markers", "durably_stored.conversation_stream"],
+                ["processed.pending_qa_markers", "processed.qa_pairs"],
+            ],
         },
     }
