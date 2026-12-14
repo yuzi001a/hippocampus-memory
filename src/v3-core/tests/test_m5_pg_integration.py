@@ -107,8 +107,8 @@ def test_m5_pg16_query_plan_index_footprint_selective_recall_and_offline_keyword
                     v = _vec_lit(_vec_1024(rng, bias_first=1.5 - i * 0.05))
                     cur.execute(
                         "INSERT INTO public.explicit_memories "
-                        "(memory_id, category, title, content, provenance, status, embedding) "
-                        "VALUES (%s, 'decision', %s, %s, %s::jsonb, 'active', %s::vector)",
+                        "(memory_id, category, title, content, provenance, status, embedding, embed_model) "
+                        "VALUES (%s, 'decision', %s, %s, %s::jsonb, 'active', %s::vector, 'm5_test_fp')",
                         (
                             f"{_PREFIX}mem_t_{i}",
                             f"M5目标 {i}",
@@ -121,8 +121,8 @@ def test_m5_pg16_query_plan_index_footprint_selective_recall_and_offline_keyword
                     v = _vec_lit(_vec_1024(rng, bias_first=3.5))
                     cur.execute(
                         "INSERT INTO public.explicit_memories "
-                        "(memory_id, category, title, content, provenance, status, embedding) "
-                        "VALUES (%s, 'decision', %s, %s, %s::jsonb, 'active', %s::vector)",
+                        "(memory_id, category, title, content, provenance, status, embedding, embed_model) "
+                        "VALUES (%s, 'decision', %s, %s, %s::jsonb, 'active', %s::vector, 'm5_test_fp')",
                         (
                             f"{_PREFIX}mem_n_{j}",
                             f"M5干扰 {j}",

@@ -445,8 +445,8 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
                    yield_seconds: float = 0.0,
                    foreground_active: Callable[[], bool] | None = None,
                    pause_check: Callable[[], bool] | None = None,
-                   sleep_fn: Callable[[float], None] = time.sleep,
-                   clock_fn: Callable[[], float] = monotonic) -> BackfillStats:
+                   sleep_fn: Callable[[float], None] | None = None,
+                   clock_fn: Callable[[], float] | None = None) -> BackfillStats:
     from v3core.embed_failures import resolve_embedding_failures_for_entity
 
     if table not in CANONICAL_TABLES:
@@ -456,9 +456,11 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
             "Add one deliberately rather than guessing at the text to embed."
         )
     _validate_budget(batch_size, max_seconds, yield_seconds)
+    clock = clock_fn if clock_fn is not None else monotonic
+    do_sleep = sleep_fn if sleep_fn is not None else time.sleep
     spec = CANONICAL_TABLES[table]
     st = BackfillStats(table=table)
-    started = clock_fn()
+    started = clock()
     deadline = started + max_seconds if max_seconds is not None else None
     expected_model = str((embed_cfg or {}).get("_fingerprint") or "")
     row_limit = limit or DEFAULT_ROW_LIMIT
@@ -492,7 +494,7 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
         if pause_check is not None and pause_check():
             st.paused = True
             break
-        if deadline is not None and clock_fn() >= deadline:
+        if deadline is not None and clock() >= deadline:
             st.stopped_for_time_budget = True
             break
         page_size = min(batch_size, row_limit - st.selected)
@@ -516,7 +518,7 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
             if pause_check is not None and pause_check():
                 st.paused = True
                 break
-            if deadline is not None and clock_fn() >= deadline:
+            if deadline is not None and clock() >= deadline:
                 st.stopped_for_time_budget = True
                 break
             if not apply:
@@ -552,7 +554,7 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
             if pause_check is not None and pause_check():
                 st.paused = True
                 break
-            if deadline is not None and clock_fn() >= deadline:
+            if deadline is not None and clock() >= deadline:
                 st.stopped_for_time_budget = True
                 break
             fg_busy = bool(foreground_active is not None and foreground_active())
@@ -560,12 +562,12 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
                 break
             step = yield_seconds if yield_seconds > 0 else 0.05
             if deadline is not None:
-                rem = deadline - clock_fn()
+                rem = deadline - clock()
                 if rem <= 0:
                     st.stopped_for_time_budget = True
                     break
                 step = min(step, rem)
-            sleep_fn(step)
+            do_sleep(step)
             st.foreground_yields += 1
             st.yielded_seconds = round(st.yielded_seconds + step, 6)
             yielded_this_batch = True
@@ -579,7 +581,7 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
         after_key = rows[-1][spec["pk"]]
 
     print(f"  selected {st.selected} candidate row(s) in {table} (mode={spec['mode']})")
-    st.elapsed_s = clock_fn() - started
+    st.elapsed_s = clock() - started
     return st
 
 
