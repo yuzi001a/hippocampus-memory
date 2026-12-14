@@ -46,7 +46,7 @@ function sessionIdOf(session) {
 // (session/types.ts:281-427). Everything else — attempts, tool wrappers, the
 // system prompt, developer tool add/remove, turn/step coordinates, streaming
 // frames, and any future type — is structurally not something we record.
-export function mapSessionEvent(session, event, { turn } = {}) {
+export function mapSessionEvent(session, event, { turn, projectId, agentId } = {}) {
   const sessionId = sessionIdOf(session);
   if (!sessionId) return null;
   const type = event?.type;
@@ -90,6 +90,8 @@ export function mapSessionEvent(session, event, { turn } = {}) {
   const timestamp = timestampOf(event?.time);
   if (timestamp !== undefined) event_.timestamp = timestamp;
   if (turnId !== undefined && turnId !== null && turnId !== "") event_.turn_id = turnId;
+  if (typeof projectId === "string" && projectId.trim()) event_.project_id = projectId.trim();
+  if (typeof agentId === "string" && agentId.trim()) event_.agent_id = agentId.trim();
   return event_;
 }
 

@@ -109,7 +109,11 @@ export function createMemoryRuntime({
     if (!sessionId) return;
     tracker.observe(session, event);
 
-    const mapped = mapSessionEvent(session, event, { turn: tracker.turnOf(session) });
+    const mapped = mapSessionEvent(session, event, {
+      turn: tracker.turnOf(session),
+      projectId: config.projectId,
+      agentId: config.agentId,
+    });
     if (!mapped) return;
     const key = `${sessionId}::${mapped.event_id}`;
     if (seen.has(key)) return;
@@ -137,13 +141,21 @@ export function createMemoryRuntime({
     if (downstream?.kind !== "enter") return downstream;
 
     const session = payload?.agent?.session ?? null;
+    const readyClient = await ensureReady();
+    const caps = handshake?.capabilities || {};
+    const includeDiagnostics = Boolean(caps.prefetch_diagnostics);
+    const sendScope = Boolean(caps.scopes) && Boolean(config.projectId || config.agentId);
+    const prefetchOptions = (includeDiagnostics || sendScope)
+      ? { includeDiagnostics, sendScope, projectId: config.projectId, agentId: config.agentId }
+      : undefined;
     const message = await latch.recallFor({
       session,
       sessionId: sessionIdOf(session),
       turn: payload?.turn,
       messages: payload?.messages,
-      client: await ensureReady(),
+      client: readyClient,
       memoryBudgetChars: config.memoryBudgetChars,
+      prefetchOptions,
     });
     // Purely additive: the claimed messages are never replaced, reordered,
     // mutated or spliced, and the system prompt is never touched.
@@ -158,10 +170,25 @@ export function createMemoryRuntime({
       : `unavailable (${handshake.reason})`;
   }
 
+  async function getHandoff({ taskId = "", sessionId = "", parentSessionId = "" } = {}) {
+    const readyClient = await ensureReady();
+    if (!readyClient) return { ok: false, reason: "unavailable", handoff: null, block: "" };
+    if (!handshake?.capabilities?.task_handoff) {
+      return { ok: false, reason: "unsupported", handoff: null, block: "" };
+    }
+    return readyClient.getHandoff({
+      taskId,
+      sessionId,
+      parentSessionId,
+      projectId: config?.projectId || "",
+      agentId: config?.agentId || "",
+    });
+  }
+
   // Observable idle point for tests; also what a host shutdown would await.
   function whenIdle() { return chain; }
 
-  return { onSessionEvent, onPreStep, status, whenIdle, seen, tracker, latch };
+  return { onSessionEvent, onPreStep, getHandoff, status, whenIdle, seen, tracker, latch };
 }
 
 function hostWarn(ctx, message) {

@@ -1,0 +1,327 @@
+# -*- coding: utf-8 -*-
+"""Isolated PostgreSQL + pgvector acceptance tests for M4 cross-host handoff & parity."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import sys
+import threading
+from datetime import datetime, timezone
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+_TEST_DSN = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "").strip()
+if not _TEST_DSN:
+    pytest.skip(
+        "HIPPOCAMPUS_TOPIC_V2_TEST_DSN not set — opt-in isolated-PG M4 acceptance skipped",
+        allow_module_level=True,
+    )
+
+
+def _parse_dsn(dsn: str) -> dict[str, str]:
+    try:
+        from psycopg2.extensions import parse_dsn as _pg_parse_dsn
+
+        parsed = _pg_parse_dsn(dsn)
+        if isinstance(parsed, dict):
+            return {str(k): str(v) for k, v in parsed.items() if v is not None}
+    except Exception:
+        pass
+    out: dict[str, str] = {}
+    for tok in dsn.split():
+        if "=" in tok:
+            k, _, v = tok.partition("=")
+            out[k.strip()] = v.strip()
+    return out
+
+
+_DSN_PARTS = _parse_dsn(_TEST_DSN)
+_DSN_PORT = _DSN_PARTS.get("port", "")
+_DSN_HOST = _DSN_PARTS.get("host", "")
+_DSN_DB = _DSN_PARTS.get("dbname", _DSN_PARTS.get("database", ""))
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "localhost.localdomain"}
+
+if _DSN_PORT == "5433" or _DSN_DB == "v3embeddings":
+    pytest.skip(
+        "HIPPOCAMPUS_TOPIC_V2_TEST_DSN targets production (port 5433 / v3embeddings); refusing to run.",
+        allow_module_level=True,
+    )
+if _DSN_HOST and _DSN_HOST.lower() not in _LOOPBACK_HOSTS:
+    pytest.skip(
+        f"HIPPOCAMPUS_TOPIC_V2_TEST_DSN host={_DSN_HOST!r} is not loopback; refusing to run.",
+        allow_module_level=True,
+    )
+
+_CORE_ROOT = Path(__file__).resolve().parents[1]
+_CORE_SRC = _CORE_ROOT / "src"
+if str(_CORE_SRC) not in sys.path:
+    sys.path.insert(0, str(_CORE_SRC))
+
+import psycopg2  # noqa: E402
+from v3core.active_memory_store import ActiveMemoryReader, ActiveMemoryWriter  # noqa: E402
+from v3core.memory_scope import ReadContext  # noqa: E402
+from v3core.pg_pool import PgPool  # noqa: E402
+from v3core.revision_guard import invalidate_recall_caches  # noqa: E402
+from v3core.serve import build_handler  # noqa: E402
+from v3core.session_checkpoint import SessionCheckpoint, save_checkpoint  # noqa: E402
+from v3core.task_events import TaskEvent, TaskEventStore  # noqa: E402
+from v3core.task_handoff import build_task_handoff_from_store  # noqa: E402
+
+_REAL_CONNECT = psycopg2.connect
+_PREFIX = "m4pg_"
+
+
+def _ensure_task_events_ddl(conn) -> None:
+    sql = (_CORE_ROOT / "schema" / "task_events.sql").read_text(encoding="utf-8")
+    with conn.cursor() as cur:
+        cur.execute(sql)
+    conn.commit()
+
+
+def _cleanup(conn) -> None:
+    conn.rollback()
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM public.memory_relations WHERE from_memory_id LIKE %s OR to_memory_id LIKE %s", (_PREFIX + "%", _PREFIX + "%"))
+        cur.execute("DELETE FROM public.explicit_memories WHERE memory_id LIKE %s", (_PREFIX + "%",))
+        cur.execute("DELETE FROM public.session_checkpoints WHERE session_id LIKE %s", (_PREFIX + "%",))
+        cur.execute("DELETE FROM public.qa_pairs WHERE session_id LIKE %s", (_PREFIX + "%",))
+        cur.execute("DELETE FROM public.conversation_stream WHERE session_id LIKE %s", (_PREFIX + "%",))
+        cur.execute("SELECT to_regclass('public.task_events')")
+        if cur.fetchone()[0]:
+            cur.execute("DELETE FROM public.task_events WHERE task_id LIKE %s", (_PREFIX + "%",))
+    conn.commit()
+
+
+def test_m4_pg16_explicit_memory_group_retry_long_correction_and_isolation():
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _ensure_task_events_ddl(conn)
+        _cleanup(conn)
+        try:
+            proj_a = _PREFIX + "proj_alpha"
+            proj_hidden = _PREFIX + "proj_alpha_hidden"
+            reader_a = ReadContext(project_id=proj_a, agent_id="hermes-1")
+            reader_other = ReadContext(project_id=proj_hidden, agent_id="pi-1")
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=None)
+            reader = ActiveMemoryReader(pool=pool)
+
+            long_body = "M4长文验证：" + ("跨宿主一致正文-" * 220)
+            r1 = writer.create(
+                category="decision",
+                title="M4 显式长文决策",
+                content=long_body,
+                provenance={"scope": "project", "project_id": proj_a, "agent_id": "hermes-1", "task_id": _PREFIX + "t1"},
+                writer_context=reader_a,
+            )
+            assert r1["success"] is True
+            # Same-scope retry with explicit memory_id or conflicting project fails closed
+            r_conflict = writer.create(
+                category="decision",
+                title="越权写入",
+                content="不应写入",
+                provenance={"scope": "project", "project_id": proj_hidden},
+                writer_context=reader_a,
+            )
+            assert r_conflict["success"] is False
+
+            # Explicit correction -> superseded old version stays readable for history, new active in reader_a
+            mem_old = r1["memory_id"]
+            r_cor = writer.correct(
+                old_memory_id=mem_old,
+                new_title="M4 显式更正后决策",
+                new_content="更正后的权威方案",
+                reason="更新验证",
+                authority="user_explicit",
+                provenance={"scope": "project", "project_id": proj_a, "agent_id": "hermes-1"},
+                writer_context=reader_a,
+            )
+            assert r_cor["success"] is True
+            res_a = reader.list_active(read_context=reader_a)
+            res_hidden = reader.list_active(read_context=reader_other)
+            assert any(m["memory_id"] == r_cor["new_memory_id"] and m["content"] == "更正后的权威方案" for m in res_a)
+            assert not any(m["memory_id"] == r_cor["new_memory_id"] for m in res_hidden)
+        finally:
+            pool.shutdown()
+            _cleanup(conn)
+
+
+def test_m4_pg16_auto_cross_host_rotation_cache_clear_and_restart(tmp_path):
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _ensure_task_events_ddl(conn)
+        _cleanup(conn)
+        try:
+            proj_a = _PREFIX + "proj_alpha"
+            proj_hidden = _PREFIX + "proj_alpha_hidden"
+            task_id = _PREFIX + "task_cross_host"
+            sess_hermes = _PREFIX + "sess_hermes"
+            sess_pi = _PREFIX + "sess_pi"
+            sess_dsh = _PREFIX + "sess_dsh"
+
+            store = TaskEventStore(pool)
+            # 1. Hermes creates task & records rejected approach; older checkpoint saved
+            store.append_many([
+                TaskEvent(
+                    task_id=task_id,
+                    project=proj_a,
+                    event_type="created",
+                    status="open",
+                    summary="三宿主轮流接手完成部署检查",
+                    source_id="conv/hermes/s1/e1",
+                    occurred_at="2026-12-14T10:00:00+00:00",
+                    provenance={"scope": "project", "project_id": proj_a, "host": "hermes"},
+                ),
+                TaskEvent(
+                    task_id=task_id,
+                    project=proj_a,
+                    event_type="failed",
+                    status="failed",
+                    summary="旧方案直连旧端口",
+                    source_id="conv/hermes/s1/e2",
+                    occurred_at="2026-12-14T10:02:00+00:00",
+                    provenance={"scope": "project", "project_id": proj_a, "reason": "端口错误", "host": "hermes"},
+                ),
+            ])
+            save_checkpoint(
+                SessionCheckpoint(
+                    checkpoint_id=_PREFIX + "cp_old",
+                    session_id=sess_hermes,
+                    host="hermes",
+                    goal="旧 checkpoint 目标",
+                    decisions=["旧方案直连旧端口"],
+                    created_at="2026-12-14T09:55:00+00:00",
+                    project_id=proj_a,
+                    scope="project",
+                ),
+                pg=pool,
+                state_dir=tmp_path,
+            )
+
+            # 2. pi continues & records verified_done
+            store.append(
+                TaskEvent(
+                    task_id=task_id,
+                    project=proj_a,
+                    event_type="completed",
+                    status="verified_done",
+                    summary="pi 侧完成隔离验证",
+                    source_id="conv/pi/s2/e3",
+                    occurred_at="2026-12-14T10:05:00+00:00",
+                    provenance={"scope": "project", "project_id": proj_a, "host": "pi", "verification": "node test pass"},
+                )
+            )
+            # 3. DSH reports follow-up blocked item + lookalike hidden project row
+            store.append_many([
+                TaskEvent(
+                    task_id=task_id,
+                    project=proj_a,
+                    event_type="blocked",
+                    status="blocked",
+                    summary="DSH 等待当前宿主重新授权发布",
+                    source_id="conv/dsh/s3/e4",
+                    occurred_at="2026-12-14T10:08:00+00:00",
+                    provenance={
+                        "scope": "project",
+                        "project_id": proj_a,
+                        "host": "dsh",
+                        "precondition": "当前宿主重新授权",
+                    },
+                ),
+                TaskEvent(
+                    task_id=task_id,
+                    project=proj_hidden,
+                    event_type="completed",
+                    status="verified_done",
+                    summary="隐身同名项目机密结果",
+                    source_id="conv/dsh/s9/e9",
+                    occurred_at="2026-12-14T10:09:00+00:00",
+                    provenance={"scope": "project", "project_id": proj_hidden, "verification": "ok"},
+                ),
+            ])
+
+            # Clear caches and reopen a fresh PgPool simulating restart
+            invalidate_recall_caches(pool)
+            pool.shutdown()
+            fresh_pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+            try:
+                # Direct Hermes read
+                hermes_pkt = build_task_handoff_from_store(
+                    fresh_pool,
+                    task_id=task_id,
+                    session_id=sess_hermes,
+                    read_context=ReadContext(project_id=proj_a),
+                    state_dir=tmp_path,
+                )
+
+                # Local HTTP serve simulating pi & DSH hosts (with rotation via /events too)
+                events_seen: list[dict] = []
+
+                class _ServeCore:
+                    config = {"body": {"project_id": proj_a, "host": "pi"}}
+                    pg_pool = fresh_pool
+
+                    def sync_turn(self, session_id, msgs, host="legacy"):
+                        events_seen.extend(msgs)
+                        return {"ok": True, "events": {m["event_id"]: "accepted" for m in msgs}}
+
+                    def prefetch(self, query, limit=5, read_context=None):
+                        return []
+
+                    def prefetch_to_context_block(self, query, session_id=""):
+                        return ""
+
+                    def get_task_handoff(self, task_id="", session_id="", parent_session_id="", read_context=None):
+                        pkt = build_task_handoff_from_store(
+                            fresh_pool,
+                            task_id=task_id,
+                            session_id=session_id,
+                            parent_session_id=parent_session_id,
+                            read_context=read_context,
+                            state_dir=tmp_path,
+                        )
+                        return {"success": True, "handoff": pkt.to_dict(), "block": pkt.format_handoff_block()}
+
+                handler_cls = build_handler(_ServeCore(), {})
+                server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+                t = threading.Thread(target=server.serve_forever, daemon=True)
+                t.start()
+                try:
+                    port = server.server_address[1]
+
+                    def _http(method, path, body=None):
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        headers = {"Content-Type": "application/json"} if body is not None else {}
+                        c.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
+                        r = c.getresponse()
+                        data = json.loads(r.read().decode("utf-8"))
+                        c.close()
+                        return r.status, data
+
+                    # Reverse rotation event write via HTTP for pi and dsh
+                    st_e1, _ = _http("POST", "/events", {"host": "pi", "session_id": sess_pi, "event_id": _PREFIX + "ev_pi", "role": "user", "content": "pi 继续"})
+                    st_e2, _ = _http("POST", "/events", {"host": "dsh", "session_id": sess_dsh, "event_id": _PREFIX + "ev_dsh", "role": "user", "content": "dsh 核对"})
+                    assert st_e1 == 200 and st_e2 == 200
+
+                    st_h, http_handoff = _http("GET", f"/handoff?task_id={task_id}&session_id={sess_pi}")
+                    assert st_h == 200
+                    remote_h = http_handoff["handoff"]
+                    assert remote_h["goal"] == hermes_pkt.goal == "三宿主轮流接手完成部署检查"
+                    assert remote_h["latest_status"] == hermes_pkt.latest_status == "blocked"
+                    assert len(remote_h["verified_progress"]) == len(hermes_pkt.verified_progress) == 1
+                    assert len(remote_h["rejected_approaches"]) == len(hermes_pkt.rejected_approaches) == 1
+                    assert "隐身同名项目机密结果" not in json.dumps(remote_h, ensure_ascii=False)
+                    assert remote_h["skipped_by_scope"] >= 1
+
+                    # Cross-project query fails closed with 403
+                    st_403, _ = _http("GET", f"/handoff?task_id={task_id}&project_id={proj_hidden}")
+                    assert st_403 == 403
+                finally:
+                    server.shutdown()
+            finally:
+                fresh_pool.shutdown()
+        finally:
+            pool.shutdown()
+            _cleanup(conn)

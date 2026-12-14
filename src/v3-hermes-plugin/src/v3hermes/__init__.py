@@ -560,6 +560,32 @@ class V3HermesProvider(MemoryProvider):
         if not core:
             return '{"success": false, "error": "V3Core 未初始化"}'
         cur_sid = str(kw.get("session_id") or getattr(self, "_current_session_id", "") or "").strip()
+        try:
+            from v3core.memory_scope import ReadContext
+
+            configured = ReadContext.from_config(getattr(core, "config", None), session_id=cur_sid)
+            if (configured.project_id or configured.agent_id) and name in (
+                "v3_store", "v3_add", "hm_write", "v3_search", "v3_get", "v3_update", "v3_topic_correct"
+            ):
+                req_proj = str(args.get("project_id") or "").strip()
+                req_agent = str(args.get("agent_id") or "").strip()
+                req_scope = str(args.get("scope") or "").strip().lower()
+                if ((req_proj and req_proj != configured.project_id)
+                        or (req_agent and req_agent != configured.agent_id)
+                        or (name in ("v3_store", "v3_add", "hm_write") and req_scope == "global")):
+                    return json.dumps({
+                        "success": False,
+                        "durable": False,
+                        "status": "DURABLE_FAILED",
+                        "error": "SCOPE_OWNERSHIP_CONFLICT",
+                    })
+                args = dict(args)
+                if configured.project_id and "project_id" not in args:
+                    args["project_id"] = configured.project_id
+                if configured.agent_id and "agent_id" not in args:
+                    args["agent_id"] = configured.agent_id
+        except Exception:
+            pass
         if name in ("v3_store", "v3_add", "hm_write") and str(args.get("scope") or "").strip().lower() == "session":
             # Host identity wins over tool input and potentially stale shared Core state.
             claimed = str(args.get("session_id") or "").strip()
@@ -1114,6 +1140,32 @@ class V3HermesProvider(MemoryProvider):
                 return str(dec.get("block") or "")
         except Exception as e:
             logger.debug("on_tool_result CRL 失败 (fail-open): %s", _safe_err(e))
+        return ""
+
+    def get_task_handoff(
+        self,
+        task_id: str = "",
+        *,
+        session_id: str = "",
+        parent_session_id: str = "",
+    ) -> str:
+        """Return formatted M4 task handoff block (fail-open)."""
+        if not self._core:
+            return ""
+        getter = getattr(self._core, "get_task_handoff", None)
+        if not callable(getter):
+            return ""
+        sid = session_id or getattr(self, "_current_session_id", "") or ""
+        try:
+            res = getter(
+                task_id=task_id,
+                session_id=sid,
+                parent_session_id=parent_session_id,
+            )
+            if isinstance(res, dict):
+                return str(res.get("block") or "")
+        except Exception as e:
+            logger.debug("get_task_handoff 失败 (fail-open): %s", _safe_err(e))
         return ""
 
     # ── backup ──

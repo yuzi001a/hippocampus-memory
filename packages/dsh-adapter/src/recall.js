@@ -27,6 +27,7 @@ export class RecallLatch {
     // One warning per failure class for the life of the host session: a
     // memory backend that is down must not print once per turn.
     this.warned = new Set();
+    this.lastDiagnostics = null;
   }
 
   #warnOnce(class_, message) {
@@ -36,7 +37,7 @@ export class RecallLatch {
   }
 
   // Returns the additive UserMessage, or undefined for "inject nothing".
-  async recallFor({ session, sessionId: explicitSessionId, turn, messages, client, memoryBudgetChars }) {
+  async recallFor({ session, sessionId: explicitSessionId, turn, messages, client, memoryBudgetChars, prefetchOptions }) {
     const sessionId = explicitSessionId ?? sessionIdOf(session);
     if (!sessionId) return undefined;
 
@@ -57,13 +58,17 @@ export class RecallLatch {
 
     let result;
     try {
-      result = await client.prefetch(query, sessionId);
+      result = prefetchOptions
+        ? await client.prefetch(query, sessionId, prefetchOptions)
+        : await client.prefetch(query, sessionId);
     } catch {
       // The client already swallows transport errors; a third-party or
       // unexpected throw is contained here. No error text is ever printed.
+      this.lastDiagnostics = null;
       this.#warnOnce("recall-failed", "hippocampus: recall unavailable; continuing without memory context");
       return undefined;
     }
+    this.lastDiagnostics = result?.diagnostics || null;
     if (!result?.ok) {
       this.#warnOnce("recall-failed", "hippocampus: recall unavailable; continuing without memory context");
       return undefined;
