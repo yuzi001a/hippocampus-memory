@@ -32,9 +32,12 @@ import argparse
 import json
 import math
 import sys
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from time import monotonic
+from typing import Callable
 
 DEFAULT_BATCH_SIZE = 100
 DEFAULT_ROW_LIMIT = 100_000
@@ -136,6 +139,10 @@ class BackfillStats:
     attempted: int = 0
     skipped_concurrent: int = 0
     stopped_for_time_budget: bool = False
+    paused: bool = False
+    batches_completed: int = 0
+    foreground_yields: int = 0
+    yielded_seconds: float = 0.0
 
     def as_dict(self) -> dict:
         d = dict(self.__dict__)
@@ -377,11 +384,13 @@ def _observation_plan_metadata(conn, row: dict, embed_cfg: dict) -> dict:
     }
 
 
-def _validate_budget(batch_size: int, max_seconds: float | None) -> None:
+def _validate_budget(batch_size: int, max_seconds: float | None, yield_seconds: float = 0.0) -> None:
     if batch_size < 1:
         raise ValueError("--batch-size must be positive")
     if max_seconds is not None and (not math.isfinite(max_seconds) or max_seconds <= 0):
         raise ValueError("--max-seconds must be a positive, finite duration")
+    if not math.isfinite(yield_seconds) or yield_seconds < 0:
+        raise ValueError("--yield-ms must be a nonnegative, finite duration")
 
 
 def _preview_row(conn, table, spec, row, st, embed_cfg, index) -> None:
@@ -432,7 +441,12 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
                    max_chars: int | None = None,
                    reembed_mismatched: bool = False,
                    batch_size: int = DEFAULT_BATCH_SIZE,
-                   max_seconds: float | None = None) -> BackfillStats:
+                   max_seconds: float | None = None,
+                   yield_seconds: float = 0.0,
+                   foreground_active: Callable[[], bool] | None = None,
+                   pause_check: Callable[[], bool] | None = None,
+                   sleep_fn: Callable[[float], None] | None = None,
+                   clock_fn: Callable[[], float] | None = None) -> BackfillStats:
     from v3core.embed_failures import resolve_embedding_failures_for_entity
 
     if table not in CANONICAL_TABLES:
@@ -441,10 +455,12 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
             f"Known: {sorted(CANONICAL_TABLES)}. "
             "Add one deliberately rather than guessing at the text to embed."
         )
-    _validate_budget(batch_size, max_seconds)
+    _validate_budget(batch_size, max_seconds, yield_seconds)
+    clock = clock_fn if clock_fn is not None else monotonic
+    do_sleep = sleep_fn if sleep_fn is not None else time.sleep
     spec = CANONICAL_TABLES[table]
     st = BackfillStats(table=table)
-    started = monotonic()
+    started = clock()
     deadline = started + max_seconds if max_seconds is not None else None
     expected_model = str((embed_cfg or {}).get("_fingerprint") or "")
     row_limit = limit or DEFAULT_ROW_LIMIT
@@ -475,7 +491,10 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
 
     after_key = None
     while st.selected < row_limit:
-        if deadline is not None and monotonic() >= deadline:
+        if pause_check is not None and pause_check():
+            st.paused = True
+            break
+        if deadline is not None and clock() >= deadline:
             st.stopped_for_time_budget = True
             break
         page_size = min(batch_size, row_limit - st.selected)
@@ -496,7 +515,10 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
         page_start = st.selected
         st.selected += len(rows)
         for index, row in enumerate(rows, start=page_start):
-            if deadline is not None and monotonic() >= deadline:
+            if pause_check is not None and pause_check():
+                st.paused = True
+                break
+            if deadline is not None and clock() >= deadline:
                 st.stopped_for_time_budget = True
                 break
             if not apply:
@@ -523,14 +545,43 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
                     conn, entity_table=table, entity_id=str(marker_id),
                 )
 
-        if st.stopped_for_time_budget or len(rows) < page_size:
+        st.batches_completed += 1
+        if st.paused or st.stopped_for_time_budget or len(rows) < page_size or st.selected >= row_limit:
+            break
+
+        yielded_this_batch = False
+        while True:
+            if pause_check is not None and pause_check():
+                st.paused = True
+                break
+            if deadline is not None and clock() >= deadline:
+                st.stopped_for_time_budget = True
+                break
+            fg_busy = bool(foreground_active is not None and foreground_active())
+            if not fg_busy and (yield_seconds <= 0 or yielded_this_batch):
+                break
+            step = yield_seconds if yield_seconds > 0 else 0.05
+            if deadline is not None:
+                rem = deadline - clock()
+                if rem <= 0:
+                    st.stopped_for_time_budget = True
+                    break
+                step = min(step, rem)
+            do_sleep(step)
+            st.foreground_yields += 1
+            st.yielded_seconds = round(st.yielded_seconds + step, 6)
+            yielded_this_batch = True
+            if not fg_busy:
+                break
+
+        if st.paused or st.stopped_for_time_budget:
             break
         # A failed row is still eligible. Move past its key for this pass so it
         # can be retried on a later run without blocking every page after it.
         after_key = rows[-1][spec["pk"]]
 
     print(f"  selected {st.selected} candidate row(s) in {table} (mode={spec['mode']})")
-    st.elapsed_s = monotonic() - started
+    st.elapsed_s = clock() - started
     return st
 
 
@@ -894,10 +945,15 @@ def main(argv=None) -> int:
                     help="also retry rows that previously failed permanently")
     ap.add_argument("--reembed-mismatched", action="store_true",
                     help="also re-embed rows whose embed_model differs from the configured embedding fingerprint")
+    ap.add_argument("--yield-ms", type=float, default=0.0,
+                    help="milliseconds to yield between batches so foreground queries stay responsive")
+    ap.add_argument("--pause-file", default=None,
+                    help="if this path exists, pause cleanly between batches/rows for safe resume")
     ap.add_argument("--out", default=None, help="write stats JSON here")
     args = ap.parse_args(argv)
+    yield_seconds = float(args.yield_ms) / 1000.0
     try:
-        _validate_budget(args.batch_size, args.max_seconds)
+        _validate_budget(args.batch_size, args.max_seconds, yield_seconds)
     except ValueError as exc:
         ap.error(str(exc))
     if args.limit is not None and args.limit < 0:
@@ -938,12 +994,14 @@ def main(argv=None) -> int:
                       file=sys.stderr)
                 return 3
             print(f"backfill table={args.table} apply={args.apply} limit={args.limit}")
+            pause_fn = (lambda: Path(args.pause_file).exists()) if args.pause_file else None
             st = backfill_table(conn, args.table, embed_cfg=embed_cfg, apply=args.apply,
                                 limit=args.limit,
                                 include_nonretryable=args.include_nonretryable,
                                 max_chars=args.max_chars,
                                 reembed_mismatched=args.reembed_mismatched,
-                                batch_size=args.batch_size, max_seconds=args.max_seconds)
+                                batch_size=args.batch_size, max_seconds=args.max_seconds,
+                                yield_seconds=yield_seconds, pause_check=pause_fn)
     finally:
         try:
             pg.close()
@@ -956,7 +1014,9 @@ def main(argv=None) -> int:
     if st.failed_permanent:
         print(f"VERDICT: BACKFILL_COMPLETED_WITH_PERMANENT_FAILURES ({st.failed_permanent})")
         return 1
-    if st.stopped_for_time_budget:
+    if st.paused:
+        print("VERDICT: PAUSED_FOR_RESUME")
+    elif st.stopped_for_time_budget:
         print("VERDICT: TIME_BUDGET_REACHED")
     else:
         print("VERDICT: BACKFILL_OK" if args.apply else "VERDICT: DRY_RUN_OK")
