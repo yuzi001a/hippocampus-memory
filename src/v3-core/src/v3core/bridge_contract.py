@@ -100,7 +100,8 @@ def event_identity(event: dict) -> tuple:
 
 
 def qa_pairing_decision(*, role: str, event_turn_id, pending_turn_id,
-                        pending_has_answer: bool) -> str:
+                        pending_has_answer: bool,
+                        pending_has_question: bool = False) -> str:
     """Decide how one accepted event participates in QA pairing.
 
     Returns ``open`` / ``flush_open`` / ``append`` / ``hold_orphan`` / ``skip``.
@@ -112,7 +113,11 @@ def qa_pairing_decision(*, role: str, event_turn_id, pending_turn_id,
     role = (role or "").strip().lower()
     ev_turn = _non_empty(event_turn_id) or None
     pd_turn = _non_empty(pending_turn_id) or None
-    has_pending = pd_turn is not None or bool(pending_has_answer)
+    has_pending = (
+        pd_turn is not None
+        or bool(pending_has_answer)
+        or bool(pending_has_question)
+    )
 
     if role == "user":
         return "flush_open" if has_pending else "open"
