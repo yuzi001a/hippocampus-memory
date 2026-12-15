@@ -980,5 +980,148 @@ def test_hermes_m4_handoff_crl_shadow_and_scoped_tool_refusal():
     assert denied["success"] is False and denied["error"] == "SCOPE_OWNERSHIP_CONFLICT"
 
 
+def test_hermes_sync_turn_dedupes_fb_assistant_shadow_copy_in_snapshot(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pending: flushed_qa.append((sid, dict(pending))) or True)
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = core
+    provider._live_session_source = "cli"
+
+    # Turn 1: reliable user + reliable assistant
+    provider.sync_turn(
+        "Q1", "A1-body",
+        session_id="s-fb-shadow",
+        messages=[
+            {"_row_id": 1001, "role": "user", "content": "Q1"},
+            {"_row_id": 1002, "role": "assistant", "content": "A1-body"},
+        ],
+    )
+    # Turn 2: snapshot includes Turn 1 + metadata-less shadow duplicate right after 1002,
+    # plus Turn 2 where shadow appears before reliable copy in the same snapshot
+    provider.sync_turn(
+        "Q2", "A2-body",
+        session_id="s-fb-shadow",
+        messages=[
+            {"_row_id": 1001, "role": "user", "content": "Q1"},
+            {"_row_id": 1002, "role": "assistant", "content": "A1-body"},
+            {"role": "assistant", "content": "A1-body"},
+            {"_row_id": 1003, "role": "user", "content": "Q2"},
+            {"role": "assistant", "content": "A2-body"},
+            {"_row_id": 1004, "role": "assistant", "content": "A2-body"},
+        ],
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    assert len(captured_meta) == 4
+    event_ids = [str(m.get("event_id") or "") for m in captured_meta]
+    assert not any(eid.startswith("fb:") for eid in event_ids)
+    assert len(flushed_qa) == 1
+    _, pend1 = flushed_qa[0]
+    assert pend1["q"] == "Q1"
+    assert pend1["a"] == "A1-body"
+    assert pend1["a_event_ids"] == ["1002"]
+
+    ctx = core.get_session_context("s-fb-shadow", create=False)
+    pend2 = core._get_context_pending(ctx, "hermes")
+    assert pend2 is not None
+    assert pend2["q"] == "Q2"
+    assert pend2["a"] == "A2-body"
+    assert pend2["a_event_ids"] == ["1004"]
+
+
+def test_hermes_sync_turn_keeps_legitimate_fallback_and_cross_turn_identical_replies(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pending: flushed_qa.append((sid, dict(pending))) or True)
+
+    # Case A: host has no id/timestamp at all -> fallback assistant must NOT be dropped
+    core.sync_turn(
+        "s-legit-fb",
+        [
+            {"role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "OK"},
+        ],
+        host="hermes",
+    )
+    ctx_a = core.get_session_context("s-legit-fb", create=False)
+    pend_a = core._get_context_pending(ctx_a, "hermes")
+    assert pend_a is not None and pend_a["a"] == "OK"
+
+    # Case B: identical short reply "OK" across two different user anchors (Turn 1 reliable, Turn 2 fallback)
+    # Case C: two genuinely distinct reliable assistant messages with identical text
+    core.sync_turn(
+        "s-cross-turn",
+        [
+            {"_row_id": 2001, "role": "user", "content": "Q1"},
+            {"_row_id": 2002, "role": "assistant", "content": "OK"},
+            {"_row_id": 2003, "role": "user", "content": "Q2"},
+            {"role": "assistant", "content": "OK"},
+            {"_row_id": 2004, "role": "user", "content": "Q3"},
+            {"_row_id": 2005, "role": "assistant", "content": "Same"},
+            {"_row_id": 2006, "role": "assistant", "content": "Same"},
+        ],
+        host="hermes",
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    # s-legit-fb (2) + s-cross-turn (7) = 9 rows
+    assert len(captured_meta) == 9
+    assert len(flushed_qa) == 2
+    assert flushed_qa[0][1]["a"] == "OK"
+    assert flushed_qa[1][1]["a"] == "OK"
+    ctx_b = core.get_session_context("s-cross-turn", create=False)
+    pend_b = core._get_context_pending(ctx_b, "hermes")
+    assert pend_b is not None
+    assert pend_b["q"] == "Q3"
+    assert pend_b["a"] == "Same\nSame"
+    assert pend_b["a_event_ids"] == ["2005", "2006"]
+
+
 
 
