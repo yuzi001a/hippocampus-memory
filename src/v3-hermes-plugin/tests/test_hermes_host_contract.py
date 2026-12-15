@@ -942,7 +942,7 @@ def test_hermes_sync_turn_structural_anchor_blocks_cross_turn_turnless_append(tm
         "s-anchor",
         [
             {"id": "u2", "role": "user", "content": "Q2"},
-            {"id": "b1", "role": "user", "content": "[BACKGROUND TASK COMPLETED] done", "display_kind": "async_boundary"},
+            {"id": "b1", "role": "user", "content": "[IMPORTANT: Background process 1 completed]"},
             {"id": "a-auto", "role": "assistant", "content": "autonomous-reply"},
         ],
         host="hermes",
