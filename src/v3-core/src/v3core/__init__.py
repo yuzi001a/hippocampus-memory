@@ -5182,6 +5182,41 @@ class V3Core:
         # the durable write happens after the loop.
         _delivery_groups: list = []
         _open_delivery = None
+        _session_rel_fps_map = getattr(self, "_reliable_assistant_fps", None)
+        if not isinstance(_session_rel_fps_map, dict):
+            _session_rel_fps_map = {}
+            self._reliable_assistant_fps = _session_rel_fps_map
+        with self._qa_lock:
+            _known_reliable_fps: set[tuple[str, str, str, str]] = set(
+                _session_rel_fps_map.get(session_id) or ()
+            )
+        _snapshot_reliable_fps: set[tuple[str, str, str, str]] = set()
+        _scan_anchor = ""
+        for _smsg in messages:
+            if not isinstance(_smsg, dict):
+                continue
+            _srole = str(_smsg.get("role", ""))
+            _skey, _srel = _stable_message_key(_smsg)
+            if not _skey:
+                continue
+            _scontent = str(_smsg.get("content", ""))
+            _skind = classify_host_event(
+                role=_srole,
+                content=_scontent,
+                display_kind=_smsg.get("display_kind"),
+                session_source=_smsg.get("session_source") or _smsg.get("source"),
+            )
+            if _skind == HOST_EVENT_REAL_USER:
+                if _scontent.strip():
+                    _scan_anchor = f"u:{_skey}"
+            elif _skind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
+                _scan_anchor = f"b:{_skey}"
+            if _srel and _srole == "assistant" and _scontent.strip():
+                _shost = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
+                _sdigest = hashlib.sha256(_scontent.encode("utf-8", errors="ignore")).hexdigest()
+                _snapshot_reliable_fps.add((_shost, _scan_anchor, _srole, _sdigest))
+        _reliable_segment_fps = _known_reliable_fps | _snapshot_reliable_fps
+        _segment_anchor = ""
         for msg in messages:
             role = str(msg.get("role", ""))
             key, _reliable = _stable_message_key(msg)
@@ -5222,14 +5257,25 @@ class V3Core:
                         "turn": str(msg.get("turn_id") or ""),
                     }
                     _struct_boundary = False
+                    _segment_anchor = f"u:{key}"
             elif _kind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
                 _struct_boundary = True
+                _segment_anchor = f"b:{key}"
             # ── P0-C2: autonomous delivery structure ──
             # Runs for EVERY row of the snapshot (already-seen included): the
             # delta cursor gates source idempotency only, so grouping is
             # rebuilt from structure on every sync and a replay/restart yields
             # the identical groups (C2.3/C2.4).
             _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
+            if not _reliable and role == "assistant" and _content.strip():
+                _fb_digest = hashlib.sha256(_content.encode("utf-8", errors="ignore")).hexdigest()
+                if (_row_host, _segment_anchor, role, _fb_digest) in _reliable_segment_fps:
+                    _fb_attr = self._resolve_msg_trusted_attribution(msg)
+                    _receipt["duplicate"].append(key)
+                    _receipt["events"][key] = "duplicate"
+                    processed_this_call.add(cursor_key)
+                    processed_attributions[cursor_key] = _fb_attr
+                    continue
             if _kind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
                 if _open_delivery is not None and _open_delivery.event_ids:
                     _delivery_groups.append(_open_delivery)
@@ -5716,6 +5762,11 @@ class V3Core:
                 for _ck in processed_this_call:
                     if _ck in processed_attributions:
                         context.synced_message_attributions[_ck] = processed_attributions[_ck]
+            if _snapshot_reliable_fps:
+                _cur_fps = _session_rel_fps_map.setdefault(session_id, set())
+                if len(_cur_fps) > 512:
+                    _cur_fps.clear()
+                _cur_fps.update(_snapshot_reliable_fps)
         # ── P0-C2: persist derived autonomous deliveries (idempotent) ──
         # Only derive when every source enqueue in this snapshot succeeded or
         # was already durable.  Otherwise retry the whole snapshot later; a

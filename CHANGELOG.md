@@ -7,6 +7,10 @@
 
 ---
 
+## [4.21.2] - 2026-12-15
+
+- 抑制 `V3Core.sync_turn` 中同一对话段内无 `id`/无 `timestamp` 的 `assistant` 影分身副本（`fb:assistant|...`）重复落库与双拼进 `qa_pairs`：当同宿主、同结构锚点下已存在带可靠身份的同文本 `assistant` 回复时，将退化指纹副本判为 `duplicate` 跳过，同时保留无可靠身份宿主与跨轮相同短回复的正常入库。
+
 ## [4.21.1] - 2026-12-15
 
 - 修复真实宿主（如 `host="hermes"`）发送无 `turn_id` 的消息时，`qa_pairing_decision` 因未感知已开 `pending` 提问而将首条 `assistant` 回复判为 `skip`、导致在 `LiveBuffer` 异步落库前写入空答案 `qa_pairs` 的缺陷（`qa_pairing_decision` 新增向后兼容参数 `pending_has_question`，并在 `V3Core.sync_turn` 实宿主路径增加结构锚点一致性校验）。
