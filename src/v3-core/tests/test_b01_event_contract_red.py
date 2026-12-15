@@ -91,6 +91,47 @@ def test_pairing_decision_out_of_order_assistant_holds():
                                pending_turn_id=None, pending_has_answer=False) == "hold_orphan"
 
 
+def test_pairing_decision_open_question_without_turn_id_appends():
+    """Real hosts without turn_id must append first assistant reply to open pending question."""
+    from v3core.bridge_contract import qa_pairing_decision
+
+    assert qa_pairing_decision(
+        role="assistant",
+        event_turn_id=None,
+        pending_turn_id=None,
+        pending_has_answer=False,
+        pending_has_question=True,
+    ) == "append"
+    assert qa_pairing_decision(
+        role="assistant",
+        event_turn_id="",
+        pending_turn_id="",
+        pending_has_answer=False,
+        pending_has_question=True,
+    ) == "append"
+    assert qa_pairing_decision(
+        role="user",
+        event_turn_id=None,
+        pending_turn_id=None,
+        pending_has_answer=False,
+        pending_has_question=True,
+    ) == "flush_open"
+    assert qa_pairing_decision(
+        role="assistant",
+        event_turn_id=None,
+        pending_turn_id=None,
+        pending_has_answer=False,
+        pending_has_question=False,
+    ) == "skip"
+    assert qa_pairing_decision(
+        role="assistant",
+        event_turn_id="2",
+        pending_turn_id="1",
+        pending_has_answer=False,
+        pending_has_question=True,
+    ) == "hold_orphan"
+
+
 # ── 3. ACK 必须说真话 ──────────────────────────────────────────────
 
 def test_ack_new_event_is_accepted():

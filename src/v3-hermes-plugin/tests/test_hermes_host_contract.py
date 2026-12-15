@@ -836,7 +836,119 @@ def test_hermes_sync_turn_real_core_produces_canonical_qa_and_session_source(tmp
     assert len(flushed_qa) == 1
     sid, pend = flushed_qa[0]
     assert core._qa_source_id(sid, pend["q_turn"], pend["q_msg_id"], host=pend["host"]) == "qa_sync/hermes/s-canon/u1"
+    assert pend["q"] == "Q1"
+    assert pend["a"] == "A1"
     assert pend["a_event_ids"] == ["a1"]
+
+
+def test_hermes_sync_turn_without_turn_id_preserves_answer_before_live_buffer_flush(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pending: flushed_qa.append((sid, dict(pending))) or True)
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = core
+    provider._live_session_source = "cli"
+
+    turn1 = [
+        {"role": "user", "content": "Q1", "timestamp": "2026-12-15T10:00:00+00:00"},
+        {"role": "assistant", "content": "A1-part1", "timestamp": "2026-12-15T10:00:01+00:00"},
+        {"role": "assistant", "content": "A1-part2", "timestamp": "2026-12-15T10:00:02+00:00"},
+    ]
+    provider.sync_turn("Q1", "A1-part1", session_id="s-noturn", messages=turn1)
+    # Identical replay must not duplicate answer segments
+    provider.sync_turn("Q1", "A1-part1", session_id="s-noturn", messages=list(turn1))
+
+    turn2 = list(turn1) + [
+        {"role": "user", "content": "Q2", "timestamp": "2026-12-15T10:01:00+00:00"},
+        {"role": "assistant", "content": "A2-body", "timestamp": "2026-12-15T10:01:01+00:00"},
+    ]
+    provider.sync_turn("Q2", "A2-body", session_id="s-noturn", messages=turn2)
+
+    assert len(flushed_qa) == 1
+    sid, pend = flushed_qa[0]
+    assert pend["q"] == "Q1"
+    assert pend["a"] == "A1-part1\nA1-part2"
+    assert pend["host"] == "hermes"
+    assert len(pend["a_event_ids"]) == 2
+    assert core._qa_source_id(sid, pend["q_turn"], pend["q_msg_id"], host=pend["host"]).startswith("qa_sync/hermes/s-noturn/")
+
+    ctx = core.get_session_context("s-noturn", create=False)
+    open_pending = core._get_context_pending(ctx, "hermes")
+    assert open_pending is not None
+    assert open_pending["q"] == "Q2"
+    assert open_pending["a"] == "A2-body"
+    buf.shutdown(timeout=0.2)
+
+
+def test_hermes_sync_turn_structural_anchor_blocks_cross_turn_turnless_append(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pending: True)
+
+    core.sync_turn(
+        "s-anchor",
+        [
+            {"id": "u1", "role": "user", "content": "Q1"},
+            {"id": "u2", "role": "user", "content": "Q2"},
+        ],
+        host="hermes",
+    )
+    # Turnless assistant whose snapshot structural anchor is u1 (not open pending u2)
+    core.sync_turn(
+        "s-anchor",
+        [
+            {"id": "u1", "role": "user", "content": "Q1"},
+            {"id": "a1-late", "role": "assistant", "content": "A1-late"},
+        ],
+        host="hermes",
+    )
+    ctx = core.get_session_context("s-anchor", create=False)
+    open_pending = core._get_context_pending(ctx, "hermes")
+    assert open_pending is not None
+    assert open_pending["q_msg_id"] == "u2"
+    assert open_pending["a"] == ""
+
+    # Turnless assistant after an autonomous boundary must not append to open pending
+    core.sync_turn(
+        "s-anchor",
+        [
+            {"id": "u2", "role": "user", "content": "Q2"},
+            {"id": "b1", "role": "user", "content": "[IMPORTANT: Background process 1 completed]"},
+            {"id": "a-auto", "role": "assistant", "content": "autonomous-reply"},
+        ],
+        host="hermes",
+    )
+    assert core._get_context_pending(ctx, "hermes") is None
+    buf.shutdown(timeout=0.2)
 
 
 def test_hermes_m4_handoff_crl_shadow_and_scoped_tool_refusal():

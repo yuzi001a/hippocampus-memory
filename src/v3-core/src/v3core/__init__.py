@@ -5541,6 +5541,7 @@ class V3Core:
                             event_turn_id=msg.get("turn_id"),
                             pending_turn_id=(pending or {}).get("q_event_turn") if isinstance(pending, dict) else None,
                             pending_has_answer=bool((pending or {}).get("a")) if isinstance(pending, dict) else False,
+                            pending_has_question=bool((pending or {}).get("q")) if isinstance(pending, dict) else False,
                         )
                         if _pairing == "hold_orphan":
                             _hold_orphan = True
@@ -5593,8 +5594,18 @@ class V3Core:
                         event_turn_id=msg.get("turn_id"),
                         pending_turn_id=(pending or {}).get("q_event_turn") if isinstance(pending, dict) else None,
                         pending_has_answer=bool((pending or {}).get("a")) if isinstance(pending, dict) else False,
+                        pending_has_question=bool((pending or {}).get("q")) if isinstance(pending, dict) else False,
                     )
-                    if _pairing == "append" and pending is not None and (
+                    _anchor_ok = (
+                        not _struct_boundary
+                        and (
+                            not _struct_anchor
+                            or not isinstance(pending, dict)
+                            or not pending.get("q_msg_id")
+                            or _struct_anchor.get("msg_id") == pending.get("q_msg_id")
+                        )
+                    )
+                    if _pairing == "append" and _anchor_ok and pending is not None and (
                         not (isinstance(pending, dict) and pending.get("attribution"))
                         or _msg_attr == (
                             str((pending.get("attribution") or {}).get("scope") or "").strip().lower(),

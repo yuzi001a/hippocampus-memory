@@ -7,6 +7,10 @@
 
 ---
 
+## [4.21.1] - 2026-12-15
+
+- 修复真实宿主（如 `host="hermes"`）发送无 `turn_id` 的消息时，`qa_pairing_decision` 因未感知已开 `pending` 提问而将首条 `assistant` 回复判为 `skip`、导致在 `LiveBuffer` 异步落库前写入空答案 `qa_pairs` 的缺陷（`qa_pairing_decision` 新增向后兼容参数 `pending_has_question`，并在 `V3Core.sync_turn` 实宿主路径增加结构锚点一致性校验）。
+
 ## [4.21.0] - 2026-12-13
 
 - 停用 4.18 的常住地、工作地、编辑器、浏览器和回复语言特判。普通对话仍按通用流程整理和召回。旧卡、QA 和时间线保留，旧画像退出 E1 的新证据、卡片预览和态势输入。已引用这类修订的判断会失效。不会修改 `USER.md`。
