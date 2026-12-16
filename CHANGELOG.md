@@ -7,6 +7,11 @@
 
 ---
 
+## [4.21.3] - 2026-12-16
+
+- 修复 `e1._write_yin_pg` 写入 `public.yin` 与 `public.yin_history` 时直接传入无时区本地 `datetime.now()` 导致 UTC PostgreSQL 会话把本地时间当 UTC 存储（偏移 +8 小时）的问题：写入前统一将 `created_at` 归一化为 UTC-aware `datetime`，本地 `y_*.md` 文件名与 prompt 人类可读时间保持不变。
+- 在 `v3-core/pyproject.toml` 将 `tokenizers` 上限约束为 `>=0.20.0,<1.0.0`（规避 `tokenizers 1.0.0` 移除 `Tokenizer.encode`/`no_truncation`/`no_padding` 的破坏性变更），并加固 `embed_chunks._c_wrapper_call` 的回退与错误包装。
+
 ## [4.21.2] - 2026-12-15
 
 - 抑制 `V3Core.sync_turn` 中同一对话段内无 `id`/无 `timestamp` 的 `assistant` 影分身副本（`fb:assistant|...`）重复落库与双拼进 `qa_pairs`：当同宿主、同结构锚点下已存在带可靠身份的同文本 `assistant` 回复时，将退化指纹副本判为 `duplicate` 跳过，同时保留无可靠身份宿主与跨轮相同短回复的正常入库。

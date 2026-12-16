@@ -407,7 +407,7 @@ def _c_wrapper_call(encoder: Any, text: str) -> Any:
     """Invoke the tokenizer's encode-with-offsets and return the encoding.
 
     Tolerates the two backends' slightly different ``return_offsets_mapping``
-    argument spelling (transformers bool, tokenizers bool).
+    argument spelling (transformers bool, tokenizers native ``encode(text)``).
     """
     if not text:
         # Encode an empty string to keep ids/offsets shape consistent.
@@ -415,25 +415,34 @@ def _c_wrapper_call(encoder: Any, text: str) -> Any:
     # A fast transformers tokenizer returns offsets from its callable API.
     if callable(encoder) and getattr(encoder, "is_fast", False):
         return encoder(text, return_offsets_mapping=True, truncation=False)
-    # Fast path: ``tokenizers.Tokenizer.encode``
+    # Fast path: ``tokenizers.Tokenizer.encode`` (native tokenizers 0.x
+    # returns an Encoding with .ids and .offsets from encode(text) without
+    # accepting the transformers-only return_offsets_mapping kwarg).
     encode_fn = getattr(encoder, "encode", None)
     if callable(encode_fn):
         try:
             return encode_fn(text, return_offsets_mapping=True)
-        except TypeError:
-            # Some transformers wrappers take the kwarg differently
-            return encode_fn(text)
         except Exception:
-            pass
+            try:
+                return encode_fn(text)
+            except Exception as _enc_exc:
+                if not callable(encoder):
+                    raise TokenizerUnavailableError(
+                        f"tokenizer encode call failed: {_enc_exc!r}"
+                    ) from _enc_exc
     # transformers callable path: __call__(text, return_offsets_mapping=True)
-    try:
-        return encoder(text, return_offsets_mapping=True)
-    except TypeError:
-        return encoder(text)
-    except Exception as e:
-        raise TokenizerUnavailableError(
-            f"tokenizer encode call failed: {e!r}"
-        ) from e
+    if callable(encoder):
+        try:
+            return encoder(text, return_offsets_mapping=True)
+        except TypeError:
+            return encoder(text)
+        except Exception as e:
+            raise TokenizerUnavailableError(
+                f"tokenizer encode call failed: {e!r}"
+            ) from e
+    raise TokenizerUnavailableError(
+        f"tokenizer object {type(encoder).__name__!r} has neither working encode() nor __call__()"
+    )
 
 
 def _get_token_counter(

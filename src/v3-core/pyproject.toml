@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "v3-core"
-version = "4.21.2"
+version = "4.21.3"
 description = "v3 memory core engine — PostgreSQL/pgvector source ingest and explicit-memory storage"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -46,7 +46,8 @@ dependencies = [
     # fallback does not meet the long-query SLO.
     "pyahocorasick>=2.3.0",
     # Token-aware long-QA representation; avoids provider-side truncation.
-    "tokenizers>=0.20.0",
+    # Pinned <1.0.0 because tokenizers 1.0.0 removed Tokenizer.encode/no_truncation/no_padding.
+    "tokenizers>=0.20.0,<1.0.0",
     # I01: DSH session files are zstd-compressed JSONL (multi-frame).
     # python-zstandard handles frame concatenation natively; the dsh
     # importer fails with a clear message when this is missing.
