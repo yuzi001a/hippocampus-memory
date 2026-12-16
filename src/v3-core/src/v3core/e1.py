@@ -504,16 +504,17 @@ def _write_yin_pg(cfg, pool, ts: str, target: Path, now: datetime, content: str,
                 revisions.confirm(cur, ts)
             else:
                 _ensure_yin_tables(cur)
+            created_at = now.astimezone(timezone.utc) if isinstance(now, datetime) else now
             cur.execute("UPDATE public.yin SET is_current=false WHERE is_current=true")
             cur.execute(
                 "INSERT INTO public.yin (version, title, content, created_at, is_current) "
                 "VALUES (%s, %s, %s, %s, true)",
-                (ts, title, content, now),
+                (ts, title, content, created_at),
             )
             cur.execute(
                 "INSERT INTO public.yin_history (version, title, content, created_at, is_current) "
                 "VALUES (%s, %s, %s, %s, true)",
-                (ts, title, content, now),
+                (ts, title, content, created_at),
             )
         logger.info("[e1] yin 双写 PG: version=%s file=%s", ts, target.name)
     except yin_revisions.RevisionConflict:

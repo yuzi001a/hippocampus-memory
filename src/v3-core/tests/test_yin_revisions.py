@@ -121,3 +121,63 @@ def test_e1_sqlite_preview_excludes_only_reserved_profile_ids(tmp_path, monkeypa
     preview = e1.synthesize_yin(cfg, dry_run=True)
     assert "新卡片数: 1" in preview and "tv2XuserXfactXnormal" in preview
     assert "tv2_user_fact_private" not in preview
+
+
+def test_write_yin_pg_normalizes_created_at_to_utc(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    recorded: list[tuple[str, tuple | None]] = []
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            recorded.append((sql, params))
+
+        def fetchone(self):
+            return None
+
+    class _Conn:
+        autocommit = False
+
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(e1, "_get_cfg_pg_conn_compat", lambda cfg, pool=None: _Conn())
+
+    aware_cst = datetime(2026, 12, 16, 21, 51, 42, tzinfo=timezone(timedelta(hours=8)))
+    e1._write_yin_pg({}, None, "2026-12-16_215142", tmp_path / "y_test.md", aware_cst, "# title\nbody", None)
+
+    yin_inserts = [
+        params for sql, params in recorded
+        if "INSERT INTO public.yin " in sql or "INSERT INTO public.yin_history " in sql
+    ]
+    assert len(yin_inserts) == 2
+    for params in yin_inserts:
+        assert params[3].tzinfo == timezone.utc
+        assert params[3] == datetime(2026, 12, 16, 13, 51, 42, tzinfo=timezone.utc)
+
+    recorded.clear()
+    naive_local = datetime(2026, 12, 16, 21, 51, 42)
+    e1._write_yin_pg({}, None, "2026-12-16_215142", tmp_path / "y_test.md", naive_local, "# title\nbody", None)
+    yin_inserts_naive = [
+        params for sql, params in recorded
+        if "INSERT INTO public.yin " in sql or "INSERT INTO public.yin_history " in sql
+    ]
+    assert len(yin_inserts_naive) == 2
+    for params in yin_inserts_naive:
+        assert params[3].tzinfo == timezone.utc
+        assert params[3] == naive_local.astimezone(timezone.utc)
