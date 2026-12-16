@@ -415,7 +415,7 @@ def _c_wrapper_call(encoder: Any, text: str) -> Any:
     # A fast transformers tokenizer returns offsets from its callable API.
     if callable(encoder) and getattr(encoder, "is_fast", False):
         return encoder(text, return_offsets_mapping=True, truncation=False)
-    # Fast path: ``tokenizers.Tokenizer.encode`` (native tokenizers>=0.13 & 1.0+
+    # Fast path: ``tokenizers.Tokenizer.encode`` (native tokenizers 0.x
     # returns an Encoding with .ids and .offsets from encode(text) without
     # accepting the transformers-only return_offsets_mapping kwarg).
     encode_fn = getattr(encoder, "encode", None)
