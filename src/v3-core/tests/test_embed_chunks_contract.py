@@ -52,3 +52,23 @@ def test_long_without_tokenizer_fails_closed():
             "x" * 20000,
             {"model": "definitely-not-a-real-model", "max_input_tokens": 128},
         )
+
+
+def test_c_wrapper_call_falls_back_to_plain_encode_on_tokenizers_v1_non_typeerror():
+    import pytest
+    from v3core.embed_chunks import _c_wrapper_call
+
+    class _NonCallableTokenizerV1:
+        def encode(self, text, **kwargs):
+            if kwargs:
+                raise ValueError("unexpected keyword argument 'return_offsets_mapping'")
+            return ("ok", text)
+
+    assert _c_wrapper_call(_NonCallableTokenizerV1(), "hello") == ("ok", "hello")
+
+    class _BrokenNonCallableTokenizer:
+        def encode(self, text, **kwargs):
+            raise RuntimeError("broken")
+
+    with pytest.raises(TokenizerUnavailableError):
+        _c_wrapper_call(_BrokenNonCallableTokenizer(), "hello")
