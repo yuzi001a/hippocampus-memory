@@ -581,7 +581,7 @@ def test_qa_vector_recall_skips_empty_string_answers(monkeypatch):
     monkeypatch.setattr(rp, "_pg_is_connected", lambda pg, deadline=None: True)
 
     fake_pg = SimpleNamespace(is_connected=lambda: True)
-    ctx = ReadContext(scope="project", project_id="p1")
+    ctx = ReadContext(project_id="p1")
     scoped_hits = rp._search_scoped_qa_vector(fake_pg, [1.0, 0.0], ctx, limit=5)
     assert [h.source_id for h in scoped_hits] == ["qa_2"]
     assert any("NULLIF(BTRIM(q.answer), '') IS NOT NULL" in s for s in executed_sql)

@@ -280,10 +280,12 @@ def test_m5_pg16_backfill_throttle_pause_resume_and_progress_overlap(monkeypatch
 
 
 def test_pg16_data_hygiene_probe_and_empty_answer_vector_exclusion():
+    from types import SimpleNamespace
     from v3core import recall_pool as rp
     from v3core.data_hygiene import collect_data_hygiene
 
     pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    pg_store = SimpleNamespace(pool=pool, lease=pool.lease, is_connected=lambda: True)
     with _REAL_CONNECT(_TEST_DSN) as conn:
         _cleanup(conn)
         try:
@@ -321,7 +323,7 @@ def test_pg16_data_hygiene_probe_and_empty_answer_vector_exclusion():
             # 2. Vector recall must exclude empty-answer QA and return only the non-empty QA
             hits, pg_fail = rp.recall_pool(
                 "Q-valid-vec",
-                pg=pool,
+                pg=pg_store,
                 q_emb=q_vec,
                 include_keyword=False,
                 include_topic=False,
