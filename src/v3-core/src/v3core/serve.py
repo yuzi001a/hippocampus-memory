@@ -580,7 +580,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "args must be object"})
             return
         try:
-            from .memory_scope import ReadContext
+            from .memory_scope import ReadContext, resolve_scoped_write_scope
 
             configured = ReadContext.from_config(getattr(self.core, "config", None))
             if (configured.project_id or configured.agent_id) and name in (
@@ -589,9 +589,18 @@ class _Handler(BaseHTTPRequestHandler):
                 req_project = str(args.get("project_id") or "").strip()
                 req_agent = str(args.get("agent_id") or "").strip()
                 req_scope = str(args.get("scope") or "").strip().lower()
+                scope_err = ""
+                eff_scope = ""
+                if name in ("v3_store", "v3_add", "hm_write"):
+                    eff_scope, scope_err = resolve_scoped_write_scope(
+                        getattr(self.core, "config", None),
+                        configured,
+                        req_scope,
+                        session_id=str(args.get("session_id") or ""),
+                    )
                 if ((req_project and req_project != configured.project_id)
                         or (req_agent and req_agent != configured.agent_id)
-                        or (name in ("v3_store", "v3_add", "hm_write") and req_scope == "global")):
+                        or scope_err):
                     self._send_json(
                         403,
                         {
@@ -606,6 +615,8 @@ class _Handler(BaseHTTPRequestHandler):
                     patched["project_id"] = configured.project_id
                 if configured.agent_id and "agent_id" not in patched:
                     patched["agent_id"] = configured.agent_id
+                if eff_scope and not req_scope:
+                    patched["scope"] = eff_scope
                 args = patched
 
             result = _dispatch_tool(self.core, name, args)

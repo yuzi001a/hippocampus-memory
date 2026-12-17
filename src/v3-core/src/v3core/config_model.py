@@ -194,6 +194,8 @@ class PrefetchConfig:
     crl_cooldown_seconds: float = 30.0
     crl_budget_seconds: float = 8.0
     crl_fast_lane: bool = True
+    crl_mode: str = "event_driven"
+    crl_shadow_only: bool = False
     internal_budget_seconds: float = INTERNAL_PREFETCH_BUDGET_SECONDS
     warmup_on_init: bool = True
     warmup_budget_seconds: float = DEFAULT_WARMUP_BUDGET_SECONDS
@@ -629,6 +631,12 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             else _coerce_float(prefetch_raw.get("crl_budget_seconds"), 8.0)
         ),
         crl_fast_lane=_coerce_bool(prefetch_raw.get("crl_fast_lane"), True),
+        crl_mode=(
+            prefetch_raw.get("crl_mode").strip().lower()
+            if isinstance(prefetch_raw.get("crl_mode"), str) and prefetch_raw.get("crl_mode").strip()
+            else "event_driven"
+        ),
+        crl_shadow_only=_coerce_bool(prefetch_raw.get("crl_shadow_only"), False),
         internal_budget_seconds=(
             INTERNAL_PREFETCH_BUDGET_SECONDS
             if isinstance(prefetch_raw.get("internal_budget_seconds"), bool)
@@ -774,6 +782,12 @@ def validate_config(cfg: V3Config) -> list[str]:
 
     if getattr(cfg.prefetch, "crl_budget_seconds", 8.0) <= 0:
         warnings.append("prefetch.crl_budget_seconds 应为正数，使用默认 8.0")
+
+    if getattr(cfg.prefetch, "crl_mode", "event_driven") not in ("off", "first_turn_only", "event_driven"):
+        warnings.append("prefetch.crl_mode 应为 off/first_turn_only/event_driven，使用默认 event_driven")
+
+    if getattr(cfg.body, "default_scope", "global") not in ("global", "project", "agent", "session"):
+        warnings.append("body.default_scope 应为 global/project/agent/session")
 
     if getattr(cfg.prefetch, "internal_budget_seconds", INTERNAL_PREFETCH_BUDGET_SECONDS) <= 0:
         warnings.append("prefetch.internal_budget_seconds 应为正数，使用默认 6.5")

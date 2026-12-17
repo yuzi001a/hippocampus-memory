@@ -177,6 +177,45 @@ def limits_recall(reader: ReadContext | None) -> bool:
     return reader is not None and (not reader.unrestricted or reader.include_scopes is not None)
 
 
+def resolve_scoped_write_scope(
+    cfg: Any,
+    configured: ReadContext,
+    requested_scope: str = "",
+    *,
+    session_id: str = "",
+) -> tuple[str, str]:
+    """Resolve effective write scope for a scoped profile (never falls back to global)."""
+    req = str(requested_scope or "").strip().lower()
+    if req:
+        if req not in VALID_SCOPES or req == "global":
+            return "", ERR_SCOPE_OWNERSHIP_CONFLICT
+        if req == "project" and not configured.project_id:
+            return "", ERR_SCOPE_OWNERSHIP_CONFLICT
+        if req == "agent" and not configured.agent_id:
+            return "", ERR_SCOPE_OWNERSHIP_CONFLICT
+        return req, ""
+
+    body = None
+    if isinstance(cfg, Mapping):
+        body = cfg.get("body") or cfg.get("identity")
+    elif cfg is not None:
+        body = getattr(cfg, "body", None)
+    default_scope = ""
+    if isinstance(body, Mapping):
+        default_scope = str(body.get("default_scope") or "").strip().lower()
+    elif body is not None:
+        default_scope = str(getattr(body, "default_scope", "") or "").strip().lower()
+
+    eff_sid = str(session_id or configured.session_id or "").strip()
+    if default_scope == "session" and eff_sid:
+        return "session", ""
+    if default_scope == "agent" and configured.agent_id:
+        return "agent", ""
+    if default_scope == "project" and configured.project_id:
+        return "project", ""
+    return ("project" if configured.project_id else "agent"), ""
+
+
 def normalize_rerank_scopes(value: Any) -> tuple[str, ...]:
     """Resolve an explicit outbound allowlist. Invalid policies permit nothing."""
     if not isinstance(value, (list, tuple)):
@@ -543,4 +582,5 @@ __all__ = [
     "read_context_cache_key",
     "has_table_scope_columns",
     "qa_scope_sql_filter",
+    "resolve_scoped_write_scope",
 ]

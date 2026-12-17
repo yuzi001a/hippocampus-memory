@@ -1123,5 +1123,91 @@ def test_hermes_sync_turn_keeps_legitimate_fallback_and_cross_turn_identical_rep
     assert pend_b["a_event_ids"] == ["2005", "2006"]
 
 
+def test_hermes_scoped_omitted_scope_defaults_safely_and_handoff_and_crl_shadow(tmp_path: Path):
+    import json as _json
+    from v3core import V3Core
+    from v3core.config_model import from_legacy_dict
+
+    writes: list[dict] = []
+
+    def _store(*args, **kwargs):
+        writes.append(dict(kwargs.get("provenance") or {}))
+        return SimpleNamespace(success=True, durable=True, durable_store="explicit_memories")
+
+    # 1. Scoped profile omitting scope -> gets "project" (or default_scope="agent"), never "global"
+    core_proj = SimpleNamespace(
+        config={"body": {"project_id": "proj-alpha"}},
+        pg_pool=object(),
+        store_card=_store,
+    )
+    provider = _provider(core=core_proj)
+    provider._current_session_id = "s-scope-1"
+
+    r_store = _json.loads(provider.handle_tool_call("v3_store", {"category": "note", "title": "t1", "content": "c1"}))
+    assert r_store["success"] is True
+    assert writes[-1]["scope"] == "project"
+    assert writes[-1]["project_id"] == "proj-alpha"
+
+    core_ag = SimpleNamespace(
+        config={"body": {"project_id": "proj-alpha", "agent_id": "hermes-1", "default_scope": "agent"}},
+        pg_pool=object(),
+        store_card=_store,
+    )
+    provider_ag = _provider(core=core_ag)
+    r_add = _json.loads(provider_ag.handle_tool_call("v3_add", {"category": "note", "title": "t2", "content": "c2"}))
+    assert r_add["success"] is True
+    assert writes[-1]["scope"] == "agent"
+    assert writes[-1]["agent_id"] == "hermes-1"
+
+    # Mismatched scope="agent" when agent_id is not configured -> fails closed
+    r_bad = _json.loads(provider.handle_tool_call("v3_store", {
+        "category": "note", "title": "t3", "content": "c3", "scope": "agent",
+    }))
+    assert r_bad["success"] is False and r_bad["error"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+    # 2. v3_get(target="handoff") forwards _current_session_id and enforces scope
+    handoff_calls: list[tuple] = []
+
+    class _HandoffCore:
+        config = {"body": {"project_id": "proj-alpha", "agent_id": "hermes-1"}}
+        pg_pool = object()
+
+        def get_task_handoff(self, task_id="", session_id="", parent_session_id="", read_context=None):
+            handoff_calls.append((task_id, session_id, read_context))
+            return {"success": True, "handoff": {"task_id": task_id}, "block": f"[任务接手摘要] {task_id}"}
+
+    provider_h = _provider(core=_HandoffCore())
+    provider_h._current_session_id = "s-handoff-live"
+    res_h = _json.loads(provider_h.handle_tool_call("v3_get", {"target": "handoff", "task_id": "task:s2"}))
+    assert res_h["success"] is True
+    assert handoff_calls[-1][1] == "s-handoff-live"
+
+    res_h_denied = _json.loads(provider_h.handle_tool_call("v3_get", {
+        "target": "handoff", "task_id": "task:s2", "project_id": "proj-other",
+    }))
+    assert res_h_denied["success"] is False and res_h_denied["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+    # 3. End-to-end CRL shadow mode on real V3Core
+    cfg_shadow = from_legacy_dict({
+        "mode": "local",
+        "basePath": str(tmp_path),
+        "prefetch": {"crl_mode": "event_driven", "crl_shadow_only": True},
+    })
+    core_shadow = V3Core(effective_config=cfg_shadow)
+    core_shadow.prefetch = lambda q, limit=5, deadline=None, fast_lane=False: [
+        {"source_id": "qa_1", "title": "PgPool", "content": "排空队列后重建", "kind": "qa", "score": 0.9}
+    ]
+    provider_s = _provider(core=core_shadow)
+    provider_s._current_session_id = "s-shadow-hermes"
+    assert provider_s.on_tool_result("pytest", "AssertionError: PgPool 连接池耗尽", is_error=True, turn_id="t1") == ""
+    crl_st = _json.loads(provider_s.handle_tool_call("v3_get", {"target": "crl_status"}))
+    assert crl_st["mode"] == "event_driven"
+    assert crl_st["shadow_only"] is True
+    assert crl_st["stats"]["would_trigger"] == 1
+    assert crl_st["stats"]["triggered"] == 0
+    assert crl_st["stats"]["injected"] == 0
+
+
+
 
 

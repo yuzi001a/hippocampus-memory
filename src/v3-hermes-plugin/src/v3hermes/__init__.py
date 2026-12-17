@@ -561,7 +561,7 @@ class V3HermesProvider(MemoryProvider):
             return '{"success": false, "error": "V3Core 未初始化"}'
         cur_sid = str(kw.get("session_id") or getattr(self, "_current_session_id", "") or "").strip()
         try:
-            from v3core.memory_scope import ReadContext
+            from v3core.memory_scope import ReadContext, resolve_scoped_write_scope
 
             configured = ReadContext.from_config(getattr(core, "config", None), session_id=cur_sid)
             if (configured.project_id or configured.agent_id) and name in (
@@ -570,9 +570,18 @@ class V3HermesProvider(MemoryProvider):
                 req_proj = str(args.get("project_id") or "").strip()
                 req_agent = str(args.get("agent_id") or "").strip()
                 req_scope = str(args.get("scope") or "").strip().lower()
+                scope_err = ""
+                eff_scope = ""
+                if name in ("v3_store", "v3_add", "hm_write"):
+                    eff_scope, scope_err = resolve_scoped_write_scope(
+                        getattr(core, "config", None),
+                        configured,
+                        req_scope,
+                        session_id=cur_sid,
+                    )
                 if ((req_proj and req_proj != configured.project_id)
                         or (req_agent and req_agent != configured.agent_id)
-                        or (name in ("v3_store", "v3_add", "hm_write") and req_scope == "global")):
+                        or scope_err):
                     return json.dumps({
                         "success": False,
                         "durable": False,
@@ -584,6 +593,8 @@ class V3HermesProvider(MemoryProvider):
                     args["project_id"] = configured.project_id
                 if configured.agent_id and "agent_id" not in args:
                     args["agent_id"] = configured.agent_id
+                if eff_scope and not req_scope:
+                    args["scope"] = eff_scope
         except Exception:
             pass
         if name in ("v3_store", "v3_add", "hm_write") and str(args.get("scope") or "").strip().lower() == "session":
@@ -598,6 +609,9 @@ class V3HermesProvider(MemoryProvider):
             args = {**args, "session_id": cur_sid}
         if name == "v3_get" and args.get("target") == "prefetch":
             args = {**args, "session_id": cur_sid}
+        if name == "v3_get" and args.get("target") == "handoff":
+            if cur_sid and not str(args.get("session_id") or "").strip():
+                args = {**args, "session_id": cur_sid}
         if cur_sid and not getattr(core, "_active_session_id", ""):
             core._active_session_id = cur_sid
         # v3_prefetch / v3_get_message_context 需要 V3Core 实例

@@ -34,7 +34,7 @@ V3_GET_SCHEMA = {
                 "enum": [
                     "status", "search", "overview", "hand帐", "prefetch",
                     "message", "handbook", "hm", "memory", "topic_timeline",
-                    "checkpoint", "checkpoints", "crl_status",
+                    "checkpoint", "checkpoints", "crl_status", "handoff",
                 ],
                 "description": (
                     "查询目标: status=系统状态, search=搜索卡库, overview=手帐总览, "
@@ -44,7 +44,8 @@ V3_GET_SCHEMA = {
                     "mode=history 返回原始版本+完整版本/关系历史), "
                     "topic_timeline=按 topic_id 查询 Topic V2 claim 时序轨迹 (支持 as_of/from_ts/to_ts/basis), "
                     "checkpoint=查询会话任务检查点, checkpoints=列出跨会话检查点, "
-                    "crl_status=查询当前 CRL 主动回忆状态与统计"
+                    "crl_status=查询当前 CRL 主动回忆状态与统计, "
+                    "handoff=组装跨会话/跨宿主任务接手包 (支持 task_id/session_id/parent_session_id)"
                 ),
             },
             "query": {"type": "string", "description": "搜索关键词 (search/prefetch mode)"},
@@ -118,7 +119,15 @@ V3_GET_SCHEMA = {
             },
             "session_id": {
                 "type": "string",
-                "description": "checkpoint / crl_status mode 可选: 目标会话 session_id（省略时使用当前活跃会话）",
+                "description": "checkpoint / crl_status / handoff mode 可选: 目标会话 session_id（省略时使用当前活跃会话；crl_status 传 '*' 返回进程级汇总）",
+            },
+            "task_id": {
+                "type": "string",
+                "description": "handoff mode 可选: 目标任务 task_id",
+            },
+            "parent_session_id": {
+                "type": "string",
+                "description": "handoff mode 可选: 父会话 session_id",
             },
         },
         "required": ["target"],
@@ -186,6 +195,8 @@ def handle_v3_get(args: dict, **kw) -> str:
             return _handle_checkpoints(args, **kw)
         elif target == "crl_status":
             return _handle_crl_status(args, **kw)
+        elif target == "handoff":
+            return _handle_handoff(args, **kw)
         else:
             return json.dumps({"success": False, "error": f"unknown target: {target}"}, ensure_ascii=False)
     except Exception as e:
@@ -294,22 +305,33 @@ def _handle_checkpoints(args: dict, **kw) -> str:
 
 def _handle_crl_status(args: dict, **kw) -> str:
     """Handle ``v3_get(target='crl_status')``."""
+    from ..crl import get_crl_telemetry, new_crl_state, policy_from_config
+
     core = kw.get("core")
     raw_sid = str(args.get("session_id") or "").strip()
+    cfg = kw.get("effective_config") or (getattr(core, "config", None) if core is not None else None)
+    pol = policy_from_config(cfg)
     if raw_sid == "*":
-        return _handle_checkpoints(args, **kw)
+        return json.dumps(
+            {
+                "success": True,
+                "session_id": "*",
+                **get_crl_telemetry().snapshot(policy=pol),
+            },
+            ensure_ascii=False,
+        )
     sid = str(raw_sid or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
     if core is not None and callable(getattr(core, "get_crl_status", None)):
         return json.dumps(core.get_crl_status(session_id=sid), ensure_ascii=False)
-    from ..crl import new_crl_state, policy_from_config
 
-    pol = policy_from_config(kw.get("effective_config"))
     st = new_crl_state()
     return json.dumps(
         {
             "success": True,
             "session_id": sid,
             "enabled": pol.enabled,
+            "mode": pol.mode,
+            "shadow_only": pol.shadow_only,
             "max_auto_recalls_per_turn": pol.max_auto_recalls_per_turn,
             "cooldown_seconds": pol.cooldown_seconds,
             "budget_seconds": pol.budget_seconds,
@@ -318,7 +340,78 @@ def _handle_crl_status(args: dict, **kw) -> str:
             "auto_recalls_in_turn": st["auto_recalls_in_turn"],
             "seen_event_count": 0,
             "injected_fingerprint_count": 0,
+            "shadow_event_count": 0,
             "stats": st["stats"],
+        },
+        ensure_ascii=False,
+    )
+
+
+def _handle_handoff(args: dict, **kw) -> str:
+    """Handle ``v3_get(target='handoff')`` via ``V3Core.get_task_handoff`` or store fallback."""
+    from ..config import _resolve_data_dir
+    from ..memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ReadContext
+    from ..task_handoff import build_task_handoff_from_store
+    from .memory_correction import resolve_scope
+
+    core = kw.get("core")
+    cfg = kw.get("effective_config") or (getattr(core, "config", None) if core is not None else None)
+    sid = str(args.get("session_id") or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
+    configured = ReadContext.from_config(cfg, session_id=sid)
+    req_proj = str(args.get("project_id") or "").strip()
+    req_agent = str(args.get("agent_id") or "").strip()
+    if (configured.project_id and req_proj and req_proj != configured.project_id) or (
+        configured.agent_id and req_agent and req_agent != configured.agent_id
+    ):
+        return json.dumps(
+            {
+                "success": False,
+                "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "error": "scope conflicts with the active profile",
+            },
+            ensure_ascii=False,
+        )
+
+    eff_reader = ReadContext(
+        agent_id=configured.agent_id or req_agent,
+        project_id=configured.project_id or req_proj,
+        session_id=sid,
+        host=configured.host,
+    )
+    task_id = str(args.get("task_id") or "").strip()
+    parent_sid = str(args.get("parent_session_id") or "").strip()
+    if core is not None and callable(getattr(core, "get_task_handoff", None)):
+        try:
+            res = core.get_task_handoff(
+                task_id=task_id,
+                session_id=sid,
+                parent_session_id=parent_sid,
+                read_context=eff_reader,
+            )
+        except TypeError:
+            res = core.get_task_handoff(
+                task_id=task_id,
+                session_id=sid,
+                parent_session_id=parent_sid,
+            )
+        return json.dumps(res, ensure_ascii=False)
+
+    pool, pg, resolved_cfg = resolve_scope(kw)
+    pg_target = pool if pool is not None else pg
+    state_dir = _resolve_data_dir(resolved_cfg) if resolved_cfg is not None else None
+    packet = build_task_handoff_from_store(
+        pg_target,
+        task_id=task_id,
+        session_id=sid,
+        parent_session_id=parent_sid,
+        read_context=eff_reader,
+        state_dir=state_dir,
+    )
+    return json.dumps(
+        {
+            "success": True,
+            "handoff": packet.to_dict(),
+            "block": packet.format_handoff_block(),
         },
         ensure_ascii=False,
     )

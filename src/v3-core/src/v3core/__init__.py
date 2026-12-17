@@ -33,6 +33,7 @@ from .memory_scope import (
     ReadContext,
     has_table_scope_columns,
     recall_read_context,
+    resolve_scoped_write_scope,
 )
 from ._deadline import (
     DEFAULT_WARMUP_BUDGET_SECONDS,
@@ -1862,6 +1863,7 @@ class V3Core:
             CognitiveEvent,
             CognitiveRecallLoop,
             V3CoreMemoryRetriever,
+            get_crl_telemetry,
             new_crl_state,
             policy_from_config,
         )
@@ -1896,6 +1898,10 @@ class V3Core:
         loop = CognitiveRecallLoop(V3CoreMemoryRetriever(self), policy=policy)
         decision = loop.evaluate(ev, state=state)
         ctx.crl_state = state
+        try:
+            get_crl_telemetry().record(decision)
+        except Exception:
+            pass
         return decision.to_dict()
 
     def observe_tool_result(
@@ -1946,12 +1952,15 @@ class V3Core:
         raw_st = getattr(ctx, "crl_state", None)
         st = raw_st if isinstance(raw_st, dict) else new_crl_state()
         stats = dict(st.get("stats") or {})
+        stats["would_trigger"] = int(stats.get("would_trigger", 0))
         stats["skipped_by_reason"] = dict(stats.get("skipped_by_reason") or {})
         pol = policy_from_config(self.config)
         return {
             "success": True,
             "session_id": sid,
             "enabled": pol.enabled,
+            "mode": pol.mode,
+            "shadow_only": pol.shadow_only,
             "max_auto_recalls_per_turn": pol.max_auto_recalls_per_turn,
             "cooldown_seconds": pol.cooldown_seconds,
             "budget_seconds": pol.budget_seconds,
@@ -1960,6 +1969,7 @@ class V3Core:
             "auto_recalls_in_turn": int(st.get("auto_recalls_in_turn", 0)),
             "seen_event_count": len(st.get("seen_event_ids") or []),
             "injected_fingerprint_count": len(st.get("injected_fingerprints") or []),
+            "shadow_event_count": len(st.get("shadow_events") or []),
             "stats": stats,
         }
 
@@ -2628,7 +2638,8 @@ class V3Core:
         self._notify_topic_recall_invalidation()
         return warnings
 
-    def search_cards(self, query: str, category: str | None = None, limit: int = 10) -> list[dict]:
+    def search_cards(self, query: str, category: str | None = None, limit: int = 10,
+                     *, read_context: ReadContext | None = None) -> list[dict]:
         """搜索碑卡"""
         from .recall_pool import recall_pool
         cfg = self.config
@@ -2662,13 +2673,15 @@ class V3Core:
             self._pg_was_connected = True
         pg_fail = self._pg_was_connected and not pg_connected
         
+        scope_kw = {"read_context": read_context} if read_context is not None else {}
         hits, _ = recall_pool(query, card_index=card_index, pg=self.pg, q_emb=q_emb,
                            include_card_vector=True,
                            rerank_top_n=_resolve_rerank_top_n(rerank_cfg, default=10),
                            rerank_cfg=rerank_cfg, limit=limit,
                            pg_was_connected=self._pg_was_connected,
                            config=cfg,
-                           sqlite_store=self.store.sqlite)
+                           sqlite_store=self.store.sqlite,
+                           **scope_kw)
 
         result = [{
             "source_id": h.source_id,
@@ -4887,14 +4900,10 @@ class V3Core:
         if not configured.project_id and not configured.agent_id:
             return ("", "", "")
         req_scope = str(msg.get("scope") or "").strip().lower() if isinstance(msg, Mapping) else ""
-        if req_scope == "session":
-            eff_scope = "session"
-        elif req_scope == "agent" and configured.agent_id:
-            eff_scope = "agent"
-        elif configured.project_id:
-            eff_scope = "project"
-        else:
-            eff_scope = "agent"
+        msg_sid = str(msg.get("session_id") or "").strip() if isinstance(msg, Mapping) else ""
+        eff_scope, err = resolve_scoped_write_scope(cfg, configured, req_scope, session_id=msg_sid)
+        if err:
+            eff_scope, _ = resolve_scoped_write_scope(cfg, configured, "", session_id=msg_sid)
         return (eff_scope, configured.project_id, configured.agent_id)
 
     def _check_pg_event_attribution_conflict(
