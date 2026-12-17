@@ -289,7 +289,7 @@ def test_pg16_data_hygiene_probe_and_empty_answer_vector_exclusion():
     with _REAL_CONNECT(_TEST_DSN) as conn:
         _cleanup(conn)
         try:
-            q_vec = [1.0] + [0.0] * 1023
+            q_vec = [0.0] * 1023 + [1.0]
             vec_str = _vec_lit(q_vec)
             sess_unanswered = _PREFIX + "sess_unanswered"
             sess_broken = _PREFIX + "sess_broken"

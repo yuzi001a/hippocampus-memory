@@ -579,6 +579,7 @@ def test_qa_vector_recall_skips_empty_string_answers(monkeypatch):
 
     monkeypatch.setattr(rp, "_lease_pg_connection", _fake_lease)
     monkeypatch.setattr(rp, "_pg_is_connected", lambda pg, deadline=None: True)
+    monkeypatch.setattr(rp, "has_table_scope_columns", lambda cur, tbl: True)
 
     fake_pg = SimpleNamespace(is_connected=lambda: True)
     ctx = ReadContext(project_id="p1")
