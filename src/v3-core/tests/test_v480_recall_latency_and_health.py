@@ -551,8 +551,8 @@ def test_qa_vector_recall_skips_empty_string_answers(monkeypatch):
                 self._one = (None,)
             elif "FROM public.qa_pairs q" in s:
                 self._all = [
-                    (1, "2026-12-17", "Q-empty", "", "s1", "project", "p1", ""),
-                    (2, "2026-12-17", "Q-valid", "A-valid", "s1", "project", "p1", ""),
+                    (1, "2026-12-17", "Q-empty", "", "s1", "project", "p1", "", 0.95),
+                    (2, "2026-12-17", "Q-valid", "A-valid", "s1", "project", "p1", "", 0.90),
                 ]
             elif "FROM qa_pairs WHERE embedding IS NOT NULL" in s:
                 self._all = [
@@ -593,6 +593,7 @@ def test_qa_vector_recall_skips_empty_string_answers(monkeypatch):
         pg=fake_pg,
         q_emb=[1.0, 0.0],
         include_keyword=False,
+        include_card_vector=True,
         include_topic=False,
         include_yin=False,
         include_notes=False,

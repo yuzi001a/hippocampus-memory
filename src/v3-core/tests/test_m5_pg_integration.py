@@ -326,6 +326,7 @@ def test_pg16_data_hygiene_probe_and_empty_answer_vector_exclusion():
                 pg=pg_store,
                 q_emb=q_vec,
                 include_keyword=False,
+                include_card_vector=True,
                 include_topic=False,
                 include_yin=False,
                 include_notes=False,
