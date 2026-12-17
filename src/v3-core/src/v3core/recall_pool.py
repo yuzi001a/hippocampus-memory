@@ -992,6 +992,8 @@ def _qa_snapshot_load(
                         pass
                 if delta_raw is not None and len(delta_raw) == (new_count - old_count):
                     delta_prepped = []
+                    delta_scan = []
+                    delta_by_id = {}
                     for _i, row in enumerate(delta_raw):
                         if bound is not None and _check_every and (_i % _check_every == 0):
                             bound.check(context="qa_snapshot_load delta prep")
@@ -1000,8 +1002,35 @@ def _qa_snapshot_load(
                         a_raw = row[3]
                         a_text = a_raw if a_raw is not None else ""
                         s = row[4] if row[4] is not None else ""
-                        delta_prepped.append((rid, row[1], q, a_raw, s, q.lower(), a_text.lower()))
+                        q_low = q.lower()
+                        a_low = a_text.lower()
+                        entry = (rid, row[1], q, a_raw, s, q_low, a_low)
+                        delta_prepped.append(entry)
+                        is_elig = a_raw is not None and s is not None and (".trajectory" not in s)
+                        qa_low = f"{q_low}\x00{a_low}" if q_low and a_low else (q_low or a_low)
+                        delta_scan.append((rid, is_elig, qa_low))
+                        delta_by_id[rid] = entry
                     cache["rows"] = list(cached_rows) + delta_prepped
+                    old_scan = cache.get("scan_rows")
+                    if isinstance(old_scan, list) and len(old_scan) == len(cached_rows):
+                        cache["scan_rows"] = list(old_scan) + delta_scan
+                    else:
+                        cache["scan_rows"] = [
+                            (
+                                r[0],
+                                (r[3] is not None and r[4] is not None and (".trajectory" not in r[4])),
+                                (f"{r[5]}\x00{r[6]}" if r[5] and r[6] else (r[5] or r[6])),
+                            )
+                            for r in cache["rows"]
+                        ]
+                    old_by_id = cache.get("by_id")
+                    if isinstance(old_by_id, dict) and len(old_by_id) == len(cached_rows):
+                        new_by_id = dict(old_by_id)
+                        new_by_id.update(delta_by_id)
+                        cache["by_id"] = new_by_id
+                    else:
+                        cache["by_id"] = {r[0]: r for r in cache["rows"]}
+                    cache["ids_sorted"] = True
                     cache["version"] = version
                     return cache
 
@@ -1034,6 +1063,8 @@ def _qa_snapshot_load(
         # past the budget.  PrefetchDeadlineExceeded propagates; we never
         # mask the signal into a partial cache.
         prepped = []
+        scan_rows = []
+        by_id = {}
         for _i, row in enumerate(raw_rows):
             if bound is not None and _check_every and (_i % _check_every == 0):
                 bound.check(context="qa_snapshot_load prep")
@@ -1042,9 +1073,23 @@ def _qa_snapshot_load(
             a_raw = row[3]  # preserve None vs "" distinction for answer IS NOT NULL
             a_text = a_raw if a_raw is not None else ""
             s = row[4] if row[4] is not None else ""
-            prepped.append((rid, row[1], q, a_raw, s, q.lower(), a_text.lower()))
+            q_low = q.lower()
+            a_low = a_text.lower()
+            entry = (rid, row[1], q, a_raw, s, q_low, a_low)
+            prepped.append(entry)
+            is_elig = a_raw is not None and s is not None and (".trajectory" not in s)
+            qa_low = f"{q_low}\x00{a_low}" if q_low and a_low else (q_low or a_low)
+            scan_rows.append((rid, is_elig, qa_low))
+            by_id[rid] = entry
+        if len(prepped) > 1 and any(prepped[i][0] > prepped[i + 1][0] for i in range(len(prepped) - 1)):
+            order = sorted(range(len(prepped)), key=lambda i: prepped[i][0])
+            prepped = [prepped[i] for i in order]
+            scan_rows = [scan_rows[i] for i in order]
         # Atomic visibility: assign rows & scope_key first, then version last.
         cache["rows"] = prepped
+        cache["scan_rows"] = scan_rows
+        cache["by_id"] = by_id
+        cache["ids_sorted"] = True
         cache["scope_key"] = scope_key
         cache["version"] = version
         return cache
@@ -1284,6 +1329,7 @@ def _qa_snapshot_lookup_automaton(
     rare_limit: int,
     per_term_limit: int,
     freq_limit: int,
+    tail_quota: int = 0,
     bound=None,
     matched_terms_out=None,
 ) -> tuple[dict, list, dict] | None:
@@ -1297,7 +1343,8 @@ def _qa_snapshot_lookup_automaton(
     changing the searchable key.
 
     The per-row scan iterates the snapshot rows once and scans q_low and
-    a_low separately, avoiding false matches across the question/answer
+    a_low separately (or joined with ``\\x00`` when precomputed and no term
+    contains ``\\x00``), avoiding false matches across the question/answer
     boundary.  It records both frequency and per-row term indices.
 
     ``bound`` (P1.3.1 deadline-closure) is checked every
@@ -1309,94 +1356,120 @@ def _qa_snapshot_lookup_automaton(
         return None
     rows = snapshot.get("rows") or []
     term_lower = [str(term).lower() for term in terms]
-    # Build the Automaton with one entry per *unique* lower term.  We
-    # cannot add one Automaton entry per (lower, idx) because the
-    # duplicate-key behaviour of pyahocorasick.add_word is "last wins"
-    # (the earlier test confirmed this); encoding the index into the
-    # key bytes (e.g. "{lower}\x00{idx}") would make the needle never
-    # match real text.  Instead, we add each unique lower term once
-    # with a representative index, then expand any hit to *all* term
-    # indices that share the same lower form.
     auto = Automaton()
     try:
-        # unique_lower -> representative index in terms
         unique_to_indices: dict[str, list[int]] = {}
         for idx, tl in enumerate(term_lower):
             if not tl:
                 continue
             unique_to_indices.setdefault(tl, []).append(idx)
         for tl, indices in unique_to_indices.items():
-            # Use the first index as the Automaton value; the per-row
-            # expansion below turns one match into one entry per
-            # shared-index term, preserving duplicate semantics.
             auto.add_word(tl, indices[0])
         try:
             auto.make_automaton()
         except Exception:
             return None
-        # Expansion map: representative index -> full list of indices
-        # sharing the same lower form (in terms order).
-        expand: dict[int, list[int]] = {
-            indices[0]: list(indices) for indices in unique_to_indices.values()
-        }
-        frequencies = {tl: 0 for tl in term_lower}
-        eligible_per_term = [[] for _ in terms]
+        has_dups = len(unique_to_indices) < len(term_lower)
+        expand: dict[int, list[int]] = (
+            {indices[0]: list(indices) for indices in unique_to_indices.values()}
+            if has_dups
+            else {}
+        )
+        n_terms = len(term_lower)
+        freq_by_idx = [0] * n_terms
+        eligible_per_term = [[] for _ in range(n_terms)]
         per_row_hits: dict = {}
-        for _i, (rid, _ts, _q, _a, sess, q_low, a_low) in enumerate(rows):
-            if bound is not None and _QA_SNAPSHOT_SCAN_CHECK_EVERY and (
-                _i % _QA_SNAPSHOT_SCAN_CHECK_EVERY == 0
-            ):
-                bound.check(context="qa_snapshot_lookup automaton scan")
-            # Concat would risk cross-boundary hits (e.g. a needle whose
-            # first half appears at the end of q_low and second half at
-            # the start of a_low), which the SQL/nested reference would
-            # not match.  Scan q_low and a_low separately and union.
-            seen: set[int] = set()
-            try:
-                for _end, idx in auto.iter(q_low):
-                    if idx in seen:
-                        continue
-                    seen.add(idx)
-                for _end, idx in auto.iter(a_low):
-                    if idx in seen:
-                        continue
-                    seen.add(idx)
-            except Exception:
-                # Per-row Automaton failure: fall back to nested scan for
-                # this row only.  Safer than aborting the whole lookup
-                # when a single weird input breaks the C extension.
-                _needle_hits = []
-                for _idx, _tl in enumerate(term_lower):
-                    if _tl and (_tl in q_low or _tl in a_low):
-                        _needle_hits.append(_idx)
-                if not _needle_hits:
+        max_admit = (
+            max(int(rare_limit), int(per_term_limit), int(freq_limit), 1)
+            + _clamp_qa_tail_quota(tail_quota)
+        )
+        ids_sorted = bool(snapshot.get("ids_sorted"))
+        scan_rows = snapshot.get("scan_rows")
+        can_single_scan = bool(
+            scan_rows is not None
+            and len(scan_rows) == len(rows)
+            and not any("\x00" in tl for tl in unique_to_indices)
+        )
+        want_hits = matched_terms_out is not None
+        auto_iter = auto.iter
+
+        if can_single_scan:
+            for _i, (rid, is_elig, qa_low) in enumerate(scan_rows):
+                if bound is not None and _QA_SNAPSHOT_SCAN_CHECK_EVERY and (
+                    _i % _QA_SNAPSHOT_SCAN_CHECK_EVERY == 0
+                ):
+                    bound.check(context="qa_snapshot_lookup automaton scan")
+                try:
+                    seen = {idx for _end, idx in auto_iter(qa_low)}
+                except Exception:
+                    _r = rows[_i]
+                    _q_low, _a_low = _r[5], _r[6]
+                    seen = {
+                        _idx for _idx, _tl in enumerate(term_lower)
+                        if _tl and (_tl in _q_low or _tl in _a_low)
+                    }
+                if not seen:
                     continue
-                seen = set(_needle_hits)
-            if not seen:
-                continue
-            # Expand each representative index to all term indices that
-            # share the same lower form.  This preserves the
-            # duplicate-index semantics that a naive add_word would
-            # silently overwrite (see the unit test for evidence).
-            expanded_indices: set[int] = set()
-            for _idx in seen:
-                expanded_indices.update(expand.get(_idx, [_idx]))
-            for idx in expanded_indices:
-                frequencies[term_lower[idx]] += 1
-            if (
-                _a is not None
-                and sess is not None
-                and (".trajectory" not in sess)
-            ):
-                for idx in expanded_indices:
-                    eligible_per_term[idx].append(rid)
-            # Record the per-row hit list in original terms order
-            # (matches the nested reference exactly so QA scoring can
-            # consume it without an extra reorder).
-            per_row_hits[rid] = sorted(expanded_indices)
+                if has_dups:
+                    hit_indices: set[int] = set()
+                    for _idx in seen:
+                        hit_indices.update(expand.get(_idx, (_idx,)))
+                else:
+                    hit_indices = seen
+                for idx in hit_indices:
+                    freq_by_idx[idx] += 1
+                row_admitted = False
+                if is_elig:
+                    for idx in hit_indices:
+                        bucket = eligible_per_term[idx]
+                        if not ids_sorted or len(bucket) < max_admit:
+                            bucket.append(rid)
+                            row_admitted = True
+                if want_hits and (row_admitted or not ids_sorted):
+                    per_row_hits[rid] = sorted(hit_indices)
+        else:
+            for _i, (rid, _ts, _q, _a, sess, q_low, a_low) in enumerate(rows):
+                if bound is not None and _QA_SNAPSHOT_SCAN_CHECK_EVERY and (
+                    _i % _QA_SNAPSHOT_SCAN_CHECK_EVERY == 0
+                ):
+                    bound.check(context="qa_snapshot_lookup automaton scan")
+                try:
+                    seen = {idx for _end, idx in auto_iter(q_low)}
+                    if a_low:
+                        seen.update(idx for _end, idx in auto_iter(a_low))
+                except Exception:
+                    seen = {
+                        _idx for _idx, _tl in enumerate(term_lower)
+                        if _tl and (_tl in q_low or _tl in a_low)
+                    }
+                if not seen:
+                    continue
+                if has_dups:
+                    hit_indices = set()
+                    for _idx in seen:
+                        hit_indices.update(expand.get(_idx, (_idx,)))
+                else:
+                    hit_indices = seen
+                for idx in hit_indices:
+                    freq_by_idx[idx] += 1
+                row_admitted = False
+                if (
+                    _a is not None
+                    and sess is not None
+                    and (".trajectory" not in sess)
+                ):
+                    for idx in hit_indices:
+                        bucket = eligible_per_term[idx]
+                        if not ids_sorted or len(bucket) < max_admit:
+                            bucket.append(rid)
+                            row_admitted = True
+                if want_hits and (row_admitted or not ids_sorted):
+                    per_row_hits[rid] = sorted(hit_indices)
+
+        frequencies = {tl: 0 for tl in term_lower}
+        for idx, tl in enumerate(term_lower):
+            frequencies[tl] += freq_by_idx[idx]
         if matched_terms_out is not None:
-            # Caller wants a mutable dict view: populate it in place so
-            # the same object the recall_pool code created is mutated.
             matched_terms_out.clear()
             matched_terms_out.update(per_row_hits)
         return frequencies, eligible_per_term, per_row_hits
@@ -1494,6 +1567,7 @@ def _qa_snapshot_lookup(
             rare_limit=rare_limit,
             per_term_limit=per_term_limit,
             freq_limit=freq_limit,
+            tail_quota=tail_quota,
             bound=bound,
             matched_terms_out=matched_terms_out,
         )
@@ -1516,11 +1590,17 @@ def _qa_snapshot_lookup(
             matched_terms_out.clear()
             matched_terms_out.update(per_row_hits)
 
-    by_id = {row[0]: row for row in rows}
+    cached_by_id = snapshot.get("by_id")
+    by_id = (
+        cached_by_id
+        if isinstance(cached_by_id, dict) and len(cached_by_id) == len(rows)
+        else {row[0]: row for row in rows}
+    )
+    ids_sorted_flag = bool(snapshot.get("ids_sorted"))
     tail = _clamp_qa_tail_quota(tail_quota)
     rows_by_term = []
     for idx, ids in enumerate(eligible_per_term):
-        ids_sorted = sorted(ids)  # id ASC, mirror ORDER BY id ASC in SQL
+        ids_sorted = ids if ids_sorted_flag else sorted(ids)  # id ASC, mirror ORDER BY id ASC in SQL
         freq = frequencies[term_lower[idx]]
         if freq <= 3:
             cap = max(int(rare_limit), 1)
@@ -2664,6 +2744,66 @@ def _search_scoped_qa_vector(
     return out
 
 
+class AsyncQueryEmbed:
+    """Run query embedding concurrently with the keyword lane."""
+
+    def __init__(self, fn) -> None:
+        self._done = threading.Event()
+        self.value: Any = None
+        self.error: BaseException | None = None
+        self.embed_ms: float = 0.0
+
+        def _run() -> None:
+            t0 = time.perf_counter()
+            try:
+                self.value = fn()
+            except BaseException as exc:  # noqa: BLE001
+                self.error = exc
+            finally:
+                self.embed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self._done.set()
+
+        t = threading.Thread(target=_run, daemon=True, name="v3core-query-embed")
+        t.start()
+
+    def resolve(self, *, deadline: Optional[PrefetchDeadline] = None) -> tuple[Any, float]:
+        bound = coerce_deadline(deadline)
+        while not self._done.is_set():
+            if bound is not None:
+                bound.check(context="query embedding wait")
+                wait_s = min(0.05, max(0.001, bound.remaining()))
+                self._done.wait(timeout=wait_s)
+            else:
+                self._done.wait()
+        if isinstance(self.error, (ValueError, PrefetchDeadlineExceeded)):
+            raise self.error
+        if self.error is not None:
+            logger.debug("async query embedding failed, falling back to keyword: %s", _safe_err(self.error)[:120])
+            return None, self.embed_ms
+        return self.value, self.embed_ms
+
+
+_QA_EMBED_CHUNKS_CACHE_TTL_S = 30.0
+_QA_EMBED_CHUNKS_CACHE: dict[str, tuple[float, bool]] = {}
+_QA_EMBED_CHUNKS_CACHE_LOCK = threading.Lock()
+
+
+def _has_qa_embedding_chunks_table(cur: Any) -> bool:
+    dsn_key = str(getattr(getattr(cur, "connection", None), "dsn", "") or "")
+    if dsn_key:
+        now = time.monotonic()
+        with _QA_EMBED_CHUNKS_CACHE_LOCK:
+            cached = _QA_EMBED_CHUNKS_CACHE.get(dsn_key)
+            if cached is not None and (now - cached[0]) < _QA_EMBED_CHUNKS_CACHE_TTL_S:
+                return cached[1]
+    cur.execute("SELECT to_regclass('public.qa_embedding_chunks')")
+    present = bool((cur.fetchone() or [None])[0])
+    if dsn_key:
+        with _QA_EMBED_CHUNKS_CACHE_LOCK:
+            _QA_EMBED_CHUNKS_CACHE[dsn_key] = (time.monotonic(), present)
+    return present
+
+
 def recall_pool(
     query,
     card_index=None,
@@ -2694,6 +2834,8 @@ def recall_pool(
     telemetry_source: str = "recall_pool",
     read_context: ReadContext | None = None,
     injection_passages: list[RecallHit] | None = None,
+    q_emb_future: Optional[AsyncQueryEmbed] = None,
+    embed_ms: Optional[float] = None,
 ):
     """Multi-path recall + RRF + optional rerank + facts enrichment.
 
@@ -2703,6 +2845,8 @@ def recall_pool(
     """
     _t0 = time.perf_counter()
     _timings: dict[str, float] = stage_timings if stage_timings is not None else {}
+    if embed_ms is not None:
+        _timings["embed_ms"] = round(float(embed_ms), 2)
     _meta: dict[str, Any] = {
         "hit_count": 0,
         "rerank_skipped": False,
@@ -2738,6 +2882,7 @@ def recall_pool(
             _meta=_meta,
             read_context=read_context if read_context is not None else recall_read_context(config),
             injection_passages=injection_passages,
+            q_emb_future=q_emb_future,
         )
         _meta["hit_count"] = len(final)
         return final, pg_fail
@@ -2798,6 +2943,7 @@ def _recall_pool_impl(
     _meta: Optional[dict[str, Any]] = None,
     read_context: ReadContext | None = None,
     injection_passages: list[RecallHit] | None = None,
+    q_emb_future: Optional[AsyncQueryEmbed] = None,
 ):
     """Multi-path recall + RRF + optional rerank + facts enrichment.
 
@@ -3847,6 +3993,10 @@ def _recall_pool_impl(
     # Vector topic path — TopicRecall 向量搜索（替代旧 card_vector）
     if _timings is not None:
         _timings["keyword_ms"] = round((time.perf_counter() - _t_kw0) * 1000.0, 2)
+    if q_emb is None and q_emb_future is not None:
+        q_emb, _resolved_embed_ms = q_emb_future.resolve(deadline=deadline)
+        if _timings is not None:
+            _timings["embed_ms"] = round(float(_resolved_embed_ms), 2)
     _t_vec0 = time.perf_counter()
     _probe(trace, 'lane_start', 'vector')
     if include_card_vector:
@@ -4008,8 +4158,7 @@ def _recall_pool_impl(
                             try:
                                 _emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
                                 with _qa_conn.cursor() as _qa_cur:
-                                    _qa_cur.execute("SELECT to_regclass('public.qa_embedding_chunks')")
-                                    _has_qa_chunks = bool((_qa_cur.fetchone() or [None])[0])
+                                    _has_qa_chunks = _has_qa_embedding_chunks_table(_qa_cur)
                                     _qa_limit = max(rerank_top_n or 0, limit * _vec_mult)
                                     _per_leg_limit = max(_qa_limit * 3, 90)
                                     _qa_scope_sql = ""
