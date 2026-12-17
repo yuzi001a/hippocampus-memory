@@ -1042,7 +1042,7 @@ def _qa_snapshot_load(
             if bound is not None:
                 bound.check(context="qa_snapshot_load SELECT")
             cur.execute(
-                f"SELECT id, timestamp, question, answer, session_id FROM qa_pairs{scope_where} ORDER BY id ASC",
+                f"SELECT id, timestamp, question, answer, session_id FROM qa_pairs{scope_where}",
                 scope_params,
             )
             raw_rows = list(cur.fetchall())
@@ -1081,6 +1081,10 @@ def _qa_snapshot_load(
             qa_low = f"{q_low}\x00{a_low}" if q_low and a_low else (q_low or a_low)
             scan_rows.append((rid, is_elig, qa_low))
             by_id[rid] = entry
+        if len(prepped) > 1 and any(prepped[i][0] > prepped[i + 1][0] for i in range(len(prepped) - 1)):
+            order = sorted(range(len(prepped)), key=lambda i: prepped[i][0])
+            prepped = [prepped[i] for i in order]
+            scan_rows = [scan_rows[i] for i in order]
         # Atomic visibility: assign rows & scope_key first, then version last.
         cache["rows"] = prepped
         cache["scan_rows"] = scan_rows
