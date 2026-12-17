@@ -7,6 +7,13 @@
 
 ---
 
+## [4.22.1] - 2026-12-17
+
+- 召回尾延迟优化（Sprint 1B）：
+  - 在 `V3Core.prefetch` / `V3Core.prefetch_to_context_block` 与 `recall_pool` 中通过 `AsyncQueryEmbed` 将 `call_query_embedding` HTTP 请求与关键词召回通道并行重叠，并在 `recall_latency.stages.embed_ms` 中记录真实向量耗时。
+  - 优化 `_qa_snapshot_load` 与 `_qa_snapshot_lookup_automaton`：预排序并缓存 `by_id` / `scan_rows`（单次 Aho-Corasick 扫描、按需记录 `per_row_hits` 并提前截断入围列表），与 `_qa_snapshot_lookup_nested` 保持逐项等价。
+  - 为热路径 PG catalog 探测（`has_table_scope_columns` 与 `to_regclass('public.qa_embedding_chunks')`）增加 30s 进程内 TTL 缓存。
+
 ## [4.22.0] - 2026-12-17
 
 - 新增只读语义数据体检探针 `v3core.data_hygiene.collect_data_hygiene` 并接入 `v3_health`（`checks.data_hygiene` 与 `data_hygiene_degraded`），主动识别“存在未合并回复的空答案 QA”“`fb:assistant` 重复占比过高”“未来时间戳 `yin`”“`topic_v2` 滞后与死信”四类静默异常，同时避免把未获回复的用户连发误报为故障。

@@ -3218,37 +3218,33 @@ class V3Core:
                 }
         try:
             import time as _t
-            from .recall_pool import recall_pool
+            from .recall_pool import AsyncQueryEmbed, recall_pool
             from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
             _t_total0 = _t.perf_counter()
             _stage_timings: dict[str, float] = {}
             embed_cfg = safe_embed_cfg(self.config)
             q_emb = None
-            _t_emb0 = _t.perf_counter()
+            _q_emb_future = None
             # 2026-08-09: 首轮也算向量 — 原设计"query 在缓存才算"导致首轮查询
             # (用户问一次的问题) 永远只有关键词, QA 向量语义匹配(speech vs event)失效。
             # embedding 一次 ~100ms, 相对召回收益可接受。缓存仍生效(同 query 复用)。
             if embed_cfg is not None:
-                try:
-                    if deadline is None:
-                        q_emb = call_query_embedding(query, embed_cfg, cache=True)
-                    else:
-                        deadline.check(context="query embedding")
-                        q_emb = call_query_embedding(
+                if deadline is None:
+                    _q_emb_future = AsyncQueryEmbed(
+                        lambda: call_query_embedding(query, embed_cfg, cache=True)
+                    )
+                else:
+                    deadline.check(context="query embedding")
+                    _emb_timeout = max(0.001, min(3.0, deadline.remaining()))
+                    _q_emb_future = AsyncQueryEmbed(
+                        lambda: call_query_embedding(
                             query,
                             embed_cfg,
                             cache=True,
-                            timeout=max(0.001, min(3.0, deadline.remaining())),
+                            timeout=_emb_timeout,
                             retries=0,
                         )
-                except ValueError:
-                    raise
-                except PrefetchDeadlineExceeded:
-                    raise
-                except Exception as _qe:
-                    logger.debug("prefetch: query embedding 失败, 走纯关键词: %s", str(_qe)[:80])
-                    q_emb = None
-            _stage_timings["embed_ms"] = round((_t.perf_counter() - _t_emb0) * 1000.0, 2)
+                    )
 
             # 2026-09-02 P1.3.1: forward rerank cfg/top_n so this public path
             # also exercises the rerank caller (same contract as
@@ -3269,6 +3265,7 @@ class V3Core:
                     config=self.config,
                     pg=self.pg,  # 2026-08-09: 传 pg — 否则 keyword 段走 SQLite, QA 原文维不执行
                     q_emb=q_emb,
+                    q_emb_future=_q_emb_future,
                     include_keyword=True,
                     # 2026-08-09: 补 include_card_vector=True — 原调用没传, recall_pool 默认 False
                     # → 向量分支 (TopicRecall + QA 原文向量检索) 整个没跑, 召回只有关键词
@@ -3518,18 +3515,26 @@ class V3Core:
                         )
                         return ""
                 try:
-                    from .recall_pool import recall_pool
-                    if deadline is None:
-                        q_emb = call_query_embedding(query, embed_cfg, cache=True, timeout=3, retries=0)
-                    else:
-                        deadline.check(context="context query embedding")
-                        q_emb = call_query_embedding(
-                            query,
-                            embed_cfg,
-                            cache=True,
-                            timeout=max(0.001, min(3.0, deadline.remaining())),
-                            retries=0,
-                        )
+                    from .recall_pool import AsyncQueryEmbed, recall_pool
+                    q_emb = None
+                    _ctx_q_emb_future = None
+                    if embed_cfg is not None:
+                        if deadline is None:
+                            _ctx_q_emb_future = AsyncQueryEmbed(
+                                lambda: call_query_embedding(query, embed_cfg, cache=True, timeout=3, retries=0)
+                            )
+                        else:
+                            deadline.check(context="context query embedding")
+                            _ctx_emb_timeout = max(0.001, min(3.0, deadline.remaining()))
+                            _ctx_q_emb_future = AsyncQueryEmbed(
+                                lambda: call_query_embedding(
+                                    query,
+                                    embed_cfg,
+                                    cache=True,
+                                    timeout=_ctx_emb_timeout,
+                                    retries=0,
+                                )
+                            )
                     # 2026-09-02 P1.3.1: forward rerank cfg/top_n so the real PG
                     # keyword path actually exercises the rerank caller. When the
                     # endpoint is unset we pass rerank_top_n=None so recall_pool
@@ -3546,6 +3551,7 @@ class V3Core:
                     try:
                         hits, _ = recall_pool(
                             query, config=self.config, pg=self.pg, q_emb=q_emb,
+                            q_emb_future=_ctx_q_emb_future,
                             include_keyword=True, include_card_vector=True,
                             limit=injection_limit,
                             injection_passages=injection_passages,
@@ -3563,6 +3569,8 @@ class V3Core:
                     finally:
                         if outer_token is not None:
                             outer_token.close()
+                    if _ctx_q_emb_future is not None:
+                        q_emb, _ = _ctx_q_emb_future.resolve(deadline=deadline)
                     if hits:
                         parts: list[str] = []
                         # 2026-08-09 (t6 围栏): 注入引导段 — 只做中性描述 + 诚实性约束

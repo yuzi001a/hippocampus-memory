@@ -603,3 +603,181 @@ def test_qa_vector_recall_skips_empty_string_answers(monkeypatch):
     assert pg_fail is False
     assert [h.source_id for h in hits] == ["qa_2"]
     assert any("NULLIF(BTRIM(answer), '') IS NOT NULL" in s for s in executed_sql)
+
+
+def test_async_query_embed_overlaps_keyword_lane_and_records_embed_ms(monkeypatch):
+    import time
+    import pytest
+    from v3core import recall_pool as rp
+
+    tracker = get_recall_telemetry()
+    tracker.reset()
+
+    class _SlowKwIndex:
+        def search_keyword(self, query, limit=10):
+            time.sleep(0.12)
+            return []
+
+    class _FakeCur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            s = " ".join(str(sql).split())
+            self._one = (None,) if "to_regclass(" in s else None
+            self._all = [(9, "2026-12-17", "Q-async", "A-async", 0.92)] if "FROM qa_pairs" in s else []
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return self._all
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCur()
+
+    @contextlib.contextmanager
+    def _fake_lease(pg):
+        yield _FakeConn()
+
+    monkeypatch.setattr(rp, "_lease_pg_connection", _fake_lease)
+    monkeypatch.setattr(rp, "_pg_is_connected", lambda pg, deadline=None: True)
+    monkeypatch.setattr(rp, "has_table_scope_columns", lambda cur, tbl: False)
+
+    def _slow_embed():
+        time.sleep(0.12)
+        return [1.0, 0.0]
+
+    t0 = time.perf_counter()
+    hits, pg_fail = rp.recall_pool(
+        "async overlap test",
+        card_index=_SlowKwIndex(),
+        pg=SimpleNamespace(is_connected=lambda: True),
+        q_emb=None,
+        q_emb_future=rp.AsyncQueryEmbed(_slow_embed),
+        include_keyword=True,
+        include_card_vector=True,
+        include_topic=False,
+        include_yin=False,
+        include_notes=False,
+        limit=5,
+        fast_lane=True,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert pg_fail is False
+    assert [h.source_id for h in hits] == ["qa_9"]
+    assert elapsed_ms < 220.0, f"expected parallel overlap (<220ms), got {elapsed_ms:.1f}ms"
+    snap = tracker.snapshot()
+    assert snap["stages"]["embed_ms"]["max_ms"] >= 100.0
+
+    # ValueError propagates; RuntimeError degrades gracefully to (None, embed_ms)
+    def _bad_val():
+        raise ValueError("bad config")
+
+    with pytest.raises(ValueError, match="bad config"):
+        rp.AsyncQueryEmbed(_bad_val).resolve()
+
+    def _transient_err():
+        raise RuntimeError("network blip")
+
+    val, ems = rp.AsyncQueryEmbed(_transient_err).resolve()
+    assert val is None and ems >= 0.0
+
+
+def test_qa_snapshot_automaton_single_scan_and_cap_matches_nested_reference():
+    from v3core import recall_pool as rp
+
+    terms = [f"kw{i:02d}" for i in range(36)] + ["KW01", "kw02", "crossboundary", "rarehit"]
+    rows = []
+    scan_rows = []
+    by_id = {}
+    for rid in range(1, 201):
+        q = f"question {rid} kw{rid % 18:02d}"
+        if rid == 50:
+            a = ""
+        elif rid == 51:
+            a = None
+        elif rid == 60:
+            q = "prefix cross"
+            a = "boundary suffix"
+        elif rid == 70:
+            a = "rarehit body"
+        else:
+            a = f"answer {rid} kw{(rid + 3) % 36:02d}"
+        sess = "sess.trajectory" if rid % 25 == 0 else "sess-main"
+        q_low = q.lower()
+        a_low = (a or "").lower()
+        entry = (rid, "2026-12-17", q, a, sess, q_low, a_low)
+        rows.append(entry)
+        is_elig = a is not None and (".trajectory" not in sess)
+        qa_low = f"{q_low}\x00{a_low}" if q_low and a_low else (q_low or a_low)
+        scan_rows.append((rid, is_elig, qa_low))
+        by_id[rid] = entry
+
+    snap = {"rows": rows, "scan_rows": scan_rows, "by_id": by_id, "ids_sorted": True}
+    matched_auto: dict = {}
+    freq_auto, rows_auto = rp._qa_snapshot_lookup(
+        snap,
+        terms,
+        rare_limit=4,
+        per_term_limit=5,
+        freq_limit=12,
+        tail_quota=2,
+        matched_terms_out=matched_auto,
+    )
+
+    freq_nested, elig_nested, matched_nested = rp._qa_snapshot_lookup_nested(
+        snap,
+        terms,
+        rare_limit=4,
+        per_term_limit=5,
+        freq_limit=12,
+    )
+    assert freq_auto == freq_nested
+    assert freq_auto["crossboundary"] == 0  # must NOT match across q/a \x00 boundary
+    for idx, term in enumerate(terms):
+        tl = term.lower()
+        freq = freq_nested[tl]
+        cap = 4 if freq <= 3 else max(5, min(freq, 12))
+        expected_ids = sorted(elig_nested[idx])[: cap + 2]
+        assert [r[0] for r in rows_auto[idx]] == expected_ids
+        for rid in expected_ids:
+            assert matched_auto[rid] == matched_nested[rid]
+
+
+def test_has_table_scope_columns_ttl_cache_and_mock_bypass(monkeypatch):
+    from v3core import memory_scope as ms
+
+    ms.clear_table_scope_columns_cache()
+    monkeypatch.setattr(ms, "_is_real_pg_cursor", lambda cur: True)
+    calls = []
+
+    class _Cur:
+        def __init__(self, dsn: str):
+            self.connection = SimpleNamespace(dsn=dsn, autocommit=True)
+
+        def execute(self, sql, params=None):
+            calls.append((self.connection.dsn, params))
+
+        def fetchone(self):
+            return (True,)
+
+    # Real DSN -> cached on 2nd call
+    c_real = _Cur("host=127.0.0.1 dbname=test")
+    assert ms.has_table_scope_columns(c_real, "qa_pairs") is True
+    assert ms.has_table_scope_columns(c_real, "qa_pairs") is True
+    assert len(calls) == 1
+
+    ms.clear_table_scope_columns_cache()
+    assert ms.has_table_scope_columns(c_real, "qa_pairs") is True
+    assert len(calls) == 2
+
+    # Empty DSN (mock) -> bypasses cache every call
+    c_mock = _Cur("")
+    assert ms.has_table_scope_columns(c_mock, "qa_pairs") is True
+    assert ms.has_table_scope_columns(c_mock, "qa_pairs") is True
+    assert len(calls) == 4

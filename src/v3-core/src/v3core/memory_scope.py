@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -440,10 +441,29 @@ def _is_real_pg_cursor(cur: Any) -> bool:
     return False
 
 
+_SCOPE_COL_CACHE_TTL_S = 30.0
+_SCOPE_COL_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+_SCOPE_COL_CACHE_LOCK = threading.Lock()
+
+
+def clear_table_scope_columns_cache() -> None:
+    """Clear the process-local ``has_table_scope_columns`` TTL cache."""
+    with _SCOPE_COL_CACHE_LOCK:
+        _SCOPE_COL_CACHE.clear()
+
+
 def has_table_scope_columns(cur: Any, table: str) -> bool:
     """Return True only when ``public.<table>`` has scope/project_id/agent_id."""
     if not _is_real_pg_cursor(cur):
         return False
+    table_key = str(table)
+    dsn_key = str(getattr(getattr(cur, "connection", None), "dsn", "") or "")
+    if dsn_key:
+        now = time.monotonic()
+        with _SCOPE_COL_CACHE_LOCK:
+            cached = _SCOPE_COL_CACHE.get((dsn_key, table_key))
+            if cached is not None and (now - cached[0]) < _SCOPE_COL_CACHE_TTL_S:
+                return cached[1]
     try:
         cur.execute(
             """
@@ -454,10 +474,14 @@ def has_table_scope_columns(cur: Any, table: str) -> bool:
                    AND NOT attisdropped
             ) = 3
             """,
-            (str(table),),
+            (table_key,),
         )
         row = cur.fetchone()
-        return bool(row and row[0] is True)
+        present = bool(row and row[0] is True)
+        if dsn_key:
+            with _SCOPE_COL_CACHE_LOCK:
+                _SCOPE_COL_CACHE[(dsn_key, table_key)] = (time.monotonic(), present)
+        return present
     except Exception:
         conn = getattr(cur, "connection", None)
         if conn is not None and getattr(conn, "autocommit", None) is not True:
