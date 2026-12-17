@@ -834,6 +834,24 @@ def handle_v3_health(args: dict, **kw) -> str:
             "sample_count": 0,
             "error": _safe_err(e)[:160],
         }
+    # 17. Data hygiene semantic probe (read-only, PII-free)
+    if result["checks"].get("pg", {}).get("connected"):
+        try:
+            from ..data_hygiene import collect_data_hygiene
+            with _stage_conn() as conn:
+                result["checks"]["data_hygiene"] = collect_data_hygiene(conn)
+        except Exception as e:
+            result["checks"]["data_hygiene"] = {
+                "status": "error",
+                "degraded": False,
+                "error": _safe_err(e)[:160],
+            }
+    else:
+        result["checks"]["data_hygiene"] = {
+            "status": "skipped",
+            "degraded": False,
+            "reason": "pg_not_connected",
+        }
     from ..pipeline_progress import collect_pipeline_progress
 
     try:
@@ -858,10 +876,20 @@ def handle_v3_health(args: dict, **kw) -> str:
         "llm": "ok=" + str(llm_ok),
     }
     hard_fail = not result["healthy"]
+    data_hygiene_degraded = bool(result["checks"].get("data_hygiene", {}).get("degraded", False))
     result["evidence_chain_degraded"] = evidence_chain_degraded
-    result["summary"] = (
-        ("异常: " + "; ".join(f"{k}={v}" for k, v in gate_summary.items()))
-        if hard_fail
-        else ("DEGRADED: evidence chain coverage below threshold (see checks.evidence_chain)"
-              if evidence_chain_degraded else "OK"))
+    result["data_hygiene_degraded"] = data_hygiene_degraded
+    if hard_fail:
+        result["summary"] = "异常: " + "; ".join(f"{k}={v}" for k, v in gate_summary.items())
+    elif evidence_chain_degraded and data_hygiene_degraded:
+        result["summary"] = (
+            "DEGRADED: evidence chain and data hygiene anomalies "
+            "(see checks.evidence_chain, checks.data_hygiene)"
+        )
+    elif evidence_chain_degraded:
+        result["summary"] = "DEGRADED: evidence chain coverage below threshold (see checks.evidence_chain)"
+    elif data_hygiene_degraded:
+        result["summary"] = "DEGRADED: data hygiene anomaly detected (see checks.data_hygiene)"
+    else:
+        result["summary"] = "OK"
     return json.dumps(result, ensure_ascii=False)

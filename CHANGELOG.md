@@ -7,6 +7,11 @@
 
 ---
 
+## [4.22.0] - 2026-12-17
+
+- 新增只读语义数据体检探针 `v3core.data_hygiene.collect_data_hygiene` 并接入 `v3_health`（`checks.data_hygiene` 与 `data_hygiene_degraded`），主动识别“存在未合并回复的空答案 QA”“`fb:assistant` 重复占比过高”“未来时间戳 `yin`”“`topic_v2` 滞后与死信”四类静默异常，同时避免把未获回复的用户连发误报为故障。
+- 向量召回路径（`recall_pool` 与 `_search_scoped_qa_vector`）显式过滤空字符串/纯空白 `answer` 的 `qa_pairs` 记录，避免无答案条目占用向量 top-k 槽位；关键词召回路径保持既有语义不变。
+
 ## [4.21.3] - 2026-12-16
 
 - 修复 `e1._write_yin_pg` 写入 `public.yin` 与 `public.yin_history` 时直接传入无时区本地 `datetime.now()` 导致 UTC PostgreSQL 会话把本地时间当 UTC 存储（偏移 +8 小时）的问题：写入前统一将 `created_at` 归一化为 UTC-aware `datetime`，本地 `y_*.md` 文件名与 prompt 人类可读时间保持不变。

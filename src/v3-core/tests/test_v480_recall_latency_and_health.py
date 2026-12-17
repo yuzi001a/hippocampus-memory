@@ -406,3 +406,198 @@ def test_core_warmup_recall_paths_prewarms_pg_pool_without_polluting_telemetry(t
         assert aborted["ok"] is False
     finally:
         pool.shutdown(timeout=2.0)
+
+
+def test_data_hygiene_detects_unpaired_empty_qa_future_yin_and_fb_ratio():
+    from v3core.data_hygiene import collect_data_hygiene
+
+    def _make_conn(
+        *,
+        qa_total: int = 10,
+        qa_empty: int = 0,
+        empty_candidates: list[tuple[int, str, str]] | None = None,
+        stream_assistant_exists: dict[str, bool] | None = None,
+        cs_assistant_total: int = 20,
+        cs_fb_count: int = 0,
+        yin_future: int = 0,
+        last_qa_id: int = 100,
+        dead_letter_count: int = 0,
+        max_qa_id: int = 100,
+    ):
+        exists_map = dict(stream_assistant_exists or {})
+
+        class _Cur:
+            def __init__(self):
+                self._one = None
+                self._all = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                s = " ".join(str(sql).split())
+                self._one = None
+                self._all = []
+                if "to_regclass(" in s:
+                    self._one = ("present",)
+                elif "COUNT(*) FILTER (WHERE COALESCE(BTRIM(answer), '') = '')" in s:
+                    self._one = (qa_total, qa_empty)
+                elif "SELECT id, source_id, session_id FROM public.qa_pairs" in s:
+                    self._all = list(empty_candidates or [])
+                elif "SELECT EXISTS (" in s:
+                    ev = str(params[2]) if params and len(params) >= 3 else ""
+                    self._one = (bool(exists_map.get(ev, False)),)
+                elif "event_id LIKE 'fb:assistant|" in s:
+                    self._one = (cs_assistant_total, cs_fb_count)
+                elif "FROM public.yin WHERE created_at >" in s:
+                    self._one = (yin_future,)
+                elif "FROM public.topic_v2_state" in s:
+                    self._one = (last_qa_id, dead_letter_count)
+                elif "SELECT COALESCE(MAX(id), 0) FROM public.qa_pairs" in s:
+                    self._one = (max_qa_id,)
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return self._all
+
+        class _Conn:
+            autocommit = True
+
+            def cursor(self):
+                return _Cur()
+
+        return _Conn()
+
+    # (a) Healthy baseline
+    healthy = collect_data_hygiene(_make_conn())
+    assert healthy["status"] == "ok"
+    assert healthy["degraded"] is False
+    assert healthy["warnings"] == []
+
+    # (b) Consecutive unanswered user turns (empty QA, but NO assistant in stream window) -> ok
+    unanswered = collect_data_hygiene(
+        _make_conn(
+            qa_total=12,
+            qa_empty=4,
+            empty_candidates=[(201, "qa_sync/hermes/s1/e1", "s1")],
+            stream_assistant_exists={"e1": False},
+        )
+    )
+    assert unanswered["status"] == "ok"
+    assert unanswered["degraded"] is False
+    assert unanswered["checks"]["empty_answer_qa"]["recent_empty_with_stream_assistant"] == 0
+
+    # (c) Real pairing bug (empty QA WITH unmerged assistant in stream window) -> degraded
+    broken = collect_data_hygiene(
+        _make_conn(
+            qa_total=12,
+            qa_empty=2,
+            empty_candidates=[
+                (201, "qa_sync/hermes/s1/e1", "s1"),
+                (202, "qa_sync/hermes/s1/e2", "s1"),
+            ],
+            stream_assistant_exists={"e1": True, "e2": True},
+        )
+    )
+    assert broken["status"] == "degraded"
+    assert broken["degraded"] is True
+    assert broken["checks"]["empty_answer_qa"]["recent_empty_with_stream_assistant"] == 2
+
+    # (d) Future yin.created_at -> degraded
+    future_yin = collect_data_hygiene(_make_conn(yin_future=1))
+    assert future_yin["status"] == "degraded"
+    assert future_yin["degraded"] is True
+
+    # (e) fb:assistant duplicate spike -> warn (not degraded)
+    fb_warn = collect_data_hygiene(_make_conn(cs_assistant_total=20, cs_fb_count=5))
+    assert fb_warn["status"] == "warn"
+    assert fb_warn["degraded"] is False
+    assert fb_warn["checks"]["fb_assistant_duplicates"]["fb_ratio"] == 0.25
+
+
+def test_qa_vector_recall_skips_empty_string_answers(monkeypatch):
+    from v3core import recall_pool as rp
+    from v3core.memory_scope import ReadContext
+
+    executed_sql: list[str] = []
+
+    class _FakeCur:
+        def __init__(self, mode: str):
+            self._mode = mode
+            self._one = None
+            self._all = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            s = " ".join(str(sql).split())
+            executed_sql.append(s)
+            self._one = None
+            self._all = []
+            if "pg_attribute" in s:
+                self._one = (True,)
+            elif "to_regclass('public.qa_embedding_chunks')" in s:
+                self._one = (None,)
+            elif "to_regclass('public.derived_memory_invalidations')" in s:
+                self._one = (None,)
+            elif "FROM public.qa_pairs q" in s:
+                self._all = [
+                    (1, "2026-12-17", "Q-empty", "", "s1", "project", "p1", ""),
+                    (2, "2026-12-17", "Q-valid", "A-valid", "s1", "project", "p1", ""),
+                ]
+            elif "FROM qa_pairs WHERE embedding IS NOT NULL" in s:
+                self._all = [
+                    (1, "2026-12-17", "Q-empty", "   ", 0.95),
+                    (2, "2026-12-17", "Q-valid", "A-valid", 0.90),
+                ]
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return self._all
+
+    class _FakeConn:
+        def __init__(self, mode: str):
+            self._mode = mode
+
+        def cursor(self):
+            return _FakeCur(self._mode)
+
+    @contextlib.contextmanager
+    def _fake_lease(pg):
+        yield _FakeConn("ok")
+
+    monkeypatch.setattr(rp, "_lease_pg_connection", _fake_lease)
+    monkeypatch.setattr(rp, "_pg_is_connected", lambda pg, deadline=None: True)
+
+    fake_pg = SimpleNamespace(is_connected=lambda: True)
+    ctx = ReadContext(scope="project", project_id="p1")
+    scoped_hits = rp._search_scoped_qa_vector(fake_pg, [1.0, 0.0], ctx, limit=5)
+    assert [h.source_id for h in scoped_hits] == ["qa_2"]
+    assert any("NULLIF(BTRIM(q.answer), '') IS NOT NULL" in s for s in executed_sql)
+
+    executed_sql.clear()
+    hits, pg_fail = rp.recall_pool(
+        "test query",
+        pg=fake_pg,
+        q_emb=[1.0, 0.0],
+        include_keyword=False,
+        include_topic=False,
+        include_yin=False,
+        include_notes=False,
+        limit=5,
+        fast_lane=True,
+    )
+    assert pg_fail is False
+    assert [h.source_id for h in hits] == ["qa_2"]
+    assert any("NULLIF(BTRIM(answer), '') IS NOT NULL" in s for s in executed_sql)

@@ -86,6 +86,8 @@ def _cleanup(conn) -> None:
     with conn.cursor() as cur:
         cur.execute("DELETE FROM public.explicit_memories WHERE memory_id LIKE %s", (_PREFIX + "%",))
         cur.execute("DELETE FROM public.qa_pairs WHERE session_id LIKE %s", (_PREFIX + "%",))
+        cur.execute("DELETE FROM public.conversation_stream WHERE session_id LIKE %s", (_PREFIX + "%",))
+        cur.execute("DELETE FROM public.yin WHERE version LIKE %s", (_PREFIX + "%",))
         cur.execute("DELETE FROM public.topics WHERE topic_id LIKE %s", (_PREFIX + "%",))
         cur.execute("DELETE FROM public.embedding_failures WHERE entity_id LIKE %s", (_PREFIX + "%",))
     conn.commit()
@@ -275,3 +277,87 @@ def test_m5_pg16_backfill_throttle_pause_resume_and_progress_overlap(monkeypatch
             assert st3.selected == 0 and st3.repaired == 0
         finally:
             _cleanup(conn)
+
+
+def test_pg16_data_hygiene_probe_and_empty_answer_vector_exclusion():
+    from v3core import recall_pool as rp
+    from v3core.data_hygiene import collect_data_hygiene
+
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _cleanup(conn)
+        try:
+            q_vec = [1.0] + [0.0] * 1023
+            vec_str = _vec_lit(q_vec)
+            sess_unanswered = _PREFIX + "sess_unanswered"
+            sess_broken = _PREFIX + "sess_broken"
+            sess_vec = _PREFIX + "sess_vec"
+
+            with conn.cursor() as cur:
+                # 1. Unanswered user turn (U1 followed immediately by U2) -> NOT degraded
+                cur.execute(
+                    "INSERT INTO public.conversation_stream (session_id, host, event_id, role, content) "
+                    "VALUES (%s, 'hermes', 'u1', 'user', 'Q1'), (%s, 'hermes', 'u2', 'user', 'Q2')",
+                    (sess_unanswered, sess_unanswered),
+                )
+                cur.execute(
+                    "INSERT INTO public.qa_pairs (source_id, session_id, turn_id, question, answer) "
+                    "VALUES (%s, %s, '1', 'Q1', '')",
+                    (f"qa_sync/hermes/{sess_unanswered}/u1", sess_unanswered),
+                )
+                cur.execute(
+                    "INSERT INTO public.qa_pairs (source_id, session_id, turn_id, question, answer, embedding) "
+                    "VALUES (%s, %s, '1', 'Q-empty-vec', '', %s::vector), "
+                    "(%s, %s, '2', 'Q-valid-vec', 'real answer body', %s::vector)",
+                    (f"qa_sync/hermes/{sess_vec}/u_e", sess_vec, vec_str,
+                     f"qa_sync/hermes/{sess_vec}/u_v", sess_vec, vec_str),
+                )
+            conn.commit()
+
+            hygiene_ok = collect_data_hygiene(conn)
+            assert hygiene_ok["checks"]["empty_answer_qa"]["recent_empty_with_stream_assistant"] == 0
+            assert hygiene_ok["degraded"] is False
+
+            # 2. Vector recall must exclude empty-answer QA and return only the non-empty QA
+            hits, pg_fail = rp.recall_pool(
+                "Q-valid-vec",
+                pg=pool,
+                q_emb=q_vec,
+                include_keyword=False,
+                include_topic=False,
+                include_yin=False,
+                include_notes=False,
+                limit=5,
+                fast_lane=True,
+            )
+            assert pg_fail is False
+            hit_contents = [h.content for h in hits]
+            assert any("real answer body" in c for c in hit_contents)
+            assert not any("Q-empty-vec" in c for c in hit_contents)
+
+            # 3. Broken empty QA (U1 followed by assistant in stream) + future yin -> degraded
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO public.conversation_stream (session_id, host, event_id, role, content) "
+                    "VALUES (%s, 'hermes', 'u1', 'user', 'Q-broken'), (%s, 'hermes', 'a1', 'assistant', 'A-unmerged')",
+                    (sess_broken, sess_broken),
+                )
+                cur.execute(
+                    "INSERT INTO public.qa_pairs (source_id, session_id, turn_id, question, answer) "
+                    "VALUES (%s, %s, '1', 'Q-broken', '')",
+                    (f"qa_sync/hermes/{sess_broken}/u1", sess_broken),
+                )
+                cur.execute(
+                    "INSERT INTO public.yin (version, title, content, created_at, is_current) "
+                    "VALUES (%s, 'future', 'body', NOW() + INTERVAL '2 hours', false)",
+                    (_PREFIX + "future_yin",),
+                )
+            conn.commit()
+
+            hygiene_bad = collect_data_hygiene(conn)
+            assert hygiene_bad["degraded"] is True
+            assert hygiene_bad["checks"]["empty_answer_qa"]["recent_empty_with_stream_assistant"] >= 1
+            assert hygiene_bad["checks"]["future_yin_timestamps"]["future_rows"] >= 1
+        finally:
+            _cleanup(conn)
+            pool.shutdown(timeout=2.0)

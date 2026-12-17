@@ -2621,7 +2621,7 @@ def _search_scoped_qa_vector(
                        1 - (q.embedding <=> %s::vector) AS cosine
                   FROM public.qa_pairs q
                  WHERE q.embedding IS NOT NULL
-                   AND q.answer IS NOT NULL
+                   AND NULLIF(BTRIM(q.answer), '') IS NOT NULL
                    AND COALESCE(q.session_id, '') NOT LIKE '%%.trajectory%%'
                    AND (q.source_id LIKE 'qa_sync/%%' OR q.source_id LIKE 'qa_import/%%')
                    AND {scope_sql}
@@ -2637,6 +2637,8 @@ def _search_scoped_qa_vector(
                     continue
                 q_str = str(qq or "")
                 a_str = str(qa_ans or "")
+                if not a_str.strip():
+                    continue
                 qfull = f"[{str(qts or '')}] Q: {q_str}\nA: {a_str}"
                 ms = MemoryScope(
                     scope=str(qscope or "global").strip().lower(),
@@ -4025,7 +4027,7 @@ def _recall_pool_impl(
                                             " SELECT id, timestamp, question, answer, "
                                             " 1 - (embedding <=> %s::vector) AS cosine "
                                             " FROM qa_pairs WHERE embedding IS NOT NULL "
-                                            " AND answer IS NOT NULL "
+                                            " AND NULLIF(BTRIM(answer), '') IS NOT NULL "
                                             " AND session_id NOT LIKE '%%.trajectory%%'"
                                             f"{_qa_scope_and}"
                                             " ORDER BY embedding <=> %s::vector LIMIT %s"
@@ -4037,7 +4039,7 @@ def _recall_pool_impl(
                                             " SELECT q.id, q.timestamp, q.question, q.answer, c.cosine "
                                             " FROM chunk_top c "
                                             " JOIN qa_pairs q ON q.id = c.qa_id "
-                                            " WHERE q.answer IS NOT NULL "
+                                            " WHERE NULLIF(BTRIM(q.answer), '') IS NOT NULL "
                                             " AND q.session_id NOT LIKE '%%.trajectory%%'"
                                             f"{_qa_scope_q_and}"
                                             "), qa_hits AS ("
@@ -4059,7 +4061,7 @@ def _recall_pool_impl(
                                             "SELECT id, timestamp, question, answer, "
                                             " 1 - (embedding <=> %s::vector) AS cosine "
                                             "FROM qa_pairs WHERE embedding IS NOT NULL "
-                                            "AND answer IS NOT NULL "
+                                            "AND NULLIF(BTRIM(answer), '') IS NOT NULL "
                                             "AND session_id NOT LIKE '%%.trajectory%%'"
                                             f"{_qa_scope_and}"
                                             " ORDER BY embedding <=> %s::vector LIMIT %s"
@@ -4069,6 +4071,8 @@ def _recall_pool_impl(
                                     for _qid, _qts, _qq, _qa, _cos in _qa_cur.fetchall():
                                         _sim = float(_cos or 0)
                                         if _sim < 0.35:  # 低阈值 — 语义兜底, 宁可多召回
+                                            continue
+                                        if not str(_qa or "").strip():
                                             continue
                                         _qsid = f"qa_{_qid}"
                                         vec_ids.add(_qsid)
