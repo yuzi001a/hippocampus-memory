@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Protocol, Sequence
 
@@ -190,15 +192,37 @@ class V3CoreMemoryRetriever:
         if not callable(prefetch_fn):
             return []
         try:
-            try:
-                raw = prefetch_fn(
-                    query, limit=limit, deadline=deadline, fast_lane=fast_lane
-                )
-            except TypeError:
+            from .memory_scope import recall_read_context
+
+            rc = recall_read_context(getattr(self._core, "config", None), session_id=session_id)
+        except Exception:
+            rc = None
+        try:
+            if rc is not None:
                 try:
-                    raw = prefetch_fn(query, limit=limit, deadline=deadline)
+                    raw = prefetch_fn(
+                        query, limit=limit, deadline=deadline, fast_lane=fast_lane, read_context=rc
+                    )
                 except TypeError:
-                    raw = prefetch_fn(query, limit=limit)
+                    try:
+                        raw = prefetch_fn(
+                            query, limit=limit, deadline=deadline, fast_lane=fast_lane
+                        )
+                    except TypeError:
+                        try:
+                            raw = prefetch_fn(query, limit=limit, deadline=deadline)
+                        except TypeError:
+                            raw = prefetch_fn(query, limit=limit)
+            else:
+                try:
+                    raw = prefetch_fn(
+                        query, limit=limit, deadline=deadline, fast_lane=fast_lane
+                    )
+                except TypeError:
+                    try:
+                        raw = prefetch_fn(query, limit=limit, deadline=deadline)
+                    except TypeError:
+                        raw = prefetch_fn(query, limit=limit)
         except PrefetchDeadlineExceeded:
             raise
         except Exception as exc:
@@ -625,6 +649,105 @@ class CognitiveRecallLoop:
         )
 
 
+class CRLTelemetry:
+    """Thread-safe, PII-free in-memory telemetry for CRL evaluations."""
+
+    def __init__(self, capacity: int = 20) -> None:
+        self._capacity = max(1, int(capacity))
+        self._lock = threading.Lock()
+        self._evaluated = 0
+        self._would_trigger = 0
+        self._triggered = 0
+        self._injected = 0
+        self._shadow_only_evaluated = 0
+        self._skipped_by_reason: dict[str, int] = {}
+        self._by_event_type: dict[str, int] = {}
+        self._recent: deque[dict[str, Any]] = deque(maxlen=self._capacity)
+
+    def record(self, decision: CRLDecision) -> None:
+        """Record one CRLDecision without retaining query text, items, or session IDs."""
+        etype = str(getattr(decision, "event_type", "") or "")
+        reason = str(getattr(decision, "reason", "") or "")
+        triggered = bool(getattr(decision, "triggered", False))
+        would_trigger = bool(getattr(decision, "would_trigger", False))
+        shadow_only = bool(getattr(decision, "shadow_only", False))
+        item_count = len(getattr(decision, "items", ()) or ())
+        elapsed_ms = round(float(getattr(decision, "elapsed_ms", 0.0) or 0.0), 2)
+        entry = {
+            "event_type": etype,
+            "reason": reason,
+            "triggered": triggered,
+            "would_trigger": would_trigger,
+            "shadow_only": shadow_only,
+            "item_count": item_count,
+            "elapsed_ms": elapsed_ms,
+            "recorded_at": round(time.time(), 3),
+        }
+        with self._lock:
+            self._evaluated += 1
+            if would_trigger:
+                self._would_trigger += 1
+            if triggered:
+                self._triggered += 1
+                self._injected += item_count
+            if shadow_only:
+                self._shadow_only_evaluated += 1
+            if etype:
+                self._by_event_type[etype] = int(self._by_event_type.get(etype, 0)) + 1
+            if not triggered and reason:
+                self._skipped_by_reason[reason] = int(self._skipped_by_reason.get(reason, 0)) + 1
+            self._recent.append(entry)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._evaluated = 0
+            self._would_trigger = 0
+            self._triggered = 0
+            self._injected = 0
+            self._shadow_only_evaluated = 0
+            self._skipped_by_reason.clear()
+            self._by_event_type.clear()
+            self._recent.clear()
+
+    def snapshot(self, policy: RecallPolicy | None = None, recent_limit: int = 5) -> dict[str, Any]:
+        lim = max(0, int(recent_limit))
+        with self._lock:
+            stats = {
+                "evaluated": self._evaluated,
+                "would_trigger": self._would_trigger,
+                "triggered": self._triggered,
+                "injected": self._injected,
+                "shadow_only_evaluated": self._shadow_only_evaluated,
+                "skipped_by_reason": dict(self._skipped_by_reason),
+                "by_event_type": dict(self._by_event_type),
+            }
+            recent = list(self._recent)[-lim:] if lim > 0 else []
+        out: dict[str, Any] = {}
+        if policy is not None:
+            out.update(
+                {
+                    "enabled": bool(policy.enabled),
+                    "mode": str(policy.mode),
+                    "shadow_only": bool(policy.shadow_only),
+                    "fast_lane": bool(policy.fast_lane),
+                    "max_auto_recalls_per_turn": int(policy.max_auto_recalls_per_turn),
+                    "cooldown_seconds": float(policy.cooldown_seconds),
+                    "budget_seconds": float(policy.budget_seconds),
+                }
+            )
+        out["stats"] = stats
+        out["recent"] = recent
+        return out
+
+
+_DEFAULT_CRL_TELEMETRY = CRLTelemetry(capacity=20)
+
+
+def get_crl_telemetry() -> CRLTelemetry:
+    """Return the process-wide PII-free CRL telemetry singleton."""
+    return _DEFAULT_CRL_TELEMETRY
+
+
 def authorize_action_from_memory(
     *,
     historical_approval: bool,
@@ -645,6 +768,7 @@ __all__ = [
     "CognitiveEvent",
     "RecallPolicy",
     "CRLDecision",
+    "CRLTelemetry",
     "MemoryRetriever",
     "InMemoryRetriever",
     "V3CoreMemoryRetriever",
@@ -652,6 +776,7 @@ __all__ = [
     "authorize_action_from_memory",
     "detect_from_tool_observation",
     "detect_from_text",
+    "get_crl_telemetry",
     "new_crl_state",
     "policy_from_config",
 ]

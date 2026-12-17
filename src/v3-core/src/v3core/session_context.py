@@ -41,13 +41,16 @@ class V3SessionContext:
     crl_state: dict[str, Any] = field(
         default_factory=lambda: {
             "turn_id": "",
+            "first_turn_id": "",
             "auto_recalls_in_turn": 0,
             "last_recall_ts": 0.0,
             "seen_event_ids": [],
             "injected_fingerprints": [],
+            "shadow_events": [],
             "stats": {
                 "evaluated": 0,
                 "triggered": 0,
+                "would_trigger": 0,
                 "injected": 0,
                 "skipped_by_reason": {},
             },

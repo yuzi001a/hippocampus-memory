@@ -7,6 +7,14 @@
 
 ---
 
+## [4.23.0] - 2026-12-17
+
+- 作用域隔离兜底加固、CRL Shadow 可观测性与 `handoff` 工具接入（Sprint 2）：
+  - 在 `PrefetchConfig` 补齐 `crl_mode`（默认 `event_driven`）与 `crl_shadow_only`（默认 `false`）配置持久化与校验，`V3Core.evaluate_crl_event` / `get_crl_status` / `v3_get(target="crl_status", session_id="*")` 统一接入无 PII 的进程级 `CRLTelemetry`。
+  - 修复已配置作用域 profile 下工具层省略 `scope` 时可能退回 `global`、以及 `v3_search` 误走无作用域 `TopicRecall` 的旁路风险；统一由 `resolve_scoped_write_scope` 兜底归属到 `project`/`agent`/`session`，并在 `V3Core.search_cards`、`V3CoreMemoryRetriever.recall`、`serve._handle_tool`、`V3HermesProvider.handle_tool_call` 中强制沿用 `ReadContext`。
+  - 在 `v3_get` 暴露 `target="handoff"`（跨会话/跨宿主任务接手包，带 `SCOPE_OWNERSHIP_CONFLICT` 校验），并在 `v3_health` 新增只读信息探针 `checks.scope`（作用域模式、E1 暂停状态、PG scope 列就绪度）与 `checks.crl`。
+  - 新增多 profile 作用域隔离与 CRL Shadow 灰度指南：[docs/SCOPE-AND-CRL-ROLLOUT.zh-CN.md](docs/SCOPE-AND-CRL-ROLLOUT.zh-CN.md)。
+
 ## [4.22.1] - 2026-12-17
 
 - 召回尾延迟优化（Sprint 1B）：

@@ -354,3 +354,89 @@ def test_m4_pg16_auto_cross_host_rotation_cache_clear_and_restart(tmp_path):
         finally:
             pool.shutdown()
             _cleanup(conn)
+
+
+def test_sprint2_pg16_scoped_omitted_scope_never_leaks_global_and_health_probes(tmp_path):
+    from v3core.config_model import from_legacy_dict
+    from v3core.crl import get_crl_telemetry
+    from v3core.tools.health import handle_v3_health
+
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _cleanup(conn)
+        try:
+            proj_a = _PREFIX + "proj_sprint2_a"
+            proj_hidden = _PREFIX + "proj_sprint2_hidden"
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=None)
+            reader = ActiveMemoryReader(pool=pool)
+
+            class _ScopedStoreCore:
+                config = {"body": {"project_id": proj_a}}
+                pg_pool = pool
+
+                def store_card(self, category, title, content, tags=None, **kwargs):
+                    prov = dict(kwargs.get("provenance") or {})
+                    for k in ("scope", "project_id", "agent_id", "session_id"):
+                        if kwargs.get(k):
+                            prov[k] = kwargs[k]
+                    return writer.create(
+                        category=category,
+                        title=title,
+                        content=content,
+                        tags=tags,
+                        memory_id=_PREFIX + "sprint2_scoped_mem",
+                        provenance=prov,
+                    )
+
+            handler_cls = build_handler(_ScopedStoreCore(), {})
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+                c.request(
+                    "POST",
+                    "/tool",
+                    body=json.dumps({
+                        "name": "v3_store",
+                        "args": {
+                            "category": "decision",
+                            "title": "Sprint2隔离测试",
+                            "content": "Sprint2省略scope不应泄漏到global",
+                        },
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r = c.getresponse()
+                resp = json.loads(r.read().decode("utf-8"))
+                c.close()
+                assert r.status == 200 and resp["ok"] is True
+                inner = json.loads(resp["result"])
+                assert inner["success"] is True
+
+                # Verify persisted provenance has scope='project', visible ONLY to proj_a
+                res_a = reader.search_keyword("Sprint2省略scope不应泄漏到global", read_context=ReadContext(project_id=proj_a))
+                res_hidden = reader.search_keyword("Sprint2省略scope不应泄漏到global", read_context=ReadContext(project_id=proj_hidden))
+                res_global = reader.search_keyword("Sprint2省略scope不应泄漏到global", read_context=ReadContext())
+                assert any(m["memory_id"] == _PREFIX + "sprint2_scoped_mem" for m in res_a)
+                assert not any(m["memory_id"] == _PREFIX + "sprint2_scoped_mem" for m in res_hidden)
+                assert not any(m["memory_id"] == _PREFIX + "sprint2_scoped_mem" for m in res_global)
+            finally:
+                server.shutdown()
+
+            get_crl_telemetry().reset()
+            cfg = from_legacy_dict({
+                "mode": "local",
+                "basePath": str(tmp_path),
+                "body": {"project_id": proj_a, "default_scope": "project"},
+                "prefetch": {"scoped_qa_recall": True, "crl_mode": "event_driven", "crl_shadow_only": True},
+                "storage": {"pg": {"host": _DSN_HOST or "127.0.0.1", "port": int(_DSN_PORT or 5432), "database": _DSN_DB}},
+            })
+            health = json.loads(handle_v3_health({}, effective_config=cfg, pool=pool))
+            assert health["checks"]["scope"]["mode"] == "scoped"
+            assert health["checks"]["scope"]["schema_ready"]["all_ready"] is True
+            assert health["checks"]["crl"]["shadow_only"] is True
+            assert health["checks"]["crl"]["stats"]["injected"] == 0
+        finally:
+            pool.shutdown()
+            _cleanup(conn)

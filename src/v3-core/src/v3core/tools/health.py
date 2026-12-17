@@ -852,6 +852,59 @@ def handle_v3_health(args: dict, **kw) -> str:
             "degraded": False,
             "reason": "pg_not_connected",
         }
+    # 18. Scope isolation readiness (read-only, informational)
+    try:
+        from ..config_model import resolve_scoped_qa_recall
+        from ..memory_scope import ReadContext, has_table_scope_columns, recall_read_context
+
+        configured_scope = ReadContext.from_config(cfg)
+        is_scoped = recall_read_context(cfg) is not None
+        body_cfg = cfg.get("body") if isinstance(cfg, dict) else getattr(cfg, "body", None)
+        if isinstance(body_cfg, dict):
+            default_scope = str(body_cfg.get("default_scope") or "global").strip().lower() or "global"
+        elif body_cfg is not None:
+            default_scope = str(getattr(body_cfg, "default_scope", "global") or "global").strip().lower() or "global"
+        else:
+            default_scope = "global"
+
+        if result["checks"].get("pg", {}).get("connected"):
+            with _stage_conn() as conn_s:
+                with conn_s.cursor() as cur_s:
+                    cs_ready = bool(has_table_scope_columns(cur_s, "conversation_stream"))
+                    qa_ready = bool(has_table_scope_columns(cur_s, "qa_pairs"))
+            schema_ready: dict[str, Any] = {
+                "conversation_stream": cs_ready,
+                "qa_pairs": qa_ready,
+                "all_ready": bool(cs_ready and qa_ready),
+            }
+        else:
+            schema_ready = {"available": False, "reason": "pg_not_connected"}
+
+        result["checks"]["scope"] = {
+            "mode": "scoped" if is_scoped else "unscoped",
+            "project_id": configured_scope.project_id,
+            "agent_id": configured_scope.agent_id,
+            "host": configured_scope.host,
+            "default_scope": default_scope,
+            "scoped_qa_recall": bool(resolve_scoped_qa_recall(cfg)),
+            "e1_paused_by_scope": bool(is_scoped),
+            "schema_ready": schema_ready,
+        }
+    except Exception as e:
+        result["checks"]["scope"] = {
+            "mode": "unknown",
+            "error": _safe_err(e)[:160],
+        }
+    # 19. CRL shadow/active telemetry (in-memory, PII-free, informational)
+    try:
+        from ..crl import get_crl_telemetry, policy_from_config
+
+        crl_pol = policy_from_config(cfg)
+        result["checks"]["crl"] = get_crl_telemetry().snapshot(policy=crl_pol)
+    except Exception as e:
+        result["checks"]["crl"] = {
+            "error": _safe_err(e)[:160],
+        }
     from ..pipeline_progress import collect_pipeline_progress
 
     try:

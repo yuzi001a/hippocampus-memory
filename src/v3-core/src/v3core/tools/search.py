@@ -48,18 +48,41 @@ def handle_v3_search(args: dict, **kw) -> str:
                 {"success": False, "error": "query required"}, ensure_ascii=False
             )
 
-        # v2 路径: 搜主题
         cfg = kw.get("effective_config")
         pool = kw.get("pool") if kw.get("pool") is not None else kw.get("pg_pool")
+        if cfg is None:
+            from ..config import resolve_config
+            cfg = resolve_config()
+
+        from ..memory_scope import recall_read_context
+        read_ctx = recall_read_context(cfg, session_id=str(args.get("session_id") or "").strip())
+        if read_ctx is not None:
+            from .. import V3Core
+
+            core = kw.get("core") or V3Core(effective_config=cfg, pg_pool=pool)
+            try:
+                results = core.search_cards(query, category=cat, limit=limit, read_context=read_ctx)
+            except TypeError:
+                results = core.search_cards(query, category=cat, limit=limit)
+            return json.dumps(
+                {
+                    "success": True,
+                    "source": "scoped_recall",
+                    "scope_bound": True,
+                    "query": query,
+                    "category": cat,
+                    "total": len(results),
+                    "results": results,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        # v2 路径: 搜主题
         try:
             from ..topic_recall import TopicRecall
-            from ..config import resolve_config
             from ..embedding import safe_embed_cfg
 
-            cfg = kw.get("effective_config")
-            if cfg is None:
-                cfg = resolve_config()
-            pool = kw.get("pool") if kw.get("pool") is not None else kw.get("pg_pool")
             embed_cfg = safe_embed_cfg(cfg)
             if embed_cfg is None:
                 raise RuntimeError("embedding 未配置，跳过主题向量路径")
