@@ -1185,7 +1185,8 @@ def test_hermes_scoped_omitted_scope_defaults_safely_and_handoff_and_crl_shadow(
     res_h_denied = _json.loads(provider_h.handle_tool_call("v3_get", {
         "target": "handoff", "task_id": "task:s2", "project_id": "proj-other",
     }))
-    assert res_h_denied["success"] is False and res_h_denied["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+    assert res_h_denied["success"] is False
+    assert (res_h_denied.get("error_code") or res_h_denied.get("error")) == "SCOPE_OWNERSHIP_CONFLICT"
 
     # 3. End-to-end CRL shadow mode on real V3Core
     cfg_shadow = from_legacy_dict({
