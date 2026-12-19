@@ -139,6 +139,8 @@ class BackfillStats:
     attempted: int = 0
     skipped_concurrent: int = 0
     stopped_for_time_budget: bool = False
+    stopped_for_retry: bool = False
+    exhausted: bool = False
     paused: bool = False
     batches_completed: int = 0
     foreground_yields: int = 0
@@ -146,6 +148,8 @@ class BackfillStats:
 
     def as_dict(self) -> dict:
         d = dict(self.__dict__)
+        d.pop("stopped_for_retry", None)
+        d.pop("exhausted", None)
         d["elapsed_s"] = round(self.elapsed_s, 2)
         d["errors"] = self.errors[:20]
         return d
@@ -257,7 +261,8 @@ def _vector_filter(spec: dict, reembed_mismatched: bool) -> str:
 
 def _select_sql(spec: dict, include_nonretryable: bool, table: str,
                 max_chars: int | None = None,
-                reembed_mismatched: bool = False, *, after_key: bool = False) -> str:
+                reembed_mismatched: bool = False, *, after_key: bool = False,
+                upper_key: bool = False) -> str:
     """Rows that still need a vector and are worth attempting.
 
     A row whose previous attempt failed permanently (bad config, unsupported input) is
@@ -274,6 +279,7 @@ def _select_sql(spec: dict, include_nonretryable: bool, table: str,
                 AND f2.resolved_at IS NULL)
     """.format(marker_expr=marker_expr)
     after = f"AND t.{spec['pk']} > %(after_key)s" if after_key else ""
+    upper = f"AND t.{spec['pk']} <= %(upper_key)s" if upper_key else ""
     active = "AND t.status = 'active'" if table == "explicit_memories" else ""
     # max_chars defers rows whose canonical text exceeds the budget for THIS pass.
     # They stay NULL (visible, countable) instead of silently getting a truncated
@@ -294,11 +300,12 @@ def _select_sql(spec: dict, include_nonretryable: bool, table: str,
            {too_long}
            {active}
            {after}
+           {upper}
          ORDER BY t.{pk}
          LIMIT %(limit)s
     """.format(table=table, vec_filter=_vector_filter(spec, reembed_mismatched),
                txt=spec["text_col"], pk=spec["pk"], marker_expr=marker_expr,
-               skip=skip, too_long=too_long, active=active, after=after)
+               skip=skip, too_long=too_long, active=active, after=after, upper=upper)
 
 
 @contextmanager
@@ -445,6 +452,10 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
                    yield_seconds: float = 0.0,
                    foreground_active: Callable[[], bool] | None = None,
                    pause_check: Callable[[], bool] | None = None,
+                   start_after=None, upper_key=None,
+                   on_checkpoint: Callable | None = None,
+                   stop_on_retryable: bool = False,
+                   guard_first_page: bool = False,
                    sleep_fn: Callable[[float], None] | None = None,
                    clock_fn: Callable[[], float] | None = None) -> BackfillStats:
     from v3core.embed_failures import resolve_embedding_failures_for_entity
@@ -473,7 +484,7 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
         "expected_model": expected_model,
     }
 
-    if max_chars is not None:
+    if max_chars is not None and not guard_first_page:
         len_expr = ("length(COALESCE(t.question, '')) + length(COALESCE(t.answer, ''))"
                     if table == "qa_pairs"
                     else f"length(COALESCE(t.{spec['text_col']}, ''))")
@@ -489,7 +500,7 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
             conn.commit()
         print(f"  deferred {st.deferred_oversized} row(s) longer than {max_chars} chars")
 
-    after_key = None
+    after_key = start_after
     while st.selected < row_limit:
         if pause_check is not None and pause_check():
             st.paused = True
@@ -497,19 +508,35 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
         if deadline is not None and clock() >= deadline:
             st.stopped_for_time_budget = True
             break
+        if guard_first_page and st.selected == 0 and foreground_active is not None:
+            while foreground_active():
+                if pause_check is not None and pause_check():
+                    st.paused = True
+                    break
+                remaining = deadline - clock() if deadline is not None else float("inf")
+                if remaining <= 0:
+                    st.stopped_for_time_budget = True
+                    break
+                delay = min(yield_seconds or 0.05, remaining)
+                do_sleep(delay)
+                st.foreground_yields += 1
+                st.yielded_seconds = round(st.yielded_seconds + delay, 6)
+            if st.paused or st.stopped_for_time_budget:
+                break
         page_size = min(batch_size, row_limit - st.selected)
         sql = _select_sql(
             spec, include_nonretryable, table, max_chars, reembed_mismatched,
-            after_key=after_key is not None,
+            after_key=after_key is not None, upper_key=upper_key is not None,
         )
         with conn.cursor() as cur:
-            cur.execute(sql, {**params, "limit": page_size, "after_key": after_key})
+            cur.execute(sql, {**params, "limit": page_size, "after_key": after_key, "upper_key": upper_key})
             columns = [col[0] for col in cur.description]
             rows = [dict(zip(columns, values)) for values in cur.fetchall()]
         if end_read_transaction:
             # Do not keep the page's read transaction open during provider work.
             conn.commit()
         if not rows:
+            st.exhausted = True
             break
 
         page_start = st.selected
@@ -526,6 +553,7 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
                 continue
 
             st.attempted += 1
+            before_retry, before_permanent, before_concurrent = st.failed_retryable, st.failed_permanent, st.skipped_concurrent
             marker_id = row["_marker_id"]
             write_cursor = _lock_current_row(
                 conn, table, spec, row, reembed_mismatched=reembed_mismatched,
@@ -545,8 +573,19 @@ def backfill_table(conn, table: str, *, embed_cfg: dict, apply: bool,
                     conn, entity_table=table, entity_id=str(marker_id),
                 )
 
+            if stop_on_retryable and (st.failed_retryable > before_retry or st.skipped_concurrent > before_concurrent):
+                st.stopped_for_retry = True
+                break
+            if on_checkpoint is not None:
+                on_checkpoint(row[spec["pk"]], repaired=ok, permanent_failure=st.failed_permanent > before_permanent)
+
         st.batches_completed += 1
-        if st.paused or st.stopped_for_time_budget or len(rows) < page_size or st.selected >= row_limit:
+        if st.paused or st.stopped_for_retry or st.stopped_for_time_budget:
+            break
+        if len(rows) < page_size:
+            st.exhausted = True
+            break
+        if st.selected >= row_limit:
             break
 
         yielded_this_batch = False
@@ -925,12 +964,44 @@ def _mark(conn, table, entity_id, exc, phase) -> None:
         record_embedding_failure(conn, entity_table=table, entity_id=str(entity_id),
                                  error=exc, phase=phase, policy=BATCH_EMBED_POLICY)
     except Exception as e:  # never let accounting break the repair run
-        print(f"    WARN could not record marker for {table}:{entity_id}: {e}")
+        print(f"    WARN could not record marker for {table} ({type(e).__name__})")
+
+
+def _control(args) -> int:
+    from v3core.config import resolve_config
+    from v3core.managed_backfill import ManagedBackfillError, install_control, set_paused, status
+    from v3core.pg_store import PgEmbedStore
+
+    pg = PgEmbedStore(resolve_config())
+    try:
+        with pg.lease() as conn:
+            if conn is None:
+                raise ManagedBackfillError("could not obtain PostgreSQL connection")
+            if args.control == "install":
+                install_control(conn)
+                payload = {"installed": True}
+            elif args.control == "status":
+                payload = {"jobs": status(conn, args.managed_job)}
+            else:
+                payload = set_paused(conn, args.managed_job, args.control == "pause")
+        print(json.dumps(payload, indent=2))
+        return 0
+    except ManagedBackfillError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 3
+    except Exception as exc:
+        print(f"operator command failed ({type(exc).__name__})", file=sys.stderr)
+        return 3
+    finally:
+        pg.close()
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Repair NULL embeddings (canonical pipeline only).")
-    ap.add_argument("--table", required=True, choices=sorted(CANONICAL_TABLES))
+    ap.add_argument("--table", choices=sorted(CANONICAL_TABLES))
+    ap.add_argument("--managed-job", help="durable PostgreSQL job id (requires --apply to run)")
+    ap.add_argument("--control", choices=("install", "status", "pause", "resume"),
+                    help="operate durable jobs without calling an embedding model")
     ap.add_argument("--apply", action="store_true",
                     help="actually write. Without it this is a dry run.")
     ap.add_argument("--limit", type=int, default=None)
@@ -951,6 +1022,18 @@ def main(argv=None) -> int:
                     help="if this path exists, pause cleanly between batches/rows for safe resume")
     ap.add_argument("--out", default=None, help="write stats JSON here")
     args = ap.parse_args(argv)
+    if args.control:
+        if args.table:
+            ap.error("--table is not accepted with --control")
+        if args.control != "status" and not args.apply:
+            ap.error("mutating --control requires --apply")
+        if args.control in ("pause", "resume") and not args.managed_job:
+            ap.error("--control pause/resume requires --managed-job")
+        return _control(args)
+    if not args.table:
+        ap.error("--table is required outside --control")
+    if args.managed_job and not args.apply:
+        ap.error("managed commands require --apply; without it use the legacy dry run")
     yield_seconds = float(args.yield_ms) / 1000.0
     try:
         _validate_budget(args.batch_size, args.max_seconds, yield_seconds)
@@ -995,13 +1078,25 @@ def main(argv=None) -> int:
                 return 3
             print(f"backfill table={args.table} apply={args.apply} limit={args.limit}")
             pause_fn = (lambda: Path(args.pause_file).exists()) if args.pause_file else None
-            st = backfill_table(conn, args.table, embed_cfg=embed_cfg, apply=args.apply,
-                                limit=args.limit,
-                                include_nonretryable=args.include_nonretryable,
-                                max_chars=args.max_chars,
-                                reembed_mismatched=args.reembed_mismatched,
-                                batch_size=args.batch_size, max_seconds=args.max_seconds,
-                                yield_seconds=yield_seconds, pause_check=pause_fn)
+            opts = dict(limit=args.limit, include_nonretryable=args.include_nonretryable, max_chars=args.max_chars,
+                        reembed_mismatched=args.reembed_mismatched, batch_size=args.batch_size,
+                        max_seconds=args.max_seconds, yield_seconds=yield_seconds, pause_check=pause_fn)
+            if args.managed_job:
+                from v3core.managed_backfill import ManagedBackfillError, run
+
+                try:
+                    st, receipt = run(conn, args.managed_job, args.table, embed_cfg=embed_cfg, **opts)
+                except ManagedBackfillError as exc:
+                    print(f"refused: {exc}", file=sys.stderr)
+                    return 3
+                except Exception as exc:
+                    print(f"managed job interrupted ({type(exc).__name__}); inspect --control status", file=sys.stderr)
+                    return 3
+                print(json.dumps(receipt, indent=2))
+                if args.out:
+                    Path(args.out).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+                return 4 if st.stopped_for_retry else 1 if st.failed_permanent else 0
+            st = backfill_table(conn, args.table, embed_cfg=embed_cfg, apply=args.apply, **opts)
     finally:
         try:
             pg.close()

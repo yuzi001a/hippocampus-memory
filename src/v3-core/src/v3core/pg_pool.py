@@ -35,6 +35,7 @@ from ._deadline import (
     PrefetchDeadlineExceeded,
     coerce_deadline,
     is_statement_timeout_error,
+    FOREGROUND_PG_APP,
 )
 
 logger = logging.getLogger(__name__)
@@ -186,7 +187,7 @@ class PoolShutdownTimeout(PgPoolError):
     """shutdown deadline 内仍有 active lease 未释放 (明确失败, 保留现场)。"""
 
 
-def _apply_statement_timeout(conn: Any, timeout_ms: int) -> None:
+def _apply_statement_timeout(conn: Any, timeout_ms: int, *, foreground: bool = False) -> None:
     """Set session-level ``statement_timeout`` on a PostgreSQL connection.
 
     Best-effort: psycopg2 connection exposes ``cursor()`` for arbitrary
@@ -211,7 +212,11 @@ def _apply_statement_timeout(conn: Any, timeout_ms: int) -> None:
     # PostgreSQL versions.  The value is validated as an integer, so only
     # that integer is interpolated into the session-level command.
     with conn.cursor() as cur:
-        cur.execute(f"SET statement_timeout = {int(timeout_ms)}")
+        statement = f"SET statement_timeout = {int(timeout_ms)}"
+        if foreground:
+            # Fixed mark is cleared by the pool's DISCARD ALL on return.
+            statement += f"; SET application_name = '{FOREGROUND_PG_APP}'"
+        cur.execute(statement)
 
 
 def _compute_statement_timeout_ms(deadline: "Optional[PrefetchDeadline]") -> Optional[int]:
@@ -772,7 +777,7 @@ class PgPool:
                 if ms is not None:
                     try:
                         deadline.check(context="lease statement_timeout")
-                        _apply_statement_timeout(conn, ms)
+                        _apply_statement_timeout(conn, ms, **({'foreground': True} if deadline.foreground else {}))
                     except BaseException as exc:
                         self._discard_unready_lease(lease)
                         if deadline is not None and (
@@ -872,7 +877,7 @@ class PgPool:
             if ms is not None:
                 try:
                     deadline.check(context="lease statement_timeout")
-                    _apply_statement_timeout(conn, ms)
+                    _apply_statement_timeout(conn, ms, **({'foreground': True} if deadline.foreground else {}))
                 except BaseException as exc:
                     self._discard_unready_lease(lease)
                     if deadline is not None and (

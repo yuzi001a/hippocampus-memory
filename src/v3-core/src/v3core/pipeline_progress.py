@@ -192,7 +192,17 @@ def collect_pipeline_progress(
         if saved_topic_state.get("pg_state_present"):
             topic_state = saved_topic_state
 
+    maintenance = {}
+    from ._deadline import foreground_signal_enabled
+    if conn is not None and getattr(conn, "autocommit", False) is True and foreground_signal_enabled():
+        from .managed_backfill import status
+        try:
+            maintenance["managed_backfill"] = {"jobs": status(conn)}
+        except Exception:
+            maintenance["managed_backfill"] = {"available": False}
+
     return {
+        **maintenance,
         "received": {
             "pending_live_markers": live,
             "oldest_pending_live_age_s": live_age_s,
