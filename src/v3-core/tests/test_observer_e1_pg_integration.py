@@ -1673,19 +1673,8 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
                 f"- 定时任务端口已更正为 {new_token}：在部署、巡检与排查定时任务配置时优先核对最新更正后的端口与运行状态，避免旧端口继续参与上下文注入并影响后续调度与校验【依据:{ref_tag}】"
             )
 
+        _install_stubs(monkeypatch, cfg)
         monkeypatch.setattr(e1_mod.LLMClient, "chat", _chat)
-        monkeypatch.setattr(
-            "v3core.embedding.call_embedding",
-            lambda text, embed_cfg, **kw: q_vec,
-        )
-        monkeypatch.setattr(
-            "v3core.yin_pool.call_embedding",
-            lambda text, embed_cfg, **kw: q_vec,
-        )
-        monkeypatch.setattr(
-            "v3core.embedding.safe_embed_cfg",
-            lambda c: {"model": "test", "dim": 1024, "endpoint": "http://127.0.0.1:1", "_fingerprint": "fp_test"},
-        )
 
         # Build initial E1 artifacts (before correction)
         assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
