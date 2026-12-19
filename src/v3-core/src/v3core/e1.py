@@ -1172,11 +1172,18 @@ def synthesize_yin(
 
                 # psycopg2 returns TIMESTAMPTZ as datetime. Build the whole list
                 # before publishing it so a bad row cannot masquerade as a partial read.
-                _sit_active_topics = [
-                    f"- [{str(stamp or '')[:10]}] {title}: {strip_topic_v2_header(summary or '')[:120]}"
-                    for _tid, title, summary, stamp in _sit_rows
-                ]
-                _sit_topic_ids = [str(_tid) for _tid, _title, _summary, _stamp in _sit_rows if _tid]
+                _sit_active_topics = []
+                _sit_topic_ids = []
+                for _r in _sit_rows:
+                    if len(_r) >= 4:
+                        _tid, title, summary, stamp = _r[0], _r[1], _r[2], _r[3]
+                        if _tid:
+                            _sit_topic_ids.append(str(_tid))
+                    else:
+                        title, summary, stamp = _r[0], _r[1], _r[2]
+                    _sit_active_topics.append(
+                        f"- [{str(stamp or '')[:10]}] {title}: {strip_topic_v2_header(summary or '')[:120]}"
+                    )
             elif _pg_target_configured(cfg, pool):
                 logger.warning("[e1] 态势总览主题读取失败: PG connection unavailable")
         except Exception as _sit_pg_e:

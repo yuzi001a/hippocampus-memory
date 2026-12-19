@@ -569,6 +569,29 @@ def discover_affected(pg: Any, qa_ids: list[int]) -> dict[str, list[str]]:
 # ── sidecar writes (own transaction) ──────────────────────────────────────
 
 
+def _insert_invalidation_row(cur: Any, row: dict) -> bool:
+    """Execute the single idempotent sidecar INSERT and return True if inserted."""
+    cur.execute(
+        f"""
+        INSERT INTO {_INVALIDATION_TABLE}
+            ({", ".join(_INVALIDATION_INSERT_COLUMNS)})
+        VALUES
+            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (invalidation_id) DO NOTHING
+        RETURNING invalidation_id
+        """,
+        (
+            row["invalidation_id"], row["correction_id"],
+            row["relation_id"], row["derived_kind"],
+            row["derived_id"], row["source_memory_id"],
+            row["replacement_memory_id"], row["state"],
+            row["reason"], row["canonical_qa_id"],
+            row["input_source_kind"], row["input_source_id"],
+        ),
+    )
+    return cur.fetchone() is not None
+
+
 def _write_invalidations(pg: Any, rows: list[dict]) -> tuple[int, int]:
     """Insert the invalidation rows in ONE own transaction.
 
@@ -596,25 +619,7 @@ def _write_invalidations(pg: Any, rows: list[dict]) -> tuple[int, int]:
             cur.execute("BEGIN")
             try:
                 for row in rows:
-                    cur.execute(
-                        f"""
-                        INSERT INTO {_INVALIDATION_TABLE}
-                            ({", ".join(_INVALIDATION_INSERT_COLUMNS)})
-                        VALUES
-                            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (invalidation_id) DO NOTHING
-                        RETURNING invalidation_id
-                        """,
-                        (
-                            row["invalidation_id"], row["correction_id"],
-                            row["relation_id"], row["derived_kind"],
-                            row["derived_id"], row["source_memory_id"],
-                            row["replacement_memory_id"], row["state"],
-                            row["reason"], row["canonical_qa_id"],
-                            row["input_source_kind"], row["input_source_id"],
-                        ),
-                    )
-                    if cur.fetchone() is not None:
+                    if _insert_invalidation_row(cur, row):
                         inserted += 1
                         if row["state"] == STATE_PENDING_REBUILD:
                             pending += 1
@@ -1244,31 +1249,21 @@ def propagate_topic_claim_invalidations(
     inserted = 0
     for nid in sorted(note_to_qa):
         inv_id = invalidation_id(correction_id, DERIVED_KIND_OBSERVER_NOTE, nid)
-        cur.execute(
-            f"""
-            INSERT INTO {_INVALIDATION_TABLE}
-                ({", ".join(_INVALIDATION_INSERT_COLUMNS)})
-            VALUES
-                (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (invalidation_id) DO NOTHING
-            RETURNING invalidation_id
-            """,
-            (
-                inv_id,
-                correction_id,
-                None,
-                DERIVED_KIND_OBSERVER_NOTE,
-                nid,
-                source_memory_id,
-                replacement_memory_id,
-                state,
-                reason_val,
-                None,
-                INPUT_SOURCE_KIND_QA_PAIRS,
-                str(note_to_qa[nid]),
-            ),
-        )
-        if cur.fetchone() is not None:
+        row = {
+            "invalidation_id": inv_id,
+            "correction_id": correction_id,
+            "relation_id": None,
+            "derived_kind": DERIVED_KIND_OBSERVER_NOTE,
+            "derived_id": nid,
+            "source_memory_id": source_memory_id,
+            "replacement_memory_id": replacement_memory_id,
+            "state": state,
+            "reason": reason_val,
+            "canonical_qa_id": None,
+            "input_source_kind": INPUT_SOURCE_KIND_QA_PAIRS,
+            "input_source_id": str(note_to_qa[nid]),
+        }
+        if _insert_invalidation_row(cur, row):
             inserted += 1
     return inserted
 

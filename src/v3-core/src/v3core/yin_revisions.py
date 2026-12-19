@@ -496,17 +496,33 @@ def filter_recalled(
             )
             invalidated_yin_ids = {str(r[0]) for r in (cur.fetchall() or ()) if r and r[0] is not None}
             if uncited_indices:
-                cur.execute("SELECT MAX(created_at) FROM public.derived_memory_invalidations")
+                cur.execute(
+                    "SELECT MAX(created_at) FROM public.derived_memory_invalidations "
+                    "WHERE derived_kind IN ('topic', 'yin_paragraph') OR canonical_qa_id IS NOT NULL"
+                )
                 inv_row = cur.fetchone()
                 if inv_row and inv_row[0] is not None:
                     latest_inv_at = _to_utc_dt(inv_row[0])
 
         if uncited_indices and rev_installed and has_fetchone:
-            cur.execute(
-                "SELECT COALESCE(BOOL_OR(consumed_version IS NULL), FALSE), MAX(recorded_at) "
-                "FROM public.yin_topic_revisions "
-                "WHERE revision_kind IN ('retired', 'inactive', 'unsupported', 'missing')"
-            )
+            cur.execute("SELECT to_regclass(%s)::text", ("public.topic_claims",))
+            claims_reg = cur.fetchone()
+            has_claims = bool(claims_reg and claims_reg[0] in ("topic_claims", "public.topic_claims"))
+            if has_claims:
+                cur.execute(
+                    "SELECT COALESCE(BOOL_OR(r.consumed_version IS NULL), FALSE), "
+                    "MAX(COALESCE(c.superseded_at, r.recorded_at)) "
+                    "FROM public.yin_topic_revisions r "
+                    "LEFT JOIN public.topic_claims c "
+                    "ON c.claim_id = r.claim_id AND c.topic_id = r.topic_id "
+                    "WHERE r.revision_kind IN ('retired', 'inactive', 'unsupported', 'missing')"
+                )
+            else:
+                cur.execute(
+                    "SELECT COALESCE(BOOL_OR(consumed_version IS NULL), FALSE), MAX(recorded_at) "
+                    "FROM public.yin_topic_revisions "
+                    "WHERE revision_kind IN ('retired', 'inactive', 'unsupported', 'missing')"
+                )
             ret_row = cur.fetchone()
             if ret_row:
                 has_pending_ret = bool(ret_row[0])

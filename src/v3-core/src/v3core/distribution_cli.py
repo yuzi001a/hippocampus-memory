@@ -42,6 +42,7 @@ import re
 import sys
 from importlib import resources
 from importlib import metadata as importlib_metadata
+from pathlib import Path
 from typing import Any
 
 LOG = logging.getLogger("v3core.distribution_cli")

@@ -1590,7 +1590,7 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
     cfg.setdefault("embed", {})["dim"] = 1024
     old_token = "PRB_OLD_PORT_9101"
     new_token = "PRB_NEW_PORT_9202"
-    tid = "t_prb_e2e_1"
+    tid = _EXTRA_TOPIC_PREFIX + "prb_e2e_1"
     sess_id = "prb_e2e_sess"
     emb_fn = _make_1024d_embed_fn()
     q_vec = emb_fn(f"定时任务端口 {old_token} {new_token}")
@@ -1660,12 +1660,12 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
                 if not phase["rebuilt"]:
                     return f"## 活跃主题\n- 端口配置使用 {old_token}。\n\n## 当前关注与待办\n- 无。\n\n## 状态速记\n- 正常。"
                 return f"## 活跃主题\n- 端口配置已更新为 {new_token}。\n\n## 当前关注与待办\n- 无。\n\n## 状态速记\n- 已更新。"
+            items = [json.loads(line) for line in messages[0]["content"].splitlines() if line.startswith('{"')]
+            matched = next(item for item in items if item.get("topic") == tid and item.get("ref"))
+            ref_tag = matched["ref"]
             if not phase["rebuilt"]:
-                return f"## 怎么判断\n- 定时任务端口 {old_token}【依据:R{{ref_id}}】".replace(
-                    "{{ref_id}}", str(_revision_rows(pg_pool)[-1][0])
-                )
-            rows_now = _revision_rows(pg_pool)
-            return f"## 怎么判断\n- 定时任务端口已更正为 {new_token}【依据:R{rows_now[-1][0]}】"
+                return f"## 怎么判断\n- 定时任务端口 {old_token}【依据:{ref_tag}】"
+            return f"## 怎么判断\n- 定时任务端口已更正为 {new_token}【依据:{ref_tag}】"
 
         monkeypatch.setattr(e1_mod.LLMClient, "chat", _chat)
         monkeypatch.setattr(

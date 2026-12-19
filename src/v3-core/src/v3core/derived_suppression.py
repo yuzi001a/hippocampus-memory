@@ -295,6 +295,8 @@ def suppress_yin_hits(hits: Any, suppression: Optional[DerivedSuppression]) -> l
 
 def table_installed(cur: Any) -> bool:
     """Return True only when ``public.derived_memory_invalidations`` exists."""
+    if not callable(getattr(cur, "fetchone", None)):
+        return False
     cur.execute("SELECT to_regclass(%s)::text", (_INVALIDATION_TABLE,))
     row = cur.fetchone()
     return bool(

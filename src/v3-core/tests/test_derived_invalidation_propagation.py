@@ -145,12 +145,14 @@ def test_filter_recalled_suppresses_legacy_and_premise_and_explicit_yin_id():
             p = tuple(params or ())
             self._one = None
             self._many = []
-            if "to_regclass('public.yin_topic_revisions')" in s:
+            if "to_regclass('public.yin_topic_revisions')" in s or p == ("public.yin_topic_revisions",):
                 self._one = ("public.yin_topic_revisions",)
             elif s.startswith("SELECT to_regclass") and p == ("public.derived_memory_invalidations",):
                 self._one = ("public.derived_memory_invalidations",)
             elif s.startswith("SELECT to_regclass") and p == ("public.topics",):
                 self._one = ("public.topics",)
+            elif s.startswith("SELECT to_regclass") and p == ("public.topic_claims",):
+                self._one = None
             elif "FROM public.derived_memory_invalidations WHERE derived_kind = %s" in s:
                 self._many = [("99",)]
             elif "SELECT MAX(created_at) FROM public.derived_memory_invalidations" in s:
@@ -201,7 +203,7 @@ def test_filter_recalled_keeps_legacy_when_no_retirements_or_invalidations():
             p = tuple(params or ())
             self._one = None
             self._many = []
-            if "to_regclass('public.yin_topic_revisions')" in s:
+            if "to_regclass('public.yin_topic_revisions')" in s or p == ("public.yin_topic_revisions",):
                 self._one = ("public.yin_topic_revisions",)
             elif s.startswith("SELECT to_regclass") and p == ("public.derived_memory_invalidations",):
                 self._one = ("public.derived_memory_invalidations",)
@@ -277,6 +279,8 @@ def test_observer_filter_identity_layer_keeps_1arg_loader_signature(tmp_path):
     loaded = observer_mod._load_identity_layer({"basePath": str(tmp_path)})
     assert "失效条目" in loaded
 
+    fp1 = rev.Source("active", (10,), text="有效条目", kind="fact", title="T1").fingerprint
+
     class _Cur:
         def __init__(self):
             self._one = None
@@ -293,12 +297,12 @@ def test_observer_filter_identity_layer_keeps_1arg_loader_signature(tmp_path):
             p = tuple(params or ())
             self._one = None
             self._many = []
-            if "to_regclass('public.yin_topic_revisions')" in s:
+            if "to_regclass('public.yin_topic_revisions')" in s or p == ("public.yin_topic_revisions",):
                 self._one = ("public.yin_topic_revisions",)
             elif "FROM public.yin_topic_revisions WHERE revision_id=ANY(%s)" in s:
                 self._many = [(1, "t1"), (2, "t2")]
             elif "FROM public.yin_topic_revisions" in s and "DISTINCT ON" in s:
-                self._many = [("t1", "c1", 1, "fp1"), ("t2", "c2", 2, "fp2")]
+                self._many = [("t1", "c1", 1, fp1), ("t2", "c2", 2, "fp2")]
             elif "FROM public.topic_claims c" in s:
                 self._many = [
                     ("t1", "c1", "active", "T1", "active", "有效条目", "fact", None, "", [10]),
@@ -374,7 +378,7 @@ def test_dependency_manifest_suspension_preserves_disk_and_clears_dedupe(tmp_pat
             p = tuple(params or ())
             self._one = None
             self._many = []
-            if "to_regclass('public.yin_topic_revisions')" in s:
+            if "to_regclass('public.yin_topic_revisions')" in s or p == ("public.yin_topic_revisions",):
                 self._one = ("public.yin_topic_revisions",)
             elif s.startswith("SELECT to_regclass") and p == ("public.derived_memory_invalidations",):
                 self._one = ("public.derived_memory_invalidations",)
@@ -402,10 +406,17 @@ def test_dependency_manifest_suspension_preserves_disk_and_clears_dedupe(tmp_pat
             return _Cur()
 
     class _Lease:
+        def __init__(self):
+            self.connection = _Conn()
+
+        def close(self):
+            return None
+
         def __enter__(self):
-            return SimpleNamespace(connection=_Conn())
+            return self
 
         def __exit__(self, *a):
+            self.close()
             return False
 
     class _Pool:
