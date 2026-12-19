@@ -86,6 +86,9 @@ _CORRECT_EN_RE = re.compile(
 _UNSAFE_CORRECTION_RE = re.compile(
     r"[?？“”\x22]|假如|如果|假设|比如|是否|建议|举例|他说|她说|\b(?:if|suppose|example)\b", re.I,
 )
+_EVOLVE_HYPOTHETICAL_RE = re.compile(
+    r"假如|如果|假设|比如|建议|举例|未采纳|试想|\b(?:if|suppose|suggest|suggested|maybe|perhaps|hypothetical)\b", re.I,
+)
 
 # General bilingual historical postmortem patterns.
 _HIST_ZH_RE = re.compile(
@@ -124,7 +127,7 @@ _PHASE1_SYSTEM_PROMPT = (
     '  "replaces_claim_ids": ["correct 必填，evolve 优先填写被替代的候选 claim_id"],\n'
     '  "replaces_text": "若 update_type 为 evolve/correct/historical_note，填写被替代或已下线的旧方案标识",\n'
     '  "reason": "变更/替代/下线原因",\n'
-    '  "user_evidence": "correct 时逐字引用 question 内用户明确纠正的完整原句，claim_text 必须截取其中的新结论原文，其他情况留空",\n'
+    '  "user_evidence": "correct 必填（逐字引用 question 内用户明确纠正的原句，claim_text 须截取其中新结论原文）；evolve 优先引用触发变更的原句；其他留空",\n'
     '  "effective_at": "可选 ISO-8601 时间戳；仅当对话明确给出具体生效日期或「从今天起/即日起/effective immediately」时填写，不确定必须留空",\n'
     '  "keywords": ["关键词1", "关键词2"]\n'
     "}\n"
@@ -399,6 +402,7 @@ class Phase1Note:
     timestamp: str
     replaces_claim_ids: tuple[str, ...] = ()
     effective_at: str = ""
+    user_evidence: str = ""
 
 
 _EFF_ISO_TS_RE = re.compile(
@@ -1535,6 +1539,7 @@ class TopicConsolidatorV2:
             if grounded_eff:
                 eff_at = llm_eff if (llm_eff and llm_eff[:10] == grounded_eff[:10]) else grounded_eff
 
+        raw_user_evidence = str(data.get("user_evidence") or "").strip()
         return Phase1Note(
             action=action,
             target_topic_id=target_id,
@@ -1548,6 +1553,7 @@ class TopicConsolidatorV2:
             timestamp=ts,
             replaces_claim_ids=rep_ids,
             effective_at=eff_at,
+            user_evidence=raw_user_evidence,
         )
 
     def _distill_deterministic(
@@ -1607,6 +1613,7 @@ class TopicConsolidatorV2:
                 evidence_qa_id=qa_id,
                 timestamp=ts,
                 effective_at=extract_explicit_effective_at(question, anchor_ts=ts) if self.auto_effective_at else "",
+                user_evidence=m_corr.group(0),
             )
 
         # 2. Explicit A -> B architecture/decision evolution.
@@ -1696,6 +1703,180 @@ class TopicConsolidatorV2:
             effective_at=det_eff,
         )
 
+    def _verify_retiring_note(
+        self,
+        note: Phase1Note,
+        qa: dict[str, Any],
+        target: TopicDossier,
+    ) -> Any:
+        """Verify an incoming retiring proposal (evolve/correct) via revision_guard."""
+        from .revision_guard import (
+            RevisionProposal,
+            RevisionVerdict,
+            SourceUtterance,
+            _MISSTATEMENT_CUE_RE,
+            _TENTATIVE_OR_EXCEPTION_RE,
+            _norm_ws,
+            verify_revision_proposal,
+        )
+
+        if note.update_type not in ("evolve", "correct") or not target.current_claims:
+            return None
+
+        question = str(qa.get("question") or "").strip()
+        answer = str(qa.get("answer") or "").strip()
+        qid = int(qa.get("id") or note.evidence_qa_id or 0)
+        ts = str(qa.get("timestamp") or note.timestamp or "")
+        utterances = [
+            SourceUtterance(qa_id=qid, role="user", text=question, recorded_at=ts),
+            SourceUtterance(qa_id=qid, role="assistant", text=answer, recorded_at=ts),
+        ]
+        target_ids = tuple(cid.strip() for cid in note.replaces_claim_ids if cid.strip())
+        combined_text = f"{question} {answer} {note.claim_text}"
+
+        # 1. Tentative / hypothetical / suggestion / temporary exception -> never retire active claims.
+        if _TENTATIVE_OR_EXCEPTION_RE.search(combined_text) or _EVOLVE_HYPOTHETICAL_RE.search(
+            f"{question} {note.claim_text}"
+        ):
+            return verify_revision_proposal(
+                RevisionProposal(
+                    claim_text=note.claim_text,
+                    quote=note.user_evidence or note.claim_text,
+                    proposal_kind="tentative_or_exception",
+                    target_claim_ids=target_ids,
+                    reason=note.reason,
+                ),
+                utterances=utterances,
+                active_claims=target.current_claims,
+                superseded_claims=target.superseded_claims,
+            )
+
+        # 2. Misstatement / user-correction cues must be grounded in user utterance (question).
+        if note.update_type == "evolve" and _MISSTATEMENT_CUE_RE.search(
+            f"{question} {note.reason} {note.claim_text}"
+        ):
+            q_norm = _norm_ws(question)
+            claim_tokens = sorted(_extract_tokens(note.claim_text), key=len, reverse=True)
+            user_quote = note.user_evidence if (note.user_evidence and _norm_ws(note.user_evidence) in q_norm) else ""
+            if not user_quote:
+                if _norm_ws(note.claim_text) and _norm_ws(note.claim_text) in q_norm:
+                    user_quote = note.claim_text
+                else:
+                    matched_u = [tok for tok in claim_tokens if tok in q_norm]
+                    if matched_u and not _UNSAFE_CORRECTION_RE.search(question):
+                        user_quote = matched_u[0]
+            if not user_quote:
+                return RevisionVerdict(
+                    allowed=True,
+                    outcome="preserve_conflict",
+                    reason_code="UNGROUNDED_RETIREMENT_PRESERVED",
+                    verified_quote=False,
+                    authorized=True,
+                    missing_disambiguation="misstatement_requires_user_evidence",
+                )
+            return verify_revision_proposal(
+                RevisionProposal(
+                    claim_text=note.claim_text,
+                    quote=user_quote,
+                    proposal_kind="misstatement_correction",
+                    expected_role="user",
+                    target_claim_ids=target_ids,
+                    effective_at=note.effective_at or None,
+                    reason=note.reason,
+                ),
+                utterances=utterances,
+                active_claims=target.current_claims,
+                superseded_claims=target.superseded_claims,
+            )
+
+        if note.update_type == "correct":
+            quote = note.user_evidence or note.claim_text
+            return verify_revision_proposal(
+                RevisionProposal(
+                    claim_text=note.claim_text,
+                    quote=quote,
+                    proposal_kind="misstatement_correction",
+                    expected_role="user",
+                    target_claim_ids=target_ids,
+                    effective_at=note.effective_at or None,
+                    reason=note.reason,
+                ),
+                utterances=utterances,
+                active_claims=target.current_claims,
+                superseded_claims=target.superseded_claims,
+            )
+
+        # 3. General evolve: verify grounding in QA text & explicit user_evidence (if supplied).
+        q_norm = _norm_ws(question)
+        a_norm = _norm_ws(answer)
+        qa_norm = f"{q_norm} {a_norm}".strip()
+        if note.user_evidence and _norm_ws(note.user_evidence) not in q_norm:
+            return RevisionVerdict(
+                allowed=True,
+                outcome="preserve_conflict",
+                reason_code="QUOTE_ROLE_UNVERIFIED",
+                verified_quote=False,
+                authorized=True,
+                missing_disambiguation="user_evidence_not_found_in_question",
+            )
+
+        ground_quote = ""
+        ground_role = "assistant"
+        if note.user_evidence:
+            ground_quote = note.user_evidence
+            ground_role = "user"
+        else:
+            c_norm = _norm_ws(note.claim_text)
+            if c_norm and c_norm in q_norm:
+                ground_quote = note.claim_text
+                ground_role = "user"
+            elif c_norm and c_norm in a_norm:
+                ground_quote = note.claim_text
+                ground_role = "assistant"
+            else:
+                tokens = sorted(
+                    {
+                        *(_extract_tokens(note.claim_text)),
+                        *(m.lower() for m in _ASCII_CODE_TOKEN_RE.findall(note.claim_text or "")),
+                    },
+                    key=len,
+                    reverse=True,
+                )
+                for tok in tokens:
+                    if tok in q_norm:
+                        ground_quote = tok
+                        ground_role = "user"
+                        break
+                    if tok in a_norm:
+                        ground_quote = tok
+                        ground_role = "assistant"
+                        break
+
+        if not ground_quote or _norm_ws(ground_quote) not in qa_norm:
+            return RevisionVerdict(
+                allowed=True,
+                outcome="preserve_conflict",
+                reason_code="UNGROUNDED_EVOLVE_CLAIM",
+                verified_quote=False,
+                authorized=True,
+                missing_disambiguation="claim_text_not_grounded_in_qa",
+            )
+
+        return verify_revision_proposal(
+            RevisionProposal(
+                claim_text=note.claim_text,
+                quote=ground_quote,
+                proposal_kind="effective_change",
+                expected_role=ground_role,
+                target_claim_ids=target_ids,
+                effective_at=note.effective_at or None,
+                reason=note.reason,
+            ),
+            utterances=utterances,
+            active_claims=target.current_claims,
+            superseded_claims=target.superseded_claims,
+        )
+
     def apply_note(
         self,
         note: Phase1Note,
@@ -1739,8 +1920,8 @@ class TopicConsolidatorV2:
         ):
             return target
 
-        if note.update_type == "correct" and note.replaces_claim_ids:
-            # An old correction routed again after a late answer cannot
+        if note.update_type in ("correct", "evolve") and note.replaces_claim_ids:
+            # An old correction/evolution routed again after a late answer cannot
             # supersede a more recent rule, or recreate a retired claim.
             selected = [c for c in target.current_claims if c.claim_id in note.replaces_claim_ids]
             if len(selected) != len(set(note.replaces_claim_ids)):
@@ -1753,8 +1934,31 @@ class TopicConsolidatorV2:
 
         if proposal_verdict is not None:
             v_outcome = str(getattr(proposal_verdict, "outcome", "") or "")
+            if v_outcome == "preserve_conflict":
+                if (
+                    note.update_type == "evolve"
+                    and note.claim_text
+                    and bool(getattr(proposal_verdict, "verified_quote", False))
+                    and not any(c.text.strip() == note.claim_text.strip() for c in target.current_claims)
+                ):
+                    if note.evidence_qa_id > target.last_evidence_qa_id:
+                        target.last_evidence_qa_id = note.evidence_qa_id
+                    if note.timestamp:
+                        target.last_evidence_at = note.timestamp
+                    cand_cid = f"c_{note.evidence_qa_id}_{len(target.current_claims) + len(target.superseded_claims) + 1}"
+                    target.current_claims.append(
+                        TopicClaim(
+                            claim_id=cand_cid,
+                            text=note.claim_text,
+                            kind="candidate",
+                            evidence_qa_ids=[note.evidence_qa_id] if note.evidence_qa_id > 0 else [],
+                            updated_at=note.timestamp,
+                            effective_at=note.effective_at,
+                        )
+                    )
+                return target
             if not getattr(proposal_verdict, "allowed", False) or v_outcome in (
-                "reject", "keep_context_or_candidate", "preserve_conflict", "link_existing_experience"
+                "reject", "keep_context_or_candidate", "link_existing_experience"
             ):
                 return target
             if v_outcome == "append_support_source":
@@ -1987,10 +2191,16 @@ class TopicConsolidatorV2:
                 if qid > max_qa_id:
                     max_qa_id = qid
                 continue
+            verdict = None
+            if note.update_type in ("evolve", "correct") and note.action == "attach" and note.target_topic_id:
+                target_dossier = next((d for d in dossiers if d.topic_id == note.target_topic_id), None)
+                if target_dossier is not None:
+                    verdict = self._verify_retiring_note(note, qa, target_dossier)
             touched = self.apply_note(
                 note,
                 dossiers,
                 allow_update_existing_qa=allow_update_existing_qa,
+                proposal_verdict=verdict,
             )
             if touched is None:
                 skipped += 1
@@ -2924,6 +3134,16 @@ def fetch_pg_superseded_qa_ids(
         return load_local_superseded_qa_ids(state_dir, clean_ids) if state_dir is not None else set()
 
 
+def _qa_unscoped_sql_and(cur: Any) -> str:
+    """Return ' AND <unscoped predicate>' when qa_pairs has M1 scope columns."""
+    from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
+
+    if has_table_scope_columns(cur, "qa_pairs"):
+        sc_sql, _ = qa_scope_sql_filter(None)
+        return f" AND {sc_sql}"
+    return ""
+
+
 def _compute_safe_baseline_qa_id(
     cur: Any,
     *,
@@ -2934,11 +3154,13 @@ def _compute_safe_baseline_qa_id(
     without swallowing any recent in-flight empty-answer QA awaiting late derivation.
     """
     max_completed = 0
+    _wm_scope_and = _qa_unscoped_sql_and(cur)
     try:
         cur.execute(
             "SELECT COALESCE(MAX(id), 0) FROM qa_pairs "
             "WHERE COALESCE(BTRIM(answer), '') <> '' "
             "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'"
+            f"{_wm_scope_and}"
         )
         mrow = cur.fetchone()
         max_completed = int(mrow[0] or 0) if mrow and mrow[0] is not None else 0
@@ -2948,6 +3170,7 @@ def _compute_safe_baseline_qa_id(
                 "SELECT COALESCE(MAX(id), 0) FROM qa_pairs "
                 "WHERE answer IS NOT NULL "
                 "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'"
+                f"{_wm_scope_and}"
             )
             mrow = cur.fetchone()
             max_completed = int(mrow[0] or 0) if mrow and mrow[0] is not None else 0
@@ -2962,7 +3185,7 @@ def _compute_safe_baseline_qa_id(
             "SELECT MIN(id) FROM qa_pairs "
             "WHERE COALESCE(BTRIM(answer), '') = '' "
             "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%' "
-            "AND (timestamp IS NULL OR timestamp >= %s)",
+            f"AND (timestamp IS NULL OR timestamp >= %s){_wm_scope_and}",
             (cutoff,),
         )
         prow = cur.fetchone()
@@ -3387,11 +3610,7 @@ def _consolidate_pg_incremental_locked(
                     cur, conn, dossiers_path, consolidator, has_pg_claims=has_pg_claims
                 )
 
-                from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
-                _tv2_scope_and = ""
-                if has_table_scope_columns(cur, "qa_pairs"):
-                    _tv2_sc_sql, _ = qa_scope_sql_filter(None)
-                    _tv2_scope_and = f" AND {_tv2_sc_sql}"
+                _tv2_scope_and = _qa_unscoped_sql_and(cur)
 
                 due_reprocess_ids = [rid for rid in reprocess_qa_ids if rid <= last_qa_id][: max(int(batch_limit), 1)]
                 if due_reprocess_ids:
@@ -4055,10 +4274,12 @@ def _read_pg_topic_v2_state_summary(
                 oldest_backlog_at = ""
                 backlog_age_s: float | None = None
                 try:
+                    _tv2_h_scope_and = _qa_unscoped_sql_and(cur)
                     cur.execute(
                         "SELECT COALESCE(MAX(id), 0) FROM qa_pairs "
                         "WHERE COALESCE(BTRIM(answer), '') <> '' "
                         "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'"
+                        f"{_tv2_h_scope_and}"
                     )
                     hrow = cur.fetchone()
                     if hrow is not None and hrow[0] is not None:
@@ -4069,7 +4290,8 @@ def _read_pg_topic_v2_state_summary(
                             "SELECT COUNT(*), MIN(COALESCE(created_at, timestamp)) FROM qa_pairs "
                             "WHERE id > %s "
                             "AND COALESCE(BTRIM(answer), '') <> '' "
-                            "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
+                            "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'"
+                            f"{_tv2_h_scope_and}",
                             (eff_last_qa,),
                         )
                         brow = cur.fetchone()
@@ -4084,7 +4306,8 @@ def _read_pg_topic_v2_state_summary(
                                 "SELECT COUNT(*), MIN(created_at) FROM qa_pairs "
                                 "WHERE id > %s "
                                 "AND COALESCE(BTRIM(answer), '') <> '' "
-                                "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
+                                "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'"
+                                f"{_tv2_h_scope_and}",
                                 (eff_last_qa,),
                             )
                             brow = cur.fetchone()
@@ -4098,7 +4321,8 @@ def _read_pg_topic_v2_state_summary(
                                 "SELECT COUNT(*) FROM qa_pairs "
                                 "WHERE id > %s "
                                 "AND COALESCE(BTRIM(answer), '') <> '' "
-                                "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'",
+                                "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%'"
+                                f"{_tv2_h_scope_and}",
                                 (eff_last_qa,),
                             )
                             brow = cur.fetchone()
@@ -4223,6 +4447,7 @@ def has_topic_v2_pending_work(pg: Any, state_dir: str | Path) -> bool:
                 dead_letters = sorted(set(local_dl) | set(pg_dl))
                 dead_letter_set = set(dead_letters)
 
+                _tv2_p_scope_and = _qa_unscoped_sql_and(cur)
                 if dead_letters:
                     cur.execute(
                         "SELECT 1 FROM qa_pairs "
@@ -4230,6 +4455,7 @@ def has_topic_v2_pending_work(pg: Any, state_dir: str | Path) -> bool:
                         "AND COALESCE(BTRIM(answer), '') <> '' "
                         "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%' "
                         "AND NOT (id = ANY(%s::bigint[])) "
+                        f"{_tv2_p_scope_and} "
                         "LIMIT 1",
                         (eff_last_qa, dead_letters),
                     )
@@ -4239,6 +4465,7 @@ def has_topic_v2_pending_work(pg: Any, state_dir: str | Path) -> bool:
                         "WHERE id > %s "
                         "AND COALESCE(BTRIM(answer), '') <> '' "
                         "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%' "
+                        f"{_tv2_p_scope_and} "
                         "LIMIT 1",
                         (eff_last_qa,),
                     )
@@ -4255,6 +4482,7 @@ def has_topic_v2_pending_work(pg: Any, state_dir: str | Path) -> bool:
                         "WHERE id = ANY(%s::bigint[]) "
                         "AND COALESCE(BTRIM(answer), '') <> '' "
                         "AND COALESCE(session_id, '') NOT LIKE '%%.trajectory%%' "
+                        f"{_tv2_p_scope_and} "
                         "LIMIT 1",
                         (due_reprocess,),
                     )

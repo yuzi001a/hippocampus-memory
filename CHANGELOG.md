@@ -7,6 +7,14 @@
 
 ---
 
+## [4.23.1] - 2026-12-20
+
+- 确定性契约与只读诊断加固：
+  - **Observer / Topic V2 / Health 同源作用域过滤**：`observer.py` 实际 QA 批次拉取与 `recall_for_new_session` 动态尾巴、`topic_v2.py` 初始水位与 `backlog` 统计、以及 `v3_health` 的 Observer backlog 检查均统一复用 `qa_scope_sql_filter(None)`，避免无作用域主链路读取隔离作用域的 `qa_pairs`。
+  - **Topic V2 `evolve` / `correct` 统一修订门槛与手工更正来源区分**：`TopicConsolidatorV2.consolidate_qa_stream` 将 `revision_guard.verify_revision_proposal` 接入主整理循环并统一时钟/QA ID 非回退校验，拦截假设/试探、无依据幻觉与无用户原话支撑的 `evolve` 退役；目标歧义但有依据的新提案保留为 `kind="candidate"`，旧主张保持有效。`v3_topic_correct(action="correct_claim")` 新增可选 `source_qa_id` / `evidence_qa_ids` 明确绑定来源，并在回执中显式区分 `explicit_source_qa` 与 `inherited_from_superseded_claim`。
+  - **`task_handoff` 语义分离与降级透出**：将可见的 `explicit_memories` 归入 `relevant_background`（`authoritative_for_task_progress=False`），不再冒充当前任务的 `verified_progress`；同时在 `TaskHandoffPacket` 与 `format_handoff_block` 中显式暴露 `task_events_status`、`task_events_degraded` 与 `task_events_error`。
+  - **`doctor --static` 诊断拆解**：`_plugin_yaml_text` 改用分发元数据与 `find_spec` 直接读取 `v3hermes/plugin.yaml`，不再因缺少宿主 `agent.memory_provider` 模块而误报 `plugin.yaml not packaged`，并分别报告 `resource_present`、`host_importable` 与 `provider_loaded`。
+
 ## [4.23.0] - 2026-12-17
 
 - 作用域隔离兜底加固、CRL Shadow 可观测性与 `handoff` 工具接入（Sprint 2）：

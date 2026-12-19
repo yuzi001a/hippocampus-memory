@@ -66,6 +66,16 @@ from ._deadline import PrefetchDeadlineExceeded
 logger = logging.getLogger("v3core.observer")
 
 
+def _unscoped_qa_scope_clause(cur) -> str:
+    """Return ' AND <unscoped predicate>' when qa_pairs has M1 scope columns."""
+    from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
+
+    if has_table_scope_columns(cur, "qa_pairs"):
+        sc_sql, _ = qa_scope_sql_filter(None)
+        return f" AND {sc_sql}"
+    return ""
+
+
 def _safe_notes_table(notes_table: str) -> str:
     """校验配置表名，避免动态 notes_table 形成 SQL 注入。"""
     value = str(notes_table)
@@ -4176,11 +4186,7 @@ def _observe_worker(
     _trigger_stats: dict[str, Any] | None = None
     try:
         with pg.cursor() as cur:
-            _scope_and = ""
-            from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
-            if has_table_scope_columns(cur, "qa_pairs"):
-                _sc_sql, _ = qa_scope_sql_filter(None)
-                _scope_and = f" AND {_sc_sql}"
+            _scope_and = _unscoped_qa_scope_clause(cur)
             cur.execute(
                 f"""
                 SELECT COUNT(*) AS unobs_count,
@@ -4444,6 +4450,7 @@ def _observe_worker(
                 # 2026-11-12: 毒条黑名单 — 被平台输入侧内容过滤确定性拒绝的 QA
                 # 不进 note 批次 (仍在 raw/qa_pairs/主题卡层)。空列表时该条件恒真。
                 _blocked_ids = _load_blocked_qa_ids(cfg)
+                _batch_scope_and = _unscoped_qa_scope_clause(cur)
                 cur.execute(
                     """
                     SELECT id, session_id, timestamp,
@@ -4453,9 +4460,10 @@ def _observe_worker(
                     WHERE id > %s AND answer IS NOT NULL
                       AND session_id NOT LIKE '%%.trajectory%%'
                       AND NOT (id = ANY(%s::bigint[]))
+                      {_scope_and}
                     {_order_clause}
                     LIMIT %s
-                    """.format(_order_clause=_qa_batch_order_clause(cfg)),
+                    """.format(_scope_and=_batch_scope_and, _order_clause=_qa_batch_order_clause(cfg)),
                     (last_qa_id, _blocked_ids, max_qa_per_run),
                 )
                 rows = cur.fetchall()
@@ -5852,7 +5860,12 @@ def recall_for_new_session(
 
                         # 2) 动态尾巴
                         try:
-                            cur.execute("SELECT max(id) FROM qa_pairs")
+                            _tail_scope_and = _unscoped_qa_scope_clause(cur)
+                            cur.execute(
+                                f"SELECT max(id) FROM qa_pairs WHERE TRUE {_tail_scope_and}"
+                                if _tail_scope_and
+                                else "SELECT max(id) FROM qa_pairs"
+                            )
                             _mx = cur.fetchone()
                             latest_id = int(_mx[0]) if _mx and _mx[0] is not None else 0
 
@@ -5865,6 +5878,7 @@ def recall_for_new_session(
                                 "FROM qa_pairs "
                                 "WHERE id > %s AND answer IS NOT NULL "
                                 "  AND session_id NOT LIKE '%%.trajectory%%' "
+                                f"{_tail_scope_and} "
                                 "ORDER BY id DESC LIMIT %s",
                                 (cursor_id, tail_len),
                             )
@@ -5928,7 +5942,12 @@ def recall_for_new_session(
 
                     # ── 2) 动态尾巴 ────────────────────────────────
                     try:
-                        cur.execute("SELECT max(id) FROM qa_pairs")
+                        _tail_scope_and = _unscoped_qa_scope_clause(cur)
+                        cur.execute(
+                            f"SELECT max(id) FROM qa_pairs WHERE TRUE {_tail_scope_and}"
+                            if _tail_scope_and
+                            else "SELECT max(id) FROM qa_pairs"
+                        )
                         _mx = cur.fetchone()
                         latest_id = int(_mx[0]) if _mx and _mx[0] is not None else 0
 
@@ -5943,6 +5962,7 @@ def recall_for_new_session(
                             "FROM qa_pairs "
                             "WHERE id > %s AND answer IS NOT NULL "
                             "  AND session_id NOT LIKE '%%.trajectory%%' "
+                            f"{_tail_scope_and} "
                             "ORDER BY id DESC LIMIT %s",
                             (cursor_id, tail_len),
                         )
@@ -6022,11 +6042,7 @@ def recall_for_new_session(
                     _lease3 = pool.lease(timeout=5)
                     try:
                         with _lease3.connection.cursor() as cur:
-                            from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
-                            _sc_and = ""
-                            if has_table_scope_columns(cur, "qa_pairs"):
-                                _sc_sql, _ = qa_scope_sql_filter(None)
-                                _sc_and = f" AND {_sc_sql}"
+                            _sc_and = _unscoped_qa_scope_clause(cur)
                             _like = " OR ".join(
                                 [f"(question ILIKE '%%{_re.escape(k)}%%' OR answer ILIKE '%%{_re.escape(k)}%%')"
                                  for k in _kws[:4]]
@@ -6052,11 +6068,7 @@ def recall_for_new_session(
                     _qa_conn = _pg2.connect(_build_pg_dsn(), connect_timeout=3)
                     try:
                         with _qa_conn.cursor() as cur:
-                            from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
-                            _sc_and = ""
-                            if has_table_scope_columns(cur, "qa_pairs"):
-                                _sc_sql, _ = qa_scope_sql_filter(None)
-                                _sc_and = f" AND {_sc_sql}"
+                            _sc_and = _unscoped_qa_scope_clause(cur)
                             # psycopg2 execute 总会处理 % → ILIKE 的 % 必须写成 %%
                             _like = " OR ".join(
                                 [f"(question ILIKE '%%{_re.escape(k)}%%' OR answer ILIKE '%%{_re.escape(k)}%%')"

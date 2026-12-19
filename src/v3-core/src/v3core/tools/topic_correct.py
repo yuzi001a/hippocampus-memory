@@ -79,6 +79,15 @@ V3_TOPIC_CORRECT_SCHEMA = {
                 "type": "string",
                 "description": "(create / correct_claim 可选) 带时区的 ISO-8601 声明生效时间（如 2026-10-03T12:00:00+08:00）",
             },
+            "source_qa_id": {
+                "type": "integer",
+                "description": "(correct_claim 可选) 触发此次更正的原始 QA ID；传入后新 claim 仅绑定该明确来源，不继承旧 claim 的 QA ID",
+            },
+            "evidence_qa_ids": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "(correct_claim 可选) 触发此次更正的明确 QA ID 列表；传入后新 claim 仅绑定这些明确来源",
+            },
             "source_topic_id": {
                 "type": "string",
                 "description": "(merge 必填) 要合并到目标主题的源主题 ID，合并后源主题被删除",
@@ -719,6 +728,39 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
                 else:
                     return {"success": False, "error": f"主题 {topic_id} 中未找到匹配 '{old_claim_text[:40]}' 的活跃 claim"}
 
+        explicit_qa_ids: list[int] = []
+        raw_ev_list = args.get("evidence_qa_ids")
+        if isinstance(raw_ev_list, (list, tuple)):
+            for raw_qid in raw_ev_list:
+                if isinstance(raw_qid, bool):
+                    continue
+                try:
+                    qid_int = int(raw_qid)
+                except (TypeError, ValueError):
+                    continue
+                if qid_int > 0 and qid_int not in explicit_qa_ids:
+                    explicit_qa_ids.append(qid_int)
+        raw_src_qa = args.get("source_qa_id")
+        if raw_src_qa is not None and not isinstance(raw_src_qa, bool):
+            try:
+                src_qid_int = int(raw_src_qa)
+                if src_qid_int > 0 and src_qid_int not in explicit_qa_ids:
+                    explicit_qa_ids.append(src_qid_int)
+            except (TypeError, ValueError):
+                pass
+
+        inherited_qas = list(target_claim.evidence_qa_ids)
+        if explicit_qa_ids:
+            new_claim_qas = explicit_qa_ids
+            evidence_provenance = "explicit_source_qa"
+            reported_inherited: list[int] = []
+        else:
+            new_claim_qas = list(inherited_qas)
+            evidence_provenance = (
+                "inherited_from_superseded_claim" if inherited_qas else "manual_unlinked"
+            )
+            reported_inherited = list(inherited_qas)
+
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         dossier.current_claims = [c for c in dossier.current_claims if c is not target_claim]
 
@@ -729,7 +771,7 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
                 "",
                 new_claim_text,
                 "active",
-                target_claim.evidence_qa_ids,
+                new_claim_qas,
             )
             # A -> B -> A is a third revision, not permission to overwrite
             # the first A. Keep existing IDs unchanged in the ordinary case.
@@ -741,7 +783,7 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
                 claim_id=new_cid,
                 text=new_claim_text,
                 kind=claim_kind or target_claim.kind or "fact",
-                evidence_qa_ids=list(target_claim.evidence_qa_ids),
+                evidence_qa_ids=new_claim_qas,
                 updated_at=now_iso,
                 effective_at=eff_iso,
             )
@@ -804,6 +846,8 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
             "topic_id": topic_id,
             "superseded_claim_id": sup_cid,
             "new_claim_id": new_claim.claim_id if new_claim is not None else "",
+            "evidence_provenance": evidence_provenance,
+            "inherited_evidence_qa_ids": reported_inherited,
             "message": f"已更正主题 '{dossier.title}' 的 claim",
         }
 

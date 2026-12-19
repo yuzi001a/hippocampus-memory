@@ -159,9 +159,13 @@ class TaskHandoffPacket:
     open_items: list[str] = field(default_factory=list)
     next_step_preconditions: list[dict[str, Any]] = field(default_factory=list)
     candidate_matches: list[dict[str, Any]] = field(default_factory=list)
+    relevant_background: list[dict[str, Any]] = field(default_factory=list)
     superseded_checkpoint_fields: list[dict[str, Any]] = field(default_factory=list)
     evidence_refs: list[str] = field(default_factory=list)
     skipped_by_scope: int = 0
+    task_events_status: str = "ok"
+    task_events_degraded: bool = False
+    task_events_error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -176,9 +180,13 @@ class TaskHandoffPacket:
             "open_items": list(self.open_items),
             "next_step_preconditions": list(self.next_step_preconditions),
             "candidate_matches": list(self.candidate_matches),
+            "relevant_background": list(self.relevant_background),
             "superseded_checkpoint_fields": list(self.superseded_checkpoint_fields),
             "evidence_refs": list(self.evidence_refs),
             "skipped_by_scope": int(self.skipped_by_scope),
+            "task_events_status": self.task_events_status,
+            "task_events_degraded": bool(self.task_events_degraded),
+            "task_events_error": self.task_events_error,
         }
 
     def format_handoff_block(self, max_chars: int = 2400) -> str:
@@ -190,6 +198,10 @@ class TaskHandoffPacket:
         if self.verified_progress:
             lines.append(
                 "已证实进展: " + " | ".join(str(x.get("summary") or "") for x in self.verified_progress[:5])
+            )
+        if self.relevant_background:
+            lines.append(
+                "可信背景: " + " | ".join(str(x.get("summary") or "") for x in self.relevant_background[:4])
             )
         if self.unverified_claims:
             lines.append(
@@ -210,6 +222,9 @@ class TaskHandoffPacket:
                 "下一步条件: "
                 + " | ".join(str(x.get("condition") or "") for x in self.next_step_preconditions[:5])
             )
+        if self.task_events_degraded:
+            err_suffix = f", error={self.task_events_error}" if self.task_events_error else ""
+            lines.append(f"降级提示: 任务事件来源不可用 (status={self.task_events_status}{err_suffix})")
         if self.evidence_refs:
             lines.append("证据引用: " + ", ".join(self.evidence_refs[:8]))
         if len(lines) <= 1:
@@ -237,6 +252,9 @@ def assemble_task_handoff(
     invalidated_topic_ids: Sequence[str] = (),
     invalidated_memory_ids: Sequence[str] = (),
     superseded_qa_ids: Sequence[int] = (),
+    task_events_status: str = "ok",
+    task_events_degraded: bool = False,
+    task_events_error: str = "",
 ) -> TaskHandoffPacket:
     """Deterministically assemble a scoped, tamper-resistant TaskHandoffPacket."""
     eff_task_id = str(task_id or _attr(task_state, "task_id", "") or "").strip()
@@ -343,6 +361,7 @@ def assemble_task_handoff(
         goal = str(accepted_events[0].get("summary") or "").strip()
 
     verified_progress: list[dict[str, Any]] = []
+    relevant_background: list[dict[str, Any]] = []
     unverified_claims: list[dict[str, Any]] = []
     rejected_approaches: list[dict[str, Any]] = []
     open_items: list[str] = []
@@ -398,7 +417,30 @@ def assemble_task_handoff(
     for ev_obj in accepted_evidence:
         if ev_obj.source_id:
             evidence_refs.append(ev_obj.source_id)
-        if ev_obj.rejected:
+        task_bound = (not eff_task_id) or (bool(ev_obj.task_id) and ev_obj.task_id == eff_task_id)
+        if ev_obj.kind == "explicit_memory" or (eff_task_id and not ev_obj.task_id):
+            if ev_obj.rejected:
+                if task_bound:
+                    rejected_approaches.append(
+                        {
+                            "approach": ev_obj.summary,
+                            "reason": ev_obj.rejection_reason or "rejected",
+                            "source_id": ev_obj.source_id,
+                            "occurred_at": ev_obj.occurred_at,
+                        }
+                    )
+            else:
+                relevant_background.append(
+                    {
+                        "source_id": ev_obj.source_id,
+                        "kind": ev_obj.kind,
+                        "summary": ev_obj.summary,
+                        "occurred_at": ev_obj.occurred_at,
+                        "task_id": ev_obj.task_id,
+                        "authoritative_for_task_progress": False,
+                    }
+                )
+        elif ev_obj.rejected:
             rejected_approaches.append(
                 {
                     "approach": ev_obj.summary,
@@ -530,9 +572,13 @@ def assemble_task_handoff(
         open_items=_dedupe_strs(open_items),
         next_step_preconditions=_dedupe_dicts(preconditions, lambda x: str(x.get("condition") or "").lower()),
         candidate_matches=_dedupe_dicts(candidate_matches, lambda x: f"{x.get('source_id')}|{x.get('summary')}"),
+        relevant_background=_dedupe_dicts(relevant_background, lambda x: f"{x.get('source_id')}|{x.get('summary')}"),
         superseded_checkpoint_fields=superseded_cp_fields,
         evidence_refs=_dedupe_strs(evidence_refs),
         skipped_by_scope=skipped_by_scope,
+        task_events_status=task_events_status,
+        task_events_degraded=bool(task_events_degraded),
+        task_events_error=str(task_events_error or ""),
     )
 
 
@@ -580,7 +626,7 @@ def _load_scoped_explicit_evidence(pg: Any) -> list[HandoffEvidence]:
                             kind="explicit_memory",
                             summary=f"{title}: {content}".strip(": "),
                             occurred_at=updated_at.isoformat() if hasattr(updated_at, "isoformat") else str(updated_at or ""),
-                            verified=bool(status == "active" and not is_rej),
+                            verified=False,
                             rejected=is_rej,
                             rejection_reason=str(rel_type or status or ""),
                             scope=str(prov.get("scope") or ""),
@@ -607,13 +653,28 @@ def build_task_handoff_from_store(
 ) -> TaskHandoffPacket:
     """Load task events, checkpoint, invalidations, and explicit evidence from PG/local store."""
     t_state: TaskState | None = None
-    if pg is not None and task_id:
-        try:
-            t_state = TaskEventStore(pg).state(task_id)
-        except TaskEventError as exc:
-            logger.debug("task_events unavailable for handoff: %s", exc)
-        except Exception as exc:
-            logger.debug("task_events load failed for handoff: %s", exc)
+    task_events_status = "unbound" if not task_id else "ok"
+    task_events_degraded = False
+    task_events_error = ""
+    if task_id:
+        if pg is None:
+            task_events_status = "unavailable"
+            task_events_degraded = True
+            task_events_error = "no_pg_pool"
+        else:
+            try:
+                t_state = TaskEventStore(pg).state(task_id)
+                task_events_status = "ok" if t_state is not None else "empty"
+            except TaskEventError as exc:
+                task_events_degraded = True
+                task_events_error = exc.code
+                task_events_status = "migration_required" if exc.code == "MIGRATION_REQUIRED" else "error"
+                logger.debug("task_events unavailable for handoff: %s", exc)
+            except Exception as exc:
+                task_events_degraded = True
+                task_events_error = type(exc).__name__
+                task_events_status = "error"
+                logger.debug("task_events load failed for handoff: %s", exc)
 
     cp: SessionCheckpoint | None = None
     if session_id or (read_context and read_context.project_id):
@@ -645,6 +706,9 @@ def build_task_handoff_from_store(
         text_candidates=text_candidates,
         read_context=read_context,
         invalidated_topic_ids=inv_topics,
+        task_events_status=task_events_status,
+        task_events_degraded=task_events_degraded,
+        task_events_error=task_events_error,
     )
 
 

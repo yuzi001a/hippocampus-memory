@@ -193,7 +193,31 @@ def _expand_alpha_include(sql_text: str) -> str:
 
 
 def _plugin_yaml_text() -> str | None:
-    """Load the packaged ``v3hermes/plugin.yaml`` if installed alongside."""
+    """Load the packaged ``v3hermes/plugin.yaml`` without requiring Hermes host imports."""
+    try:
+        dist = importlib_metadata.distribution("v3-hermes-plugin")
+        for f in dist.files or ():
+            norm = str(f).replace("\\", "/")
+            if norm == "v3hermes/plugin.yaml" or norm.endswith("/v3hermes/plugin.yaml"):
+                located = Path(dist.locate_file(f))
+                if located.is_file():
+                    return located.read_text(encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("v3hermes")
+        if spec is not None:
+            search_locs = list(spec.submodule_search_locations or ())
+            if not search_locs and spec.origin:
+                search_locs = [str(Path(spec.origin).parent)]
+            for loc in search_locs:
+                cand = Path(loc) / "plugin.yaml"
+                if cand.is_file():
+                    return cand.read_text(encoding="utf-8")
+    except Exception:
+        pass
     try:
         return (
             resources.files("v3hermes")
@@ -202,6 +226,18 @@ def _plugin_yaml_text() -> str | None:
         )
     except (ModuleNotFoundError, FileNotFoundError):
         return None
+
+
+def _probe_hermes_host_importable() -> bool:
+    """Return True if the Hermes host ``agent.memory_provider`` module is discoverable."""
+    if "agent.memory_provider" in sys.modules:
+        return True
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec("agent.memory_provider") is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
 
 
 def _distribution_version() -> str | None:
@@ -367,7 +403,22 @@ def _doctor(args: argparse.Namespace) -> int:
     # 3. Packaged v3hermes plugin.yaml (optional but checked here so
     # the doctor contract is complete).
     plugin_yaml = _plugin_yaml_text()
-    plugin_check: dict[str, Any] = {"present": plugin_yaml is not None}
+    host_importable = _probe_hermes_host_importable()
+    provider_loaded = False
+    if plugin_yaml is not None and host_importable:
+        try:
+            import importlib
+
+            importlib.import_module("v3hermes")
+            provider_loaded = True
+        except Exception:
+            provider_loaded = False
+    plugin_check: dict[str, Any] = {
+        "present": plugin_yaml is not None,
+        "resource_present": plugin_yaml is not None,
+        "host_importable": host_importable,
+        "provider_loaded": provider_loaded,
+    }
     if plugin_yaml is not None:
         plugin_check["sha256"] = hashlib.sha256(
             plugin_yaml.encode("utf-8")
@@ -378,6 +429,17 @@ def _doctor(args: argparse.Namespace) -> int:
             report["warnings"].append(
                 f"plugin.yaml name is {plugin_check['name']!r}, "
                 "expected 'deep_memory_v3'"
+            )
+        if not host_importable:
+            report["warnings"].append(
+                "v3hermes plugin.yaml is packaged and valid, but the Hermes "
+                "host runtime ('agent.memory_provider') is not importable in "
+                "this Python environment"
+            )
+        elif not provider_loaded:
+            report["warnings"].append(
+                "v3hermes plugin.yaml is packaged and host runtime is present, "
+                "but importing v3hermes failed"
             )
     else:
         report["warnings"].append(
