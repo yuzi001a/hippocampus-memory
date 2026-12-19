@@ -80,7 +80,7 @@ def test_llm_mode_consolidation_parses_json_fenced_and_fails_safe_on_garbage():
                 "target_topic_id": "CAND_0",
                 "topic_title": "Cache Layer Selection",
                 "update_type": "evolve",
-                "claim_text": "Current cache layer uses Dragonfly-Cluster",
+                "claim_text": "Switch to Dragonfly-Cluster",
                 "replaces_text": "Memcached-Legacy",
                 "reason": "Needed persistent snapshots",
                 "keywords": ["Dragonfly-Cluster", "cache"],
@@ -102,7 +102,7 @@ def test_llm_mode_consolidation_parses_json_fenced_and_fails_safe_on_garbage():
     consolidator = TopicConsolidatorV2(embed_fn=embed_text, llm_fn=fake_llm)
     qas = [
         {"id": 10, "timestamp": _utc(15), "question": "Cache choice?", "answer": "Start with Memcached-Legacy."},
-        {"id": 11, "timestamp": _utc(2), "question": "New cache?", "answer": "Switched from Memcached-Legacy to Dragonfly-Cluster."},
+        {"id": 11, "timestamp": _utc(2), "question": "Switch to Dragonfly-Cluster.", "answer": "Got it."},
         {"id": 12, "timestamp": _utc(1), "question": "Noise?", "answer": "Random malformed output test."},
     ]
     dossiers, report = consolidator.consolidate_qa_stream(qas)
@@ -138,8 +138,8 @@ def test_deterministic_unseen_bilingual_evolution_and_correction(tmp_path):
         {
             "id": 103,
             "timestamp": _utc(1),
-            "question": "日志采集管线现在确认改用什么组件？",
-            "answer": "正式废弃 Fluentd-Ruby-Agent，改为 Vector-Rust-Sink 作为唯一当前方案。",
+            "question": "正式废弃 Fluentd-Ruby-Agent，改为 Vector-Rust-Sink 作为唯一当前方案。",
+            "answer": "已记录。",
         },
         {
             "id": 201,
@@ -397,8 +397,8 @@ def test_consolidate_pg_incremental_dry_run_upsert_and_idempotent_cursor(tmp_pat
             {
                 "id": 6,
                 "timestamp": _utc(1),
-                "question": "关于任务调度器现在改用什么方案？",
-                "answer": "正式废弃 Cron-Loop-V1，改为 Event-Scheduler-V2 作为唯一当前方案。",
+                "question": "正式废弃 Cron-Loop-V1，改为 Event-Scheduler-V2 作为唯一当前方案。",
+                "answer": "已记录。",
             },
         ]
     )
@@ -539,8 +539,8 @@ def test_topic_v2_cli_inspect_prints_watermark_and_dossiers(tmp_path, capsys):
             {
                 "id": 42,
                 "timestamp": _utc(1),
-                "question": "关于日志压缩格式决定用什么？",
-                "answer": "正式废弃 Gzip-Legacy，改为 Zstd-Frame-v1 作为唯一当前方案。",
+                "question": "正式废弃 Gzip-Legacy，改为 Zstd-Frame-v1 作为唯一当前方案。",
+                "answer": "已记录。",
             }
         ]
     )
@@ -627,8 +627,8 @@ def test_v3core_on_live_flush_routes_topic_v2_and_respects_toggle(tmp_path, monk
         {
             "id": 9,
             "timestamp": _utc(1),
-            "question": "队列协议目前选用什么？",
-            "answer": "正式废弃 AMQP-Legacy，改为 gRPC-Stream-V2 作为唯一当前方案。",
+            "question": "正式废弃 AMQP-Legacy，改为 gRPC-Stream-V2 作为唯一当前方案。",
+            "answer": "已记录。",
         }
     ]
     core_on = v3core.V3Core.__new__(v3core.V3Core)
@@ -735,8 +735,8 @@ def test_v3_topic_maintain_tool_routes_to_topic_v2_and_respects_runtime_guard(tm
             {
                 "id": 15,
                 "timestamp": _utc(2),
-                "question": "日志采集现在怎么部署？",
-                "answer": "正式放弃 Fluentd-Legacy，改为 Vector-Agent-V2。",
+                "question": "正式放弃 Fluentd-Legacy，改为 Vector-Agent-V2。",
+                "answer": "已记录。",
             }
         ]
     )
@@ -796,8 +796,8 @@ def test_topic_v2_supersedes_old_claim_with_parenthetical_reason():
             {
                 "id": 2,
                 "timestamp": _utc(0),
-                "question": "定时任务架构是不是改了？",
-                "answer": "正式废弃 Cron-Worker-V1（以前轮询延迟太高），改为 Event-Scheduler-V2。",
+                "question": "正式废弃 Cron-Worker-V1（以前轮询延迟太高），改为 Event-Scheduler-V2。",
+                "answer": "已记录。",
             },
         ]
     )

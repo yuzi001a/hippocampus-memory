@@ -275,7 +275,7 @@ def test_topic_v2_evolve_respects_revision_guard_and_clock_monotonicity():
     assert any(c.kind == "candidate" and "Valkey-V8" in c.text for c in out5[0].current_claims)
 
 
-def test_topic_correct_claim_explicit_vs_inherited_evidence(tmp_path: Path, monkeypatch):
+def test_topic_correct_claim_explicit_vs_manual_unlinked_evidence(tmp_path: Path, monkeypatch):
     from contextlib import nullcontext
 
     writes: list[tuple] = []
@@ -348,8 +348,13 @@ def test_topic_correct_claim_explicit_vs_inherited_evidence(tmp_path: Path, monk
         embed_cfg=None,
     )
     assert res_inh["success"] is True
-    assert res_inh["evidence_provenance"] == "inherited_from_superseded_claim"
-    assert res_inh["inherited_evidence_qa_ids"] == [11]
+    assert res_inh["evidence_provenance"] == "manual_unlinked"
+    assert res_inh["inherited_evidence_qa_ids"] == []
+    assert res_inh["derived_rebuild_requested"] is True
+    assert not any(p[0] == res_inh["new_claim_id"] for s, p in writes
+                   if "INTO public.topic_claim_evidence" in s)
+    assert any(p[:3] == (res_inh["superseded_claim_id"], "t_1", 11)
+               for s, p in writes if "INTO public.topic_claim_evidence" in s)
 
 
 # ── #4: task_handoff background separation & task_events degradation ──────────

@@ -389,10 +389,10 @@ def _notify_recall_invalidation(core) -> None:
 
 
 def _summarize_dossier(dossier) -> str:
-    active_texts = [c.text for c in dossier.current_claims if c.text]
+    active_texts = [c.text for c in dossier.authoritative_claims() if c.text]
     if active_texts:
         return "；".join(active_texts[-2:])[:240]
-    return str(dossier.summary or dossier.title or "")
+    return str(dossier.authoritative_summary() or dossier.title or "")
 
 
 def _embed_topic_text(text: str, topic_id: str, embed_cfg, *, embed_fn=None, embed_model: str = ""):
@@ -750,17 +750,17 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
             except (TypeError, ValueError):
                 pass
 
-        inherited_qas = list(target_claim.evidence_qa_ids)
-        if explicit_qa_ids:
-            new_claim_qas = explicit_qa_ids
-            evidence_provenance = "explicit_source_qa"
-            reported_inherited: list[int] = []
-        else:
-            new_claim_qas = list(inherited_qas)
-            evidence_provenance = (
-                "inherited_from_superseded_claim" if inherited_qas else "manual_unlinked"
-            )
-            reported_inherited = list(inherited_qas)
+        old_evidence = set(target_claim.evidence_qa_ids)
+        if any(qid in old_evidence for qid in explicit_qa_ids):
+            return {
+                "success": False,
+                "error": "更正来源须为新的用户 QA：旧主张的证据只保留为历史，不可重用为新主张的支持。",
+            }
+        # A manual correction is still an authorized current claim without a
+        # source link. Preserve old links on the superseded row only, so recall
+        # can demote the old QA unless it genuinely supports another active claim.
+        new_claim_qas = explicit_qa_ids if new_claim_text else []
+        evidence_provenance = "explicit_source_qa" if new_claim_qas else "manual_unlinked"
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         dossier.current_claims = [c for c in dossier.current_claims if c is not target_claim]
@@ -840,6 +840,7 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
         _pg_tx_exec(pg, _commit_claim_fix)
         if legacy is not None:
             save_dossiers(dossiers_path, legacy)
+        rebuild_requested = False
         if state_dir is not None:
             try:
                 from ..derived_dependency import request_derived_rebuild
@@ -849,8 +850,9 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
                     reason="topic_correct_claim",
                     topic_id=topic_id,
                 )
-            except Exception:
-                pass
+                rebuild_requested = True
+            except Exception as exc:
+                logger.warning("topic_correct: derived rebuild request unavailable: %s", type(exc).__name__)
 
         return {
             "success": True,
@@ -859,8 +861,8 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
             "superseded_claim_id": sup_cid,
             "new_claim_id": new_claim.claim_id if new_claim is not None else "",
             "evidence_provenance": evidence_provenance,
-            "inherited_evidence_qa_ids": reported_inherited,
-            "derived_rebuild_requested": True,
+            "inherited_evidence_qa_ids": [],
+            "derived_rebuild_requested": rebuild_requested,
             "message": f"已更正主题 '{dossier.title}' 的 claim",
         }
 
@@ -1287,7 +1289,10 @@ def handle_v3_topic_correct(args: dict, **kw) -> str:
                     req_rebuild = getattr(core, "_request_derived_rebuild_async", None)
                     if callable(req_rebuild):
                         try:
-                            req_rebuild(reason=f"topic_{action}", topic_id=topic_id)
+                            req_rebuild(
+                                reason=f"topic_{action}", topic_id=topic_id,
+                                coalesce=action != "merge", wake_pending=True,
+                            )
                         except Exception:
                             pass
             return json.dumps(result, ensure_ascii=False)

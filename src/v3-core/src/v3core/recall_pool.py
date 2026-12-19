@@ -1699,6 +1699,11 @@ def _topic_snapshot_load(pg, pool, cursor, version, config=None):
                 "WHERE status='active'"
             )
             raw_rows = list(cur.fetchall())
+            from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+
+            if raw_rows and _has_pg_claims_tables(cur):
+                pending_candidate_repair = legacy_candidate_topic_ids(cur)
+                raw_rows = [r for r in raw_rows if str(r[0]) not in pending_candidate_repair]
         except PrefetchDeadlineExceeded:
             raise
         except Exception as e:

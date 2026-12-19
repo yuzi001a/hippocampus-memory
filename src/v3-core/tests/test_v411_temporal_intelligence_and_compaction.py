@@ -670,11 +670,25 @@ def test_phase1_propagates_effective_at_and_preserves_on_supersede():
     d1 = consolidator.apply_note(n1, dossiers)
     assert d1 is not None and d1.current_claims[0].effective_at == "2026-11-01T00:00:00+00:00"
 
-    n2 = consolidator.distill_qa(
+    assistant_only = consolidator.distill_qa(
         {
             "id": 102,
             "question": "缓存改了吗？",
             "answer": "从今天起废弃 Redis-Cache，改为 Dragonfly-Cluster。",
+            "timestamp": "2026-12-01T09:00:00+00:00",
+        },
+        dossiers,
+    )
+    assert assistant_only is not None and assistant_only.action == "skip"
+    assert assistant_only.effective_at == ""
+    assert consolidator.apply_note(assistant_only, dossiers) is None
+    assert not d1.superseded_claims
+
+    n2 = consolidator.distill_qa(
+        {
+            "id": 102,
+            "question": "从今天起废弃 Redis-Cache，改为 Dragonfly-Cluster。",
+            "answer": "已记录。",
             "timestamp": "2026-12-01T09:00:00+00:00",
         },
         dossiers,

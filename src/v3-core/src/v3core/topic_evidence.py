@@ -75,7 +75,7 @@ def _verified(cur: Any, topics: list[str] | None, *, historical: bool) -> list[t
                      (CASE WHEN right(c.claim_text, 1) <> '。' THEN c.claim_text || '。' END)) v(words)
               JOIN public.topics t ON t.topic_id=c.topic_id AND t.status='active'
         """ + links + """
-             WHERE c.status='active' AND c.replaced_by_claim_id='' AND q.id > 0
+             WHERE c.status='active' AND c.kind <> 'candidate' AND c.replaced_by_claim_id='' AND q.id > 0
                AND btrim(c.claim_text) <> ''
                AND btrim(q.question) COLLATE "C" = v.words
         """ + where + """

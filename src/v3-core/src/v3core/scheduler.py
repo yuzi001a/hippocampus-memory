@@ -63,6 +63,7 @@ class E1Scheduler:
     CHECK_INTERVAL = 60  # 秒 — 检查频率
     DEFAULT_PERIOD = 86400  # 秒 — 默认 24h
     REBUILD_MIN_COOLDOWN_SECONDS = 30
+    REBUILD_MAX_BACKOFF_SECONDS = 15 * 60
 
     def __init__(
         self,
@@ -122,16 +123,33 @@ class E1Scheduler:
         else:
             elapsed = (now - last_run_outer).total_seconds()
         due = last_run_outer is None or elapsed >= self._period
-        if not due:
-            from .derived_dependency import has_pending_derived_rebuild
+        from .derived_dependency import has_pending_derived_rebuild, rebuild_request_token
 
-            pending = has_pending_derived_rebuild(self._state_dir, last_run=last_run_outer)
-            if pending is not None and (elapsed is None or elapsed >= self.REBUILD_MIN_COOLDOWN_SECONDS):
-                outcome = self._run_e1_locked(due_snapshot=last_run_outer)
+        pending = has_pending_derived_rebuild(self._state_dir, last_run=last_run_outer)
+        if pending is not None:
+            try:
+                last_attempt = datetime.fromisoformat(str(pending.get("last_attempt_at") or ""))
+                if last_attempt.tzinfo is None:
+                    last_attempt = last_attempt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                last_attempt = None
+            attempts = min(10, max(0, int(pending.get("attempt_count") or 0)))
+            delay = min(self.REBUILD_MAX_BACKOFF_SECONDS, self.REBUILD_MIN_COOLDOWN_SECONDS * 2 ** max(0, attempts - 1))
+            if last_attempt is None:
+                cooling = elapsed is not None and elapsed < self.REBUILD_MIN_COOLDOWN_SECONDS
+            else:
+                cooling = (now - last_attempt).total_seconds() < delay
+            if cooling:
+                outcome = {"ran": False, "reason": "derived_rebuild_cooldown"}
+            else:
+                outcome = self._run_e1_locked(
+                    due_snapshot=last_run_outer, rebuild_token=rebuild_request_token(pending),
+                )
                 outcome["trigger"] = "derived_rebuild"
                 outcome["rebuild_reason"] = str(pending.get("reason", ""))
-                self.last_tick_outcome = outcome
-                return outcome
+            self.last_tick_outcome = outcome
+            return outcome
+        if not due:
             outcome = {"ran": False, "reason": "not_due"}
             self.last_tick_outcome = outcome
             return outcome
@@ -153,7 +171,9 @@ class E1Scheduler:
             pass
         return None
 
-    def _run_e1_locked(self, due_snapshot: datetime | None = None) -> dict:
+    def _run_e1_locked(
+        self, due_snapshot: datetime | None = None, *, rebuild_token: str = "",
+    ) -> dict:
         """持单飞锁执行 e1 — P0-C 核心。
 
         双重校验（double-checked）：外层 tick 判定到期后，持锁成功还要再读一次
@@ -229,6 +249,26 @@ class E1Scheduler:
                 pass
             self.last_tick_outcome = outcome
             return outcome
+
+        if rebuild_token:
+            from .derived_dependency import mark_derived_rebuild_attempt
+
+            try:
+                recorded = mark_derived_rebuild_attempt(
+                    self._state_dir, rebuild_token, now=datetime.now(timezone.utc),
+                    cooldown_seconds=self.REBUILD_MIN_COOLDOWN_SECONDS,
+                    max_backoff_seconds=self.REBUILD_MAX_BACKOFF_SECONDS,
+                )
+            except Exception as exc:
+                recorded = False
+                outcome["error"] = f"rebuild attempt receipt unavailable: {type(exc).__name__}"
+            if not recorded:
+                outcome["reason"] = "derived_rebuild_rescheduled"
+                try:
+                    self._lock_provider.release()
+                except Exception:
+                    pass
+                return outcome
 
         # ── 持锁执行 ──
         outcome.update({"ran": True, "reason": "ok", "owner": acquired.get("owner")})

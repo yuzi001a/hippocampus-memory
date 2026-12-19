@@ -14,10 +14,12 @@ import json
 import logging
 import os
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
 from typing import Any
 
 logger = logging.getLogger("v3core.derived_dependency")
@@ -131,6 +133,18 @@ def _write_manifest_atomic(base_path: Path, data: dict[str, Any]) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
+@contextmanager
+def _update_manifest(base_path: Path):
+    # The E1 host, correction writer and front-door reader can all live in
+    # different processes sharing one state directory. Atomic replace alone
+    # prevents torn JSON, not lost concurrent read/modify/write updates.
+    from .topic_v2 import _state_dir_file_lock
+
+    with _state_dir_file_lock(Path(base_path), timeout=0.15, filename=".derived_context.lock"):
+        data = read_dependency_manifest(base_path)
+        yield data
+
+
 def record_artifact_dependency(
     base_path: Path,
     artifact_key: str,
@@ -144,22 +158,11 @@ def record_artifact_dependency(
     invalidation_count: int = 0,
     latest_invalidation_at: str = "",
     generated_at: str = "",
-    clear_pending_rebuild: bool = False,
 ) -> None:
-    """Record dependency metadata for a newly validated derived artifact."""
-    data = read_dependency_manifest(base_path)
-    if not isinstance(data, dict):
-        data = {}
-    artifacts = data.get("artifacts")
-    if not isinstance(artifacts, dict):
-        artifacts = {}
-        data["artifacts"] = artifacts
-
+    """Record dependency metadata without acknowledging any rebuild request."""
     clean_cites = sorted({int(r) for r in cited_revision_ids if int(r) > 0})
     clean_topics = sorted({str(t).strip() for t in topic_ids if str(t or "").strip()})
-    gen_ts = generated_at or datetime.now(timezone.utc).isoformat()
-
-    artifacts[artifact_key] = {
+    artifact = {
         "artifact_sha256": content_sha256(content),
         "yin_version": str(yin_version or ""),
         "cited_revision_ids": clean_cites,
@@ -168,13 +171,15 @@ def record_artifact_dependency(
         "max_revision_id": int(max_revision_id or 0),
         "invalidation_count": int(invalidation_count or 0),
         "latest_invalidation_at": str(latest_invalidation_at or ""),
-        "generated_at": gen_ts,
+        "generated_at": generated_at or datetime.now(timezone.utc).isoformat(),
     }
-    if clear_pending_rebuild:
-        data.pop("pending_rebuild", None)
-        if yin_version:
-            data["last_rebuilt_version"] = str(yin_version)
-    _write_manifest_atomic(base_path, data)
+    with _update_manifest(base_path) as data:
+        artifacts = data.get("artifacts")
+        if not isinstance(artifacts, dict):
+            artifacts = {}
+            data["artifacts"] = artifacts
+        artifacts[artifact_key] = artifact
+        _write_manifest_atomic(base_path, data)
 
 
 def request_derived_rebuild(
@@ -183,45 +188,85 @@ def request_derived_rebuild(
     reason: str,
     artifacts: Sequence[str] = ("yin", "identity_block", "situation_overview"),
     topic_id: str = "",
-) -> None:
-    """Persist an on-demand rebuild request marker in ``derived_context_deps.json``."""
-    data = read_dependency_manifest(base_path)
-    if not isinstance(data, dict):
-        data = {}
-    data["pending_rebuild"] = {
-        "requested_at": datetime.now(timezone.utc).isoformat(),
-        "reason": str(reason or "invalidation")[:200],
-        "artifacts": list(artifacts),
-        "topic_id": str(topic_id or ""),
-    }
-    _write_manifest_atomic(base_path, data)
+    coalesce: bool = False,
+) -> bool:
+    """Durably enqueue. Return False if an existing request covers a read-triggered wake."""
+    if coalesce and has_pending_derived_rebuild(base_path) is not None:
+        return False  # the common stale-read path only pays for a manifest read
+    with _update_manifest(base_path) as data:
+        prior = data.get("pending_rebuild")
+        if coalesce and isinstance(prior, dict):
+            return False
+        data["pending_rebuild"] = {
+            "request_id": uuid4().hex,
+            "requested_at": datetime.now(timezone.utc).isoformat(),
+            "reason": str(reason or "invalidation")[:200],
+            "artifacts": list(artifacts),
+            "topic_id": str(topic_id or ""),
+        }
+        # New evidence is not permission to bypass a failed-attempt cooldown.
+        if isinstance(prior, dict):
+            for key in ("last_attempt_at", "attempt_count"):
+                if key in prior:
+                    data["pending_rebuild"][key] = prior[key]
+        _write_manifest_atomic(base_path, data)
+        return True
+
+
+def rebuild_request_token(request: dict[str, Any] | None) -> str:
+    if not request:
+        return ""
+    return str(request.get("request_id") or request.get("requested_at") or "")
 
 
 def clear_pending_derived_rebuild(
-    base_path: Path, *, rebuilt_version: str = ""
-) -> None:
-    """Clear ``pending_rebuild`` if the manifest file exists and has one."""
-    manifest_path = Path(base_path) / DEPS_MANIFEST_FILENAME
-    if not manifest_path.exists():
-        return
-    data = read_dependency_manifest(base_path)
-    if not isinstance(data, dict) or "pending_rebuild" not in data:
-        return
-    data.pop("pending_rebuild", None)
-    if rebuilt_version:
-        data["last_rebuilt_version"] = str(rebuilt_version)
-    _write_manifest_atomic(base_path, data)
+    base_path: Path, *, rebuilt_version: str = "", expected_request: str | None = None,
+) -> bool:
+    """Acknowledge only the generation observed before its inputs were read."""
+    if not (Path(base_path) / DEPS_MANIFEST_FILENAME).is_file():
+        return False
+    with _update_manifest(base_path) as data:
+        pending = data.get("pending_rebuild")
+        if not isinstance(pending, dict):
+            return False
+        if expected_request is not None and rebuild_request_token(pending) != expected_request:
+            return False
+        data.pop("pending_rebuild", None)
+        if rebuilt_version:
+            data["last_rebuilt_version"] = str(rebuilt_version)
+        _write_manifest_atomic(base_path, data)
+        return True
+
+
+def mark_derived_rebuild_attempt(
+    base_path: Path, expected_request: str, *, now: datetime,
+    cooldown_seconds: float, max_backoff_seconds: float,
+) -> bool:
+    """Record the attempt under E1's single-flight lock before model I/O."""
+    with _update_manifest(base_path) as data:
+        pending = data.get("pending_rebuild")
+        if not isinstance(pending, dict) or rebuild_request_token(pending) != expected_request:
+            return False
+        prior_attempt = _parse_utc(pending.get("last_attempt_at"))
+        attempts = min(10, max(0, int(pending.get("attempt_count") or 0)))
+        delay = min(max_backoff_seconds, cooldown_seconds * 2 ** max(0, attempts - 1))
+        if prior_attempt is not None and (now - prior_attempt).total_seconds() < delay:
+            return False
+        pending["last_attempt_at"] = now.isoformat()
+        pending["attempt_count"] = min(10, attempts + 1)
+        _write_manifest_atomic(base_path, data)
+        return True
 
 
 def has_pending_derived_rebuild(
-    base_path: Path, *, last_run: datetime | None = None
+    base_path: Path, *, last_run: datetime | None = None,
 ) -> dict[str, Any] | None:
-    """Strictly read-only check for an unfulfilled ``pending_rebuild`` marker."""
+    """Read an unacknowledged generation; a partial E1 run may advance lastE1Run."""
     data = read_dependency_manifest(base_path)
     pending = data.get("pending_rebuild") if isinstance(data, dict) else None
     if not isinstance(pending, dict):
         return None
-    if last_run is not None:
+    if not pending.get("request_id") and last_run is not None:
         last_utc = _parse_utc(last_run)
         req_utc = _parse_utc(pending.get("requested_at"))
         if last_utc is not None and req_utc is not None and req_utc <= last_utc:
@@ -422,6 +467,8 @@ __all__ = [
     "read_dependency_manifest",
     "record_artifact_dependency",
     "request_derived_rebuild",
+    "rebuild_request_token",
+    "mark_derived_rebuild_attempt",
     "clear_pending_derived_rebuild",
     "has_pending_derived_rebuild",
     "check_artifact_freshness",

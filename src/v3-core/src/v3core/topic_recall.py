@@ -181,6 +181,8 @@ class TopicRecall:
             # 读 meta json
             with open(meta_path, "r", encoding="utf-8") as f:
                 meta = json.load(f)
+            if meta.get("candidate_projection_version") != 1:
+                return False  # pre-fix caches can still contain a provisional claim
             cached_count = int(meta.get("source_count", -1))
             ids = meta.get("ids", [])
             titles = meta.get("titles", [])
@@ -257,6 +259,7 @@ class TopicRecall:
             summaries = [t.get("summary", "") for t in self._topics]
             bodies = [t.get("body", "") for t in self._topics]
             meta = {
+                "candidate_projection_version": 1,
                 "source_count": len(self._topics),
                 "ids": ids,
                 "titles": titles,
@@ -332,8 +335,16 @@ class TopicRecall:
                             "FROM topics WHERE status='active' AND embedding IS NOT NULL"
                         )
                         rows = cur.fetchall()
+                        from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+
+                        pending_candidate_repair = (
+                            legacy_candidate_topic_ids(cur)
+                            if rows and _has_pg_claims_tables(cur) else set()
+                        )
                         if rows:
                             for tid, title, summary, body, emb_vec in rows:
+                                if str(tid) in pending_candidate_repair:
+                                    continue
                                 if emb_vec is not None:
                                     # pgvector returns list-like; try numeric array
                                     try:

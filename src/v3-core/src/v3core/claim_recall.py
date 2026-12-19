@@ -283,7 +283,7 @@ def fetch_claims_for_topics(
                             "FROM public.topic_claims c "
                             "LEFT JOIN public.topic_claim_evidence e "
                             "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
-                            "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) "
+                            "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) AND c.kind <> 'candidate' "
                             "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
                             "  c.status, c.effective_at, c.updated_at, "
                             "  c.replaced_by_claim_id, c.supersede_reason, c.superseded_at "
@@ -301,7 +301,7 @@ def fetch_claims_for_topics(
                             "c.superseded_at, "
                             "ARRAY[]::bigint[] "
                             "FROM public.topic_claims c "
-                            "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) "
+                            "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) AND c.kind <> 'candidate' "
                             "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
                             "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
                             (tids, list(allowed_statuses)),
@@ -317,7 +317,7 @@ def fetch_claims_for_topics(
                             "FROM public.topic_claims c "
                             "LEFT JOIN public.topic_claim_evidence e "
                             "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
-                            "WHERE c.topic_id = ANY(%s) AND c.status = 'active' "
+                            "WHERE c.topic_id = ANY(%s) AND c.status = 'active' AND c.kind <> 'candidate' "
                             "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
                             "  c.status, c.effective_at, c.updated_at "
                             "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
@@ -330,7 +330,7 @@ def fetch_claims_for_topics(
                             "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
                             "c.effective_at, c.updated_at, ARRAY[]::bigint[] "
                             "FROM public.topic_claims c "
-                            "WHERE c.topic_id = ANY(%s) AND c.status = 'active' "
+                            "WHERE c.topic_id = ANY(%s) AND c.status = 'active' AND c.kind <> 'candidate' "
                             "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
                             "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
                             (tids,),
@@ -351,7 +351,7 @@ def fetch_claims_for_topics(
             cid, tid, text, kind, status, eff_at, upd_at, qa_ids = row[:8]
             rep_by, sup_reason, sup_at = "", "", None
         st = str(status or "").lower()
-        if st not in allowed_statuses:
+        if st not in allowed_statuses or str(kind or "").casefold() == "candidate":
             continue
         tkey = str(tid or "")
         c_pair = counts.setdefault(tkey, [0, 0])
@@ -418,7 +418,8 @@ def select_relevant_claims(
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Rank and select top active claims relevant to ``query`` within char budget."""
-    active = [c for c in (claims or ()) if str(c.get("status") or "active").lower() == "active"]
+    active = [c for c in (claims or ()) if str(c.get("status") or "active").lower() == "active"
+              and str(c.get("kind") or "").lower() != "candidate"]
     if not active:
         return []
 

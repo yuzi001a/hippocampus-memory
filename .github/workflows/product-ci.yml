@@ -321,6 +321,7 @@ jobs:
               tests/test_m03_sql_arity_and_lease_routing.py \
               tests/test_review_contract_hardening.py \
               tests/test_derived_invalidation_propagation.py \
+              tests/test_confirmed_corrections_and_rebuild.py \
               tests/test_b02_tool_scope_completion.py \
               tests/test_backfill_canonical_input.py \
               tests/test_backfill_cli_entrypoint.py \
