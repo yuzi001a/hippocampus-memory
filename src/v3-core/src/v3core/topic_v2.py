@@ -1613,6 +1613,7 @@ class TopicConsolidatorV2:
                 evidence_qa_id=qa_id,
                 timestamp=ts,
                 effective_at=extract_explicit_effective_at(question, anchor_ts=ts) if self.auto_effective_at else "",
+                user_evidence=m_corr.group(0),
             )
 
         # 2. Explicit A -> B architecture/decision evolution.
