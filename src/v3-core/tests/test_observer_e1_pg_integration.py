@@ -1666,16 +1666,20 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
             if not phase["rebuilt"]:
                 return (
                     "## 怎么判断\n"
-                    f"- 定时任务端口 {old_token}：在部署与巡检定时任务配置时优先核对当前记录的端口与运行状态，确保所有自动化调度和监控探针保持一致【依据:{ref_tag}】"
+                    f"- 定时任务端口 {old_token}：在部署、巡检与排查定时任务配置时优先核对当前记录的端口与运行状态，确保所有自动化调度、健康检查探针和后台守护任务保持一致配置【依据:{ref_tag}】"
                 )
             return (
                 "## 怎么判断\n"
-                f"- 定时任务端口已更正为 {new_token}：在部署与巡检定时任务配置时优先核对最新更正后的端口与运行状态，避免旧端口继续参与上下文注入【依据:{ref_tag}】"
+                f"- 定时任务端口已更正为 {new_token}：在部署、巡检与排查定时任务配置时优先核对最新更正后的端口与运行状态，避免旧端口继续参与上下文注入并影响后续调度与校验【依据:{ref_tag}】"
             )
 
         monkeypatch.setattr(e1_mod.LLMClient, "chat", _chat)
         monkeypatch.setattr(
             "v3core.embedding.call_embedding",
+            lambda text, embed_cfg, **kw: q_vec,
+        )
+        monkeypatch.setattr(
+            "v3core.yin_pool.call_embedding",
             lambda text, embed_cfg, **kw: q_vec,
         )
         monkeypatch.setattr(
