@@ -69,6 +69,8 @@ def test_observer_batch_and_tail_queries_apply_unscoped_scope_filter(monkeypatch
         def fetchall(self):
             if "SELECT session_id, COUNT(*)" in self._sql:
                 return [("sess_1", 100)]
+            if "AS chars" in self._sql:
+                return [(1, "sess_1", None, "q", "a", 2)]
             if "SELECT id, session_id, timestamp, question, answer" in self._sql:
                 return [(1, "sess_1", None, "q", "a")]
             return []
@@ -431,6 +433,7 @@ def test_doctor_static_separates_packaged_yaml_from_missing_host(monkeypatch, tm
     (pkg_dir / "plugin.yaml").write_text(yaml_text, encoding="utf-8")
 
     class _FakeDist:
+        version = "4.23.2"
         files = ["v3hermes/plugin.yaml"]
 
         def locate_file(self, f):

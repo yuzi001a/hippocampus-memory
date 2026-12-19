@@ -1590,7 +1590,7 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
     cfg.setdefault("embed", {})["dim"] = 1024
     old_token = "PRB_OLD_PORT_9101"
     new_token = "PRB_NEW_PORT_9202"
-    tid = _EXTRA_TOPIC_PREFIX + "prb_e2e_1"
+    tid = "t_prb_e2e_1"
     sess_id = "prb_e2e_sess"
     emb_fn = _make_1024d_embed_fn()
     q_vec = emb_fn(f"定时任务端口 {old_token} {new_token}")
@@ -1664,8 +1664,14 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
             matched = next(item for item in items if item.get("topic") == tid and item.get("ref"))
             ref_tag = matched["ref"]
             if not phase["rebuilt"]:
-                return f"## 怎么判断\n- 定时任务端口 {old_token}【依据:{ref_tag}】"
-            return f"## 怎么判断\n- 定时任务端口已更正为 {new_token}【依据:{ref_tag}】"
+                return (
+                    "## 怎么判断\n"
+                    f"- 定时任务端口 {old_token}：在部署与巡检定时任务配置时优先核对当前记录的端口与运行状态，确保所有自动化调度和监控探针保持一致【依据:{ref_tag}】"
+                )
+            return (
+                "## 怎么判断\n"
+                f"- 定时任务端口已更正为 {new_token}：在部署与巡检定时任务配置时优先核对最新更正后的端口与运行状态，避免旧端口继续参与上下文注入【依据:{ref_tag}】"
+            )
 
         monkeypatch.setattr(e1_mod.LLMClient, "chat", _chat)
         monkeypatch.setattr(
@@ -1767,7 +1773,7 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
         obs_recall = observer_mod.recall_for_new_session(
             config=cfg, session_id=sess_id, pool=pg_pool
         )
-        assert obs_recall is None or old_token not in json.dumps(obs_recall, ensure_ascii=False)
+        assert obs_recall is None or obs_recall.get("note") is None
 
         # On-demand E1 rebuild restores fresh identity/situation with new_token and ZERO old_token
         phase["rebuilt"] = True
@@ -1787,4 +1793,8 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
                 cur.execute("DELETE FROM public.observation_notes WHERE id = %s", (note_id,))
             if yin_para_id is not None:
                 cur.execute("DELETE FROM public.yin_paragraphs WHERE id = %s", (yin_para_id,))
+            cur.execute(
+                "DELETE FROM public.yin_paragraphs WHERE content LIKE %s OR content LIKE %s",
+                (f"%{old_token}%", f"%{new_token}%"),
+            )
             cur.execute("DELETE FROM public.qa_pairs WHERE id = %s", (qid,))

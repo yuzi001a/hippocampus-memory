@@ -515,7 +515,8 @@ def filter_recalled(
                     "FROM public.yin_topic_revisions r "
                     "LEFT JOIN public.topic_claims c "
                     "ON c.claim_id = r.claim_id AND c.topic_id = r.topic_id "
-                    "WHERE r.revision_kind IN ('retired', 'inactive', 'unsupported', 'missing')"
+                    "WHERE r.revision_kind IN ('retired', 'inactive', 'unsupported', 'missing') "
+                    "AND COALESCE(c.supersede_reason, '') <> 'compacted_duplicate'"
                 )
             else:
                 cur.execute(

@@ -39,8 +39,8 @@ class ArtifactFreshness:
 
 
 def content_sha256(text: str) -> str:
-    """Return SHA-256 hex digest of UTF-8 text."""
-    return hashlib.sha256((text or "").encode("utf-8", errors="replace")).hexdigest()
+    """Return SHA-256 hex digest of normalized (stripped) UTF-8 text."""
+    return hashlib.sha256((text or "").strip().encode("utf-8", errors="replace")).hexdigest()
 
 
 def _parse_utc(value: Any) -> datetime | None:
