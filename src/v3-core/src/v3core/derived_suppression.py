@@ -293,6 +293,81 @@ def suppress_yin_hits(hits: Any, suppression: Optional[DerivedSuppression]) -> l
     return out
 
 
+def table_installed(cur: Any) -> bool:
+    """Return True only when ``public.derived_memory_invalidations`` exists."""
+    if not callable(getattr(cur, "fetchone", None)):
+        return False
+    cur.execute("SELECT to_regclass(%s)::text", (_INVALIDATION_TABLE,))
+    row = cur.fetchone()
+    return bool(
+        row and row[0] in ("derived_memory_invalidations", _INVALIDATION_TABLE)
+    )
+
+
+def select_admissible_observer_note(
+    cur: Any,
+    *,
+    notes_table: str = "observation_notes",
+    created_at_le: Any = None,
+) -> tuple[Any, DerivedSuppression]:
+    """Select the newest non-invalidated observer note by walking ``prev_id``.
+
+    Returns ``(row_or_none, suppression)`` where ``row`` has shape
+    ``(id, version, content, source_qa_range, links, created_at, prev_id)``.
+    """
+    import re as _re
+
+    if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(notes_table or "")):
+        raise ValueError(f"invalid notes_table identifier: {notes_table!r}")
+
+    if table_installed(cur):
+        suppression = read_suppression_cursor(cur, DERIVED_KIND_OBSERVER_NOTE)
+    else:
+        suppression = _empty(DERIVED_KIND_OBSERVER_NOTE)
+    suppressed = suppression.ids
+
+    if created_at_le is not None:
+        cur.execute(
+            f"SELECT id, version, content, source_qa_range, links, created_at, prev_id "
+            f"FROM {notes_table} WHERE version LIKE 'v%%' AND created_at <= %s "
+            f"ORDER BY id DESC LIMIT 1",
+            (created_at_le,),
+        )
+    else:
+        cur.execute(
+            f"SELECT id, version, content, source_qa_range, links, created_at, prev_id "
+            f"FROM {notes_table} WHERE version LIKE 'v%' "
+            f"ORDER BY id DESC LIMIT 1"
+        )
+    row = cur.fetchone()
+    seen: set[str] = set()
+    while row is not None:
+        nid = row[0]
+        row_ts = row[5] if len(row) > 5 else None
+        ts_ok = True
+        if created_at_le is not None and row_ts is not None:
+            try:
+                ts_ok = row_ts <= created_at_le
+            except TypeError:
+                ts_ok = True
+        if (nid is None or str(nid) not in suppressed) and ts_ok:
+            return row, suppression
+        key = str(nid)
+        if key in seen:
+            return None, suppression
+        seen.add(key)
+        prev_id = row[6] if len(row) > 6 else None
+        if prev_id is None:
+            return None, suppression
+        cur.execute(
+            f"SELECT id, version, content, source_qa_range, links, created_at, prev_id "
+            f"FROM {notes_table} WHERE id = %s",
+            (prev_id,),
+        )
+        row = cur.fetchone()
+    return None, suppression
+
+
 def select_note_head(cur: Any, suppression: Optional[DerivedSuppression]) -> Any:
     """Chain-head selection that honours M03 invalidation.
 
@@ -331,11 +406,13 @@ __all__ = [
     "NOTE_BY_ID_SQL",
     "read_suppression",
     "read_suppression_cursor",
+    "table_installed",
     "log_degraded",
     "topic_id_from_source_id",
     "suppress_topic_hits",
     "suppress_topic_candidates",
     "suppress_yin_hits",
+    "select_admissible_observer_note",
     "select_note_head",
     "DERIVED_KIND_TOPIC",
     "DERIVED_KIND_OBSERVER_NOTE",

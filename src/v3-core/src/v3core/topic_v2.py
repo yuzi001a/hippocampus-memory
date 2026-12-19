@@ -2848,9 +2848,24 @@ def _sync_dossiers_to_pg_claims(cur: Any, dossiers: Sequence[TopicDossier]) -> i
                     "ON CONFLICT (claim_id, qa_id, relation) DO NOTHING",
                     (scid, tid, rep_qid),
                 )
+    from .derived_invalidation import propagate_topic_claim_invalidations
     from .yin_revisions import record_changes
 
     record_changes(cur, [d.topic_id for d in dossiers])
+    for d in dossiers:
+        for sup in d.superseded_claims:
+            if str(getattr(sup, "reason", "") or "").strip() == "compacted_duplicate":
+                continue
+            if not getattr(sup, "evidence_qa_ids", None):
+                continue
+            propagate_topic_claim_invalidations(
+                cur,
+                topic_id=d.topic_id,
+                superseded_claim_id=sup.claim_id,
+                evidence_qa_ids=sup.evidence_qa_ids,
+                replacement_claim_id=sup.replaced_by_claim_id or "",
+                reason=sup.reason or "",
+            )
     return upserted_claims
 
 
@@ -4151,6 +4166,26 @@ def _consolidate_pg_incremental_locked(
                     "qa_truncation_counts": {str(k): int(v) for k, v in qa_truncation_counts.items()},
                 },
             )
+            if state_dir and (report.superseded_claims > 0 or int(getattr(report, "evolved_topics", 0) or 0) > 0):
+                try:
+                    from .derived_dependency import request_derived_rebuild
+
+                    changed_tids = [
+                        d.topic_id
+                        for d in claims_sync_dossiers
+                        if any(
+                            str(getattr(s, "reason", "") or "").strip() != "compacted_duplicate"
+                            for s in d.superseded_claims
+                        )
+                    ]
+                    if changed_tids:
+                        request_derived_rebuild(
+                            Path(state_dir),
+                            reason="topic_v2_claim_superseded",
+                            topic_id=changed_tids[0],
+                        )
+                except Exception as exc:
+                    logger.debug("Topic V2 derived rebuild request skipped: %s", exc)
 
         return {
             "dry_run": bool(dry_run),

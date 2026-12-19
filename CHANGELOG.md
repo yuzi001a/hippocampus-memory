@@ -7,6 +7,14 @@
 
 ---
 
+## [4.23.2] - 2026-12-20
+
+- 派生层更正传播、依赖版本暂停注入与按需重算闭环：
+  - **Topic claim 退役/删除下游传播**：`derived_invalidation.propagate_topic_claim_invalidations` 在 `topic_v2._sync_dossiers_to_pg_claims` 与 `v3_topic_correct(action="correct_claim"/"delete")` 提交时，通过 `observation_notes.source_qa_range @> qa_id::bigint` 结构化写入 `derived_memory_invalidations`（`canonical_qa_id=NULL` 不误伤同 QA 下的其他活跃主张），同时保留所有历史文本与记录不变。
+  - **Observer 与 E1 输入隔离**：`observer.py`、`e1.py` 及 `e1._select_latest_observer_note` 统一通过 `derived_suppression.select_admissible_observer_note` 沿 `prev_id` 跳过已失效的观察者印，`observer._recall_candidates` 与 `e1.synthesize_yin` 的主题/态势查询过滤已失效 `topic`，`observer._filter_identity_layer_for_observer` 在进 prompt 前剔除 `y_*.md` 中的失效主张。
+  - **无引用旧印段与全链路查询抑制**：`yin_revisions.filter_recalled` 对无 `【依据:R...】` 的旧印段增加显式 `yin_paragraph` 失效 ID、`<!-- premise: topic/... -->` 及失效截止时间过滤；`pg_store.search_effective`、`yin_pool.search_yin`、`recall_pool`（`observation_notes` 主路径与子块路径）及 `topic_recall.chain_recall` 均在注入前剔除已失效派生内容。
+  - **文件型派生产物版本化依赖清单与按需重算**：新增零 DDL 的 `derived_dependency.py`（原子写入 `derived_context_deps.json`）；`V3Core._compress_yin_to_identity` 与 `_read_situation_overview` 在读侧与缓存命中前校验依赖新鲜度，依赖失效时立即暂停注入、清缓存并唤醒 `E1Scheduler.wake_for_rebuild()` 在单飞锁与冷却保护下按需重算，同时完整保留历史文件。
+
 ## [4.23.1] - 2026-12-20
 
 - 确定性契约与只读诊断加固：

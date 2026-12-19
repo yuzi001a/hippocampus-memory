@@ -414,6 +414,14 @@ def invalidate_recall_caches(pg_or_pool: Any) -> dict[str, bool]:
                 cache["version"] = None
                 cache["rows"] = None
             cleared[key] = True
+        if hasattr(owner, "_identity_block"):
+            owner._identity_block = None
+        if hasattr(owner, "_identity_block_mtime"):
+            owner._identity_block_mtime = 0.0
+        if hasattr(owner, "_situation_overview"):
+            owner._situation_overview = None
+        if hasattr(owner, "_situation_overview_mtime"):
+            owner._situation_overview_mtime = 0.0
     return cleared
 
 
@@ -584,6 +592,21 @@ def track_post_commit_revision(
         pg, affected_qa_ids=affected_qa_ids, reader=reader
     )
 
+    derived_rebuild_requested = False
+    inv_count = int(((propagation_receipt or {}).get("counts") or {}).get("invalidated", 0) or 0)
+    if state_dir is not None and (inv_count > 0 or topic_id):
+        try:
+            from .derived_dependency import request_derived_rebuild
+
+            request_derived_rebuild(
+                Path(state_dir),
+                reason=f"post_commit_revision:{revision_id}",
+                topic_id=str(topic_id or ""),
+            )
+            derived_rebuild_requested = True
+        except Exception as exc:
+            logger.debug("request_derived_rebuild skipped: %s", exc)
+
     return {
         "revision_id": str(revision_id),
         "topic_id": str(topic_id or ""),
@@ -593,5 +616,6 @@ def track_post_commit_revision(
         "mixed_summary_avoided": mixed_avoided,
         "fallback_raw_qa_ids": [u["qa_id"] for u in fallback_units],
         "fallback_units": fallback_units,
+        "derived_rebuild_requested": derived_rebuild_requested,
         "state_dir_checked": str(state_dir) if state_dir is not None else "",
     }

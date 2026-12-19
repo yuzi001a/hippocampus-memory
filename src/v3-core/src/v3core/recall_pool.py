@@ -4674,6 +4674,30 @@ def _recall_pool_impl(
                         _obs_parent_rows = list(cur.fetchall() or [])
                         _obs_child_rows = _fetch_observation_child_candidates(
                             cur, emb_str, limit)
+                        from .derived_suppression import (
+                            DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
+                            read_suppression_cursor as _m03_read_sup_cur,
+                            table_installed as _m03_inv_table_installed,
+                        )
+                        if _m03_inv_table_installed(cur):
+                            _obs_sup = _m03_read_sup_cur(cur, _M03_KIND_OBS_NOTE)
+                            if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
+                                _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool observation_notes lane)')
+                            if _obs_sup.ids:
+                                _kept_parents = []
+                                for _pr in _obs_parent_rows:
+                                    if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
+                                        _probe(trace, 'drop', f"note:{_pr[1]}", 'M03_INVALIDATED', stage='suppression')
+                                        continue
+                                    _kept_parents.append(_pr)
+                                _obs_parent_rows = _kept_parents
+                                _kept_children = []
+                                for _cr in _obs_child_rows:
+                                    if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
+                                        _probe(trace, 'drop', f"note:{_cr[1]}", 'M03_INVALIDATED', stage='suppression')
+                                        continue
+                                    _kept_children.append(_cr)
+                                _obs_child_rows = _kept_children
                     # parent/child union merge (full parent content, one hit
                     # per parent, newest-per-day, 0.30 floor); sidecar absent
                     # → parent-only legacy result.

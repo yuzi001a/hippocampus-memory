@@ -13,7 +13,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from . import topic_evidence
@@ -24,6 +24,7 @@ MAX_CHARS = 12000
 MAX_REVISIONS = 64
 _Key = tuple[str, str]
 _CITATION = re.compile(r"【依据[:：]\s*(R[1-9][0-9]{0,18}(?:\s*[,，]\s*R[1-9][0-9]{0,18})*)\s*】")
+_PREMISE = re.compile(r"<!--\s*premise:\s*([^>]+?)\s*-->")
 _UNKNOWN = "【来源未确认】"
 _BULLET = re.compile(r"^\s*[-*•]\s+")
 _LEGACY_SOURCE = re.compile(r"[（(\[]来源[:：][^\n）)\]]*[）)\]]\s*$")
@@ -400,19 +401,70 @@ def paragraph_text(content: str, legacy_limit: int) -> str:
     return content if "【依据" in content else content[:legacy_limit]
 
 
+def _to_utc_dt(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return None
+
+
+def _premise_topic_titles(content: str) -> set[str]:
+    titles: set[str] = set()
+    for match in _PREMISE.finditer(content or ""):
+        for item in match.group(1).split(","):
+            tok = item.strip()
+            if tok.startswith("topic/"):
+                title = tok[len("topic/"):].strip()
+                if title:
+                    titles.add(title)
+    return titles
+
+
 def filter_recalled(
     conn: Any, hits: list[dict], *, yin_indices: set[int] | None = None
 ) -> list[dict]:
     """Retain independent judgments; leave notes in a mixed result untouched."""
-    refs = set()
-    for i, hit in enumerate(hits):
-        if yin_indices is None or i in yin_indices:
-            refs.update(references(hit.get("content") or ""))
-    if not refs:
+    if not hits:
         return hits
-    valid = set()
+    targeted = set(range(len(hits))) if yin_indices is None else set(yin_indices)
+    refs: set[int] = set()
+    uncited_indices: set[int] = set()
+    for i, hit in enumerate(hits):
+        if i not in targeted:
+            continue
+        content = hit.get("content") or ""
+        hit_refs = references(content)
+        if hit_refs:
+            refs.update(hit_refs)
+        else:
+            uncited_indices.add(i)
+
+    valid: set[int] = set()
+    invalidated_yin_ids: set[str] = set()
+    invalidated_topic_titles: set[str] = set()
+    has_pending_ret = False
+    latest_ret_at: datetime | None = None
+    latest_inv_at: datetime | None = None
+
     with conn.cursor() as cur:
-        if installed(cur):
+        has_fetchone = callable(getattr(cur, "fetchone", None))
+        if not refs and not has_fetchone:
+            return hits
+
+        rev_installed = installed(cur)
+        if refs and rev_installed:
             cur.execute(
                 "SELECT revision_id,topic_id FROM public.yin_topic_revisions "
                 "WHERE revision_id=ANY(%s) AND consumed_version IS NOT NULL",
@@ -427,13 +479,105 @@ def filter_recalled(
                     n, fp = heads.get(key, (0, ""))
                     if n in delivered and source.status == "active" and source.fingerprint == fp:
                         valid.add(n)
+
+        has_inv = False
+        if has_fetchone:
+            cur.execute("SELECT to_regclass(%s)::text", ("public.derived_memory_invalidations",))
+            inv_reg = cur.fetchone()
+            has_inv = bool(
+                inv_reg
+                and inv_reg[0] in ("derived_memory_invalidations", "public.derived_memory_invalidations")
+            )
+        if has_inv:
+            cur.execute(
+                "SELECT derived_id FROM public.derived_memory_invalidations "
+                "WHERE derived_kind = %s",
+                ("yin_paragraph",),
+            )
+            invalidated_yin_ids = {str(r[0]) for r in (cur.fetchall() or ()) if r and r[0] is not None}
+            if uncited_indices:
+                cur.execute(
+                    "SELECT MAX(created_at) FROM public.derived_memory_invalidations "
+                    "WHERE derived_kind IN ('topic', 'yin_paragraph') OR canonical_qa_id IS NOT NULL"
+                )
+                inv_row = cur.fetchone()
+                if inv_row and inv_row[0] is not None:
+                    latest_inv_at = _to_utc_dt(inv_row[0])
+
+        if uncited_indices and rev_installed and has_fetchone:
+            cur.execute("SELECT to_regclass(%s)::text", ("public.topic_claims",))
+            claims_reg = cur.fetchone()
+            has_claims = bool(claims_reg and claims_reg[0] in ("topic_claims", "public.topic_claims"))
+            if has_claims:
+                cur.execute(
+                    "SELECT COALESCE(BOOL_OR(r.consumed_version IS NULL), FALSE), "
+                    "MAX(COALESCE(c.superseded_at, r.recorded_at)) "
+                    "FROM public.yin_topic_revisions r "
+                    "LEFT JOIN public.topic_claims c "
+                    "ON c.claim_id = r.claim_id AND c.topic_id = r.topic_id "
+                    "WHERE r.revision_kind IN ('retired', 'inactive', 'unsupported', 'missing') "
+                    "AND COALESCE(c.supersede_reason, '') <> 'compacted_duplicate'"
+                )
+            else:
+                cur.execute(
+                    "SELECT COALESCE(BOOL_OR(consumed_version IS NULL), FALSE), MAX(recorded_at) "
+                    "FROM public.yin_topic_revisions "
+                    "WHERE revision_kind IN ('retired', 'inactive', 'unsupported', 'missing')"
+                )
+            ret_row = cur.fetchone()
+            if ret_row:
+                has_pending_ret = bool(ret_row[0])
+                latest_ret_at = _to_utc_dt(ret_row[1])
+
+            if any("<!-- premise:" in (hits[i].get("content") or "") for i in uncited_indices):
+                cur.execute("SELECT to_regclass(%s)::text", ("public.topics",))
+                topics_reg = cur.fetchone()
+                if topics_reg and topics_reg[0] in ("topics", "public.topics"):
+                    sql_parts = [
+                        "SELECT title FROM public.topics WHERE status <> 'active'",
+                        "UNION SELECT t.title FROM public.topics t "
+                        "JOIN public.yin_topic_revisions r ON r.topic_id = t.topic_id "
+                        "WHERE r.consumed_version IS NULL "
+                        "AND r.revision_kind IN ('retired', 'inactive', 'unsupported', 'missing')",
+                    ]
+                    if has_inv:
+                        sql_parts.append(
+                            "UNION SELECT t.title FROM public.topics t "
+                            "JOIN public.derived_memory_invalidations d "
+                            "ON d.derived_kind = 'topic' AND d.derived_id = t.topic_id"
+                        )
+                    cur.execute(" ".join(sql_parts))
+                    invalidated_topic_titles = {
+                        str(r[0]).strip()
+                        for r in (cur.fetchall() or ())
+                        if r and r[0] is not None and str(r[0]).strip()
+                    }
+
+    cutoffs = [ts for ts in (latest_ret_at, latest_inv_at) if ts is not None]
+    stale_cutoff = max(cutoffs) if cutoffs else None
+
     out = []
     for i, hit in enumerate(hits):
-        content = hit.get("content") or ""
-        if (yin_indices is not None and i not in yin_indices) or not references(content):
+        if i not in targeted:
             out.append(hit)
             continue
-        lines = [line for line in content.splitlines() if references(line).issubset(valid)]
-        if any(line.strip() and not line.startswith("#") for line in lines):
-            out.append({**hit, "content": "\n".join(lines)})
+        hid = hit.get("id") if isinstance(hit, dict) else None
+        if hid is not None and str(hid) in invalidated_yin_ids:
+            continue
+        content = hit.get("content") or ""
+        if references(content):
+            lines = [line for line in content.splitlines() if references(line).issubset(valid)]
+            if any(line.strip() and not line.startswith("#") for line in lines):
+                out.append({**hit, "content": "\n".join(lines)})
+            continue
+
+        if invalidated_topic_titles and (_premise_topic_titles(content) & invalidated_topic_titles):
+            continue
+        hit_dt = _to_utc_dt(hit.get("created_at") if isinstance(hit, dict) else None)
+        if stale_cutoff is not None:
+            if hit_dt is not None and hit_dt < stale_cutoff:
+                continue
+            if hit_dt is None and has_pending_ret:
+                continue
+        out.append(hit)
     return out

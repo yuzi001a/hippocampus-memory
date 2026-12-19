@@ -725,13 +725,16 @@ class TopicRecall:
                     if pg:
                         with pg.cursor() as cur:
                             cur.execute(
-                                "SELECT content FROM yin WHERE is_current=true ORDER BY id DESC LIMIT 1"
+                                "SELECT content, created_at, version FROM yin WHERE is_current=true ORDER BY id DESC LIMIT 1"
                             )
                             r = cur.fetchone()
                             if r:
                                 from .yin_revisions import filter_recalled
                                 read_current = True
-                                checked = filter_recalled(pg, [{"content": r[0]}])
+                                checked = filter_recalled(
+                                    pg,
+                                    [{"content": r[0], "created_at": r[1] if len(r) > 1 else None}],
+                                )
                                 yin_text = checked[0]["content"] if checked else ""
             except PrefetchDeadlineExceeded:
                 raise

@@ -250,6 +250,25 @@ def _cleanup_pg_rows(pool: PgPool) -> None:
         cur.execute("DELETE FROM public.observation_notes WHERE version LIKE %s", (_NOTE_PREFIX + "%",))
         cur.execute("DELETE FROM public.yin WHERE version LIKE %s", (_NOTE_PREFIX + "%",))
         cur.execute("DELETE FROM public.yin_paragraphs WHERE yin_version LIKE %s", (_NOTE_PREFIX + "%",))
+        cur.execute("SELECT to_regclass('public.yin_topic_revisions')")
+        if cur.fetchone()[0]:
+            cur.execute(
+                "DELETE FROM public.yin_topic_revisions WHERE topic_id LIKE %s OR topic_id = %s",
+                (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
+            )
+        cur.execute("SELECT to_regclass('public.derived_memory_invalidations')")
+        if cur.fetchone()[0]:
+            cur.execute(
+                "DELETE FROM public.derived_memory_invalidations "
+                "WHERE correction_id LIKE %s OR correction_id LIKE %s "
+                "   OR derived_id LIKE %s OR derived_id = %s",
+                (
+                    f"topic_claim:{_TOPIC_PREFIX}%",
+                    f"topic_claim:{_LEGACY_TOPIC_ID}:%",
+                    _TOPIC_PREFIX + "%",
+                    _LEGACY_TOPIC_ID,
+                ),
+            )
         lease.connection.commit()
 
 

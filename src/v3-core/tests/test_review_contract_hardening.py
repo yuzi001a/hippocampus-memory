@@ -41,7 +41,7 @@ def test_observer_and_topic_v2_unscoped_scope_clause_helpers(monkeypatch):
     assert tv2._qa_unscoped_sql_and(object()) == ""
 
 
-def test_observer_batch_and_tail_queries_apply_unscoped_scope_filter(monkeypatch):
+def test_observer_batch_and_tail_queries_apply_unscoped_scope_filter(monkeypatch, tmp_path: Path):
     executed_sqls: list[str] = []
 
     class _Cur:
@@ -61,12 +61,18 @@ def test_observer_batch_and_tail_queries_apply_unscoped_scope_filter(monkeypatch
 
         def fetchone(self):
             if "SELECT COUNT(*)" in self._sql:
-                return (0, 0, None)
+                return (1, 100, None)
             if "SELECT max(id) FROM qa_pairs" in self._sql or "SELECT COALESCE(MAX(id)" in self._sql:
                 return (0,)
             return None
 
         def fetchall(self):
+            if "SELECT session_id, COUNT(*)" in self._sql:
+                return [("sess_1", 100)]
+            if "AS chars" in self._sql:
+                return [(1, "sess_1", None, "q", "a", 2)]
+            if "SELECT id, session_id, timestamp, question, answer" in self._sql:
+                return [(1, "sess_1", None, "q", "a")]
             return []
 
     class _Pg:
@@ -79,19 +85,6 @@ def test_observer_batch_and_tail_queries_apply_unscoped_scope_filter(monkeypatch
         def close(self):
             pass
 
-    monkeypatch.setattr("v3core.memory_scope.has_table_scope_columns", lambda cur, tbl: True)
-    monkeypatch.setattr(obs, "_load_cursor", lambda cfg: 0)
-    monkeypatch.setattr(obs, "_load_blocked_qa_ids", lambda cfg: [])
-    monkeypatch.setattr(obs, "_get_cfg_pg_conn", lambda cfg: _Pg())
-    monkeypatch.setattr(obs, "_record_eval_state", lambda *a, **k: None)
-
-    obs.maybe_observe(config={"basePath": str(REPO_ROOT), "llm": {"api_key": "k", "provider": "p", "model": "m"}})
-    batch_sqls = [s for s in executed_sqls if "SELECT id, session_id, timestamp, question, answer" in s]
-    assert batch_sqls, "observer batch SELECT not executed"
-    assert "scope IS NULL" in batch_sqls[-1]
-
-    # recall_for_new_session tail path
-    executed_sqls.clear()
     class _Pool:
         class _Lease:
             def __init__(self):
@@ -103,10 +96,33 @@ def test_observer_batch_and_tail_queries_apply_unscoped_scope_filter(monkeypatch
         def lease(self, timeout=5):
             return self._Lease()
 
-    monkeypatch.setattr(obs, "_m03_read_suppression_cursor", lambda cur, kind: SimpleNamespace(degraded=False, ids=frozenset()))
-    monkeypatch.setattr(obs, "_m03_select_note_head", lambda cur, sup: None)
+    monkeypatch.setattr("v3core.memory_scope.has_table_scope_columns", lambda cur, tbl: True)
+    monkeypatch.setattr(obs, "_load_cursor", lambda cfg: 0)
+    monkeypatch.setattr(obs, "_load_blocked_qa_ids", lambda cfg: [])
+    monkeypatch.setattr(obs, "_load_stalled_state", lambda cfg: None)
+    monkeypatch.setattr(obs, "_load_adaptive_batch", lambda cfg: (None, None))
+    monkeypatch.setattr(obs, "_build_pg_dsn", lambda: "host=127.0.0.1")
+    monkeypatch.setattr(obs, "_load_observer_config", lambda: {})
     monkeypatch.setattr(obs, "_recall_candidates", lambda *a, **k: [])
-    obs.recall_for_new_session(config={"basePath": str(REPO_ROOT)}, pool=_Pool())
+
+    obs._observe_worker(
+        {"basePath": str(tmp_path), "batch_size": 1, "debounce_minutes": 0},
+        "host=127.0.0.1",
+        dry_run=True,
+        pool=_Pool(),
+    )
+    batch_sqls = [s for s in executed_sqls if "SELECT id, session_id, timestamp, question, answer" in s]
+    assert batch_sqls, "observer batch SELECT not executed"
+    assert "scope IS NULL" in batch_sqls[-1]
+
+    # recall_for_new_session tail path
+    executed_sqls.clear()
+    monkeypatch.setattr(
+        "v3core.derived_suppression.read_suppression",
+        lambda *a, **k: SimpleNamespace(degraded=False, ids=frozenset()),
+    )
+    monkeypatch.setattr("v3core.derived_suppression.select_note_head", lambda cur, sup: None)
+    obs.recall_for_new_session(config={"basePath": str(tmp_path)}, pool=_Pool())
     tail_sqls = [s for s in executed_sqls if "FROM qa_pairs" in s]
     assert tail_sqls and all("scope IS NULL" in s for s in tail_sqls)
 
@@ -311,8 +327,14 @@ def test_topic_correct_claim_explicit_vs_inherited_evidence(tmp_path: Path, monk
     assert res_exp["success"] is True
     assert res_exp["evidence_provenance"] == "explicit_source_qa"
     assert res_exp["inherited_evidence_qa_ids"] == []
-    ev_inserts = [p for s, p in writes if "INTO public.topic_claim_evidence" in s and p[0] == res_exp["new_claim_id"]]
-    assert ev_inserts == [(res_exp["new_claim_id"], "t_1", 99, "supports")]
+    ev_inserts = [
+        (s, p)
+        for s, p in writes
+        if "INTO public.topic_claim_evidence" in s and p[0] == res_exp["new_claim_id"]
+    ]
+    assert len(ev_inserts) == 1
+    assert "'supports'" in ev_inserts[0][0]
+    assert ev_inserts[0][1] == (res_exp["new_claim_id"], "t_1", 99)
 
     writes.clear()
     res_inh = tc._pg_correct_claim(
@@ -411,6 +433,7 @@ def test_doctor_static_separates_packaged_yaml_from_missing_host(monkeypatch, tm
     (pkg_dir / "plugin.yaml").write_text(yaml_text, encoding="utf-8")
 
     class _FakeDist:
+        version = "4.23.2"
         files = ["v3hermes/plugin.yaml"]
 
         def locate_file(self, f):

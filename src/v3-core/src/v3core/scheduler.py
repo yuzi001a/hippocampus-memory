@@ -62,6 +62,7 @@ class E1Scheduler:
 
     CHECK_INTERVAL = 60  # 秒 — 检查频率
     DEFAULT_PERIOD = 86400  # 秒 — 默认 24h
+    REBUILD_MIN_COOLDOWN_SECONDS = 30
 
     def __init__(
         self,
@@ -74,6 +75,7 @@ class E1Scheduler:
         self._state_dir = Path(state_dir)
         self._callback = callback
         self._event = threading.Event()
+        self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._period = self.DEFAULT_PERIOD  # 可从配置读取
         self._lock_provider = lock_provider  # P0-C: 注入式单飞锁 (None = fail-closed)
@@ -82,11 +84,16 @@ class E1Scheduler:
         self._after_release_callback = after_release_callback
         self.last_tick_outcome: dict | None = None  # 最近一次 tick 结果（health 可读）
 
+    def wake_for_rebuild(self) -> None:
+        """Wake the scheduler loop early for an on-demand derived rebuild."""
+        self._wake_event.set()
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             logger.info("E1Scheduler 已在运行")
             return
         self._event.clear()
+        self._wake_event.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="e1-scheduler")
         self._thread.start()
         logger.info("E1Scheduler 启动 (period=%ds)", self._period)
@@ -97,7 +104,8 @@ class E1Scheduler:
                 self._tick()
             except Exception as e:
                 logger.warning("E1Scheduler tick 异常: %s", _safe_err(e)[:100])
-            self._event.wait(timeout=self.CHECK_INTERVAL)
+            self._wake_event.wait(timeout=self.CHECK_INTERVAL)
+            self._wake_event.clear()
 
     def tick(self) -> dict:
         """单次调度判定（可测试入口）。
@@ -115,6 +123,15 @@ class E1Scheduler:
             elapsed = (now - last_run_outer).total_seconds()
         due = last_run_outer is None or elapsed >= self._period
         if not due:
+            from .derived_dependency import has_pending_derived_rebuild
+
+            pending = has_pending_derived_rebuild(self._state_dir, last_run=last_run_outer)
+            if pending is not None and (elapsed is None or elapsed >= self.REBUILD_MIN_COOLDOWN_SECONDS):
+                outcome = self._run_e1_locked(due_snapshot=last_run_outer)
+                outcome["trigger"] = "derived_rebuild"
+                outcome["rebuild_reason"] = str(pending.get("reason", ""))
+                self.last_tick_outcome = outcome
+                return outcome
             outcome = {"ran": False, "reason": "not_due"}
             self.last_tick_outcome = outcome
             return outcome
@@ -268,6 +285,7 @@ class E1Scheduler:
     def shutdown(self, timeout: float | None = 5.0) -> None:
         """优雅停止调度器，并服从调用方剩余 shutdown deadline。"""
         self._event.set()
+        self._wake_event.set()
         thread = self._thread
         if thread and thread.is_alive() and thread is not threading.current_thread():
             remaining = None if timeout is None else max(0.0, float(timeout))

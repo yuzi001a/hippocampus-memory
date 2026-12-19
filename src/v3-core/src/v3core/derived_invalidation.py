@@ -569,6 +569,29 @@ def discover_affected(pg: Any, qa_ids: list[int]) -> dict[str, list[str]]:
 # ── sidecar writes (own transaction) ──────────────────────────────────────
 
 
+def _insert_invalidation_row(cur: Any, row: dict) -> bool:
+    """Execute the single idempotent sidecar INSERT and return True if inserted."""
+    cur.execute(
+        f"""
+        INSERT INTO {_INVALIDATION_TABLE}
+            ({", ".join(_INVALIDATION_INSERT_COLUMNS)})
+        VALUES
+            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (invalidation_id) DO NOTHING
+        RETURNING invalidation_id
+        """,
+        (
+            row["invalidation_id"], row["correction_id"],
+            row["relation_id"], row["derived_kind"],
+            row["derived_id"], row["source_memory_id"],
+            row["replacement_memory_id"], row["state"],
+            row["reason"], row["canonical_qa_id"],
+            row["input_source_kind"], row["input_source_id"],
+        ),
+    )
+    return cur.fetchone() is not None
+
+
 def _write_invalidations(pg: Any, rows: list[dict]) -> tuple[int, int]:
     """Insert the invalidation rows in ONE own transaction.
 
@@ -596,25 +619,7 @@ def _write_invalidations(pg: Any, rows: list[dict]) -> tuple[int, int]:
             cur.execute("BEGIN")
             try:
                 for row in rows:
-                    cur.execute(
-                        f"""
-                        INSERT INTO {_INVALIDATION_TABLE}
-                            ({", ".join(_INVALIDATION_INSERT_COLUMNS)})
-                        VALUES
-                            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (invalidation_id) DO NOTHING
-                        RETURNING invalidation_id
-                        """,
-                        (
-                            row["invalidation_id"], row["correction_id"],
-                            row["relation_id"], row["derived_kind"],
-                            row["derived_id"], row["source_memory_id"],
-                            row["replacement_memory_id"], row["state"],
-                            row["reason"], row["canonical_qa_id"],
-                            row["input_source_kind"], row["input_source_id"],
-                        ),
-                    )
-                    if cur.fetchone() is not None:
+                    if _insert_invalidation_row(cur, row):
                         inserted += 1
                         if row["state"] == STATE_PENDING_REBUILD:
                             pending += 1
@@ -1170,6 +1175,99 @@ def invalidated_ids(pg: Any, derived_kind: str) -> set:
     return {str(r[0]) for r in rows if r and r[0] is not None}
 
 
+def propagate_topic_claim_invalidations(
+    cur: Any,
+    *,
+    topic_id: str,
+    superseded_claim_id: str,
+    evidence_qa_ids: Any,
+    replacement_claim_id: str = "",
+    reason: str = "",
+) -> int:
+    """Propagate a Topic V2 claim retirement/deletion to linked ``observation_notes``.
+
+    Runs inside the caller's open cursor/transaction using deterministic structural
+    links (``observation_notes.source_qa_range @> qa_id::bigint``). Leaves
+    ``canonical_qa_id`` NULL so unrelated active claims sharing a QA turn are
+    never suppressed. Idempotent via ``invalidation_id`` + ``ON CONFLICT DO NOTHING``.
+    """
+    if str(reason or "").strip() == "compacted_duplicate":
+        return 0
+
+    qids_set: set[int] = set()
+    for raw in (evidence_qa_ids or ()):
+        if isinstance(raw, bool):
+            continue
+        try:
+            qval = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if qval > 0:
+            qids_set.add(qval)
+    qids = sorted(qids_set)
+    if not qids:
+        return 0
+
+    cur.execute("SELECT to_regclass(%s)::text", (_INVALIDATION_TABLE,))
+    inv_reg = cur.fetchone()
+    if not (inv_reg and inv_reg[0] in ("derived_memory_invalidations", _INVALIDATION_TABLE)):
+        return 0
+
+    cur.execute("SELECT to_regclass(%s)::text", (_OBSERVATION_TABLE,))
+    obs_reg = cur.fetchone()
+    if not (obs_reg and obs_reg[0] in ("observation_notes", _OBSERVATION_TABLE)):
+        return 0
+
+    note_to_qa: dict[str, int] = {}
+    for qid in qids:
+        cur.execute(
+            f"SELECT id FROM {_OBSERVATION_TABLE} WHERE source_qa_range @> %s::bigint",
+            (qid,),
+        )
+        for row in cur.fetchall() or ():
+            if row and row[0] is not None:
+                nid = str(row[0])
+                if nid not in note_to_qa:
+                    note_to_qa[nid] = qid
+    if not note_to_qa:
+        return 0
+
+    tid = str(topic_id or "").strip()
+    scid = str(superseded_claim_id or "").strip()
+    rep_cid = str(replacement_claim_id or "").strip()
+    correction_id = f"topic_claim:{tid}:{scid}"
+    state = STATE_PENDING_REBUILD if rep_cid else STATE_STALE
+    source_memory_id = correction_id
+    replacement_memory_id = f"topic_claim:{tid}:{rep_cid}" if rep_cid else None
+    clean_reason = str(reason or "").strip()
+    reason_val = (
+        f"topic_claim_superseded:{clean_reason[:160]}"
+        if clean_reason
+        else "topic_claim_superseded"
+    )
+
+    inserted = 0
+    for nid in sorted(note_to_qa):
+        inv_id = invalidation_id(correction_id, DERIVED_KIND_OBSERVER_NOTE, nid)
+        row = {
+            "invalidation_id": inv_id,
+            "correction_id": correction_id,
+            "relation_id": None,
+            "derived_kind": DERIVED_KIND_OBSERVER_NOTE,
+            "derived_id": nid,
+            "source_memory_id": source_memory_id,
+            "replacement_memory_id": replacement_memory_id,
+            "state": state,
+            "reason": reason_val,
+            "canonical_qa_id": None,
+            "input_source_kind": INPUT_SOURCE_KIND_QA_PAIRS,
+            "input_source_id": str(note_to_qa[nid]),
+        }
+        if _insert_invalidation_row(cur, row):
+            inserted += 1
+    return inserted
+
+
 __all__ = [
     "DERIVED_KIND_TOPIC",
     "DERIVED_KIND_OBSERVER_NOTE",
@@ -1204,6 +1302,7 @@ __all__ = [
     "resolve_source_qa_ids",
     "discover_affected",
     "propagate_correction",
+    "propagate_topic_claim_invalidations",
     "list_invalidations",
     "invalidated_ids",
 ]
