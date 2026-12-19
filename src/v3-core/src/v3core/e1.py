@@ -963,11 +963,13 @@ def synthesize_yin(
     _rev_guards_dict: dict[str, dict[str, Any]] = {}
     _rev_topic_ids: set[str] = set()
     if revisions is not None:
+        _allowed_set = {int(r) for r in (revisions.allowed or ()) if int(r) > 0}
         for (_gtid, _gcid), (_grid, _gfp) in (revisions.guards or {}).items():
-            _rev_guards_dict[f"{_gtid}|{_gcid}"] = {
-                "revision_id": int(_grid),
-                "fingerprint": str(_gfp),
-            }
+            if int(_grid) in _allowed_set:
+                _rev_guards_dict[f"{_gtid}|{_gcid}"] = {
+                    "revision_id": int(_grid),
+                    "fingerprint": str(_gfp),
+                }
             if _gtid:
                 _rev_topic_ids.add(str(_gtid))
         _rev_topic_ids.update(str(t) for t in (revisions.structured_topics or ()) if t)
