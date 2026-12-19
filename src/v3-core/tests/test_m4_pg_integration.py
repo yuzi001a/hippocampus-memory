@@ -440,3 +440,59 @@ def test_sprint2_pg16_scoped_omitted_scope_never_leaks_global_and_health_probes(
         finally:
             pool.shutdown()
             _cleanup(conn)
+
+
+def test_review_pr_a_pg16_unscoped_observer_filter_and_handoff_background():
+    from v3core import observer as obs
+    from v3core import topic_v2 as tv2
+
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _ensure_task_events_ddl(conn)
+        _cleanup(conn)
+        try:
+            proj_a = _PREFIX + "proj_pra"
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=None)
+            r_bg = writer.create(
+                category="preference",
+                title="PR-A 背景偏好",
+                content="背景偏好不应算作任务已完成进展",
+                memory_id=_PREFIX + "pra_bg_mem",
+                provenance={"scope": "project", "project_id": proj_a},
+            )
+            assert r_bg.success is True
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO public.qa_pairs (session_id, question, answer, source_id, scope, project_id) "
+                    "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                    (
+                        _PREFIX + "sess_scoped",
+                        "PR-A 隔离问题",
+                        "PR-A 隔离答案",
+                        f"qa_sync/hermes/{_PREFIX}sess_scoped/ev1",
+                        "project",
+                        proj_a,
+                    ),
+                )
+                scoped_qa_id = int(cur.fetchone()[0])
+                conn.commit()
+
+                obs_and = obs._unscoped_qa_scope_clause(cur)
+                tv2_and = tv2._qa_unscoped_sql_and(cur)
+                assert obs_and == tv2_and and "scope IS NULL" in obs_and
+                cur.execute(f"SELECT COUNT(*) FROM public.qa_pairs WHERE id = %s {obs_and}", (scoped_qa_id,))
+                assert int(cur.fetchone()[0]) == 0
+
+            pkt = build_task_handoff_from_store(
+                pool,
+                task_id=_PREFIX + "pra_missing_task",
+                read_context=ReadContext(project_id=proj_a),
+            )
+            assert pkt.verified_progress == []
+            assert any(b["source_id"] == _PREFIX + "pra_bg_mem" for b in pkt.relevant_background)
+            assert pkt.task_events_status == "empty"
+            assert pkt.task_events_degraded is False
+        finally:
+            pool.shutdown()
+            _cleanup(conn)

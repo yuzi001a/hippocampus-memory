@@ -686,9 +686,21 @@ def handle_v3_health(args: dict, **kw) -> str:
                 try:
                     with _stage_conn() as conn:
                         with conn.cursor() as cur:
-                            cur.execute("SELECT COALESCE(MAX(id), 0) FROM qa_pairs")
+                            from ..memory_scope import has_table_scope_columns, qa_scope_sql_filter, recall_read_context
+                            _obs_scope_and = ""
+                            if recall_read_context(cfg) is None and has_table_scope_columns(cur, "qa_pairs"):
+                                _sc_sql, _ = qa_scope_sql_filter(None)
+                                _obs_scope_and = f" AND {_sc_sql}"
+                            cur.execute(
+                                f"SELECT COALESCE(MAX(id), 0) FROM qa_pairs WHERE TRUE {_obs_scope_and}"
+                                if _obs_scope_and
+                                else "SELECT COALESCE(MAX(id), 0) FROM qa_pairs"
+                            )
                             qa_head_id = int(cur.fetchone()[0])
-                            cur.execute("SELECT COUNT(*) FROM qa_pairs WHERE id > %s", (cur_for_metrics,))
+                            cur.execute(
+                                f"SELECT COUNT(*) FROM qa_pairs WHERE id > %s {_obs_scope_and}",
+                                (cur_for_metrics,),
+                            )
                             backlog = int(cur.fetchone()[0])
                 except Exception as e:
                     metrics_error = _safe_err(e)[:160]
