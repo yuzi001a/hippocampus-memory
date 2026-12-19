@@ -1439,6 +1439,48 @@ class V3Core:
         invalidate = getattr(cache, "invalidate", None)
         if callable(invalidate):
             invalidate()
+        self._identity_block = None
+        self._identity_block_mtime = 0.0
+        self._situation_overview = None
+        self._situation_overview_mtime = 0.0
+
+    def _record_derived_context_status(
+        self,
+        key: str,
+        freshness: Any,
+        *,
+        rebuild_triggered: bool = False,
+    ) -> None:
+        status_map = getattr(self, "_derived_context_status", None)
+        if not isinstance(status_map, dict):
+            status_map = {}
+            self._derived_context_status = status_map
+        status_map[key] = {
+            "stale": bool(getattr(freshness, "stale", False)),
+            "rebuild_needed": bool(getattr(freshness, "rebuild_needed", False)),
+            "reasons": tuple(getattr(freshness, "reasons", ()) or ()),
+            "degraded": bool(getattr(freshness, "degraded", False)),
+            "degraded_reason": str(getattr(freshness, "degraded_reason", "") or ""),
+            "rebuild_triggered": bool(rebuild_triggered),
+        }
+
+    def _request_derived_rebuild_async(self, *, reason: str, topic_id: str = "") -> bool:
+        sched = getattr(self, "_e1_scheduler", None)
+        if sched is None:
+            svc = getattr(self, "e1_service", None)
+            if svc is not None:
+                sched = getattr(svc, "scheduler", None)
+        waker = getattr(sched, "wake_for_rebuild", None)
+        if not callable(waker):
+            return False
+        thread = getattr(sched, "thread", None)
+        if thread is not None and not thread.is_alive():
+            return False
+        try:
+            waker()
+            return True
+        except Exception:
+            return False
 
     def get_status_report(self) -> str:
         """全量状态报告（含调度器状态）"""
@@ -2199,9 +2241,39 @@ class V3Core:
         identity_path = base_path / "identity_block.md"
 
         # 正常路径只读 E1 生成的身份块；mtime 变化时刷新进程内缓存。
+        pg_handle = getattr(self, "_pg_pool", None) or getattr(self, "_pg", None)
         if identity_path.exists():
             try:
                 identity_mtime = identity_path.stat().st_mtime
+                raw_disk = identity_path.read_text(
+                    encoding="utf-8", errors="replace"
+                ).strip()
+                if pg_handle is not None and raw_disk:
+                    from .derived_dependency import check_artifact_freshness, content_sha256
+
+                    freshness = check_artifact_freshness(
+                        pg_handle,
+                        base_path,
+                        "identity_block",
+                        content_sha256_hex=content_sha256(raw_disk),
+                        file_mtime=identity_mtime,
+                    )
+                    if freshness.stale:
+                        self._identity_block = None
+                        self._identity_block_mtime = 0.0
+                        triggered = self._request_derived_rebuild_async(
+                            reason=",".join(freshness.reasons) or "stale_identity_block"
+                        )
+                        self._record_derived_context_status(
+                            "identity_block", freshness, rebuild_triggered=triggered
+                        )
+                        logger.warning(
+                            "身份核心依赖已失效，暂停注入并请求重算 (来源=%s, reasons=%s)",
+                            identity_path.name,
+                            ",".join(freshness.reasons),
+                        )
+                        return ""
+                    self._record_derived_context_status("identity_block", freshness)
                 if (
                     self._identity_block is not None
                     and identity_mtime <= self._identity_block_mtime
@@ -2209,9 +2281,7 @@ class V3Core:
                     # 缓存只可能持有通过校验的成品（见下方写入缓存的唯一位置）。
                     return self._identity_block
 
-                block = identity_path.read_text(
-                    encoding="utf-8", errors="replace"
-                ).strip()
+                block = raw_disk
                 if not block:
                     return ""
 
@@ -2256,6 +2326,24 @@ class V3Core:
 
             latest = yin_files[0]
             text = latest.read_text(encoding="utf-8", errors="replace")
+            if pg_handle is not None and text.strip():
+                try:
+                    from datetime import datetime, timezone
+                    from . import derived_invalidation as _di
+                    from .yin_revisions import filter_recalled
+
+                    yin_mtime = datetime.fromtimestamp(
+                        latest.stat().st_mtime, tz=timezone.utc
+                    )
+                    with _di._lease(pg_handle) as _yconn:
+                        filtered = filter_recalled(
+                            _yconn, [{"content": text, "created_at": yin_mtime}]
+                        )
+                    if not filtered:
+                        return ""
+                    text = str(filtered[0].get("content") or "")
+                except Exception as _yfilt_e:
+                    logger.debug("身份核心 legacy 印过滤跳过: %s", _safe_err(_yfilt_e)[:100])
             # 优先从"我是谁"段落开始截取。
             match = re.search(r'(?:^|\n)\s*#+\s*我是谁[\s\S]*', text)
             block = match.group(0) if match else text
@@ -2334,6 +2422,36 @@ class V3Core:
 
         try:
             situation_mtime = situation_path.stat().st_mtime
+            raw_disk = situation_path.read_text(
+                encoding="utf-8", errors="replace"
+            ).strip()
+            pg_handle = getattr(self, "_pg_pool", None) or getattr(self, "_pg", None)
+            if pg_handle is not None and raw_disk:
+                from .derived_dependency import check_artifact_freshness, content_sha256
+
+                freshness = check_artifact_freshness(
+                    pg_handle,
+                    base_path,
+                    "situation_overview",
+                    content_sha256_hex=content_sha256(raw_disk),
+                    file_mtime=situation_mtime,
+                )
+                if freshness.stale:
+                    self._situation_overview = None
+                    self._situation_overview_mtime = 0.0
+                    triggered = self._request_derived_rebuild_async(
+                        reason=",".join(freshness.reasons) or "stale_situation_overview"
+                    )
+                    self._record_derived_context_status(
+                        "situation_overview", freshness, rebuild_triggered=triggered
+                    )
+                    logger.warning(
+                        "系统态势总览依赖已失效，暂停注入并请求重算 (来源=%s, reasons=%s)",
+                        situation_path.name,
+                        ",".join(freshness.reasons),
+                    )
+                    return ""
+                self._record_derived_context_status("situation_overview", freshness)
             # mtime 未变 → 直接返回进程内缓存（毫秒级）
             # 缓存只可能持有通过校验的成品（见下方写入缓存的唯一位置）。
             if (
@@ -2342,9 +2460,7 @@ class V3Core:
             ):
                 return self._situation_overview
 
-            block = situation_path.read_text(
-                encoding="utf-8", errors="replace"
-            ).strip()
+            block = raw_disk
             if not block:
                 return ""
 

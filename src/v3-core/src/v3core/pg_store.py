@@ -1286,7 +1286,7 @@ class PgEmbedStore:
                     # the row set, order and cosine are unchanged).
                     sql = (
                         "SELECT yin_version, section, content, "
-                        "1 - (embedding <=> %s::vector) AS cosine, id "
+                        "1 - (embedding <=> %s::vector) AS cosine, id, created_at "
                         "FROM yin_paragraphs WHERE embedding IS NOT NULL "
                     )
                     params = [emb_str, emb_str]
@@ -1296,7 +1296,7 @@ class PgEmbedStore:
                 elif pool_role:
                     sql = (
                         "SELECT version, COALESCE(links->>'title', ''), content, "
-                        "1 - (embedding <=> %s::vector) AS cosine "
+                        "1 - (embedding <=> %s::vector) AS cosine, id "
                         "FROM observation_notes WHERE embedding IS NOT NULL "
                     )
                     params = [emb_str, emb_str]
@@ -1305,13 +1305,13 @@ class PgEmbedStore:
                     exact_table = "observation_notes"
                 else:
                     sql = (
-                        "SELECT source_id, title, content, cosine, is_yin FROM ("
+                        "SELECT source_id, title, content, cosine, is_yin, id, created_at FROM ("
                         "SELECT yin_version AS source_id, section AS title, content, "
-                        "1 - (embedding <=> %s::vector) AS cosine, TRUE AS is_yin "
+                        "1 - (embedding <=> %s::vector) AS cosine, TRUE AS is_yin, id, created_at "
                         "FROM yin_paragraphs WHERE embedding IS NOT NULL "
                         "UNION ALL "
                         "SELECT version AS source_id, COALESCE(links->>'title', ''), content, "
-                        "1 - (embedding <=> %s::vector) AS cosine, FALSE AS is_yin "
+                        "1 - (embedding <=> %s::vector) AS cosine, FALSE AS is_yin, id, created_at "
                         "FROM observation_notes WHERE embedding IS NOT NULL"
                         ") effective ORDER BY cosine DESC LIMIT %s"
                     )
@@ -1324,9 +1324,30 @@ class PgEmbedStore:
                 else:
                     cur.execute(sql, params)
                     rows = cur.fetchall()
+                suppressed_notes: frozenset[str] = frozenset()
+                if pool_role != "yin_segment" and callable(getattr(cur, "fetchone", None)):
+                    from .derived_suppression import (
+                        DERIVED_KIND_OBSERVER_NOTE,
+                        log_degraded,
+                        read_suppression_cursor,
+                        table_installed,
+                    )
+
+                    if table_installed(cur):
+                        note_sup = read_suppression_cursor(cur, DERIVED_KIND_OBSERVER_NOTE)
+                        log_degraded(note_sup, "pg_store.search_effective notes", logger)
+                        suppressed_notes = note_sup.ids
                 out = []
                 yin_indices = set()
                 for r in rows:
+                    is_yin_row = (
+                        pool_role == "yin_segment"
+                        or (not pool_role and len(r) > 4 and bool(r[4]))
+                    )
+                    if not is_yin_row:
+                        note_id = r[5] if (not pool_role and len(r) > 5) else (r[4] if (pool_role and len(r) > 4) else None)
+                        if note_id is not None and str(note_id) in suppressed_notes:
+                            continue
                     item = {
                         "source_id": r[0],
                         "title": r[1],
@@ -1338,8 +1359,14 @@ class PgEmbedStore:
                     if pool_role == "yin_segment":
                         if len(r) > 4:
                             item["id"] = r[4]
+                        if len(r) > 5 and r[5] is not None:
+                            item["created_at"] = r[5].isoformat() if hasattr(r[5], "isoformat") else str(r[5])
                         yin_indices.add(len(out))
                     elif not pool_role and len(r) > 4 and r[4]:
+                        if len(r) > 5:
+                            item["id"] = r[5]
+                        if len(r) > 6 and r[6] is not None:
+                            item["created_at"] = r[6].isoformat() if hasattr(r[6], "isoformat") else str(r[6])
                         yin_indices.add(len(out))
                     out.append(item)
                 if yin_indices:

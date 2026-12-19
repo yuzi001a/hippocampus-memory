@@ -1569,3 +1569,222 @@ def test_pg_frozen_profile_retirement_revokes_old_citations_and_hides_previews(
         with pg_pool.lease() as lease, rev.transaction(lease.connection) as cur:
             cur.execute("DELETE FROM yin_topic_revisions WHERE topic_id = ANY(%s)", (tids,))
             cur.execute("DELETE FROM topics WHERE topic_id = ANY(%s)", (tids,))
+
+
+def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_context(
+    pg_pool, tmp_path, monkeypatch,
+):
+    """PR-B E2E on real PG16: claim correction propagates to all derived layers
+    and leaves ZERO superseded tokens in the next-turn delivered context before
+    and after on-demand E1 rebuild.
+    """
+    from v3core import V3Core, topic_v2 as tv, yin_revisions as rev
+    from v3core.derived_dependency import has_pending_derived_rebuild
+    from v3core.injector import MemoryInjector
+    from v3core.recall_pool import recall_pool
+    from v3core.tools.topic_correct import handle_v3_topic_correct
+    from v3core.topic_recall import TopicRecall
+    from v3core.yin_pool import search_yin
+
+    cfg = _test_pg_dict_config(tmp_path)
+    cfg.setdefault("embed", {})["dim"] = 1024
+    old_token = "PRB_OLD_PORT_9101"
+    new_token = "PRB_NEW_PORT_9202"
+    tid = "t_prb_e2e_1"
+    sess_id = "prb_e2e_sess"
+    emb_fn = _make_1024d_embed_fn()
+    q_vec = emb_fn(f"定时任务端口 {old_token} {new_token}")
+    vec_literal = "[" + ",".join(str(x) for x in q_vec) + "]"
+
+    base_ts = datetime.now(timezone.utc) - timedelta(hours=2)
+    qid = _insert_qa(
+        pg_pool,
+        source_id=f"qa_sync/oepg/{sess_id}/evt1",
+        session_id=sess_id,
+        turn_id=1,
+        question=f"目前定时任务端口是 {old_token}",
+        answer=f"已记录定时任务端口为 {old_token}。",
+        ts=base_ts,
+    )
+
+    dossier = tv.TopicDossier(
+        topic_id=tid,
+        title="PRB端口配置",
+        summary=f"定时任务端口 {old_token}",
+        current_claims=[
+            tv.TopicClaim(
+                claim_id="c_prb_old",
+                text=f"定时任务使用端口 {old_token}",
+                kind="decision",
+                evidence_qa_ids=[qid],
+                updated_at=base_ts.isoformat(),
+            )
+        ],
+        keywords=["PRB", old_token],
+        last_evidence_qa_id=qid,
+        last_evidence_at=base_ts.isoformat(),
+        embedding=q_vec,
+        embed_model="",
+        status="active",
+    )
+
+    note_id: int | None = None
+    yin_para_id: int | None = None
+
+    try:
+        with pg_pool.lease() as lease, rev.transaction(lease.connection) as cur:
+            cur.execute(
+                "INSERT INTO public.topics(topic_id, title, summary, body, keywords, embedding, status, created_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s::vector, 'active', %s, %s) "
+                "ON CONFLICT (topic_id) DO UPDATE SET title=EXCLUDED.title, summary=EXCLUDED.summary, "
+                "body=EXCLUDED.body, embedding=EXCLUDED.embedding, status='active'",
+                (tid, dossier.title, dossier.summary, dossier.render_current_body(include_header=True),
+                 dossier.keywords, vec_literal, base_ts, base_ts),
+            )
+            tv._sync_dossiers_to_pg_claims(cur, [dossier])
+            cur.execute(
+                "INSERT INTO public.observation_notes(version, content, source_qa_range, embedding, created_at) "
+                "VALUES (%s, %s, %s::int8range, %s::vector, %s) RETURNING id",
+                ("v_prb_1", f"观察者印：当前定时任务使用 {old_token}。", f"[{qid},{qid + 1})", vec_literal, base_ts),
+            )
+            note_id = int(cur.fetchone()[0])
+
+        phase = {"rebuilt": False}
+
+        def _chat(self, system, messages, **kwargs):
+            if system == e1_mod.IDENTITY_SHORT_PROMPT:
+                if not phase["rebuilt"]:
+                    return f"我是身份核心，当前定时任务运行在 {old_token}。"
+                return f"我是身份核心，当前定时任务已更正为 {new_token}。"
+            if system == e1_mod.SITUATION_OVERVIEW_PROMPT:
+                if not phase["rebuilt"]:
+                    return f"## 活跃主题\n- 端口配置使用 {old_token}。\n\n## 当前关注与待办\n- 无。\n\n## 状态速记\n- 正常。"
+                return f"## 活跃主题\n- 端口配置已更新为 {new_token}。\n\n## 当前关注与待办\n- 无。\n\n## 状态速记\n- 已更新。"
+            if not phase["rebuilt"]:
+                return f"## 怎么判断\n- 定时任务端口 {old_token}【依据:R{{ref_id}}】".replace(
+                    "{{ref_id}}", str(_revision_rows(pg_pool)[-1][0])
+                )
+            rows_now = _revision_rows(pg_pool)
+            return f"## 怎么判断\n- 定时任务端口已更正为 {new_token}【依据:R{rows_now[-1][0]}】"
+
+        monkeypatch.setattr(e1_mod.LLMClient, "chat", _chat)
+        monkeypatch.setattr(
+            "v3core.embedding.call_embedding",
+            lambda text, embed_cfg, **kw: q_vec,
+        )
+        monkeypatch.setattr(
+            "v3core.embedding.safe_embed_cfg",
+            lambda c: {"model": "test", "dim": 1024, "endpoint": "http://127.0.0.1:1", "_fingerprint": "fp_test"},
+        )
+
+        # Build initial E1 artifacts (before correction)
+        assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+        with pg_pool.lease() as lease, rev.transaction(lease.connection) as cur:
+            cur.execute(
+                "INSERT INTO public.yin_paragraphs(yin_version, section, content, embedding, created_at) "
+                "VALUES (%s, %s, %s, %s::vector, %s) RETURNING id",
+                ("y_prb_legacy", "怎么判断", f"旧印段落记录：{old_token}", vec_literal, base_ts),
+            )
+            yin_para_id = int(cur.fetchone()[0])
+
+        assert old_token in (tmp_path / "identity_block.md").read_text(encoding="utf-8")
+        assert old_token in (tmp_path / "situation_overview.md").read_text(encoding="utf-8")
+
+        # Execute correction via v3_topic_correct(action="correct_claim")
+        res = json.loads(
+            handle_v3_topic_correct(
+                {
+                    "action": "correct_claim",
+                    "topic_id": tid,
+                    "claim_id": "c_prb_old",
+                    "new_claim_text": f"定时任务使用端口 {new_token}",
+                    "reason": "user_misstatement_correction",
+                },
+                effective_config=cfg,
+                pool=pg_pool,
+                runtime_context=True,
+                embed_fn=emb_fn,
+            )
+        )
+        assert res["success"] is True, res
+        assert has_pending_derived_rebuild(tmp_path) is not None
+
+        # Verify sidecar recorded observer_note invalidation with canonical_qa_id IS NULL
+        with pg_pool.lease() as lease, lease.connection.cursor() as cur:
+            cur.execute(
+                "SELECT derived_id, canonical_qa_id FROM public.derived_memory_invalidations "
+                "WHERE derived_kind = 'observer_note' AND derived_id = %s",
+                (str(note_id),),
+            )
+            inv_row = cur.fetchone()
+            assert inv_row is not None and inv_row[1] is None
+
+        # Historical rows and files remain physically intact
+        assert old_token in (tmp_path / "identity_block.md").read_text(encoding="utf-8")
+        assert old_token in (tmp_path / "situation_overview.md").read_text(encoding="utf-8")
+
+        # Next-turn delivered context BEFORE rebuild must contain ZERO old_token
+        core = V3Core.__new__(V3Core)
+        core.config = cfg
+        core._pg_pool = pg_pool
+        core._pg = PgEmbedStore(cfg, pool=pg_pool)
+        core._identity_block = None
+        core._identity_block_mtime = 0.0
+        core._situation_overview = None
+        core._situation_overview_mtime = 0.0
+        core._e1_scheduler = None
+        core._session_contexts = {}
+        core._topic_recall = TopicRecall(cfg, pool=pg_pool)
+        core.prefetch_to_context_block = lambda *a, **kw: ""
+
+        assert core._compress_yin_to_identity() == ""
+        assert core._read_situation_overview() == ""
+
+        injector = MemoryInjector(core, strategy="identity_first")
+        delivered_before = injector.build_context(f"定时任务端口 {old_token}", session_id="")
+        assert old_token not in delivered_before
+
+        rp_hits, _ = recall_pool(
+            f"定时任务端口 {old_token}",
+            pg=pg_pool,
+            include_keyword=False,
+            include_card_vector=False,
+            include_message_vector=False,
+            include_effective=False,
+            include_topic=True,
+            include_yin=True,
+            include_notes=True,
+            core=core,
+            config=cfg,
+            limit=10,
+        )
+        assert not any(old_token in (h.content or "") for h in rp_hits)
+
+        with pg_pool.lease() as lease:
+            yin_hits = search_yin(q_vec, keyword=old_token, pg=lease.connection, limit=5)
+            assert not any(old_token in (h.get("content") or "") for h in yin_hits)
+
+        obs_recall = observer_mod.recall_for_new_session(
+            config=cfg, session_id=sess_id, pool=pg_pool
+        )
+        assert obs_recall is None or old_token not in json.dumps(obs_recall, ensure_ascii=False)
+
+        # On-demand E1 rebuild restores fresh identity/situation with new_token and ZERO old_token
+        phase["rebuilt"] = True
+        assert "E1 完成" in e1_mod.synthesize_yin(cfg, pool=pg_pool)
+        assert has_pending_derived_rebuild(tmp_path) is None
+        delivered_after = injector.build_context(f"定时任务端口 {new_token}", session_id="")
+        assert new_token in delivered_after
+        assert old_token not in delivered_after
+    finally:
+        with pg_pool.lease() as lease, rev.transaction(lease.connection) as cur:
+            cur.execute("DELETE FROM public.derived_memory_invalidations WHERE derived_id = ANY(%s)", ([str(note_id or ""), tid],))
+            cur.execute("DELETE FROM public.yin_topic_revisions WHERE topic_id = %s", (tid,))
+            cur.execute("DELETE FROM public.topic_claim_evidence WHERE topic_id = %s", (tid,))
+            cur.execute("DELETE FROM public.topic_claims WHERE topic_id = %s", (tid,))
+            cur.execute("DELETE FROM public.topics WHERE topic_id = %s", (tid,))
+            if note_id is not None:
+                cur.execute("DELETE FROM public.observation_notes WHERE id = %s", (note_id,))
+            if yin_para_id is not None:
+                cur.execute("DELETE FROM public.yin_paragraphs WHERE id = %s", (yin_para_id,))
+            cur.execute("DELETE FROM public.qa_pairs WHERE id = %s", (qid,))

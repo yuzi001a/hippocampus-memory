@@ -150,6 +150,7 @@ class MemoryInjector:
         # M03: last first-round recall saw a degraded (unreadable) invalidation
         # sidecar — surfaced for observability, never used to change behaviour.
         self.last_suppression_degraded: bool = False
+        self.last_derived_context_status: dict[str, Any] = {}
 
     def _get_session_context(self, session_id: str, *, create: bool = True):
         """Return a real Core-owned Context, or None for legacy fake cores."""
@@ -699,8 +700,17 @@ class MemoryInjector:
         except Exception as e:
             logger.warning("态势总览获取失败: %s", e)
             return ""
+        status_map = getattr(self._core, "_derived_context_status", None)
+        if isinstance(status_map, dict) and "situation_overview" in status_map:
+            self.last_derived_context_status["situation_overview"] = dict(
+                status_map["situation_overview"]
+            )
 
         if not block:
+            if context is not None:
+                context.injection_dedupe.pop("situation", None)
+            else:
+                self._last_situation_injected = ""
             return ""
         if context is not None:
             if block == context.injection_dedupe.get("situation", ""):
@@ -722,8 +732,17 @@ class MemoryInjector:
         except Exception as e:
             logger.warning("身份锚点获取失败: %s", e)
             return ""
+        status_map = getattr(self._core, "_derived_context_status", None)
+        if isinstance(status_map, dict) and "identity_block" in status_map:
+            self.last_derived_context_status["identity_block"] = dict(
+                status_map["identity_block"]
+            )
 
         if not block:
+            if context is not None:
+                context.injection_dedupe.pop("identity", None)
+            else:
+                self._last_identity_injected = ""
             return ""
         if context is not None:
             if block == context.injection_dedupe.get("identity", ""):

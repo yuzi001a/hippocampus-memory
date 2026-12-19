@@ -839,6 +839,17 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
         _pg_tx_exec(pg, _commit_claim_fix)
         if legacy is not None:
             save_dossiers(dossiers_path, legacy)
+        if state_dir is not None:
+            try:
+                from ..derived_dependency import request_derived_rebuild
+
+                request_derived_rebuild(
+                    Path(state_dir),
+                    reason="topic_correct_claim",
+                    topic_id=topic_id,
+                )
+            except Exception:
+                pass
 
         return {
             "success": True,
@@ -848,6 +859,7 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
             "new_claim_id": new_claim.claim_id if new_claim is not None else "",
             "evidence_provenance": evidence_provenance,
             "inherited_evidence_qa_ids": reported_inherited,
+            "derived_rebuild_requested": True,
             "message": f"已更正主题 '{dossier.title}' 的 claim",
         }
 
@@ -1149,16 +1161,42 @@ def _pg_delete(args: dict, *, pg, state_dir) -> dict:
                 return None
             title = str(trow[0] or "")
             entry_count = 0
+            linked_qas: set[int] = set()
             if _pg_table_exists(cur, "public.topic_entries"):
+                cur.execute(
+                    "SELECT DISTINCT source_qa_id FROM public.topic_entries "
+                    "WHERE topic_id = %s AND source_qa_id IS NOT NULL",
+                    (topic_id,),
+                )
+                for row in cur.fetchall() or ():
+                    if row and row[0] is not None:
+                        linked_qas.add(int(row[0]))
                 cur.execute("SELECT COUNT(*) FROM public.topic_entries WHERE topic_id = %s", (topic_id,))
                 entry_count = int((cur.fetchone() or (0,))[0] or 0)
                 cur.execute("DELETE FROM public.topic_entries WHERE topic_id = %s", (topic_id,))
             if legacy is None:
+                cur.execute(
+                    "SELECT DISTINCT qa_id FROM public.topic_claim_evidence WHERE topic_id = %s",
+                    (topic_id,),
+                )
+                for row in cur.fetchall() or ():
+                    if row and row[0] is not None:
+                        linked_qas.add(int(row[0]))
                 cur.execute("DELETE FROM public.topic_claim_evidence WHERE topic_id = %s", (topic_id,))
                 cur.execute("DELETE FROM public.topic_claims WHERE topic_id = %s", (topic_id,))
             cur.execute("DELETE FROM public.topics WHERE topic_id = %s", (topic_id,))
+            from ..derived_invalidation import propagate_topic_claim_invalidations
             from ..yin_revisions import record_changes
             record_changes(cur, [topic_id])
+            if linked_qas:
+                propagate_topic_claim_invalidations(
+                    cur,
+                    topic_id=topic_id,
+                    superseded_claim_id=f"deleted_topic:{topic_id}",
+                    evidence_qa_ids=sorted(linked_qas),
+                    replacement_claim_id="",
+                    reason="topic_deleted",
+                )
             return title, entry_count, legacy
 
         deleted = _pg_tx_exec(pg, _commit_delete)
@@ -1167,6 +1205,17 @@ def _pg_delete(args: dict, *, pg, state_dir) -> dict:
         legacy = deleted[2]
         if legacy is not None and any(d.topic_id == topic_id for d in legacy):
             save_dossiers(dossiers_path, [d for d in legacy if d.topic_id != topic_id])
+        if state_dir is not None:
+            try:
+                from ..derived_dependency import request_derived_rebuild
+
+                request_derived_rebuild(
+                    Path(state_dir),
+                    reason="topic_deleted",
+                    topic_id=topic_id,
+                )
+            except Exception:
+                pass
         return {
             "success": True,
             "engine": "pg_topic_v2",
@@ -1233,6 +1282,13 @@ def handle_v3_topic_correct(args: dict, **kw) -> str:
             result = handler(args)
             if result.get("success"):
                 _notify_recall_invalidation(core)
+                if action in ("correct_claim", "delete", "merge") and core is not None:
+                    req_rebuild = getattr(core, "_request_derived_rebuild_async", None)
+                    if callable(req_rebuild):
+                        try:
+                            req_rebuild(reason=f"topic_{action}", topic_id=topic_id)
+                        except Exception:
+                            pass
             return json.dumps(result, ensure_ascii=False)
         except _TopicWriteBusy as e:
             return json.dumps({

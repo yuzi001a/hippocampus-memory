@@ -2111,6 +2111,30 @@ class _PoolPgConnection:
         return getattr(self._raw_conn, name)
 
 
+def _filter_candidate_topics_by_invalidation(
+    cur: Any, candidates: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Drop invalidated topics from Observer's candidate list on an open cursor."""
+    if not candidates:
+        return candidates
+    try:
+        from .derived_suppression import (
+            DERIVED_KIND_TOPIC,
+            log_degraded,
+            read_suppression_cursor,
+            suppress_topic_candidates,
+            table_installed,
+        )
+
+        if not table_installed(cur):
+            return candidates
+        sup = read_suppression_cursor(cur, DERIVED_KIND_TOPIC)
+        log_degraded(sup, "observer candidate topics", logger)
+        return suppress_topic_candidates(candidates, sup)
+    except Exception:
+        return candidates
+
+
 def _recall_candidates(
     qa_text: str,
     cfg: dict[str, Any],
@@ -2158,6 +2182,7 @@ def _recall_candidates(
                     sim = float(cosine or 0)
                     if sim >= threshold:
                         out.append({"topic_id": tid, "title": title or "", "body": strip_topic_v2_header(body or ""), "sim": round(sim, 4)})
+                out = _filter_candidate_topics_by_invalidation(cur, out)
             return out
 
         if pool is not None:
@@ -2175,6 +2200,7 @@ def _recall_candidates(
                         sim = float(cosine or 0)
                         if sim >= threshold:
                             out.append({"topic_id": tid, "title": title or "", "body": strip_topic_v2_header(body or ""), "sim": round(sim, 4)})
+                    out = _filter_candidate_topics_by_invalidation(cur, out)
             finally:
                 lease.close()
             return out
@@ -2218,6 +2244,7 @@ def _recall_candidates(
                     sim = float(cosine or 0)
                     if sim >= threshold:
                         out.append({"topic_id": tid, "title": title or "", "body": strip_topic_v2_header(body or ""), "sim": round(sim, 4)})
+                out = _filter_candidate_topics_by_invalidation(cur, out)
         finally:
             conn.close()
         return out
@@ -3042,6 +3069,51 @@ def _load_identity_layer(cfg: dict[str, Any] | None = None) -> str:
             "observer: 读人格层失败 (兜底空字符串): %s", _safe_err(e)[:100]
         )
         return ""
+
+
+def _filter_identity_layer_for_observer(
+    raw: str,
+    *,
+    pg: Any = None,
+    cfg: dict[str, Any] | None = None,
+) -> str:
+    """Filter invalidated Yin assertions out of ``_load_identity_layer`` output.
+
+    Fail-open on DB/filesystem errors so Observer never aborts when PG is absent.
+    """
+    if not raw or pg is None:
+        return raw
+    try:
+        from .card_store import DeepStore
+        from .yin_revisions import filter_recalled
+
+        mtime_dt: datetime | None = None
+        try:
+            store = DeepStore(cfg if isinstance(cfg, dict) else None)
+            y_dir = store.base / "y"
+            if y_dir.exists():
+                y_files = sorted(y_dir.glob("y_*.md"), reverse=True)
+                if y_files:
+                    mtime_dt = datetime.fromtimestamp(
+                        y_files[0].stat().st_mtime, tz=timezone.utc
+                    )
+        except Exception:
+            mtime_dt = None
+
+        conn = pg._connect() if hasattr(pg, "_connect") else pg
+        hit = {"content": raw}
+        if mtime_dt is not None:
+            hit["created_at"] = mtime_dt
+        filtered = filter_recalled(conn, [hit])
+        if not filtered:
+            return ""
+        return str(filtered[0].get("content") or "")
+    except Exception as exc:
+        logger.warning(
+            "observer: 过滤人格层失效主张失败 (fail-open): %s",
+            _safe_err(exc)[:120],
+        )
+        return raw
 
 
 def _load_recent_snapshots(
@@ -4398,14 +4470,27 @@ def _observe_worker(
         # 2. 读上一版笔记：只取观察者链当前链头，不能让历史 compressed 行越过更新的 v*。
         try:
             notes_table_sql = _safe_notes_table(notes_table)
+            prev = None
             with pg.cursor() as cur:
-                cur.execute(
-                    f"SELECT id, version, content, source_qa_range, links, created_at "
-                    f"FROM {notes_table_sql} "
-                    "WHERE version LIKE 'v%' "
-                    "ORDER BY id DESC LIMIT 1"
+                from .derived_suppression import (
+                    log_degraded as _obs_log_degraded,
+                    select_admissible_observer_note as _obs_select_note,
+                    table_installed as _obs_inv_table_installed,
                 )
-                prev = cur.fetchone()
+
+                if _obs_inv_table_installed(cur):
+                    prev, _prev_sup = _obs_select_note(cur, notes_table=notes_table_sql)
+                    _obs_log_degraded(_prev_sup, "observer previous note", logger)
+                    if prev is None:
+                        logger.info("observer: 既有观察者印已全部失效或为空，跳过前序注入")
+                else:
+                    cur.execute(
+                        f"SELECT id, version, content, source_qa_range, links, created_at "
+                        f"FROM {notes_table_sql} "
+                        "WHERE version LIKE 'v%' "
+                        "ORDER BY id DESC LIMIT 1"
+                    )
+                    prev = cur.fetchone()
             prev_id: int | None = None
             prev_text: str = ""
             prev_version: str = ""
@@ -4695,7 +4780,9 @@ def _observe_worker(
         # — 主链路不再调 _load_recent_snapshots, 不再创建任何 _snapshot_text 局部
         # 变量传给默认 _observer_prompt。snapshot_text 形参仅在自定义 prompt format
         # 路径保留 (旧兼容占位符必须能替换, 值固定空字符串, 不注入历史快照来源)。
-        _identity_layer = _load_identity_layer(cfg)
+        _identity_layer = _filter_identity_layer_for_observer(
+            _load_identity_layer(cfg), pg=pg, cfg=cfg
+        )
         # v4 第二轮: 不再传 snapshot_text 给默认 _observer_prompt — 形参仅作旧调用
         # 兼容保留, 函数体不消费, 注入会徒增 token 风险。下一轮读取的是上一轮单份
         # 快照 (prev_text, 来自最新一条 observation_notes.content), 7 天全文不再

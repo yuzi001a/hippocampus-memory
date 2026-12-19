@@ -630,6 +630,9 @@ def synthesize_yin(
     _has_last_e1 = last_e1.year > 1970 or (last_e1.year == 1970 and last_e1.month > 1)
     pg_topics_text = "(本次无新卡片)"
     pg_topic_count = 0
+    _deps_max_rev_id = 0
+    _deps_inv_count = 0
+    _deps_inv_at = ""
     try:
         _pg = _get_cfg_pg_conn_compat(cfg, pool)
         if _pg is None and _pg_target_configured(cfg, pool) and not dry_run and sim_now is None:
@@ -647,6 +650,14 @@ def synthesize_yin(
                         logger.warning("[e1] 主题修订读取失败: %s", type(exc).__name__)
                         return "E1 合成失败: 主题修订读取失败，保留上次进度"
                 with _pg.cursor() as _cur:
+                    from .derived_dependency import (
+                        read_pg_invalidation_watermark as _e1_inv_watermark,
+                        read_pg_max_revision_id as _e1_max_rev_id,
+                    )
+                    from .derived_suppression import table_installed as _e1_inv_installed
+
+                    _deps_max_rev_id = _e1_max_rev_id(_cur)
+                    _deps_inv_count, _deps_inv_at = _e1_inv_watermark(_cur)
                     # 全量 active topic 卡（生产实测 557 张 / 370KB, M3 44s 处理完成）
                     # 首次全量读，后续只读上次 E1 之后新增的 topic（增量织入）
                     _sql = """
@@ -655,6 +666,12 @@ def synthesize_yin(
                         WHERE status = 'active' AND body IS NOT NULL AND length(body) > 50
                           AND NOT starts_with(topic_id, %s)
                     """
+                    if _e1_inv_installed(_cur):
+                        _sql += (
+                            " AND NOT EXISTS ("
+                            "SELECT 1 FROM public.derived_memory_invalidations d "
+                            "WHERE d.derived_kind = 'topic' AND d.derived_id = topics.topic_id)"
+                        )
                     _params: list[Any] = [LEGACY_PROFILE_PREFIX]
                     # Windows: 不能用 last_e1.timestamp() > 0 判定——fromtimestamp(0).timestamp() 抛 OSError
                     if revisions and revisions.structured_topics:
@@ -749,24 +766,38 @@ def synthesize_yin(
         if _pg_obs is not None:
             try:
                 with _pg_obs.cursor() as _cur:
-                    # 2026-08-24 G1A-R: 参数化查询时 LIKE 通配符 % 必须写成 %%
-                    # (psycopg2 把裸 % 当格式占位符; 项目先例见 _select_latest_observer_note)
-                    _obs_sql = (
-                        "SELECT content FROM observation_notes "
-                        "WHERE version LIKE 'v%' "
-                        + ("AND created_at <= %s " if sim_now is not None else "")  # 回放不偷看未来印
-                        + "ORDER BY id DESC LIMIT 1"
+                    from .derived_suppression import (
+                        log_degraded as _e1_obs_log_degraded,
+                        select_admissible_observer_note as _e1_select_obs_note,
+                        table_installed as _e1_obs_inv_installed,
                     )
-                    _obs_params = None if sim_now is None else (sim_now,)
-                    if _obs_params:
-                        _cur.execute(_obs_sql.replace("version LIKE 'v%'", "version LIKE 'v%%'"), _obs_params)
+
+                    if _e1_obs_inv_installed(_cur):
+                        _obs_row, _obs_sup = _e1_select_obs_note(
+                            _cur, notes_table="observation_notes", created_at_le=sim_now
+                        )
+                        _e1_obs_log_degraded(_obs_sup, "e1 observer note input", logger)
+                        if _obs_row and _obs_row[2]:
+                            observer_note_text = _obs_row[2]
                     else:
-                        _cur.execute(_obs_sql)
-                    _row = _cur.fetchone()
-                    if _row and _row[0]:
-                        _note = _row[0]
-                        # 2026-08-09: 去掉 [:4000] 截断 — 观察者印全文喂入 (用户红线: 禁止默认截断)
-                        observer_note_text = _note
+                        # 2026-08-24 G1A-R: 参数化查询时 LIKE 通配符 % 必须写成 %%
+                        # (psycopg2 把裸 % 当格式占位符; 项目先例见 _select_latest_observer_note)
+                        _obs_sql = (
+                            "SELECT content FROM observation_notes "
+                            "WHERE version LIKE 'v%' "
+                            + ("AND created_at <= %s " if sim_now is not None else "")  # 回放不偷看未来印
+                            + "ORDER BY id DESC LIMIT 1"
+                        )
+                        _obs_params = None if sim_now is None else (sim_now,)
+                        if _obs_params:
+                            _cur.execute(_obs_sql.replace("version LIKE 'v%'", "version LIKE 'v%%'"), _obs_params)
+                        else:
+                            _cur.execute(_obs_sql)
+                        _row = _cur.fetchone()
+                        if _row and _row[0]:
+                            _note = _row[0]
+                            # 2026-08-09: 去掉 [:4000] 截断 — 观察者印全文喂入 (用户红线: 禁止默认截断)
+                            observer_note_text = _note
             finally:
                 try:
                     _pg_obs.close()
@@ -928,6 +959,19 @@ def synthesize_yin(
     except Exception as e:
         return f"E1 写文件失败: {_safe_err(e)}"
 
+    _cited_rev_ids = sorted(yin_revisions.references(y_content))
+    _rev_guards_dict: dict[str, dict[str, Any]] = {}
+    _rev_topic_ids: set[str] = set()
+    if revisions is not None:
+        for (_gtid, _gcid), (_grid, _gfp) in (revisions.guards or {}).items():
+            _rev_guards_dict[f"{_gtid}|{_gcid}"] = {
+                "revision_id": int(_grid),
+                "fingerprint": str(_gfp),
+            }
+            if _gtid:
+                _rev_topic_ids.add(str(_gtid))
+        _rev_topic_ids.update(str(t) for t in (revisions.structured_topics or ()) if t)
+
     # ── 写时生成身份短板 ──
     # 印已成功写文件并尝试 PG 双写；身份提炼失败不能回滚或阻塞 E1 主流程。
     identity_block_state: str | None = None
@@ -1046,6 +1090,25 @@ def synthesize_yin(
                 identity_tmp_path.unlink()
         identity_block_state = "ready"
         identity_block_reason = None
+        try:
+            from .derived_dependency import record_artifact_dependency
+
+            record_artifact_dependency(
+                base_path,
+                "identity_block",
+                content=identity_content,
+                yin_version=ts,
+                cited_revision_ids=_cited_rev_ids,
+                revision_guards=_rev_guards_dict,
+                topic_ids=sorted(_rev_topic_ids),
+                max_revision_id=_deps_max_rev_id,
+                invalidation_count=_deps_inv_count,
+                latest_invalidation_at=_deps_inv_at,
+                generated_at=(sim_now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
+                clear_pending_rebuild=True,
+            )
+        except Exception as _dep_e:
+            logger.debug("[e1] identity_block 依赖清单写入跳过: %s", _safe_err(_dep_e)[:100])
         logger.info("[e1] 身份短板已原子写入 (%d 字)", len(identity_content))
     except Exception as identity_e:
         if identity_block_state is None:
@@ -1063,26 +1126,43 @@ def synthesize_yin(
     try:
         # None 表示没有读取结果。只有查询成功且无匹配时才报告 0 个主题。
         _sit_active_topics: list[str] | None = None
+        _sit_topic_ids: list[str] = []
         try:
             _sit_pg = _get_cfg_pg_conn_compat(cfg, pool)
             if _sit_pg is not None:
                 _sit_rows = []
                 try:
                     with _sit_pg.cursor() as _sit_cur:
+                        from .derived_dependency import (
+                            read_pg_invalidation_watermark as _sit_inv_watermark,
+                            read_pg_max_revision_id as _sit_max_rev_id,
+                        )
+                        from .derived_suppression import table_installed as _sit_inv_installed
+
                         # 2026-08-24 G1A-R: 回放模式 — 7天窗口锚定模拟时钟而非PG墙钟
                         _sit_sql = """
-                            SELECT title, COALESCE(summary, ''), updated_at
+                            SELECT topic_id, title, COALESCE(summary, ''), updated_at
                             FROM topics
                             WHERE status = 'active'
                               AND NOT starts_with(topic_id, %s)
                               AND updated_at > %s::timestamptz - interval '7 days'
                               AND updated_at <= %s::timestamptz
-                            ORDER BY updated_at DESC, topic_id
-                            LIMIT 15
                         """
+                        if _sit_inv_installed(_sit_cur):
+                            _sit_sql += (
+                                " AND NOT EXISTS ("
+                                "SELECT 1 FROM public.derived_memory_invalidations d "
+                                "WHERE d.derived_kind = 'topic' AND d.derived_id = topics.topic_id)"
+                            )
+                        _sit_sql += " ORDER BY updated_at DESC, topic_id LIMIT 15"
                         _anchor = sim_now or datetime.now(timezone.utc)
                         _sit_cur.execute(_sit_sql, (LEGACY_PROFILE_PREFIX, _anchor, _anchor))
                         _sit_rows = _sit_cur.fetchall()
+                        _deps_max_rev_id = max(_deps_max_rev_id, _sit_max_rev_id(_sit_cur))
+                        _s_cnt, _s_at = _sit_inv_watermark(_sit_cur)
+                        _deps_inv_count = max(_deps_inv_count, _s_cnt)
+                        if _s_at:
+                            _deps_inv_at = _s_at
                 finally:
                     try:
                         _sit_pg.close()
@@ -1094,8 +1174,9 @@ def synthesize_yin(
                 # before publishing it so a bad row cannot masquerade as a partial read.
                 _sit_active_topics = [
                     f"- [{str(stamp or '')[:10]}] {title}: {strip_topic_v2_header(summary or '')[:120]}"
-                    for title, summary, stamp in _sit_rows
+                    for _tid, title, summary, stamp in _sit_rows
                 ]
+                _sit_topic_ids = [str(_tid) for _tid, _title, _summary, _stamp in _sit_rows if _tid]
             elif _pg_target_configured(cfg, pool):
                 logger.warning("[e1] 态势总览主题读取失败: PG connection unavailable")
         except Exception as _sit_pg_e:
@@ -1158,6 +1239,25 @@ def synthesize_yin(
         finally:
             if _sit_tmp.exists():
                 _sit_tmp.unlink()
+        try:
+            from .derived_dependency import record_artifact_dependency
+
+            record_artifact_dependency(
+                base_path,
+                "situation_overview",
+                content=_sit_content,
+                yin_version=ts,
+                cited_revision_ids=_cited_rev_ids,
+                revision_guards=_rev_guards_dict,
+                topic_ids=sorted(set(_sit_topic_ids) | set(_rev_topic_ids)),
+                max_revision_id=_deps_max_rev_id,
+                invalidation_count=_deps_inv_count,
+                latest_invalidation_at=_deps_inv_at,
+                generated_at=(sim_now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
+                clear_pending_rebuild=True,
+            )
+        except Exception as _dep_e:
+            logger.debug("[e1] situation_overview 依赖清单写入跳过: %s", _safe_err(_dep_e)[:100])
         logger.info(
             "[e1] 态势总览已原子写入 (%d 字, %s)",
             len(_sit_content),
@@ -1456,6 +1556,18 @@ def _select_latest_observer_note(
             params = (int(target_note_id),)
         sql += " ORDER BY id DESC LIMIT 1"
     with pg.cursor() as cur:
+        if table == "observation_notes" and target_note_id is None:
+            from .derived_suppression import (
+                DERIVED_KIND_OBSERVER_NOTE,
+                read_suppression_cursor,
+                select_note_head,
+                table_installed,
+            )
+
+            if table_installed(cur):
+                sup = read_suppression_cursor(cur, DERIVED_KIND_OBSERVER_NOTE)
+                if sup.ids:
+                    return select_note_head(cur, sup)
         if params:
             # psycopg2 参数化 SQL 中的 LIKE 通配符必须写成 %%，否则会被
             # 当作格式占位符；无参数分支直接执行原 SQL，保持查询可读。
