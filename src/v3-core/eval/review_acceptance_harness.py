@@ -428,7 +428,7 @@ def _run_s4_dated_effective_change(base_dir: Path) -> dict[str, Any]:
 
 def _run_s5_unfinished_task_with_active_preference() -> dict[str, Any]:
     from v3core.memory_scope import ReadContext
-    from v3core.task_handoff import HandoffEvidence, build_task_handoff
+    from v3core.task_handoff import HandoffEvidence, assemble_task_handoff
 
     pref = HandoffEvidence(
         source_id="mem:pref-1",
@@ -451,7 +451,7 @@ def _run_s5_unfinished_task_with_active_preference() -> dict[str, Any]:
         "next_step": "运行 1000 QPS 压测",
         "status": "in_progress",
     }
-    pkt = build_task_handoff(
+    pkt = assemble_task_handoff(
         task_id="task-accept-s5",
         session_id="s-accept-5",
         checkpoint=cp,
