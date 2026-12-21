@@ -4513,8 +4513,6 @@ class V3Core:
             合并后的注入字符串 (identity + recall + 首轮召回)
         """
         deadline = coerce_deadline(deadline)
-        if deadline is not None:
-            deadline.check(context="build_memory_context")
         session_id = session_id or getattr(self, "_active_session_id", "")
         read_context = recall_read_context(getattr(self, "config", None), session_id=session_id)
         _t0 = time.monotonic()
@@ -4573,6 +4571,8 @@ class V3Core:
 
         with self._user_recall_priority():
             try:
+                if deadline is not None:
+                    deadline.check(context="build_memory_context")
                 if read_context is not None:
                     try:
                         _out = self.prefetch_to_context_block(

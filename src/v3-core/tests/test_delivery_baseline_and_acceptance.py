@@ -232,15 +232,19 @@ def test_delivery_baseline_records_receipts_and_is_pii_free(tmp_path):
     core._derived_context_status = {}
     core._get_base_path = lambda: tmp_path
     core._store = SimpleNamespace(get_index=lambda: {"files": {}})
-    core.recall_pool = lambda *_a, **_kw: [
-        {
-            "kind": "qa",
-            "source_id": "qa_sync/hermes/s-obs-1/1",
-            "title": "t",
-            "content": "SECRET_MEMORY_TOKEN_XYZ 回答内容",
-            "score": 0.9,
-        }
-    ]
+    def _prefetch_block(query, session_id="", *, max_chars=None, deadline=None, read_context=None, trace=None, **_kw):
+        text = "SECRET_MEMORY_TOKEN_XYZ 回答内容"
+        if trace is not None and callable(getattr(trace, "injection_position", None)):
+            trace.injection_position(
+                "qa_sync/hermes/s-obs-1/1",
+                position=1,
+                char_offset=0,
+                char_len=len(text),
+                unit_kind="qa",
+            )
+        return text
+
+    core.prefetch_to_context_block = _prefetch_block
 
     secret_query = "SECRET_QUERY_PII_ABC"
     out = core.build_memory_context(secret_query, session_id="s-obs-1")

@@ -116,34 +116,65 @@ def _make_offline_core(base_dir: Path, topics_box: list[Any], *, qa_rows: list[d
         def is_connected(self):
             return False
 
+        def lease(self, timeout=None):
+            return self.pool.lease(timeout)
+
     core._pg = _MemPg()
 
-    def _recall_pool(query, limit=5, *, deadline=None, read_context=None, trace=None, **_kw):
+    def _prefetch_to_context_block(
+        query,
+        session_id="",
+        *,
+        max_chars=None,
+        deadline=None,
+        read_context=None,
+        trace=None,
+        **_kw,
+    ):
         from v3core import topic_v2 as tv
 
-        hits = []
+        budget = int(max_chars) if max_chars is not None else 10000
+        candidates: list[tuple[str, str, str]] = []
         for t in topics_box:
             if isinstance(t, tv.TopicDossier):
                 body = t.render_current_body()
                 if body:
-                    hits.append({
-                        "kind": "topic",
-                        "source_id": f"topic_v2:{t.topic_id}",
-                        "title": t.title,
-                        "content": body,
-                        "score": 0.95,
-                    })
+                    candidates.append(
+                        (f"topic_v2:{t.topic_id}", "topic", f"━━━ {t.title} ━━━\n{body}")
+                    )
         for q in (qa_rows or []):
-            hits.append({
-                "kind": "qa",
-                "source_id": str(q.get("source_id") or f"qa:{q.get('id', 1)}"),
-                "title": str(q.get("question") or "QA")[:60],
-                "content": f"Q: {q.get('question', '')}\nA: {q.get('answer', '')}",
-                "score": 0.90,
-            })
-        return hits[: max(1, int(limit or 5))]
+            uid = str(q.get("source_id") or f"qa:{q.get('id', 1)}")
+            unit = f"[qa] Q: {q.get('question', '')}\nA: {q.get('answer', '')}"
+            candidates.append((uid, "qa", unit))
 
-    core.recall_pool = _recall_pool
+        admitted: list[str] = []
+        running = 0
+        pos = 0
+        for uid, ukind, unit in candidates:
+            sep_cost = 2 if admitted else 0
+            if running + sep_cost + len(unit) > budget:
+                if trace is not None:
+                    drop_fn = getattr(trace, "drop", None)
+                    if callable(drop_fn):
+                        try:
+                            drop_fn(uid, "CHAR_BUDGET", stage="injection")
+                        except Exception:
+                            pass
+                continue
+            pos += 1
+            off = running + sep_cost
+            admitted.append(unit)
+            running = off + len(unit)
+            if trace is not None:
+                inj_fn = getattr(trace, "injection_position", None)
+                if callable(inj_fn):
+                    try:
+                        inj_fn(uid, position=pos, char_offset=off, char_len=len(unit), unit_kind=ukind)
+                    except Exception:
+                        pass
+        return "\n\n".join(admitted)
+
+    core.prefetch_to_context_block = _prefetch_to_context_block
     return core
 
 
@@ -165,7 +196,10 @@ def _run_s1_confirmed_decision(base_dir: Path, llm_fn, embed_fn) -> dict[str, An
         "核心配置：样例项目缓存使用 TealCache，日志格式为 JSON。", encoding="utf-8"
     )
     (base_dir / "situation_overview.md").write_text(
-        "当前状态：样例项目采用 TealCache 与 JSON 日志。", encoding="utf-8"
+        "## 活跃主题\n- 样例项目缓存：TealCache，日志格式：JSON\n\n"
+        "## 当前关注与待办\n- 保持当前配置\n\n"
+        "## 状态速记\n- 正常",
+        encoding="utf-8",
     )
     core = _make_offline_core(base_dir, dossiers, qa_rows=[qa1])
     ctx = core.build_memory_context("样例项目缓存和日志格式定的是什么？", session_id="s-accept-1")
@@ -182,8 +216,8 @@ def _run_s1_confirmed_decision(base_dir: Path, llm_fn, embed_fn) -> dict[str, An
         "scenario": "S1_confirmed_decision",
         "passed": ok,
         "details": {
-            "topics_created": len(dossiers),
-            "new_claims": report.new_claims,
+            "dossier_count": len(dossiers),
+            "created_topics": report.created_topics,
             "delivered_has_tealcache": "TealCache" in ctx,
             "delivered_has_json": "JSON" in ctx,
             "delivery_receipt_chars": receipts[0]["delivered_chars"] if receipts else 0,
@@ -258,7 +292,7 @@ def _run_s3_explicit_correction_and_rebuild(
     # Simulate freshness check detecting retirement of tracked claim
     orig_check = dep.check_artifact_freshness
     try:
-        dep.check_artifact_freshness = lambda _sd, art, **_kw: dep.ArtifactFreshness(
+        dep.check_artifact_freshness = lambda _pg, _sd, art, **_kw: dep.ArtifactFreshness(
             art, True, True, ("tracked_topic_claim_retired",)
         )
         ctx_before_rebuild = core.build_memory_context(
@@ -291,7 +325,10 @@ def _run_s3_explicit_correction_and_rebuild(
             "核心配置：样例项目缓存使用 IndigoCache，日志格式为 JSON。", encoding="utf-8"
         )
         (base_dir / "situation_overview.md").write_text(
-            "当前状态：样例项目缓存已更正为 IndigoCache，日志格式仍为 JSON。", encoding="utf-8"
+            "## 活跃主题\n- 样例项目缓存：IndigoCache，日志格式：JSON\n\n"
+            "## 当前关注与待办\n- 已完成缓存更正\n\n"
+            "## 状态速记\n- 已重建",
+            encoding="utf-8",
         )
         return "E1 重建完成"
 
@@ -300,7 +337,7 @@ def _run_s3_explicit_correction_and_rebuild(
     # Explicitly ack if callback succeeded and E1Scheduler left ack to dependency receipt
     req_id = (pending_before or {}).get("request_id", "")
     if req_id and dep.has_pending_derived_rebuild(base_dir):
-        dep.acknowledge_derived_rebuild(base_dir, req_id)
+        dep.clear_pending_derived_rebuild(base_dir, expected_request=req_id)
 
     core._identity_block = None
     core._situation_overview = None
@@ -522,6 +559,7 @@ def _offline_llm_factory(state: dict[str, str]):
                     ensure_ascii=False,
                 )
             if stage == "s3":
+                cid = state.get("claim_id") or ""
                 return json.dumps(
                     {
                         "action": "attach",
@@ -530,7 +568,7 @@ def _offline_llm_factory(state: dict[str, str]):
                         "update_type": "evolve",
                         "claim_text": "样例项目缓存一律使用 IndigoCache，日志格式仍为 JSON",
                         "replaces_text": "TealCache",
-                        "replaces_claim_ids": [],
+                        "replaces_claim_ids": [cid] if cid else [],
                         "user_evidence": "刚才说错了：样例项目缓存一律使用 IndigoCache。",
                     },
                     ensure_ascii=False,
@@ -601,7 +639,10 @@ def run_acceptance(
 
         s1 = _run_s1_confirmed_decision(base_dir, llm_fn, embed_fn)
         if norm_mode == "offline" and s1.get("_dossiers"):
-            llm_state["topic_id"] = s1["_dossiers"][0].topic_id
+            d0 = s1["_dossiers"][0]
+            llm_state["topic_id"] = d0.topic_id
+            if getattr(d0, "current_claims", None):
+                llm_state["claim_id"] = d0.current_claims[0].claim_id
         s2 = _run_s2_tentative_suggestion_rejected(s1.pop("_dossiers"), llm_fn, embed_fn, base_dir)
         s3 = _run_s3_explicit_correction_and_rebuild(s2.pop("_dossiers"), s1.pop("_qa1"), llm_fn, embed_fn, base_dir)
         s4 = _run_s4_dated_effective_change(base_dir)
