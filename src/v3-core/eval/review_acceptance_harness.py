@@ -103,7 +103,7 @@ def _make_offline_core(base_dir: Path, topics_box: list[Any], *, qa_rows: list[d
     core._derived_context_status = {}
     core._e1_scheduler = None
     core._get_base_path = lambda: base_dir
-    core.store = type("_FakeStore", (), {"get_index": lambda self: {"files": {}}})()
+    core._store = type("_FakeStore", (), {"get_index": lambda self: {"files": {}}})()
 
     class _MemPool:
         @contextmanager
@@ -490,16 +490,16 @@ def _run_s6_long_doc_tail_constraint_delivery(base_dir: Path) -> dict[str, Any]:
     }
 
 
-def _offline_llm_factory():
+def _offline_llm_factory(state: dict[str, str]):
     def _make(stage: str):
         def _llm(prompt: str) -> str:
+            tid = state.get("topic_id") or "accept_sample_proj"
             if stage == "s1":
                 return json.dumps(
                     {
                         "action": "create",
-                        "target_topic_id": "accept_sample_proj",
                         "topic_title": "样例项目配置",
-                        "update_type": "new",
+                        "update_type": "add",
                         "claim_text": "样例项目缓存定为 TealCache，日志格式为 JSON",
                         "user_evidence": "样例项目的缓存定为 TealCache，日志格式为 JSON。",
                     },
@@ -511,7 +511,7 @@ def _offline_llm_factory():
                 return json.dumps(
                     {
                         "action": "attach",
-                        "target_topic_id": "accept_sample_proj",
+                        "target_topic_id": tid,
                         "topic_title": "样例项目配置",
                         "update_type": "evolve",
                         "claim_text": "改用 IndigoCache",
@@ -525,7 +525,7 @@ def _offline_llm_factory():
                 return json.dumps(
                     {
                         "action": "attach",
-                        "target_topic_id": "accept_sample_proj",
+                        "target_topic_id": tid,
                         "topic_title": "样例项目配置",
                         "update_type": "evolve",
                         "claim_text": "样例项目缓存一律使用 IndigoCache，日志格式仍为 JSON",
@@ -595,10 +595,13 @@ def run_acceptance(
                 else (lambda _text: [1.0, 0.0, 0.0, 0.0])
             )
         else:
-            llm_fn = _offline_llm_factory()
+            llm_state: dict[str, str] = {"topic_id": ""}
+            llm_fn = _offline_llm_factory(llm_state)
             embed_fn = lambda _text: [1.0, 0.0, 0.0, 0.0]
 
         s1 = _run_s1_confirmed_decision(base_dir, llm_fn, embed_fn)
+        if norm_mode == "offline" and s1.get("_dossiers"):
+            llm_state["topic_id"] = s1["_dossiers"][0].topic_id
         s2 = _run_s2_tentative_suggestion_rejected(s1.pop("_dossiers"), llm_fn, embed_fn, base_dir)
         s3 = _run_s3_explicit_correction_and_rebuild(s2.pop("_dossiers"), s1.pop("_qa1"), llm_fn, embed_fn, base_dir)
         s4 = _run_s4_dated_effective_change(base_dir)

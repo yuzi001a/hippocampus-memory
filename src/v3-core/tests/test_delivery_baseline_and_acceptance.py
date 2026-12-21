@@ -231,7 +231,7 @@ def test_delivery_baseline_records_receipts_and_is_pii_free(tmp_path):
     core._situation_overview_mtime = 0.0
     core._derived_context_status = {}
     core._get_base_path = lambda: tmp_path
-    core.store = SimpleNamespace(get_index=lambda: {"files": {}})
+    core._store = SimpleNamespace(get_index=lambda: {"files": {}})
     core.recall_pool = lambda *_a, **_kw: [
         {
             "kind": "qa",
