@@ -1332,6 +1332,71 @@ def test_hermes_scoped_omitted_scope_defaults_safely_and_handoff_and_crl_shadow(
     assert crl_st["stats"]["injected"] == 0
 
 
+def test_hermes_sync_turn_suppresses_re_serialized_ts_user_and_fb_assistant_shadow_pair(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+    import v3hermes
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pend: flushed_qa.append((sid, dict(pend))) or True)
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = core
+    provider._live_session_source = "cli"
+
+    t1 = "2026-12-21T16:45:00.123456+00:00"
+    t2 = "2026-12-21T16:46:00.123456+00:00"
+
+    provider.sync_turn(
+        "重启完成",
+        "A1-reply",
+        session_id="s-hermes-ts-shadow",
+        messages=[
+            {"_row_id": 1211702, "role": "user", "content": "重启完成", "timestamp": t1},
+            {"_row_id": 1211711, "role": "assistant", "content": "A1-reply", "timestamp": t1},
+        ],
+    )
+    provider.sync_turn(
+        "Q2",
+        "A2-reply",
+        session_id="s-hermes-ts-shadow",
+        messages=[
+            {"role": "user", "content": "重启完成", "timestamp": t1},
+            {"role": "assistant", "content": "A1-reply"},
+            {"_row_id": 1211712, "role": "user", "content": "Q2", "timestamp": t2},
+            {"_row_id": 1211713, "role": "assistant", "content": "A2-reply", "timestamp": t2},
+        ],
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    event_ids = [str(m.get("event_id") or "") for m in captured_meta]
+    assert not any(eid.startswith(("ts:", "fb:")) for eid in event_ids)
+    assert event_ids == ["1211702", "1211711", "1211712", "1211713"]
+    assert len(flushed_qa) == 1
+    assert flushed_qa[0][1]["q_msg_id"] == "1211702"
+    assert flushed_qa[0][1]["a"] == "A1-reply"
+
+
 
 
 

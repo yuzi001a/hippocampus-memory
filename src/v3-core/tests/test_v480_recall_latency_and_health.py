@@ -417,6 +417,7 @@ def test_data_hygiene_detects_unpaired_empty_qa_future_yin_and_fb_ratio():
         qa_empty: int = 0,
         empty_candidates: list[tuple[int, str, str]] | None = None,
         stream_assistant_exists: dict[str, bool] | None = None,
+        fallback_shadow_counts: dict[int, int] | None = None,
         cs_assistant_total: int = 20,
         cs_fb_count: int = 0,
         yin_future: int = 0,
@@ -425,6 +426,7 @@ def test_data_hygiene_detects_unpaired_empty_qa_future_yin_and_fb_ratio():
         max_qa_id: int = 100,
     ):
         exists_map = dict(stream_assistant_exists or {})
+        shadow_map = dict(fallback_shadow_counts or {})
 
         class _Cur:
             def __init__(self):
@@ -450,6 +452,9 @@ def test_data_hygiene_detects_unpaired_empty_qa_future_yin_and_fb_ratio():
                 elif "SELECT EXISTS (" in s:
                     ev = str(params[2]) if params and len(params) >= 3 else ""
                     self._one = (bool(exists_map.get(ev, False)),)
+                elif "q2.source_id NOT LIKE" in s:
+                    qid = int(params[0]) if params else 0
+                    self._one = (int(shadow_map.get(qid, 0)),)
                 elif "event_id LIKE 'fb:assistant|" in s:
                     self._one = (cs_assistant_total, cs_fb_count)
                 elif "FROM public.yin WHERE created_at >" in s:
@@ -518,6 +523,22 @@ def test_data_hygiene_detects_unpaired_empty_qa_future_yin_and_fb_ratio():
     assert fb_warn["status"] == "warn"
     assert fb_warn["degraded"] is False
     assert fb_warn["checks"]["fb_assistant_duplicates"]["fb_ratio"] == 0.25
+
+    # (f) empty-answer ts:/fb: shadow QA matching an answered canonical QA -> warn
+    ts_shadow_warn = collect_data_hygiene(
+        _make_conn(
+            qa_total=12,
+            qa_empty=1,
+            empty_candidates=[(20343, "qa_sync/hermes/s1/ts:2026-12-21T16:45:00+00:00|user", "s1")],
+            stream_assistant_exists={"ts:2026-12-21T16:45:00+00:00|user": False},
+            fallback_shadow_counts={20343: 1},
+        )
+    )
+    assert ts_shadow_warn["status"] == "warn"
+    assert ts_shadow_warn["degraded"] is False
+    assert ts_shadow_warn["checks"]["empty_answer_qa"]["status"] == "warn"
+    assert ts_shadow_warn["checks"]["empty_answer_qa"]["recent_empty_fallback_shadow"] == 1
+    assert ts_shadow_warn["warnings"] == ["empty_answer_qa:fallback_shadow=1"]
 
 
 def test_qa_vector_recall_skips_empty_string_answers(monkeypatch):

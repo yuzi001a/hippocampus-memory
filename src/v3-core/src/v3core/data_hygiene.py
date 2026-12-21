@@ -59,6 +59,7 @@ def _check_empty_answer_qa(conn: Any, window_hours: int) -> dict[str, Any]:
             recent_empty_total = int(row[1] or 0)
 
             recent_empty_with_stream_assistant = 0
+            recent_empty_fallback_shadow = 0
             checked_canonical_empty = 0
             if recent_empty_total > 0:
                 cur.execute("SELECT to_regclass('public.conversation_stream')")
@@ -114,14 +115,39 @@ def _check_empty_answer_qa(conn: Any, window_hours: int) -> dict[str, Any]:
                         exists_row = cur.fetchone()
                         if exists_row and bool(exists_row[0]):
                             recent_empty_with_stream_assistant += 1
+                        elif event_id.startswith(("ts:", "fb:")):
+                            cur.execute(
+                                """
+                                SELECT COUNT(*)
+                                FROM public.qa_pairs q1
+                                JOIN public.qa_pairs q2
+                                  ON q2.session_id = q1.session_id
+                                 AND q2.id <> q1.id
+                                 AND COALESCE(BTRIM(q2.question), '') = COALESCE(BTRIM(q1.question), '')
+                                 AND COALESCE(BTRIM(q2.answer), '') <> ''
+                                 AND q2.source_id NOT LIKE '%%/ts:%%'
+                                 AND q2.source_id NOT LIKE '%%/fb:%%'
+                                WHERE q1.id = %s
+                                """,
+                                (int(_qid),),
+                            )
+                            shadow_row = cur.fetchone()
+                            if shadow_row and int(shadow_row[0] or 0) > 0:
+                                recent_empty_fallback_shadow += 1
 
-        status = "degraded" if recent_empty_with_stream_assistant > 0 else "ok"
+        if recent_empty_with_stream_assistant > 0:
+            status = "degraded"
+        elif recent_empty_fallback_shadow > 0:
+            status = "warn"
+        else:
+            status = "ok"
         return {
             "status": status,
             "recent_total": recent_total,
             "recent_empty_total": recent_empty_total,
             "checked_canonical_empty": checked_canonical_empty,
             "recent_empty_with_stream_assistant": recent_empty_with_stream_assistant,
+            "recent_empty_fallback_shadow": recent_empty_fallback_shadow,
         }
     except Exception as exc:
         _safe_rollback(conn)
@@ -263,6 +289,11 @@ def collect_data_hygiene(
         warnings.append(
             "empty_answer_qa:unmerged_stream_assistant="
             f"{checks['empty_answer_qa'].get('recent_empty_with_stream_assistant', 0)}"
+        )
+    elif checks["empty_answer_qa"].get("status") == "warn":
+        warnings.append(
+            "empty_answer_qa:fallback_shadow="
+            f"{checks['empty_answer_qa'].get('recent_empty_fallback_shadow', 0)}"
         )
     if checks["fb_assistant_duplicates"].get("status") == "warn":
         warnings.append(

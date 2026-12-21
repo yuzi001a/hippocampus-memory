@@ -7,6 +7,11 @@
 
 ---
 
+## [4.23.7] - 2026-12-22
+
+- **消除 `ts:<ISO>|user` 幽灵空答案 QA 与 Topic V2 900s 假性卡顿**：修复上一轮已结束的 `(U_k, A_k)` 在下一轮重序列化去掉 `_row_id` 后，`A_k` 被 `4.23.6` 拦截而 `U_k` 退化成 `ts:<ISO>|user` 仍开启空 `pending` 并刷出重复空答案 `qa_pairs`（进而触发 `topic_v2` 900 秒 grace-window 暂停等待）的问题。`V3Core.sync_turn` 现对已有对应 provider-ID 用户行的 `ts:`/`fb:` 影子 user 统一判重跳过（含跨重启只读 PG 核对 `PgEmbedStore.has_reliable_user_message`），同时保留纯 `ts:` 宿主与合法重复提问语义。
+- **`data_hygiene` 影子空 QA 告警可见性**：`v3core.data_hygiene` 新增对 `ts:`/`fb:` 前缀空答案 `qa_pairs`（同会话已存在同题非空规范 QA）的 `warn` 级探针（`empty_answer_qa:fallback_shadow=<N>`），避免被 `recent_empty_with_stream_assistant=0` 掩盖。
+
 ## [4.23.6] - 2026-12-21
 
 - **4 层 `fb:assistant|` 影子去重（跨轮锚点漂移 / 跨边界 / 跨重启 PG 校验）**：修复生产环境下「规范数字 `event_id` 行先落库、下一轮开始时才补写无元数据 `fb:assistant|...` 复本」且伴随 user 锚点丢失/漂移或进程重启时 `c093995` 漏拦的问题。新增只读 `PgEmbedStore.has_reliable_assistant_content` 与 `V3Core.sync_turn` 的 4 层去重（同锚点、`user_content` 摘要、同会话已见过段、跨重启 PG 核对），同时保持合法跨轮同文案（如多轮 `"OK"`）不被误杀。

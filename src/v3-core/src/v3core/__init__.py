@@ -263,6 +263,11 @@ def _assistant_content_digest(text: str) -> str:
     return hashlib.sha256(str(text or "").strip().encode("utf-8", errors="ignore")).hexdigest()
 
 
+def _is_provider_event_key(key: str, reliable: bool) -> bool:
+    """True only for provider-assigned canonical IDs (not ``ts:`` or ``fb:`` fallbacks)."""
+    return bool(reliable and key and not key.startswith(("ts:", "fb:")))
+
+
 def _stable_message_key(msg: dict) -> tuple[str, bool]:
     """Return ``(stable_key, reliable)`` for a sync_turn message.
 
@@ -5429,6 +5434,14 @@ class V3Core:
         if not isinstance(_session_digest_map, dict):
             _session_digest_map = {}
             self._reliable_session_digests = _session_digest_map
+        _session_provider_u_ts_map = getattr(self, "_provider_user_ts_epochs", None)
+        if not isinstance(_session_provider_u_ts_map, dict):
+            _session_provider_u_ts_map = {}
+            self._provider_user_ts_epochs = _session_provider_u_ts_map
+        _session_provider_u_digest_map = getattr(self, "_provider_user_digests", None)
+        if not isinstance(_session_provider_u_digest_map, dict):
+            _session_provider_u_digest_map = {}
+            self._provider_user_digests = _session_provider_u_digest_map
         _session_fb_fps_map = getattr(self, "_fallback_assistant_fps", None)
         if not isinstance(_session_fb_fps_map, dict):
             _session_fb_fps_map = {}
@@ -5443,12 +5456,20 @@ class V3Core:
             _known_reliable_session_fps: set[tuple[str, str, str]] = set(
                 _session_digest_map.get(session_id) or ()
             )
+            _known_provider_user_ts_epochs: dict[tuple[str, str], list[float]] = {
+                k: list(v) for k, v in (_session_provider_u_ts_map.get(session_id) or {}).items()
+            }
+            _known_provider_user_digests: set[tuple[str, str]] = set(
+                _session_provider_u_digest_map.get(session_id) or ()
+            )
             _known_fallback_fps: dict[tuple[str, str, str, str], str] = dict(
                 _session_fb_fps_map.get(session_id) or {}
             )
         _snapshot_reliable_fps: set[tuple[str, str, str, str]] = set()
         _snapshot_reliable_user_fps: set[tuple[str, str, str, str]] = set()
         _snapshot_reliable_session_fps: set[tuple[str, str, str]] = set()
+        _snapshot_provider_user_ts_epochs: dict[tuple[str, str], list[float]] = {}
+        _snapshot_provider_user_digests: set[tuple[str, str]] = set()
         _snapshot_fallback_fps: dict[tuple[str, str, str, str], str] = {}
         _promoted_fallback_fps: set[tuple[str, str, str, str]] = set()
         _scan_anchor = ""
@@ -5473,6 +5494,14 @@ class V3Core:
                     _scan_anchor = f"u:{_skey}"
                     _scan_user_digest = _assistant_content_digest(_scontent)
                     _last_real_user_idx = _sidx
+                    if _is_provider_event_key(_skey, _srel):
+                        _su_host = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
+                        _snapshot_provider_user_digests.add((_su_host, _scan_user_digest))
+                        _su_dt = _parse_msg_timestamp(_smsg.get("timestamp"))
+                        if _su_dt is not None:
+                            _snapshot_provider_user_ts_epochs.setdefault(
+                                (_su_host, _scan_user_digest), []
+                            ).append(_su_dt.timestamp())
             elif _skind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
                 _scan_anchor = f"b:{_skey}"
                 _scan_user_digest = ""
@@ -5486,6 +5515,7 @@ class V3Core:
         _reliable_segment_fps = _known_reliable_fps | _snapshot_reliable_fps
         _reliable_user_fps = _known_reliable_user_fps | _snapshot_reliable_user_fps
         _reliable_session_fps = _known_reliable_session_fps | _snapshot_reliable_session_fps
+        _provider_user_digests_all = _known_provider_user_digests | _snapshot_provider_user_digests
         _segment_anchor = ""
         _segment_user_digest = ""
         _segment_user_content = ""
@@ -5517,6 +5547,7 @@ class V3Core:
                 display_kind=msg.get("display_kind"),
                 session_source=msg.get("session_source") or msg.get("source"),
             )
+            _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             if _kind == HOST_EVENT_REAL_USER:
                 # Anchor = the owning real user turn for structural continuation
                 # recovery (§4) and the boundary autonomous output must not cross.
@@ -5525,13 +5556,76 @@ class V3Core:
                 # become the anchor either — a later assistant would then try to
                 # durably attach to a row that was never written to source.
                 if _content.strip():
+                    _u_digest = _assistant_content_digest(_content)
+                    if (
+                        not _is_provider_event_key(key, _reliable)
+                        and cursor_key not in prior_seen
+                        and cursor_key not in processed_this_call
+                    ):
+                        _u_suppressed = False
+                        _u_dt = _parse_msg_timestamp(msg.get("timestamp"))
+                        if key.startswith("ts:") and _u_dt is not None:
+                            _u_ep = _u_dt.timestamp()
+                            _ep_key = (_row_host, _u_digest)
+                            _u_suppressed = any(
+                                abs(ep - _u_ep) <= 0.01
+                                for ep in (
+                                    *_known_provider_user_ts_epochs.get(_ep_key, ()),
+                                    *_snapshot_provider_user_ts_epochs.get(_ep_key, ()),
+                                )
+                            )
+                            if not _u_suppressed:
+                                _pg_chk = getattr(self, "_pg", None) or getattr(self, "pg", None)
+                                if _pg_chk is not None and callable(getattr(_pg_chk, "has_reliable_user_message", None)):
+                                    try:
+                                        _u_suppressed = bool(
+                                            _pg_chk.has_reliable_user_message(
+                                                session_id,
+                                                _content,
+                                                host=_row_host,
+                                                timestamp=_u_dt,
+                                            )
+                                        )
+                                    except Exception:
+                                        _u_suppressed = False
+                        elif not _reliable and _msg_idx < _last_real_user_idx:
+                            _u_suppressed = (_row_host, _u_digest) in _provider_user_digests_all
+                            if not _u_suppressed:
+                                _pg_chk = getattr(self, "_pg", None) or getattr(self, "pg", None)
+                                if _pg_chk is not None and callable(getattr(_pg_chk, "has_reliable_user_message", None)):
+                                    try:
+                                        _u_suppressed = bool(
+                                            _pg_chk.has_reliable_user_message(
+                                                session_id,
+                                                _content,
+                                                host=_row_host,
+                                                timestamp=None,
+                                            )
+                                        )
+                                    except Exception:
+                                        _u_suppressed = False
+                        if _u_suppressed:
+                            _struct_boundary = False
+                            _segment_anchor = f"u:{key}"
+                            _segment_user_digest = _u_digest
+                            _segment_user_content = _content
+                            _segment_is_new_user = False
+                            if _open_delivery is not None and _open_delivery.event_ids:
+                                _delivery_groups.append(_open_delivery)
+                            _open_delivery = None
+                            _u_attr = self._resolve_msg_trusted_attribution(msg)
+                            _receipt["duplicate"].append(key)
+                            _receipt["events"][key] = "duplicate"
+                            processed_this_call.add(cursor_key)
+                            processed_attributions[cursor_key] = _u_attr
+                            continue
                     _struct_anchor = {
                         "msg_id": key,
                         "turn": str(msg.get("turn_id") or ""),
                     }
                     _struct_boundary = False
                     _segment_anchor = f"u:{key}"
-                    _segment_user_digest = _assistant_content_digest(_content)
+                    _segment_user_digest = _u_digest
                     _segment_user_content = _content
                     _segment_is_new_user = (
                         cursor_key not in prior_seen and cursor_key not in processed_this_call
@@ -5547,7 +5641,6 @@ class V3Core:
             # delta cursor gates source idempotency only, so grouping is
             # rebuilt from structure on every sync and a replay/restart yields
             # the identical groups (C2.3/C2.4).
-            _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             if not _reliable and role == "assistant" and _content.strip():
                 _fb_digest = _assistant_content_digest(_content)
                 _fb_suppressed = (
@@ -6172,6 +6265,22 @@ class V3Core:
                 if len(_cur_sfps) > 512:
                     _cur_sfps.clear()
                 _cur_sfps.update(_snapshot_reliable_session_fps)
+            if _snapshot_provider_user_ts_epochs:
+                _cur_pu_ts = _session_provider_u_ts_map.setdefault(session_id, {})
+                if len(_cur_pu_ts) > 512:
+                    _cur_pu_ts.clear()
+                for _pu_k, _pu_eps in _snapshot_provider_user_ts_epochs.items():
+                    _dst_eps = _cur_pu_ts.setdefault(_pu_k, [])
+                    for _pu_ep in _pu_eps:
+                        if not any(abs(x - _pu_ep) <= 0.01 for x in _dst_eps):
+                            _dst_eps.append(_pu_ep)
+                    if len(_dst_eps) > 32:
+                        _cur_pu_ts[_pu_k] = _dst_eps[-32:]
+            if _snapshot_provider_user_digests:
+                _cur_pu_dig = _session_provider_u_digest_map.setdefault(session_id, set())
+                if len(_cur_pu_dig) > 512:
+                    _cur_pu_dig.clear()
+                _cur_pu_dig.update(_snapshot_provider_user_digests)
             if _snapshot_fallback_fps or _promoted_fallback_fps:
                 _cur_fb_fps = _session_fb_fps_map.setdefault(session_id, {})
                 if len(_cur_fb_fps) > 512:
