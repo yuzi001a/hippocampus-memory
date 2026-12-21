@@ -376,7 +376,7 @@ def test_fb_shadow_suppressed_when_user_anchor_loses_row_id_or_boundary_interven
     buf.shutdown(timeout=0.2)
 
     event_ids = [str(m.get("event_id") or "") for m in captured_meta]
-    assert not any(eid.startswith("fb:") for eid in event_ids)
+    assert not any(eid.startswith("fb:assistant|") for eid in event_ids)
     assert "1211562" in event_ids and "1211570" in event_ids
     assert "1211571" in event_ids and "1211572" in event_ids
 

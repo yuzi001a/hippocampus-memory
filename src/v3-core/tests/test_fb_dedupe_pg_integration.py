@@ -14,8 +14,28 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _parse_dsn(dsn: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for tok in dsn.split():
+        if "=" in tok:
+            k, _, v = tok.partition("=")
+            out[k.strip()] = v.strip().strip("'\"")
+    return out
+
+
 def _pg_cfg() -> dict:
-    return {"storage": {"pg": {"dsn": _TEST_DSN}}}
+    parts = _parse_dsn(_TEST_DSN)
+    return {
+        "storage": {
+            "pg": {
+                "host": parts.get("host", "127.0.0.1"),
+                "port": int(parts.get("port") or 5432),
+                "database": parts.get("dbname", parts.get("database", "")),
+                "user": parts.get("user", "postgres"),
+                "password": parts.get("password", ""),
+            }
+        }
+    }
 
 
 def test_pg16_has_reliable_assistant_content_and_promote_fallback_event_id():
