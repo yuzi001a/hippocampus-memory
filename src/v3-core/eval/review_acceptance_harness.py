@@ -453,7 +453,6 @@ def _run_s5_unfinished_task_with_active_preference() -> dict[str, Any]:
     }
     pkt = assemble_task_handoff(
         task_id="task-accept-s5",
-        session_id="s-accept-5",
         checkpoint=cp,
         reliable_evidence=[pref],
         read_context=ReadContext(project_id="proj-accept", session_id="s-accept-5"),
