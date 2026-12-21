@@ -2197,6 +2197,8 @@ def _norm_for_replacement(text: str) -> str:
 
 
 def _is_strictly_newer(note: Phase1Note, claim: TopicClaim) -> bool:
+    if claim.kind == "legacy_seed" and not claim.evidence_qa_ids:
+        return note.evidence_qa_id > 0
     old_ts, incoming_ts = _parse_iso_ts(claim.updated_at), _parse_iso_ts(note.timestamp)
     return max(claim.evidence_qa_ids, default=0) < note.evidence_qa_id and (
         old_ts is None or (incoming_ts is not None and incoming_ts >= old_ts)
