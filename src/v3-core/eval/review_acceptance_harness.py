@@ -138,7 +138,33 @@ def _make_offline_core(
 
     if pg_store is not None:
         core._pg = pg_store
-        core._pg_pool = getattr(pg_store, "pool", None) or pg_store
+        existing_pool = getattr(pg_store, "pool", None)
+        if existing_pool is not None:
+            core._pg_pool = existing_pool
+        else:
+            class _PgStoreLeaseAdapter:
+                def __init__(self, store, timeout=None):
+                    self._cm = store.lease(timeout)
+                    self.connection = None
+
+                def __enter__(self):
+                    self.connection = self._cm.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._cm.__exit__(exc_type, exc, tb)
+
+                def close(self):
+                    return self._cm.__exit__(None, None, None)
+
+            class _PgStorePoolAdapter:
+                def __init__(self, store):
+                    self._store = store
+
+                def lease(self, timeout=None):
+                    return _PgStoreLeaseAdapter(self._store, timeout=timeout)
+
+            core._pg_pool = _PgStorePoolAdapter(pg_store)
     else:
         class _MemCursor:
             rowcount = 0

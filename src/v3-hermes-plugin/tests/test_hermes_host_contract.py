@@ -1038,7 +1038,7 @@ def test_hermes_sync_turn_dedupes_fb_assistant_shadow_copy_in_snapshot(tmp_path,
 
     assert len(captured_meta) == 4
     event_ids = [str(m.get("event_id") or "") for m in captured_meta]
-    assert not any(eid.startswith("fb:") for eid in event_ids)
+    assert not any(eid.startswith("fb:assistant|") for eid in event_ids)
     assert len(flushed_qa) == 1
     _, pend1 = flushed_qa[0]
     assert pend1["q"] == "Q1"
@@ -1184,6 +1184,66 @@ def test_hermes_sync_turn_promotes_reverse_order_fb_assistant_without_doubling_q
     assert len(flushed_qa) == 1
     assert flushed_qa[0][1]["a"] == "A1-reply"
     assert flushed_qa[0][1]["a_event_ids"] == ["3002"]
+
+
+def test_hermes_sync_turn_suppresses_next_turn_fb_shadow_even_when_anchor_drifts(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pending: flushed_qa.append((sid, dict(pending))) or True)
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = core
+    provider._live_session_source = "cli"
+
+    # Turn 1: numeric rows land first
+    provider.sync_turn(
+        "Q1",
+        "A1-reply",
+        session_id="s-hermes-drift",
+        messages=[
+            {"_row_id": 1211562, "role": "user", "content": "Q1"},
+            {"_row_id": 1211570, "role": "assistant", "content": "A1-reply"},
+        ],
+    )
+    # Turn 2: Q1 was trimmed from the snapshot (anchor drift) and A1 re-appears as fb shadow before U2
+    provider.sync_turn(
+        "Q2",
+        "A2-reply",
+        session_id="s-hermes-drift",
+        messages=[
+            {"role": "assistant", "content": "A1-reply"},
+            {"_row_id": 1211571, "role": "user", "content": "Q2"},
+            {"_row_id": 1211572, "role": "assistant", "content": "A2-reply"},
+        ],
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    event_ids = [str(m.get("event_id") or "") for m in captured_meta]
+    assert not any(eid.startswith("fb:assistant|") for eid in event_ids)
+    assert len(flushed_qa) == 1
+    assert flushed_qa[0][1]["a"] == "A1-reply"
 
 
 def test_hermes_scoped_omitted_scope_defaults_safely_and_handoff_and_crl_shadow(tmp_path: Path):

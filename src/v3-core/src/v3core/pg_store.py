@@ -1492,3 +1492,140 @@ class PgEmbedStore:
             except Exception:
                 pass
             return False
+
+    def has_reliable_assistant_content(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        host: str = "",
+        anchor_user_event_id: str = "",
+        anchor_user_content: str = "",
+    ) -> bool:
+        """Read-only check whether ``conversation_stream`` already holds a reliable
+        (non-``fb:``) assistant row with matching trimmed content in this session.
+        """
+        sid = str(session_id or "").strip()
+        body = str(content or "").strip()
+        if not sid or not body:
+            return False
+        _host = str(host or "").strip() or "legacy"
+        _anchor_eid = str(anchor_user_event_id or "").strip()
+        _anchor_ucontent = str(anchor_user_content or "").strip()
+        conn = None
+        try:
+            with self.lease() as conn:
+                if not conn:
+                    return False
+                with conn.cursor() as cur:
+                    if _anchor_eid and not _anchor_eid.startswith("fb:"):
+                        cur.execute(
+                            """
+                            SELECT id
+                            FROM public.conversation_stream
+                            WHERE session_id = %s
+                              AND COALESCE(host, 'legacy') = %s
+                              AND role = 'user'
+                              AND event_id = %s
+                            ORDER BY id DESC LIMIT 1
+                            """,
+                            (sid, _host, _anchor_eid),
+                        )
+                        u_row = cur.fetchone()
+                        if u_row is not None:
+                            u_id = int(u_row[0])
+                            cur.execute(
+                                """
+                                WITH next_bound AS (
+                                    SELECT MIN(b.id) AS bound_id
+                                    FROM public.conversation_stream b
+                                    WHERE b.session_id = %s
+                                      AND COALESCE(b.host, 'legacy') = %s
+                                      AND b.id > %s
+                                      AND b.role <> 'assistant'
+                                )
+                                SELECT EXISTS (
+                                    SELECT 1
+                                    FROM public.conversation_stream a, next_bound
+                                    WHERE a.session_id = %s
+                                      AND COALESCE(a.host, 'legacy') = %s
+                                      AND a.role = 'assistant'
+                                      AND a.event_id IS NOT NULL
+                                      AND a.event_id NOT LIKE 'fb:%%'
+                                      AND BTRIM(a.content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
+                                      AND a.id > %s
+                                      AND a.id < COALESCE(next_bound.bound_id, 9223372036854775807)
+                                )
+                                """,
+                                (sid, _host, u_id, sid, _host, body, u_id),
+                            )
+                            res = cur.fetchone()
+                            return bool(res and res[0])
+
+                    if _anchor_ucontent:
+                        cur.execute(
+                            """
+                            WITH anchor AS (
+                                SELECT id
+                                FROM public.conversation_stream
+                                WHERE session_id = %s
+                                  AND COALESCE(host, 'legacy') = %s
+                                  AND role = 'user'
+                                  AND BTRIM(content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
+                                ORDER BY id DESC LIMIT 1
+                            ),
+                            next_bound AS (
+                                SELECT MIN(b.id) AS bound_id
+                                FROM public.conversation_stream b, anchor
+                                WHERE b.session_id = %s
+                                  AND COALESCE(b.host, 'legacy') = %s
+                                  AND b.id > anchor.id
+                                  AND b.role <> 'assistant'
+                            )
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM public.conversation_stream a, anchor, next_bound
+                                WHERE a.session_id = %s
+                                  AND COALESCE(a.host, 'legacy') = %s
+                                  AND a.role = 'assistant'
+                                  AND a.event_id IS NOT NULL
+                                  AND a.event_id NOT LIKE 'fb:%%'
+                                  AND BTRIM(a.content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
+                                  AND a.id > anchor.id
+                                  AND a.id < COALESCE(next_bound.bound_id, 9223372036854775807)
+                            )
+                            """,
+                            (sid, _host, _anchor_ucontent, sid, _host, sid, _host, body),
+                        )
+                        res = cur.fetchone()
+                        return bool(res and res[0])
+
+                    cur.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM (
+                                SELECT content
+                                FROM public.conversation_stream
+                                WHERE session_id = %s
+                                  AND COALESCE(host, 'legacy') = %s
+                                  AND role = 'assistant'
+                                  AND event_id IS NOT NULL
+                                  AND event_id NOT LIKE 'fb:%%'
+                                ORDER BY id DESC
+                                LIMIT 20
+                            ) recent
+                            WHERE BTRIM(recent.content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
+                        )
+                        """,
+                        (sid, _host, body),
+                    )
+                    res = cur.fetchone()
+                    return bool(res and res[0])
+        except Exception:
+            try:
+                if conn is not None and getattr(conn, "autocommit", None) is not True:
+                    conn.rollback()
+            except Exception:
+                pass
+            return False
