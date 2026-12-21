@@ -262,6 +262,11 @@ def test_delivery_baseline_records_receipts_and_is_pii_free(tmp_path):
     assert api_res["summary"]["sample_count"] == 2
     assert api_res["summary"]["timeout_count"] == 1
     assert api_res["summary"]["degraded_count"] == 1
+    non_timeout = [r for r in api_res["recent"] if not r["timed_out"]][0]
+    assert non_timeout["delivered_unit_count"] >= 2
+    assert "qa" in non_timeout["admitted_layers"]
+    assert "identity" in non_timeout["admitted_layers"]
+    assert "qa_sync/hermes/s-obs-1/1" in non_timeout["admitted_source_ids"]
     serialized = json.dumps(api_res, ensure_ascii=False)
     assert secret_query not in serialized
     assert "SECRET_MEMORY_TOKEN_XYZ" not in serialized
@@ -299,3 +304,24 @@ def test_acceptance_harness_prod_guards_and_offline_6_scenarios(tmp_path):
     assert report["failed_count"] == 0
     assert len(report["scenarios"]) == 6
     assert all(s["passed"] is True for s in report["scenarios"])
+    summary = report["delivery_baseline_summary"]
+    assert summary["admitted_layers"].get("qa", 0) >= 1
+    assert summary["admitted_layers"].get("identity", 0) >= 1
+    assert summary["degraded_count"] == 1
+    assert summary["max_delivered_chars"] < 5000
+
+
+def test_real_llm_factory_uses_gateway_adapter(monkeypatch):
+    from eval import review_acceptance_harness as rah
+    from v3core import topic_v2 as tv
+
+    captured: list[dict] = []
+    stub_adapter = lambda msgs: "{}"
+    monkeypatch.setattr(
+        tv,
+        "make_gateway_llm_fn",
+        lambda cfg: captured.append(dict(cfg)) or stub_adapter,
+    )
+    factory = rah._real_llm_factory({"llm": {"model": "test-m"}})
+    assert captured == [{"llm": {"model": "test-m"}}]
+    assert factory("s1") is stub_adapter

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -272,9 +273,65 @@ def get_delivery_baseline_tracker() -> DeliveryBaselineTracker:
     return _DEFAULT_DELIVERY_TRACKER
 
 
+def create_delivery_trace(
+    *,
+    max_chars: int = 10000,
+    budget_ms: int = 6500,
+    limit: int = 8,
+) -> tuple[Any, Any]:
+    """Build a valid, PII-free ``(RecallTrace, LegacyTraceSink)`` pair."""
+    from .recall_v2.contracts import (
+        ALL_LANES,
+        LanePlan,
+        QueryContext,
+        QueryPlan,
+        canonical_algorithm_snapshot,
+    )
+    from .recall_v2.engine import LegacySink
+    from .recall_v2.trace import RecallTrace
+
+    lim = max(1, int(limit or 8))
+    bms = max(1, int(budget_ms or 6500))
+    mch = max(0, int(max_chars or 10000))
+    dl_mono = time.monotonic() + bms / 1000.0
+    qid = f"dlv-{uuid.uuid4().hex[:12]}"
+    qc = QueryContext(
+        query_id=qid,
+        query_text="",
+        deadline_monotonic=dl_mono,
+        budget_ms=bms,
+        limit=lim,
+        max_chars=mch,
+    )
+    lanes = tuple(
+        LanePlan(
+            name=name,
+            enabled=True,
+            budget_ms=bms,
+            deadline_monotonic=dl_mono,
+            candidate_limit=lim,
+        )
+        for name in ALL_LANES
+    )
+    qp = QueryPlan(
+        query_id=qid,
+        lanes=lanes,
+        deadline_monotonic=dl_mono,
+        budget_ms=bms,
+        rerank_enabled=False,
+        rerank_limit=0,
+        final_limit=lim,
+        max_chars=mch,
+        algorithm=canonical_algorithm_snapshot(),
+    )
+    trace = RecallTrace(query_context=qc, query_plan=qp)
+    return trace, LegacySink(trace)
+
+
 __all__ = [
     "DeliveryReceipt",
     "DeliveryBaselineTracker",
     "build_receipt_from_trace",
+    "create_delivery_trace",
     "get_delivery_baseline_tracker",
 ]
