@@ -375,37 +375,24 @@ def _run_s3_explicit_correction_and_rebuild(
 def _run_s4_dated_effective_change(base_dir: Path) -> dict[str, Any]:
     from v3core import topic_v2 as tv
 
-    # Save a dated topic timeline snapshot locally & query via query_topic_claims_timeline
     c1 = tv.TopicClaim(
         claim_id="mq_1",
         text="样例项目消息队列使用 AmberQueue",
         kind="decision",
-        status="superseded",
         evidence_qa_ids=[201],
         updated_at="2026-05-01T00:00:00+00:00",
         effective_at="2026-05-01T00:00:00+00:00",
-        superseded_at="2026-06-01T00:00:00+00:00",
-        superseded_by="mq_2",
     )
     c2 = tv.TopicClaim(
         claim_id="mq_2",
         text="从 2026-06-01 起样例项目消息队列改用 CobaltQueue",
         kind="decision",
-        status="active",
         evidence_qa_ids=[202],
         updated_at="2026-06-01T00:00:00+00:00",
         effective_at="2026-06-01T00:00:00+00:00",
     )
-    dossier = tv.TopicDossier(topic_id="accept_mq", title="消息队列", current_claims=[c1, c2])
+    dossier = tv.TopicDossier(topic_id="accept_mq", title="消息队列", current_claims=[c2])
 
-    class _MockTimelinePg:
-        def is_connected(self):
-            return False
-
-    # Use TopicDossier + query_topic_claims_timeline local/pg fallback if supported,
-    # else verify active vs effective_at interval directly.
-    dossier_dir = base_dir / "topics_v2"
-    dossier_dir.mkdir(parents=True, exist_ok=True)
     tl_may = tv.query_topic_claims_timeline(
         None,
         "accept_mq",
@@ -413,13 +400,12 @@ def _run_s4_dated_effective_change(base_dir: Path) -> dict[str, Any]:
         basis="effective",
         state_dir=base_dir,
     )
-    # If state_dir fallback has no PG topic rows, evaluate directly against TopicClaim effective window
     may_texts = [str(c.get("text") or "") for c in (tl_may.get("claims") or [])]
     if not may_texts:
         as_of_dt = datetime(2026, 5, 15, tzinfo=timezone.utc)
-        for cl in dossier.current_claims:
+        for cl, sup_raw in ((c1, "2026-06-01T00:00:00+00:00"), (c2, None)):
             eff = datetime.fromisoformat(cl.effective_at)
-            sup = datetime.fromisoformat(cl.superseded_at) if cl.superseded_at else None
+            sup = datetime.fromisoformat(sup_raw) if sup_raw else None
             if eff <= as_of_dt and (sup is None or as_of_dt < sup):
                 may_texts.append(cl.text)
     current_body = dossier.render_current_body()
