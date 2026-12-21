@@ -493,7 +493,8 @@ jobs:
               tests/test_m3_pg_integration.py \
               tests/test_m4_pg_integration.py \
               tests/test_m5_pg_integration.py \
-              tests/test_m5_managed_backfill_pg.py
+              tests/test_m5_managed_backfill_pg.py \
+              tests/test_fb_dedupe_pg_integration.py
 
   cross-platform-packaging:
     name: packaging-smoke (${{ matrix.os }})

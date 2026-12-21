@@ -5421,6 +5421,14 @@ class V3Core:
         if not isinstance(_session_rel_fps_map, dict):
             _session_rel_fps_map = {}
             self._reliable_assistant_fps = _session_rel_fps_map
+        _session_user_fps_map = getattr(self, "_reliable_user_content_fps", None)
+        if not isinstance(_session_user_fps_map, dict):
+            _session_user_fps_map = {}
+            self._reliable_user_content_fps = _session_user_fps_map
+        _session_digest_map = getattr(self, "_reliable_session_digests", None)
+        if not isinstance(_session_digest_map, dict):
+            _session_digest_map = {}
+            self._reliable_session_digests = _session_digest_map
         _session_fb_fps_map = getattr(self, "_fallback_assistant_fps", None)
         if not isinstance(_session_fb_fps_map, dict):
             _session_fb_fps_map = {}
@@ -5429,14 +5437,24 @@ class V3Core:
             _known_reliable_fps: set[tuple[str, str, str, str]] = set(
                 _session_rel_fps_map.get(session_id) or ()
             )
+            _known_reliable_user_fps: set[tuple[str, str, str, str]] = set(
+                _session_user_fps_map.get(session_id) or ()
+            )
+            _known_reliable_session_fps: set[tuple[str, str, str]] = set(
+                _session_digest_map.get(session_id) or ()
+            )
             _known_fallback_fps: dict[tuple[str, str, str, str], str] = dict(
                 _session_fb_fps_map.get(session_id) or {}
             )
         _snapshot_reliable_fps: set[tuple[str, str, str, str]] = set()
+        _snapshot_reliable_user_fps: set[tuple[str, str, str, str]] = set()
+        _snapshot_reliable_session_fps: set[tuple[str, str, str]] = set()
         _snapshot_fallback_fps: dict[tuple[str, str, str, str], str] = {}
         _promoted_fallback_fps: set[tuple[str, str, str, str]] = set()
         _scan_anchor = ""
-        for _smsg in messages:
+        _scan_user_digest = ""
+        _last_real_user_idx = -1
+        for _sidx, _smsg in enumerate(messages):
             if not isinstance(_smsg, dict):
                 continue
             _srole = str(_smsg.get("role", ""))
@@ -5453,15 +5471,26 @@ class V3Core:
             if _skind == HOST_EVENT_REAL_USER:
                 if _scontent.strip():
                     _scan_anchor = f"u:{_skey}"
+                    _scan_user_digest = _assistant_content_digest(_scontent)
+                    _last_real_user_idx = _sidx
             elif _skind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
                 _scan_anchor = f"b:{_skey}"
+                _scan_user_digest = ""
             if _srel and _srole == "assistant" and _scontent.strip():
                 _shost = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
                 _sdigest = _assistant_content_digest(_scontent)
                 _snapshot_reliable_fps.add((_shost, _scan_anchor, _srole, _sdigest))
+                if _scan_user_digest:
+                    _snapshot_reliable_user_fps.add((_shost, _scan_user_digest, _srole, _sdigest))
+                _snapshot_reliable_session_fps.add((_shost, _srole, _sdigest))
         _reliable_segment_fps = _known_reliable_fps | _snapshot_reliable_fps
+        _reliable_user_fps = _known_reliable_user_fps | _snapshot_reliable_user_fps
+        _reliable_session_fps = _known_reliable_session_fps | _snapshot_reliable_session_fps
         _segment_anchor = ""
-        for msg in messages:
+        _segment_user_digest = ""
+        _segment_user_content = ""
+        _segment_is_new_user = False
+        for _msg_idx, msg in enumerate(messages):
             role = str(msg.get("role", ""))
             key, _reliable = _stable_message_key(msg)
             # B01 (G4): 进程内 delta 游标必须按 host 作用域，否则同一
@@ -5502,9 +5531,17 @@ class V3Core:
                     }
                     _struct_boundary = False
                     _segment_anchor = f"u:{key}"
+                    _segment_user_digest = _assistant_content_digest(_content)
+                    _segment_user_content = _content
+                    _segment_is_new_user = (
+                        cursor_key not in prior_seen and cursor_key not in processed_this_call
+                    )
             elif _kind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
                 _struct_boundary = True
                 _segment_anchor = f"b:{key}"
+                _segment_user_digest = ""
+                _segment_user_content = ""
+                _segment_is_new_user = False
             # ── P0-C2: autonomous delivery structure ──
             # Runs for EVERY row of the snapshot (already-seen included): the
             # delta cursor gates source idempotency only, so grouping is
@@ -5513,7 +5550,34 @@ class V3Core:
             _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             if not _reliable and role == "assistant" and _content.strip():
                 _fb_digest = _assistant_content_digest(_content)
-                if (_row_host, _segment_anchor, role, _fb_digest) in _reliable_segment_fps:
+                _fb_suppressed = (
+                    (_row_host, _segment_anchor, role, _fb_digest) in _reliable_segment_fps
+                    or (
+                        bool(_segment_user_digest)
+                        and (_row_host, _segment_user_digest, role, _fb_digest) in _reliable_user_fps
+                    )
+                    or (
+                        not _segment_is_new_user
+                        and (_row_host, role, _fb_digest) in _reliable_session_fps
+                    )
+                )
+                if not _fb_suppressed and (not _segment_is_new_user or _msg_idx < _last_real_user_idx):
+                    _pg_chk = getattr(self, "_pg", None) or getattr(self, "pg", None)
+                    if _pg_chk is not None and callable(getattr(_pg_chk, "has_reliable_assistant_content", None)):
+                        _chk_uid = _segment_anchor[2:] if _segment_anchor.startswith("u:") else ""
+                        try:
+                            _fb_suppressed = bool(
+                                _pg_chk.has_reliable_assistant_content(
+                                    session_id,
+                                    _content,
+                                    host=_row_host,
+                                    anchor_user_event_id=_chk_uid,
+                                    anchor_user_content=_segment_user_content,
+                                )
+                            )
+                        except Exception:
+                            _fb_suppressed = False
+                if _fb_suppressed:
                     _fb_attr = self._resolve_msg_trusted_attribution(msg)
                     _receipt["duplicate"].append(key)
                     _receipt["events"][key] = "duplicate"
@@ -5634,6 +5698,9 @@ class V3Core:
                     processed_this_call.add(cursor_key)
                     processed_attributions[cursor_key] = _msg_attr
                     _snapshot_reliable_fps.add(_rel_fp_key)
+                    if _segment_user_digest:
+                        _snapshot_reliable_user_fps.add((_row_host, _segment_user_digest, role, _rel_digest))
+                    _snapshot_reliable_session_fps.add((_row_host, role, _rel_digest))
                     _promoted_fallback_fps.add(_rel_fp_key)
                     continue
             processed_attributions[cursor_key] = _msg_attr
@@ -6095,6 +6162,16 @@ class V3Core:
                 if len(_cur_fps) > 512:
                     _cur_fps.clear()
                 _cur_fps.update(_snapshot_reliable_fps)
+            if _snapshot_reliable_user_fps:
+                _cur_ufps = _session_user_fps_map.setdefault(session_id, set())
+                if len(_cur_ufps) > 512:
+                    _cur_ufps.clear()
+                _cur_ufps.update(_snapshot_reliable_user_fps)
+            if _snapshot_reliable_session_fps:
+                _cur_sfps = _session_digest_map.setdefault(session_id, set())
+                if len(_cur_sfps) > 512:
+                    _cur_sfps.clear()
+                _cur_sfps.update(_snapshot_reliable_session_fps)
             if _snapshot_fallback_fps or _promoted_fallback_fps:
                 _cur_fb_fps = _session_fb_fps_map.setdefault(session_id, {})
                 if len(_cur_fb_fps) > 512:

@@ -7,6 +7,11 @@
 
 ---
 
+## [4.23.6] - 2026-12-21
+
+- **4 层 `fb:assistant|` 影子去重（跨轮锚点漂移 / 跨边界 / 跨重启 PG 校验）**：修复生产环境下「规范数字 `event_id` 行先落库、下一轮开始时才补写无元数据 `fb:assistant|...` 复本」且伴随 user 锚点丢失/漂移或进程重启时 `c093995` 漏拦的问题。新增只读 `PgEmbedStore.has_reliable_assistant_content` 与 `V3Core.sync_turn` 的 4 层去重（同锚点、`user_content` 摘要、同会话已见过段、跨重启 PG 核对），同时保持合法跨轮同文案（如多轮 `"OK"`）不被误杀。
+- **隔离验收 PG Lease 适配器优化**：`eval.review_acceptance_harness` 在 `--real-llm` 模式下将 `PgEmbedStore.lease` 适配为 `PgLease` 形态，消除 `observer.recall_for_new_session` 的无害 `_GeneratorContextManager` 警告。
+
 ## [4.23.5] - 2026-12-21
 
 - **修复 `delivery_baseline` 追踪构造**：`V3Core.build_memory_context` 改为通过 `delivery_baseline.create_delivery_trace` 构造完整的零 PII `QueryContext` / `QueryPlan`，使 `admitted_layers`、`admitted_source_ids` 与 `delivered_unit_count` 真实落盘不再为空。

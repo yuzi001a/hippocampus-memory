@@ -325,3 +325,164 @@ def test_real_llm_factory_uses_gateway_adapter(monkeypatch):
     factory = rah._real_llm_factory({"llm": {"model": "test-m"}})
     assert captured == [{"llm": {"model": "test-m"}}]
     assert factory("s1") is stub_adapter
+
+
+def test_fb_shadow_suppressed_when_user_anchor_loses_row_id_or_boundary_intervenes(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pend: flushed_qa.append((sid, dict(pend))) or True)
+
+    core.sync_turn(
+        "s-drift",
+        [
+            {"_row_id": 1211562, "role": "user", "content": "Q1-drift"},
+            {"_row_id": 1211570, "role": "assistant", "content": "A1-drift"},
+        ],
+        host="hermes",
+    )
+    # Turn 2: U1 lost _row_id and A1 appears as metadata-less fb shadow before U2
+    core.sync_turn(
+        "s-drift",
+        [
+            {"role": "user", "content": "Q1-drift"},
+            {"role": "assistant", "content": "A1-drift"},
+            {"_row_id": 1211571, "role": "user", "content": "Q2-drift"},
+            {"_row_id": 1211572, "role": "assistant", "content": "A2-drift"},
+        ],
+        host="hermes",
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    event_ids = [str(m.get("event_id") or "") for m in captured_meta]
+    assert not any(eid.startswith("fb:") for eid in event_ids)
+    assert "1211562" in event_ids and "1211570" in event_ids
+    assert "1211571" in event_ids and "1211572" in event_ids
+
+
+def test_fb_shadow_suppressed_across_restart_via_pg_check(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    pg_checks: list[dict] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+        def has_reliable_assistant_content(
+            self,
+            session_id,
+            content,
+            *,
+            host="",
+            anchor_user_event_id="",
+            anchor_user_content="",
+        ):
+            pg_checks.append({"sid": session_id, "content": content, "host": host})
+            return content.strip() == "A0-before-restart"
+
+    # Fresh V3Core simulating post-restart empty in-memory caches
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+
+    core.sync_turn(
+        "s-restart-pg",
+        [
+            {"role": "assistant", "content": "A0-before-restart"},
+            {"_row_id": 1211562, "role": "user", "content": "Q1"},
+            {"_row_id": 1211570, "role": "assistant", "content": "A1"},
+        ],
+        host="hermes",
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    assert len(pg_checks) == 1
+    assert [str(m.get("event_id") or "") for m in captured_meta] == ["1211562", "1211570"]
+
+
+def test_fb_legitimate_cross_turn_identical_reply_not_suppressed_across_two_turns(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+        def has_reliable_assistant_content(self, *_a, **_kw):
+            return False
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+
+    core.sync_turn(
+        "s-two-turn-ok",
+        [
+            {"_row_id": 2001, "role": "user", "content": "Q1"},
+            {"_row_id": 2002, "role": "assistant", "content": "OK"},
+        ],
+        host="hermes",
+    )
+    core.sync_turn(
+        "s-two-turn-ok",
+        [
+            {"_row_id": 2001, "role": "user", "content": "Q1"},
+            {"_row_id": 2002, "role": "assistant", "content": "OK"},
+            {"_row_id": 2003, "role": "user", "content": "Q2"},
+            {"role": "assistant", "content": "OK"},
+        ],
+        host="hermes",
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    event_ids = [str(m.get("event_id") or "") for m in captured_meta]
+    assert len(event_ids) == 4
+    assert event_ids[-1].startswith("fb:assistant|")
