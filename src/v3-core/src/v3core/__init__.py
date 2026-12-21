@@ -4521,17 +4521,11 @@ class V3Core:
         _trace_sink = None
         _char_budget = 10000
         try:
+            from .delivery_baseline import create_delivery_trace
             from .injector import _read_max_chars
-            from .recall_v2.contracts import QueryContext, QueryPlan
-            from .recall_v2.engine import LegacyTraceSink
-            from .recall_v2.trace import RecallTrace
 
             _char_budget = _read_max_chars(self)
-            _raw_trace = RecallTrace(
-                query_context=QueryContext(raw_query=""),
-                query_plan=QueryPlan(max_chars=_char_budget),
-            )
-            _trace_sink = LegacyTraceSink(_raw_trace)
+            _raw_trace, _trace_sink = create_delivery_trace(max_chars=_char_budget)
         except Exception:
             _raw_trace = None
             _trace_sink = None

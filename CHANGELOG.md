@@ -7,6 +7,12 @@
 
 ---
 
+## [4.23.5] - 2026-12-21
+
+- **修复 `delivery_baseline` 追踪构造**：`V3Core.build_memory_context` 改为通过 `delivery_baseline.create_delivery_trace` 构造完整的零 PII `QueryContext` / `QueryPlan`，使 `admitted_layers`、`admitted_source_ids` 与 `delivered_unit_count` 真实落盘不再为空。
+- **修复 6 场景验收 `--real-llm` 网关适配**：`eval.review_acceptance_harness._real_llm_factory` 改用 `topic_v2.make_gateway_llm_fn(cfg)`，并在 `--real-llm` 模式下连接且校验隔离回环 PG 库（拒绝 `5433` 与 `v3embeddings`）。
+- **加固 `--offline` 离线隔离**：在离线自检中提供完整内存 PG/游标桩并阻断 `psycopg2.connect`，确保在 pytest 外运行也不连接默认数据库或触发假 `suppression_sidecar_degraded`。
+
 ## [4.23.4] - 2026-12-21
 
 - **`fb:assistant|` 逆序晋升与空白规范化去重**：修复 `sync_turn` 在 Turn N 先收到无 `_row_id`/timestamp 的助手回复（`fb:assistant|...`）、Turn N+1 再收到带持久化数字 `_row_id` 的同一回复时重复写入 `conversation_stream` 的问题。支持在 `LiveBuffer` 落盘前与 `PgEmbedStore` 落库后按所属 user 锚点窗口原位晋升为规范 `event_id`（不改正文），并防止 `pending["a"]` 与 `_late_merge_into_qa` 双拼同一答案。

@@ -12,6 +12,7 @@ Fail-closed safety guards refuse non-loopback PG hosts, port 5433, database
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -45,6 +46,7 @@ def parse_dsn_fields(dsn: str) -> dict[str, str]:
             "port": port,
             "dbname": dbname.strip(),
             "user": str(parsed.username or "").strip(),
+            "password": str(parsed.password or ""),
         }
     out: dict[str, str] = {}
     for token in raw.split():
@@ -84,12 +86,41 @@ def validate_isolated_base_path(base_path: str | Path) -> Path:
     return resolved
 
 
-def _make_offline_core(base_dir: Path, topics_box: list[Any], *, qa_rows: list[dict[str, Any]] | None = None):
-    """Build a lightweight V3Core wired to an in-memory store for deterministic CI."""
+@contextmanager
+def _block_psycopg2_connect():
+    """Ensure offline acceptance never opens real PostgreSQL connections."""
+    try:
+        import psycopg2  # type: ignore
+    except ImportError:
+        yield
+        return
+    orig_connect = getattr(psycopg2, "connect", None)
+    if not callable(orig_connect):
+        yield
+        return
+
+    def _blocked_connect(*_args, **_kwargs):
+        raise RuntimeError("offline acceptance harness must never open PG connections")
+
+    psycopg2.connect = _blocked_connect
+    try:
+        yield
+    finally:
+        psycopg2.connect = orig_connect
+
+
+def _make_offline_core(
+    base_dir: Path,
+    topics_box: list[Any],
+    *,
+    qa_rows: list[dict[str, Any]] | None = None,
+    pg_store: Any = None,
+):
+    """Build a lightweight V3Core wired to an isolated store for deterministic CI."""
     from v3core import V3Core
 
     core = V3Core.__new__(V3Core)
-    core._config = {"basePath": str(base_dir), "inject": {"max_chars": 10000}}
+    core._config = {"basePath": str(base_dir), "inject": {"max_chars": 10000}, "storage": {}}
     core._active_session_id = "s-accept-offline"
     core._session_contexts = {}
     core._injector = None
@@ -105,21 +136,56 @@ def _make_offline_core(base_dir: Path, topics_box: list[Any], *, qa_rows: list[d
     core._get_base_path = lambda: base_dir
     core._store = type("_FakeStore", (), {"get_index": lambda self: {"files": {}}})()
 
-    class _MemPool:
-        @contextmanager
-        def lease(self, timeout=None):
-            yield None
+    if pg_store is not None:
+        core._pg = pg_store
+        core._pg_pool = getattr(pg_store, "pool", None) or pg_store
+    else:
+        class _MemCursor:
+            rowcount = 0
 
-    class _MemPg:
-        pool = _MemPool()
+            def __enter__(self):
+                return self
 
-        def is_connected(self):
-            return False
+            def __exit__(self, *_a):
+                return False
 
-        def lease(self, timeout=None):
-            return self.pool.lease(timeout)
+            def execute(self, *_a, **_kw):
+                return None
 
-    core._pg = _MemPg()
+            def fetchone(self):
+                return None
+
+            def fetchall(self):
+                return []
+
+        class _MemConn:
+            autocommit = False
+
+            def cursor(self):
+                return _MemCursor()
+
+            def commit(self):
+                return None
+
+            def rollback(self):
+                return None
+
+        class _MemPool:
+            @contextmanager
+            def lease(self, timeout=None):
+                yield _MemConn()
+
+        class _MemPg:
+            pool = _MemPool()
+
+            def is_connected(self):
+                return False
+
+            def lease(self, timeout=None):
+                return self.pool.lease(timeout)
+
+        core._pg = _MemPg()
+        core._pg_pool = core._pg.pool
 
     def _prefetch_to_context_block(
         query,
@@ -179,7 +245,12 @@ def _make_offline_core(base_dir: Path, topics_box: list[Any], *, qa_rows: list[d
 
 
 def _run_s1_confirmed_decision(
-    base_dir: Path, llm_fn, embed_fn, llm_state: dict[str, str] | None = None
+    base_dir: Path,
+    llm_fn,
+    embed_fn,
+    llm_state: dict[str, str] | None = None,
+    *,
+    pg_store: Any = None,
 ) -> dict[str, Any]:
     from v3core import topic_v2 as tv
     from v3core.delivery_baseline import get_delivery_baseline_tracker
@@ -218,7 +289,7 @@ def _run_s1_confirmed_decision(
         "## 状态速记\n- 正常",
         encoding="utf-8",
     )
-    core = _make_offline_core(base_dir, dossiers, qa_rows=[qa1a, qa1b])
+    core = _make_offline_core(base_dir, dossiers, qa_rows=[qa1a, qa1b], pg_store=pg_store)
     ctx = core.build_memory_context("样例项目缓存和日志格式定的是什么？", session_id="s-accept-1")
     receipts = get_delivery_baseline_tracker().recent(session_id="s-accept-1", limit=1)
     ok = (
@@ -235,16 +306,20 @@ def _run_s1_confirmed_decision(
         "details": {
             "dossier_count": len(dossiers),
             "created_topics": rep_a.created_topics + rep_b.created_topics,
+            "failed_qa_ids": list(rep_a.failed_qa_ids) + list(rep_b.failed_qa_ids),
             "delivered_has_tealcache": "TealCache" in ctx,
             "delivered_has_json": "JSON" in ctx,
             "delivery_receipt_chars": receipts[0]["delivered_chars"] if receipts else 0,
+            "admitted_layers": receipts[0]["admitted_layers"] if receipts else {},
         },
         "_dossiers": dossiers,
         "_qa1": qa1a,
     }
 
 
-def _run_s2_tentative_suggestion_rejected(dossiers: list[Any], llm_fn, embed_fn, base_dir: Path) -> dict[str, Any]:
+def _run_s2_tentative_suggestion_rejected(
+    dossiers: list[Any], llm_fn, embed_fn, base_dir: Path, *, pg_store: Any = None
+) -> dict[str, Any]:
     from v3core import topic_v2 as tv
 
     qa_tentative = {
@@ -265,7 +340,7 @@ def _run_s2_tentative_suggestion_rejected(dossiers: list[Any], llm_fn, embed_fn,
     dossiers2, report = worker.consolidate_qa_stream(
         [qa_tentative, qa_echo], dossiers, allow_update_existing_qa=True
     )
-    core = _make_offline_core(base_dir, dossiers2)
+    core = _make_offline_core(base_dir, dossiers2, pg_store=pg_store)
     ctx = core.build_memory_context("当前缓存用什么？", session_id="s-accept-2")
     ok = (
         report.superseded_claims == 0
@@ -277,6 +352,7 @@ def _run_s2_tentative_suggestion_rejected(dossiers: list[Any], llm_fn, embed_fn,
         "passed": ok,
         "details": {
             "superseded_claims": report.superseded_claims,
+            "failed_qa_ids": list(report.failed_qa_ids),
             "delivered_has_tealcache": "TealCache" in ctx,
             "delivered_has_indigocache": "IndigoCache" in ctx,
         },
@@ -285,7 +361,7 @@ def _run_s2_tentative_suggestion_rejected(dossiers: list[Any], llm_fn, embed_fn,
 
 
 def _run_s3_explicit_correction_and_rebuild(
-    dossiers: list[Any], qa1: dict[str, Any], llm_fn, embed_fn, base_dir: Path
+    dossiers: list[Any], qa1: dict[str, Any], llm_fn, embed_fn, base_dir: Path, *, pg_store: Any = None
 ) -> dict[str, Any]:
     from v3core import derived_dependency as dep, topic_v2 as tv
     from v3core.delivery_baseline import get_delivery_baseline_tracker
@@ -305,7 +381,7 @@ def _run_s3_explicit_correction_and_rebuild(
 
     # Mark stale derived artifacts immediately after correction (before E1 rebuild)
     dep.request_derived_rebuild(base_dir, reason="tracked_topic_claim_retired")
-    core = _make_offline_core(base_dir, dossiers3, qa_rows=[qa_corr])
+    core = _make_offline_core(base_dir, dossiers3, qa_rows=[qa_corr], pg_store=pg_store)
 
     # Simulate freshness check detecting retirement of tracked claim
     orig_check = dep.check_artifact_freshness
@@ -382,6 +458,7 @@ def _run_s3_explicit_correction_and_rebuild(
         "passed": bool(check_3a_ok and check_3b_ok),
         "details": {
             "superseded_claims": report.superseded_claims,
+            "failed_qa_ids": list(report.failed_qa_ids),
             "before_rebuild_has_indigo": "IndigoCache" in ctx_before_rebuild,
             "before_rebuild_has_json": "JSON" in ctx_before_rebuild,
             "before_rebuild_no_teal": "TealCache" not in ctx_before_rebuild,
@@ -502,7 +579,7 @@ def _run_s5_unfinished_task_with_active_preference() -> dict[str, Any]:
     }
 
 
-def _run_s6_long_doc_tail_constraint_delivery(base_dir: Path) -> dict[str, Any]:
+def _run_s6_long_doc_tail_constraint_delivery(base_dir: Path, *, pg_store: Any = None) -> dict[str, Any]:
     from v3core.delivery_baseline import get_delivery_baseline_tracker
 
     filler = "规范说明段落。" * 240  # > 1,680 chars before the tail constraint
@@ -515,7 +592,7 @@ def _run_s6_long_doc_tail_constraint_delivery(base_dir: Path) -> dict[str, Any]:
         "question": "生产库变更硬性限制有哪些？",
         "answer": long_answer,
     }
-    core = _make_offline_core(base_dir, [], qa_rows=[qa_long])
+    core = _make_offline_core(base_dir, [], qa_rows=[qa_long], pg_store=pg_store)
     ctx = core.build_memory_context("生产库变更硬性限制", session_id="s-accept-6")
     receipts = get_delivery_baseline_tracker().recent(session_id="s-accept-6", limit=1)
     ok = (
@@ -602,15 +679,42 @@ def _offline_llm_factory(state: dict[str, str]):
 
 
 def _real_llm_factory(cfg: dict[str, Any]):
-    from v3core.llm import call_llm
+    from v3core.topic_v2 import make_gateway_llm_fn
+
+    adapter = make_gateway_llm_fn(cfg)
 
     def _make(_stage: str):
-        def _llm(prompt: str) -> str:
-            return call_llm(prompt, cfg) or "{}"
-
-        return _llm
+        return adapter
 
     return _make
+
+
+def _open_isolated_pg_store(cfg: dict[str, Any], dsn_fields: dict[str, str]):
+    """Open an isolated PgEmbedStore and verify it is NOT production."""
+    from v3core.pg_store import PgEmbedStore
+
+    isolated_cfg = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+    isolated_cfg.setdefault("storage", {})["pg"] = {
+        "host": dsn_fields.get("host", "127.0.0.1"),
+        "port": int(dsn_fields.get("port") or 5432),
+        "database": dsn_fields.get("dbname", ""),
+        "user": dsn_fields.get("user", "postgres"),
+        "password": dsn_fields.get("password", ""),
+    }
+    pg = PgEmbedStore(isolated_cfg)
+    with pg.lease(timeout=5.0) as conn:
+        if conn is None:
+            raise RuntimeError("Failed to connect to isolated acceptance PostgreSQL database")
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database(), inet_server_port()")
+            row = cur.fetchone()
+            db_name = str(row[0] or "").lower() if row else ""
+            srv_port = int(row[1] or 0) if row and row[1] is not None else 0
+            if db_name == _FORBIDDEN_PROD_DB or srv_port == _FORBIDDEN_PROD_PORT:
+                raise ValueError(
+                    f"Fail-closed: connected to forbidden production DB ({db_name}:{srv_port})"
+                )
+    return pg
 
 
 def run_acceptance(
@@ -629,24 +733,32 @@ def run_acceptance(
         raise ValueError(f"Unsupported mode: {mode!r}")
 
     cfg: dict[str, Any] = {}
+    dsn_fields: dict[str, str] = {}
     if norm_mode == "real-llm":
         if not dsn:
             raise ValueError("--dsn is required in --real-llm mode")
-        validate_isolated_dsn(dsn)
+        dsn_fields = validate_isolated_dsn(dsn)
         if config_path:
             import yaml
 
             cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+            if isinstance(cfg, dict) and cfg.get("basePath"):
+                validate_isolated_base_path(cfg["basePath"])
 
     base_dir = Path(tempfile.mkdtemp(prefix="hippo-accept-"))
     validate_isolated_base_path(base_dir)
+    if isinstance(cfg, dict):
+        cfg = copy.deepcopy(cfg)
+        cfg["basePath"] = str(base_dir)
     get_delivery_baseline_tracker().reset()
+    isolated_pg = None
 
     try:
         llm_state: dict[str, str] = {"topic_id": "", "claim_id": ""}
         if norm_mode == "real-llm":
             from v3core.embedding import embed_batch, safe_embed_cfg
 
+            isolated_pg = _open_isolated_pg_store(cfg, dsn_fields)
             ecfg = safe_embed_cfg(cfg) if cfg else None
             llm_fn = _real_llm_factory(cfg)
             embed_fn = (
@@ -654,16 +766,32 @@ def run_acceptance(
                 if ecfg is not None
                 else (lambda _text: [1.0, 0.0, 0.0, 0.0])
             )
+            s1 = _run_s1_confirmed_decision(
+                base_dir, llm_fn, embed_fn, llm_state=llm_state, pg_store=isolated_pg
+            )
+            s2 = _run_s2_tentative_suggestion_rejected(
+                s1.pop("_dossiers"), llm_fn, embed_fn, base_dir, pg_store=isolated_pg
+            )
+            s3 = _run_s3_explicit_correction_and_rebuild(
+                s2.pop("_dossiers"), s1.pop("_qa1"), llm_fn, embed_fn, base_dir, pg_store=isolated_pg
+            )
+            s4 = _run_s4_dated_effective_change(base_dir)
+            s5 = _run_s5_unfinished_task_with_active_preference()
+            s6 = _run_s6_long_doc_tail_constraint_delivery(base_dir, pg_store=isolated_pg)
         else:
             llm_fn = _offline_llm_factory(llm_state)
             embed_fn = lambda _text: [1.0, 0.0, 0.0, 0.0]
-
-        s1 = _run_s1_confirmed_decision(base_dir, llm_fn, embed_fn, llm_state=llm_state)
-        s2 = _run_s2_tentative_suggestion_rejected(s1.pop("_dossiers"), llm_fn, embed_fn, base_dir)
-        s3 = _run_s3_explicit_correction_and_rebuild(s2.pop("_dossiers"), s1.pop("_qa1"), llm_fn, embed_fn, base_dir)
-        s4 = _run_s4_dated_effective_change(base_dir)
-        s5 = _run_s5_unfinished_task_with_active_preference()
-        s6 = _run_s6_long_doc_tail_constraint_delivery(base_dir)
+            with _block_psycopg2_connect():
+                s1 = _run_s1_confirmed_decision(base_dir, llm_fn, embed_fn, llm_state=llm_state)
+                s2 = _run_s2_tentative_suggestion_rejected(
+                    s1.pop("_dossiers"), llm_fn, embed_fn, base_dir
+                )
+                s3 = _run_s3_explicit_correction_and_rebuild(
+                    s2.pop("_dossiers"), s1.pop("_qa1"), llm_fn, embed_fn, base_dir
+                )
+                s4 = _run_s4_dated_effective_change(base_dir)
+                s5 = _run_s5_unfinished_task_with_active_preference()
+                s6 = _run_s6_long_doc_tail_constraint_delivery(base_dir)
 
         scenarios = [s1, s2, s3, s4, s5, s6]
         passed_count = sum(1 for s in scenarios if s.get("passed"))
@@ -678,6 +806,11 @@ def run_acceptance(
             "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
         }
     finally:
+        if isolated_pg is not None:
+            try:
+                isolated_pg.close()
+            except Exception:
+                pass
         if not keep_artifacts:
             shutil.rmtree(base_dir, ignore_errors=True)
 
