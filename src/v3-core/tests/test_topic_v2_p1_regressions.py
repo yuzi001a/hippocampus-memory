@@ -80,8 +80,8 @@ def test_p1_rerank_cannot_overturn_topic_v2_freshness_guard(monkeypatch):
                 {
                     "id": 20,
                     "timestamp": _utc(1),
-                    "question": "定时任务现在用什么？",
-                    "answer": "正式废弃 Cron-Worker-V1，改为 Event-Scheduler-V2。",
+                    "question": "正式废弃 Cron-Worker-V1，改为 Event-Scheduler-V2。",
+                    "answer": "已记录。",
                 },
             ]
         )[0][0]
@@ -173,14 +173,14 @@ def test_p1_cross_topic_isolation_and_scoped_yin_note_demotion():
             {
                 "id": 100,
                 "timestamp": _utc(72),
-                "question": "数据库连接池现在采用什么？",
-                "answer": "正式废弃 DirectConn-V0，改为 PgBouncer 连接池。",
+                "question": "正式废弃 DirectConn-V0，改为 PgBouncer 连接池。",
+                "answer": "已记录。",
             },
             {
                 "id": 200,
                 "timestamp": _utc(1),
-                "question": "前端界面默认主题配色选什么？",
-                "answer": "UI 启用 DarkMode 深色主题，废止 LightTheme-Legacy，改为 DarkMode-V2。",
+                "question": "停用 LightTheme-Legacy，改为 DarkMode-V2。",
+                "answer": "已记录。",
             },
         ]
     )
@@ -339,7 +339,7 @@ def test_p1_llm_failure_does_not_skip_qa_permanently():
     consolidator = TopicConsolidatorV2(embed_fn=_embed, llm_fn=flaky_llm)
     qas = [
         {"id": 10, "timestamp": _utc(5), "question": "Cache?", "answer": "Use Cache-V1."},
-        {"id": 11, "timestamp": _utc(2), "question": "Cache update?", "answer": "Switch Cache-V1 to Cache-V2."},
+        {"id": 11, "timestamp": _utc(2), "question": "Migrated to Cache-V2.", "answer": "Got it."},
         {"id": 12, "timestamp": _utc(1), "question": "Bye?", "answer": "Thanks!"},
     ]
 
@@ -386,8 +386,8 @@ def test_p2_legacy_body_preserved_and_selective_supersession():
             {
                 "id": 50,
                 "timestamp": _utc(1),
-                "question": "鉴权怎么改了？",
-                "answer": "正式废弃 Static-Token-V1，改为 OAuth2-PKCE-V2 作为唯一当前方案。",
+                "question": "正式废弃 Static-Token-V1，改为 OAuth2-PKCE-V2 作为唯一当前方案。",
+                "answer": "已记录。",
             }
         ],
         existing_dossiers=dossiers,
@@ -636,7 +636,7 @@ def test_p1_1_llm_missing_action_or_invalid_update_type_fails_for_retry():
     consolidator = TopicConsolidatorV2(embed_fn=_embed, llm_fn=bad_then_good_llm)
     qas = [
         {"id": 10, "timestamp": _utc(5), "question": "连接池?", "answer": "PgBouncer"},
-        {"id": 11, "timestamp": _utc(3), "question": "升级?", "answer": "PgBouncer-V2"},
+        {"id": 11, "timestamp": _utc(3), "question": "改用 PgBouncer-V2。", "answer": "已记录。"},
         {"id": 12, "timestamp": _utc(1), "question": "日志?", "answer": "Loki"},
     ]
     dossiers1, rep1 = consolidator.consolidate_qa_stream(qas)
@@ -874,8 +874,8 @@ def test_p2_1_newer_note_not_demoted_by_older_topic_v2():
             {
                 "id": 50,
                 "timestamp": "2026-11-20T08:00:00Z",
-                "question": "日志采集方案？",
-                "answer": "正式废弃 Syslog-V0，改为 Fluentd-Agent 采集容器日志。",
+                "question": "正式废弃 Syslog-V0，改为 Fluentd-Agent 采集容器日志。",
+                "answer": "已记录。",
             },
         ]
     )
@@ -1182,8 +1182,8 @@ def test_r3_p1_1_plain_english_and_cjk_subtopics_do_not_cross_demote():
             {
                 "id": 502,
                 "timestamp": _utc(1),
-                "question": "Python 认证方案有调整吗？",
-                "answer": "我们决定改成 JWT 认证。",
+                "question": "Python 认证改用 JWT。",
+                "answer": "已记录。",
             },
         ]
     )
@@ -1595,8 +1595,8 @@ def test_r5_p1_1a_replaces_claim_ids_is_strict_and_ambiguous_text_does_not_wipe_
             {
                 "id": 12,
                 "timestamp": "2026-11-25T08:00:00Z",
-                "question": "认证方案有变吗？",
-                "answer": "我们把认证方式从 Session 改为 JWT。",
+                "question": "认证方式改用 JWT。",
+                "answer": "已记录。",
             }
         ],
         existing_dossiers=[dossier],
@@ -1648,8 +1648,8 @@ def test_r5_p1_1a_replaces_claim_ids_is_strict_and_ambiguous_text_does_not_wipe_
             {
                 "id": 22,
                 "timestamp": "2026-11-25T08:00:00Z",
-                "question": "认证方案有变吗？",
-                "answer": "我们把认证方式从 Session 改为 JWT。",
+                "question": "认证方式改用 JWT。",
+                "answer": "已记录。",
             }
         ],
         existing_dossiers=[dossier_ambig],
@@ -2037,8 +2037,8 @@ def test_pr70_phase1_selects_relevant_active_claims_beyond_8():
             {
                 "id": 200,
                 "timestamp": "2026-11-28T09:00:00Z",
-                "question": "Memcached-Pool-X 缓存还用吗？",
-                "answer": "Memcached-Pool-X 已切换为 Redis-Cluster-V7。",
+                "question": "分布式缓存改用 Redis-Cluster-V7。",
+                "answer": "已记录。",
             }
         ],
         existing_dossiers=[dossier],

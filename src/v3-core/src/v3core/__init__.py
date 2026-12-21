@@ -1449,7 +1449,7 @@ class V3Core:
         key: str,
         freshness: Any,
         *,
-        rebuild_triggered: bool = False,
+        rebuild_requested: bool = False,
     ) -> None:
         status_map = getattr(self, "_derived_context_status", None)
         if not isinstance(status_map, dict):
@@ -1461,26 +1461,39 @@ class V3Core:
             "reasons": tuple(getattr(freshness, "reasons", ()) or ()),
             "degraded": bool(getattr(freshness, "degraded", False)),
             "degraded_reason": str(getattr(freshness, "degraded_reason", "") or ""),
-            "rebuild_triggered": bool(rebuild_triggered),
+            "rebuild_requested": bool(rebuild_requested),
         }
 
-    def _request_derived_rebuild_async(self, *, reason: str, topic_id: str = "") -> bool:
+    def _request_derived_rebuild_async(
+        self, *, reason: str, topic_id: str = "", coalesce: bool = True,
+        wake_pending: bool = False,
+    ) -> bool:
+        from .derived_dependency import request_derived_rebuild
+
+        # Wake is optional; a durable request survives a sleeping/absent host.
+        try:
+            base_path = self._get_base_path()
+            enqueued = request_derived_rebuild(
+                base_path, reason=reason, topic_id=topic_id, coalesce=coalesce,
+            )
+        except Exception as exc:
+            logger.warning("derived rebuild request unavailable: %s", type(exc).__name__)
+            return False
+        if not enqueued and not wake_pending:
+            return True  # already pending; do not wake again on every prompt
         sched = getattr(self, "_e1_scheduler", None)
         if sched is None:
             svc = getattr(self, "e1_service", None)
             if svc is not None:
                 sched = getattr(svc, "scheduler", None)
         waker = getattr(sched, "wake_for_rebuild", None)
-        if not callable(waker):
-            return False
         thread = getattr(sched, "thread", None)
-        if thread is not None and not thread.is_alive():
-            return False
-        try:
-            waker()
-            return True
-        except Exception:
-            return False
+        if callable(waker) and (thread is None or thread.is_alive()):
+            try:
+                waker()
+            except Exception as exc:
+                logger.debug("derived rebuild wake skipped: %s", type(exc).__name__)
+        return True
 
     def get_status_report(self) -> str:
         """全量状态报告（含调度器状态）"""
@@ -2261,11 +2274,11 @@ class V3Core:
                     if freshness.stale:
                         self._identity_block = None
                         self._identity_block_mtime = 0.0
-                        triggered = self._request_derived_rebuild_async(
+                        requested = self._request_derived_rebuild_async(
                             reason=",".join(freshness.reasons) or "stale_identity_block"
                         )
                         self._record_derived_context_status(
-                            "identity_block", freshness, rebuild_triggered=triggered
+                            "identity_block", freshness, rebuild_requested=requested
                         )
                         logger.warning(
                             "身份核心依赖已失效，暂停注入并请求重算 (来源=%s, reasons=%s)",
@@ -2439,11 +2452,11 @@ class V3Core:
                 if freshness.stale:
                     self._situation_overview = None
                     self._situation_overview_mtime = 0.0
-                    triggered = self._request_derived_rebuild_async(
+                    requested = self._request_derived_rebuild_async(
                         reason=",".join(freshness.reasons) or "stale_situation_overview"
                     )
                     self._record_derived_context_status(
-                        "situation_overview", freshness, rebuild_triggered=triggered
+                        "situation_overview", freshness, rebuild_requested=requested
                     )
                     logger.warning(
                         "系统态势总览依赖已失效，暂停注入并请求重算 (来源=%s, reasons=%s)",

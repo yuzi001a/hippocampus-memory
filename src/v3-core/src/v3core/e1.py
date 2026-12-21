@@ -566,6 +566,10 @@ def synthesize_yin(
 
     store = DeepStore(cfg)
     base_path = store.base
+    from .derived_dependency import (
+        clear_pending_derived_rebuild, has_pending_derived_rebuild, rebuild_request_token,
+    )
+    rebuild_token = rebuild_request_token(has_pending_derived_rebuild(base_path))
 
     # ── 读 E1 状态 ──
     state_file = base_path / "state.json"
@@ -584,6 +588,7 @@ def synthesize_yin(
     # ── 读上一份印 ──
     y_dir = base_path / "y"
     previous_yin = "(尚无上一份印)"
+    prior_yin_mtime = None
     if y_dir.exists():
         y_files = sorted(y_dir.glob("y_*.md"), reverse=True)
         if y_files:
@@ -593,6 +598,7 @@ def synthesize_yin(
                 _raw_yin = y_files[0].read_text(encoding="utf-8")
                 _raw_yin = _THINK_BLOCK_RE.sub("", _raw_yin).strip()
                 previous_yin = _raw_yin
+                prior_yin_mtime = datetime.fromtimestamp(y_files[0].stat().st_mtime, tz=timezone.utc)
             except Exception:
                 pass
 
@@ -661,7 +667,7 @@ def synthesize_yin(
                     # 全量 active topic 卡（生产实测 557 张 / 370KB, M3 44s 处理完成）
                     # 首次全量读，后续只读上次 E1 之后新增的 topic（增量织入）
                     _sql = """
-                        SELECT title, COALESCE(body, ''), created_at
+                        SELECT topic_id, title, COALESCE(body, ''), created_at
                         FROM topics
                         WHERE status = 'active' AND body IS NOT NULL AND length(body) > 50
                           AND NOT starts_with(topic_id, %s)
@@ -689,6 +695,10 @@ def synthesize_yin(
                     _sql += " ORDER BY length(body) DESC"
                     _cur.execute(_sql, _params)
                     _pg_rows = _cur.fetchall()
+                    from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+                    if _pg_rows and _has_pg_claims_tables(_cur):
+                        unsafe_projections = legacy_candidate_topic_ids(_cur)
+                        _pg_rows = [r for r in _pg_rows if len(r) < 4 or str(r[0]) not in unsafe_projections]
             finally:
                 try:
                     _pg.close()
@@ -698,7 +708,8 @@ def synthesize_yin(
                 from .topic_v2 import strip_topic_v2_header
 
                 _lines = []
-                for title, body, created_at in _pg_rows:
+                for row in _pg_rows:
+                    title, body, created_at = row[-3:]
                     clean_body = strip_topic_v2_header(body or "")
                     preview = clean_body[:300].replace("\n", " ")
                     dt = (str(created_at or ""))[:10]
@@ -819,6 +830,33 @@ def synthesize_yin(
             )
         logger.info("[e1] 主题修订 selected=%d deferred=%d eligible_sources=%d",
                     len(revisions.events), revisions.deferred, len(revisions.allowed))
+
+    # Apply the same recall policy to the prior generation before the LLM
+    # sees it. An old local file is not trusted just because no PG prior exists.
+    # Preserve unrelated paragraphs whose exact live citations still validate.
+    if previous_yin and previous_yin != "(尚无上一份印)":
+        try:
+            _prior_pg = _get_cfg_pg_conn_compat(cfg, pool)
+            if _prior_pg is not None:
+                try:
+                    prior_created_at = prior_yin_mtime
+                    prior_id = revisions.prior_id if revisions is not None else 0
+                    if prior_id:
+                        with _prior_pg.cursor() as _prior_cur:
+                            _prior_cur.execute("SELECT created_at FROM public.yin WHERE id = %s", (prior_id,))
+                            prior_row = _prior_cur.fetchone()
+                            prior_created_at = prior_row[0] if prior_row else None
+                    retained = yin_revisions.filter_recalled(
+                        _prior_pg,
+                        [{"content": previous_yin, "created_at": prior_created_at}],
+                        quarantine_uncited=bool(revisions and revisions.has_pending_retirement),
+                    )
+                    previous_yin = retained[0]["content"] if retained else "(旧印因更正暂停引用)"
+                finally:
+                    _prior_pg.close()
+        except Exception as exc:
+            logger.warning("[e1] 旧印来源无法核验，不纳入新印: %s", type(exc).__name__)
+            previous_yin = "(旧印来源无法核验)"
 
     # ── 构建 user payload ──
     user_payload = (
@@ -978,6 +1016,8 @@ def synthesize_yin(
     # 印已成功写文件并尝试 PG 双写；身份提炼失败不能回滚或阻塞 E1 主流程。
     identity_block_state: str | None = None
     identity_block_reason: str | None = None
+    identity_deps_recorded = False
+    situation_deps_recorded = False
     try:
         identity_content = client.chat(identity_short_prompt, [
             # 2026-08-09: 去掉 [:4000] 截断 — 完整印喂身份提炼 (用户红线: 禁止默认截断)
@@ -1107,8 +1147,8 @@ def synthesize_yin(
                 invalidation_count=_deps_inv_count,
                 latest_invalidation_at=_deps_inv_at,
                 generated_at=(sim_now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
-                clear_pending_rebuild=True,
             )
+            identity_deps_recorded = True
         except Exception as _dep_e:
             logger.debug("[e1] identity_block 依赖清单写入跳过: %s", _safe_err(_dep_e)[:100])
         logger.info("[e1] 身份短板已原子写入 (%d 字)", len(identity_content))
@@ -1160,6 +1200,10 @@ def synthesize_yin(
                         _anchor = sim_now or datetime.now(timezone.utc)
                         _sit_cur.execute(_sit_sql, (LEGACY_PROFILE_PREFIX, _anchor, _anchor))
                         _sit_rows = _sit_cur.fetchall()
+                        from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+                        if _sit_rows and _has_pg_claims_tables(_sit_cur):
+                            unsafe_projections = legacy_candidate_topic_ids(_sit_cur)
+                            _sit_rows = [r for r in _sit_rows if len(r) < 4 or str(r[0]) not in unsafe_projections]
                         _deps_max_rev_id = max(_deps_max_rev_id, _sit_max_rev_id(_sit_cur))
                         _s_cnt, _s_at = _sit_inv_watermark(_sit_cur)
                         _deps_inv_count = max(_deps_inv_count, _s_cnt)
@@ -1263,8 +1307,8 @@ def synthesize_yin(
                 invalidation_count=_deps_inv_count,
                 latest_invalidation_at=_deps_inv_at,
                 generated_at=(sim_now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(),
-                clear_pending_rebuild=True,
             )
+            situation_deps_recorded = True
         except Exception as _dep_e:
             logger.debug("[e1] situation_overview 依赖清单写入跳过: %s", _safe_err(_dep_e)[:100])
         logger.info(
@@ -1274,6 +1318,14 @@ def synthesize_yin(
         )
     except Exception as _sit_e:
         logger.warning("[e1] 态势总览生成失败（印/身份已存，不阻塞）: %s", str(_sit_e)[:200])
+
+    if rebuild_token and identity_deps_recorded and situation_deps_recorded:
+        try:
+            clear_pending_derived_rebuild(
+                base_path, rebuilt_version=ts, expected_request=rebuild_token,
+            )
+        except Exception as exc:
+            logger.warning("[e1] 重算完成回执暂未更新: %s", type(exc).__name__)
 
     # ── 更新状态 ──
     try:

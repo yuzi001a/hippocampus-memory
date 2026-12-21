@@ -124,7 +124,7 @@ def _snapshot(
             ON e.topic_id=c.topic_id AND e.claim_id=c.claim_id AND e.relation='supports'
           LEFT JOIN public.qa_pairs q ON q.id=e.qa_id
         """ + admissible + """
-         WHERE c.kind <> 'legacy_seed'"""
+         WHERE c.kind NOT IN ('legacy_seed', 'candidate')"""
         + where
         + """
          GROUP BY c.claim_id, t.topic_id""",
@@ -252,6 +252,7 @@ class Batch:
     material: str
     deferred: int
     structured_topics: frozenset[str]
+    has_pending_retirement: bool = False
 
     def ground(self, content: str) -> str:
         """Bind only supplied source IDs. A title or a vector neighbour is not evidence."""
@@ -324,6 +325,11 @@ def prepare(conn: Any) -> Batch | None:
             continue
         allowed.update(refs)
         carried.append(line)
+    with_pending_retirement = any(
+        row[3] in ("retired", "inactive", "unsupported", "missing") for row in pending
+    )
+    if with_pending_retirement:
+        carried = [line for line in carried if references(line) or not line.strip() or line.lstrip().startswith("#")]
     selected = []
     parts = []
     left = MAX_CHARS
@@ -379,6 +385,7 @@ def prepare(conn: Any) -> Batch | None:
         "\n".join(parts),
         len(pending) - len(selected),
         frozenset(tid for tid, _ in heads),
+        has_pending_retirement=with_pending_retirement,
     )
 
 
@@ -433,7 +440,8 @@ def _premise_topic_titles(content: str) -> set[str]:
 
 
 def filter_recalled(
-    conn: Any, hits: list[dict], *, yin_indices: set[int] | None = None
+    conn: Any, hits: list[dict], *, yin_indices: set[int] | None = None,
+    quarantine_uncited: bool = False,
 ) -> list[dict]:
     """Retain independent judgments; leave notes in a mixed result untouched."""
     if not hits:
@@ -446,9 +454,9 @@ def filter_recalled(
             continue
         content = hit.get("content") or ""
         hit_refs = references(content)
-        if hit_refs:
-            refs.update(hit_refs)
-        else:
+        refs.update(hit_refs)
+        if any(line.strip() and not line.lstrip().startswith(("#", "<!--")) and not references(line)
+               for line in content.splitlines()):
             uncited_indices.add(i)
 
     valid: set[int] = set()
@@ -565,19 +573,22 @@ def filter_recalled(
         if hid is not None and str(hid) in invalidated_yin_ids:
             continue
         content = hit.get("content") or ""
-        if references(content):
-            lines = [line for line in content.splitlines() if references(line).issubset(valid)]
-            if any(line.strip() and not line.startswith("#") for line in lines):
+        premises_stale = bool(invalidated_topic_titles & _premise_topic_titles(content))
+        hit_dt = _to_utc_dt(hit.get("created_at") if isinstance(hit, dict) else None)
+        legacy_stale = quarantine_uncited or premises_stale
+        if stale_cutoff is not None:
+            legacy_stale |= (hit_dt is not None and hit_dt < stale_cutoff) or (hit_dt is None and has_pending_ret)
+        if references(content) or legacy_stale:
+            lines = []
+            for line in content.splitlines():
+                line_refs = references(line)
+                if line_refs and not line_refs.issubset(valid):
+                    continue
+                if legacy_stale and not line_refs and line.strip() and not line.lstrip().startswith("#"):
+                    continue
+                lines.append(line)
+            if any(line.strip() and not line.lstrip().startswith(("#", "<!--")) for line in lines):
                 out.append({**hit, "content": "\n".join(lines)})
             continue
-
-        if invalidated_topic_titles and (_premise_topic_titles(content) & invalidated_topic_titles):
-            continue
-        hit_dt = _to_utc_dt(hit.get("created_at") if isinstance(hit, dict) else None)
-        if stale_cutoff is not None:
-            if hit_dt is not None and hit_dt < stale_cutoff:
-                continue
-            if hit_dt is None and has_pending_ret:
-                continue
         out.append(hit)
     return out
