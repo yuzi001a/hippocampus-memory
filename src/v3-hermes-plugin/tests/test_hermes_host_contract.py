@@ -1222,13 +1222,12 @@ def test_hermes_sync_turn_suppresses_next_turn_fb_shadow_even_when_anchor_drifts
             {"_row_id": 1211570, "role": "assistant", "content": "A1-reply"},
         ],
     )
-    # Turn 2: U1 lost _row_id (anchor drift) and A1 re-appears as fb shadow before U2
+    # Turn 2: Q1 was trimmed from the snapshot (anchor drift) and A1 re-appears as fb shadow before U2
     provider.sync_turn(
         "Q2",
         "A2-reply",
         session_id="s-hermes-drift",
         messages=[
-            {"role": "user", "content": "Q1"},
             {"role": "assistant", "content": "A1-reply"},
             {"_row_id": 1211571, "role": "user", "content": "Q2"},
             {"_row_id": 1211572, "role": "assistant", "content": "A2-reply"},

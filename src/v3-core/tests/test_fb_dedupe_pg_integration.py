@@ -46,7 +46,7 @@ def test_pg16_has_reliable_assistant_content_and_promote_fallback_event_id():
 
     sid = f"test-fb-pg16-{uuid.uuid4().hex[:10]}"
     cfg = _pg_cfg()
-    pool = PgPool(cfg, connect_fn=_REAL_CONNECT)
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
     pg = PgEmbedStore(cfg, pool=pool)
     try:
         # 1. Insert U0 (1211551), A0 (1211561, "prior reply"), U1 (1211562, no reply yet)
@@ -127,4 +127,4 @@ def test_pg16_has_reliable_assistant_content_and_promote_fallback_event_id():
         except Exception:
             pass
         pg.close()
-        pool.close()
+        pool.shutdown()
