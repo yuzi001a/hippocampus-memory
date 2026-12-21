@@ -1251,13 +1251,16 @@ def test_pg_r2_legacy_migration_reembeds_and_missing_action_retries(
         if attempts["n"] == 1:
             # Valid JSON without explicit action -> MUST fail cleanly and trigger retry on next run.
             return json.dumps({"topic_title": "缓存方案", "claim_text": "Dragonfly-Cluster-V2"})
+        cand = payload["candidate_topics"][0]
+        target_ids = [c["claim_id"] for c in (cand.get("active_claims") or [])[:1]]
         return json.dumps(
             {
                 "action": "attach",
-                "target_topic_id": payload["candidate_topics"][0]["topic_id"],
+                "target_topic_id": cand["topic_id"],
                 "topic_title": "缓存历史主题",
                 "update_type": "evolve",
                 "claim_text": "改用 Dragonfly-Cluster-V2",
+                "replaces_claim_ids": target_ids,
                 "replaces_text": "Memcached-Legacy",
                 "keywords": ["Dragonfly-Cluster-V2"],
             }
