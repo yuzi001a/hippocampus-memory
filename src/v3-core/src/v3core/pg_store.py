@@ -1552,7 +1552,7 @@ class PgEmbedStore:
                                       AND a.role = 'assistant'
                                       AND a.event_id IS NOT NULL
                                       AND a.event_id NOT LIKE 'fb:%%'
-                                      AND BTRIM(a.content) = BTRIM(%s)
+                                      AND BTRIM(a.content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
                                       AND a.id > %s
                                       AND a.id < COALESCE(next_bound.bound_id, 9223372036854775807)
                                 )
@@ -1571,7 +1571,7 @@ class PgEmbedStore:
                                 WHERE session_id = %s
                                   AND COALESCE(host, 'legacy') = %s
                                   AND role = 'user'
-                                  AND BTRIM(content) = BTRIM(%s)
+                                  AND BTRIM(content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
                                 ORDER BY id DESC LIMIT 1
                             ),
                             next_bound AS (
@@ -1590,7 +1590,7 @@ class PgEmbedStore:
                                   AND a.role = 'assistant'
                                   AND a.event_id IS NOT NULL
                                   AND a.event_id NOT LIKE 'fb:%%'
-                                  AND BTRIM(a.content) = BTRIM(%s)
+                                  AND BTRIM(a.content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
                                   AND a.id > anchor.id
                                   AND a.id < COALESCE(next_bound.bound_id, 9223372036854775807)
                             )
@@ -1615,7 +1615,7 @@ class PgEmbedStore:
                                 ORDER BY id DESC
                                 LIMIT 20
                             ) recent
-                            WHERE BTRIM(recent.content) = BTRIM(%s)
+                            WHERE BTRIM(recent.content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
                         )
                         """,
                         (sid, _host, body),
