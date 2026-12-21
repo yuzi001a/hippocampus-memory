@@ -691,8 +691,8 @@ def test_pg_full_pipeline_topic_v2_observer_e1_freshness_preserved(
         source_id=f"{_QA_PREFIX}pipe_2",
         session_id="sess_pipe_2",
         turn_id=1,
-        question="定时任务架构后来怎么调整的？",
-        answer="正式废弃 Cron-Worker-V1（轮询延迟高），全面升级为 Event-Scheduler-V2。",
+        question="正式废弃 Cron-Worker-V1（轮询延迟高），全面升级为 Event-Scheduler-V2。",
+        answer="已记录定时任务架构升级为 Event-Scheduler-V2。",
         ts=t2,
     )
 
@@ -1630,6 +1630,7 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
 
     note_id: int | None = None
     yin_para_id: int | None = None
+    qid_new: int | None = None
 
     try:
         with pg_pool.lease() as lease, rev.transaction(lease.connection) as cur:
@@ -1690,6 +1691,15 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
         assert old_token in (tmp_path / "situation_overview.md").read_text(encoding="utf-8")
 
         # Execute correction via v3_topic_correct(action="correct_claim")
+        qid_new = _insert_qa(
+            pg_pool,
+            source_id=f"qa_sync/oepg/{sess_id}/evt2",
+            session_id=sess_id,
+            turn_id=2,
+            question=f"定时任务使用端口 {new_token}",
+            answer=f"已更新定时任务端口为 {new_token}。",
+            ts=base_ts + timedelta(minutes=30),
+        )
         res = json.loads(
             handle_v3_topic_correct(
                 {
@@ -1697,6 +1707,7 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
                     "topic_id": tid,
                     "claim_id": "c_prb_old",
                     "new_claim_text": f"定时任务使用端口 {new_token}",
+                    "source_qa_id": qid_new,
                     "reason": "user_misstatement_correction",
                 },
                 effective_config=cfg,
@@ -1706,6 +1717,8 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
             )
         )
         assert res["success"] is True, res
+        assert res["evidence_provenance"] == "explicit_source_qa"
+        assert res["inherited_evidence_qa_ids"] == []
         assert has_pending_derived_rebuild(tmp_path) is not None
 
         # Verify sidecar recorded observer_note invalidation with canonical_qa_id IS NULL
@@ -1790,4 +1803,5 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
                 "DELETE FROM public.yin_paragraphs WHERE content LIKE %s OR content LIKE %s",
                 (f"%{old_token}%", f"%{new_token}%"),
             )
-            cur.execute("DELETE FROM public.qa_pairs WHERE id = %s", (qid,))
+            qa_cleanup_ids = [qid] + ([qid_new] if qid_new is not None else [])
+            cur.execute("DELETE FROM public.qa_pairs WHERE id = ANY(%s)", (qa_cleanup_ids,))

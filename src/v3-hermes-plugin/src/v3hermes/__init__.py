@@ -44,6 +44,7 @@ from v3core._deadline import (
     PREFETCH_EXTERNAL_TIMEOUT_SECONDS,
     PrefetchDeadline,
     PrefetchDeadlineExceeded,
+    foreground_signal_enabled,
     resolve_internal_prefetch_budget,
     resolve_warmup_settings,
 )
@@ -682,7 +683,7 @@ class V3HermesProvider(MemoryProvider):
         budget = configured_budget if timeout is None else min(float(timeout), configured_budget)
         if budget <= 0:
             budget = INTERNAL_PREFETCH_BUDGET_SECONDS
-        deadline = PrefetchDeadline(budget_s=budget)
+        deadline = PrefetchDeadline(budget_s=budget, foreground=foreground_signal_enabled())
         started = time.monotonic()
         try:
             block = core.build_memory_context(

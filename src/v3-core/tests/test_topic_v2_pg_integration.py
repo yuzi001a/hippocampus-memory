@@ -813,8 +813,8 @@ def test_pg_a_to_b_evolution_and_default_prefetch_freshness_guard(
         source_id=f"{_QA_PREFIX}ab_2",
         session_id="sess_ab_2",
         turn_id=1,
-        question="定时任务架构是不是改了？以前为什么放弃 Cron-Worker-V1？",
-        answer="正式废弃 Cron-Worker-V1（以前轮询延迟太高），改为 Event-Scheduler-V2。",
+        question="正式废弃 Cron-Worker-V1（以前轮询延迟太高），改为 Event-Scheduler-V2。",
+        answer="已记录定时任务架构变更为 Event-Scheduler-V2，并保留放弃 Cron-Worker-V1 的原因。",
         ts=t2,
     )
 
@@ -903,8 +903,8 @@ def test_pg_v3core_live_flush_and_topic_maintain_tool(
         source_id=f"{_QA_PREFIX}flush_1",
         session_id="sess_flush",
         turn_id=1,
-        question="日志采集方案现在采用什么？",
-        answer="正式废弃 Fluentd-Legacy，改为 Vector-Agent-V2。",
+        question="正式废弃 Fluentd-Legacy，改为 Vector-Agent-V2。",
+        answer="已记录日志采集方案变更为 Vector-Agent-V2。",
         ts=t0,
     )
 
@@ -927,8 +927,8 @@ def test_pg_v3core_live_flush_and_topic_maintain_tool(
         source_id=f"{_QA_PREFIX}flush_2",
         session_id="sess_flush_2",
         turn_id=1,
-        question="鉴权方案用什么实现？",
-        answer="使用 OAuth2-PKCE-V2 替代旧的 Static-Token。",
+        question="鉴权方案改为 OAuth2-PKCE-V2，废弃旧的 Static-Token。",
+        answer="已记录鉴权方案为 OAuth2-PKCE-V2。",
         ts=t0 + timedelta(hours=2),
     )
     tool_dry = json.loads(
@@ -1237,8 +1237,8 @@ def test_pg_r2_legacy_migration_reembeds_and_missing_action_retries(
         source_id=f"{_QA_PREFIX}r2_missing_action",
         session_id="sess_r2_1",
         turn_id=1,
-        question="缓存方案怎么升级了？",
-        answer="正式废弃 Memcached-Legacy，改为 Dragonfly-Cluster-V2。",
+        question="正式废弃 Memcached-Legacy，改用 Dragonfly-Cluster-V2。",
+        answer="已记录缓存方案变更为 Dragonfly-Cluster-V2。",
         ts=t0,
     )
 
@@ -1447,7 +1447,7 @@ def _receipt_claims(pool, topic_id):
     return by_text
 
 
-def _assert_receipt_card(pool, topic_id, active, last_qa):
+def _assert_receipt_card(pool, topic_id, active, last_qa, *, superseded_qas=None):
     with pool.lease() as lease, lease.connection.cursor() as cur:
         cur.execute("SELECT body FROM public.topics WHERE topic_id = %s", (topic_id,))
         body, = cur.fetchone()
@@ -1457,7 +1457,7 @@ def _assert_receipt_card(pool, topic_id, active, last_qa):
     assert header["last_qa"] == last_qa
     assert header["active_qas"] == sorted({qid for ids in active.values() for qid in ids})
     # In both histories the replacement inherits the old supporting evidence.
-    assert header["superseded_qas"] == []
+    assert header["superseded_qas"] == ([] if superseded_qas is None else list(superseded_qas))
 
 
 def _assert_receipt_history(pool, topic_id, old, new, reason, active):
@@ -1551,13 +1551,13 @@ def test_pg_maintain_stale_profile_preserves_other_profiles_correction(pg_pool, 
 
     assert correct()["success"] is True
     assert author_cache.read_bytes() == original_cache  # genuine, valid, but stale
-    _assert_receipt_history(pg_pool, topic.topic_id, old, corrected, "Updated travel policy", {corrected: [first]})
-    _assert_receipt_card(pg_pool, topic.topic_id, {corrected: [first]}, first)
+    _assert_receipt_history(pg_pool, topic.topic_id, old, corrected, "Updated travel policy", {corrected: []})
+    _assert_receipt_card(pg_pool, topic.topic_id, {corrected: []}, first, superseded_qas=[first])
     second = _receipt_qa(pg_pool, 2, extra)
     assert _maintain_receipts(pg_pool, author)["new_last_qa_id"] == second
-    active = {corrected: [first], extra: [second]}
+    active = {corrected: [], extra: [second]}
     _assert_receipt_history(pg_pool, topic.topic_id, old, corrected, "Updated travel policy", active)
-    _assert_receipt_card(pg_pool, topic.topic_id, active, second)
+    _assert_receipt_card(pg_pool, topic.topic_id, active, second, superseded_qas=[first])
 
 
 def test_pg_maintain_only_migrates_matching_legacy_dossier(pg_pool, tmp_path):
@@ -1740,8 +1740,8 @@ def test_pg_pr70_three_layer_claims_persistence_stateless_reload_and_unbounded_r
         source_id=f"{_QA_PREFIX}pr70_2",
         session_id="sess_pr70",
         turn_id=2,
-        question="队列系统现在用什么？",
-        answer="正式废弃 RabbitMQ-Classic，改为 NATS-JetStream 方案。",
+        question="正式废弃 RabbitMQ-Classic，改为 NATS-JetStream 方案。",
+        answer="已记录队列系统变更为 NATS-JetStream 方案。",
         ts=t1,
     )
 
@@ -1792,8 +1792,8 @@ def test_pg_pr70_three_layer_claims_persistence_stateless_reload_and_unbounded_r
         source_id=f"{_QA_PREFIX}pr70_3",
         session_id="sess_pr70",
         turn_id=3,
-        question="队列系统又升级了吗？",
-        answer="正式废弃 NATS-JetStream，改为 Kafka-KRaft-V4 方案。",
+        question="正式废弃 NATS-JetStream，改为 Kafka-KRaft-V4 方案。",
+        answer="已记录队列系统变更为 Kafka-KRaft-V4 方案。",
         ts=t2,
     )
     res2 = consolidate_pg_incremental(
@@ -3094,8 +3094,8 @@ def test_pg_pr72_multihop_supersedes_kind_and_dead_letter_and_degraded_recall(
         source_id=f"{_QA_PREFIX}pr72_b",
         session_id="sess_pr72",
         turn_id=2,
-        question="缓存规则变更？",
-        answer="改为使用 Redis-V6。",
+        question="改为使用 Redis-V6。",
+        answer="已记录。",
         ts=t0 + timedelta(minutes=1),
     )
     qa_c = _insert_qa(
@@ -3103,8 +3103,8 @@ def test_pg_pr72_multihop_supersedes_kind_and_dead_letter_and_degraded_recall(
         source_id=f"{_QA_PREFIX}pr72_c",
         session_id="sess_pr72",
         turn_id=3,
-        question="最新缓存选型？",
-        answer="最终升级为 Valkey-V8。",
+        question="最终升级为 Valkey-V8。",
+        answer="已记录。",
         ts=t0 + timedelta(minutes=2),
     )
 

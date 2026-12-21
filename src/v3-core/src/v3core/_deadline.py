@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import time
 from typing import Any, Optional
 
@@ -25,6 +26,11 @@ DEFAULT_WARMUP_BUDGET_SECONDS = 25.0
 # 5.0s leaves 1.5s before the 6.5s internal deadline, which itself leaves
 # another 1.5s before Hermes' external 8.0s join timeout.
 PREFETCH_CONNECT_TIMEOUT_SECONDS = 5
+FOREGROUND_PG_APP = "hippocampus:foreground"
+
+
+def foreground_signal_enabled() -> bool:
+    return os.environ.get("HIPPOCAMPUS_MANAGED_BACKFILL_FOREGROUND", "").lower() in ("1", "true", "yes")
 
 
 class PrefetchDeadlineExceeded(Exception):
@@ -51,16 +57,18 @@ class PrefetchDeadlineExceeded(Exception):
 class PrefetchDeadline:
     """One absolute monotonic deadline shared by one prefetch invocation."""
 
-    __slots__ = ("_deadline", "_started_at", "_budget_s")
+    __slots__ = ("_deadline", "_started_at", "_budget_s", "foreground")
 
     def __init__(
         self,
         deadline: Optional[float] = None,
         *,
         budget_s: Optional[float] = None,
+        foreground: bool = False,
     ) -> None:
         if deadline is not None and budget_s is not None:
             raise ValueError("pass either deadline or budget_s, not both")
+        self.foreground = bool(foreground)
         self._started_at = time.monotonic()
         if deadline is None and budget_s is None:
             self._deadline = None
