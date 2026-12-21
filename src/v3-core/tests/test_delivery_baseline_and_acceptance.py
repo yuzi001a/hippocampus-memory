@@ -294,7 +294,7 @@ def test_acceptance_harness_prod_guards_and_offline_6_scenarios(tmp_path):
     assert validate_isolated_base_path(tmp_path) == tmp_path.resolve()
 
     report = run_acceptance(mode="offline")
-    assert report["verdict"] == "PASS"
+    assert report["verdict"] == "PASS", json.dumps(report, ensure_ascii=False, indent=2)
     assert report["passed_count"] == 6
     assert report["failed_count"] == 0
     assert len(report["scenarios"]) == 6

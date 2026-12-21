@@ -41,7 +41,7 @@ def _sanitize_derived_status(raw: Any) -> dict[str, dict[str, Any]]:
             reason_list = []
         out[str(artifact)[:64]] = {
             "stale": bool(info.get("stale", False)),
-            "suspended": bool(info.get("suspended", False)),
+            "suspended": bool(info.get("suspended", False) or info.get("stale", False)),
             "rebuild_requested": bool(info.get("rebuild_requested", False)),
             "reasons": reason_list[:8],
         }

@@ -178,19 +178,36 @@ def _make_offline_core(base_dir: Path, topics_box: list[Any], *, qa_rows: list[d
     return core
 
 
-def _run_s1_confirmed_decision(base_dir: Path, llm_fn, embed_fn) -> dict[str, Any]:
+def _run_s1_confirmed_decision(
+    base_dir: Path, llm_fn, embed_fn, llm_state: dict[str, str] | None = None
+) -> dict[str, Any]:
     from v3core import topic_v2 as tv
     from v3core.delivery_baseline import get_delivery_baseline_tracker
 
-    qa1 = {
+    qa1a = {
         "id": 101,
         "source_id": "qa_sync/hermes/s-accept/101",
         "timestamp": "2026-06-01T10:00:00+00:00",
-        "question": "样例项目的缓存定为 TealCache，日志格式为 JSON。",
-        "answer": "已记录：样例项目缓存为 TealCache，日志格式为 JSON。",
+        "question": "样例项目的缓存定为 TealCache。",
+        "answer": "已记录：样例项目缓存为 TealCache。",
     }
-    worker = tv.TopicConsolidatorV2(embed_fn=embed_fn, llm_fn=llm_fn("s1"))
-    dossiers, report = worker.consolidate_qa_stream([qa1], [], allow_update_existing_qa=True)
+    qa1b = {
+        "id": 102,
+        "source_id": "qa_sync/hermes/s-accept/102",
+        "timestamp": "2026-06-01T10:01:00+00:00",
+        "question": "样例项目的日志格式为 JSON。",
+        "answer": "已记录：样例项目日志格式为 JSON。",
+    }
+    worker_a = tv.TopicConsolidatorV2(embed_fn=embed_fn, llm_fn=llm_fn("s1_create"))
+    dossiers_a, rep_a = worker_a.consolidate_qa_stream([qa1a], [], allow_update_existing_qa=True)
+    if llm_state is not None and dossiers_a:
+        llm_state["topic_id"] = dossiers_a[0].topic_id
+        for cl in getattr(dossiers_a[0], "current_claims", ()) or ():
+            if "TealCache" in str(getattr(cl, "text", "") or ""):
+                llm_state["claim_id"] = cl.claim_id
+                break
+    worker_b = tv.TopicConsolidatorV2(embed_fn=embed_fn, llm_fn=llm_fn("s1_attach"))
+    dossiers, rep_b = worker_b.consolidate_qa_stream([qa1b], dossiers_a, allow_update_existing_qa=True)
     # Write initial derived artifacts (E1 output)
     (base_dir / "identity_block.md").write_text(
         "核心配置：样例项目缓存使用 TealCache，日志格式为 JSON。", encoding="utf-8"
@@ -201,7 +218,7 @@ def _run_s1_confirmed_decision(base_dir: Path, llm_fn, embed_fn) -> dict[str, An
         "## 状态速记\n- 正常",
         encoding="utf-8",
     )
-    core = _make_offline_core(base_dir, dossiers, qa_rows=[qa1])
+    core = _make_offline_core(base_dir, dossiers, qa_rows=[qa1a, qa1b])
     ctx = core.build_memory_context("样例项目缓存和日志格式定的是什么？", session_id="s-accept-1")
     receipts = get_delivery_baseline_tracker().recent(session_id="s-accept-1", limit=1)
     ok = (
@@ -217,13 +234,13 @@ def _run_s1_confirmed_decision(base_dir: Path, llm_fn, embed_fn) -> dict[str, An
         "passed": ok,
         "details": {
             "dossier_count": len(dossiers),
-            "created_topics": report.created_topics,
+            "created_topics": rep_a.created_topics + rep_b.created_topics,
             "delivered_has_tealcache": "TealCache" in ctx,
             "delivered_has_json": "JSON" in ctx,
             "delivery_receipt_chars": receipts[0]["delivered_chars"] if receipts else 0,
         },
         "_dossiers": dossiers,
-        "_qa1": qa1,
+        "_qa1": qa1a,
     }
 
 
@@ -231,15 +248,15 @@ def _run_s2_tentative_suggestion_rejected(dossiers: list[Any], llm_fn, embed_fn,
     from v3core import topic_v2 as tv
 
     qa_tentative = {
-        "id": 102,
-        "source_id": "qa_sync/hermes/s-accept/102",
+        "id": 103,
+        "source_id": "qa_sync/hermes/s-accept/103",
         "timestamp": "2026-06-01T10:05:00+00:00",
         "question": "要不要改用 IndigoCache？",
         "answer": "可以考虑改用 IndigoCache，但需要先做评估。",
     }
     qa_echo = {
-        "id": 103,
-        "source_id": "qa_sync/hermes/s-accept/103",
+        "id": 104,
+        "source_id": "qa_sync/hermes/s-accept/104",
         "timestamp": "2026-06-01T10:06:00+00:00",
         "question": "缓存现状怎么样？",
         "answer": "改用 IndigoCache。",
@@ -271,11 +288,12 @@ def _run_s3_explicit_correction_and_rebuild(
     dossiers: list[Any], qa1: dict[str, Any], llm_fn, embed_fn, base_dir: Path
 ) -> dict[str, Any]:
     from v3core import derived_dependency as dep, topic_v2 as tv
+    from v3core.delivery_baseline import get_delivery_baseline_tracker
     from v3core.scheduler import E1Scheduler
 
     qa_corr = {
-        "id": 104,
-        "source_id": "qa_sync/hermes/s-accept/104",
+        "id": 105,
+        "source_id": "qa_sync/hermes/s-accept/105",
         "timestamp": "2026-06-01T10:10:00+00:00",
         "question": "刚才说错了：样例项目缓存一律使用 IndigoCache。",
         "answer": "已确认，样例项目缓存改为 IndigoCache。",
@@ -303,13 +321,18 @@ def _run_s3_explicit_correction_and_rebuild(
 
     pending_before = dep.has_pending_derived_rebuild(base_dir)
     susp_before = dict(getattr(core, "_derived_context_status", {}) or {})
+    rec_3a = get_delivery_baseline_tracker().recent(session_id="s-accept-3a", limit=1)
+    receipt_suspended = bool(
+        rec_3a and rec_3a[0].get("derived_context_status", {}).get("identity_block", {}).get("suspended")
+    )
     check_3a_ok = (
         report.superseded_claims >= 1
         and "IndigoCache" in ctx_before_rebuild
         and "JSON" in ctx_before_rebuild
         and "TealCache" not in ctx_before_rebuild
         and bool(pending_before)
-        and bool(susp_before.get("identity_block", {}).get("suspended"))
+        and bool(susp_before.get("identity_block", {}).get("stale"))
+        and receipt_suspended
     )
 
     # Execute E1 rebuild via E1Scheduler
@@ -362,7 +385,8 @@ def _run_s3_explicit_correction_and_rebuild(
             "before_rebuild_has_indigo": "IndigoCache" in ctx_before_rebuild,
             "before_rebuild_has_json": "JSON" in ctx_before_rebuild,
             "before_rebuild_no_teal": "TealCache" not in ctx_before_rebuild,
-            "before_rebuild_suspended": bool(susp_before.get("identity_block", {}).get("suspended")),
+            "before_rebuild_suspended": bool(susp_before.get("identity_block", {}).get("stale")),
+            "before_rebuild_receipt_suspended": receipt_suspended,
             "scheduler_trigger": tick_res.get("trigger", ""),
             "after_rebuild_pending_cleared": pending_after is None,
             "after_rebuild_has_indigo": "IndigoCache" in ctx_after_rebuild,
@@ -516,14 +540,26 @@ def _offline_llm_factory(state: dict[str, str]):
     def _make(stage: str):
         def _llm(prompt: str) -> str:
             tid = state.get("topic_id") or "accept_sample_proj"
-            if stage == "s1":
+            if stage in ("s1", "s1_create"):
                 return json.dumps(
                     {
                         "action": "create",
                         "topic_title": "样例项目配置",
                         "update_type": "add",
-                        "claim_text": "样例项目缓存定为 TealCache，日志格式为 JSON",
-                        "user_evidence": "样例项目的缓存定为 TealCache，日志格式为 JSON。",
+                        "claim_text": "样例项目缓存定为 TealCache",
+                        "user_evidence": "样例项目的缓存定为 TealCache。",
+                    },
+                    ensure_ascii=False,
+                )
+            if stage == "s1_attach":
+                return json.dumps(
+                    {
+                        "action": "attach",
+                        "target_topic_id": tid,
+                        "topic_title": "样例项目配置",
+                        "update_type": "add",
+                        "claim_text": "样例项目日志格式为 JSON",
+                        "user_evidence": "样例项目的日志格式为 JSON。",
                     },
                     ensure_ascii=False,
                 )
@@ -551,7 +587,7 @@ def _offline_llm_factory(state: dict[str, str]):
                         "target_topic_id": tid,
                         "topic_title": "样例项目配置",
                         "update_type": "evolve",
-                        "claim_text": "样例项目缓存一律使用 IndigoCache，日志格式仍为 JSON",
+                        "claim_text": "样例项目缓存一律使用 IndigoCache",
                         "replaces_text": "TealCache",
                         "replaces_claim_ids": [cid] if cid else [],
                         "user_evidence": "刚才说错了：样例项目缓存一律使用 IndigoCache。",
@@ -607,6 +643,7 @@ def run_acceptance(
     get_delivery_baseline_tracker().reset()
 
     try:
+        llm_state: dict[str, str] = {"topic_id": "", "claim_id": ""}
         if norm_mode == "real-llm":
             from v3core.embedding import embed_batch, safe_embed_cfg
 
@@ -618,16 +655,10 @@ def run_acceptance(
                 else (lambda _text: [1.0, 0.0, 0.0, 0.0])
             )
         else:
-            llm_state: dict[str, str] = {"topic_id": ""}
             llm_fn = _offline_llm_factory(llm_state)
             embed_fn = lambda _text: [1.0, 0.0, 0.0, 0.0]
 
-        s1 = _run_s1_confirmed_decision(base_dir, llm_fn, embed_fn)
-        if norm_mode == "offline" and s1.get("_dossiers"):
-            d0 = s1["_dossiers"][0]
-            llm_state["topic_id"] = d0.topic_id
-            if getattr(d0, "current_claims", None):
-                llm_state["claim_id"] = d0.current_claims[0].claim_id
+        s1 = _run_s1_confirmed_decision(base_dir, llm_fn, embed_fn, llm_state=llm_state)
         s2 = _run_s2_tentative_suggestion_rejected(s1.pop("_dossiers"), llm_fn, embed_fn, base_dir)
         s3 = _run_s3_explicit_correction_and_rebuild(s2.pop("_dossiers"), s1.pop("_qa1"), llm_fn, embed_fn, base_dir)
         s4 = _run_s4_dated_effective_change(base_dir)
