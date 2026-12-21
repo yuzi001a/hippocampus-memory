@@ -486,3 +486,195 @@ def test_fb_legitimate_cross_turn_identical_reply_not_suppressed_across_two_turn
     event_ids = [str(m.get("event_id") or "") for m in captured_meta]
     assert len(event_ids) == 4
     assert event_ids[-1].startswith("fb:assistant|")
+
+
+def test_hermes_re_serialized_ts_user_and_fb_assistant_pair_creates_zero_phantom_empty_qa(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pend: flushed_qa.append((sid, dict(pend))) or True)
+
+    t1 = "2026-12-21T16:45:00.123456+00:00"
+    t2 = "2026-12-21T16:46:00.123456+00:00"
+    t3 = "2026-12-21T16:47:00.123456+00:00"
+
+    # Turn 1: numeric IDs + timestamps
+    core.sync_turn(
+        "s-ts-phantom",
+        [
+            {"_row_id": 1211702, "role": "user", "content": "重启完成", "timestamp": t1},
+            {"_row_id": 1211711, "role": "assistant", "content": "A1-reply", "timestamp": t1},
+        ],
+        host="hermes",
+    )
+    # Turn 2: Turn 1 re-serialized without _row_id (user keeps timestamp -> ts:, assistant loses -> fb:)
+    core.sync_turn(
+        "s-ts-phantom",
+        [
+            {"role": "user", "content": "重启完成", "timestamp": t1},
+            {"role": "assistant", "content": "A1-reply"},
+            {"_row_id": 1211712, "role": "user", "content": "Q2", "timestamp": t2},
+            {"_row_id": 1211713, "role": "assistant", "content": "A2-reply", "timestamp": t2},
+        ],
+        host="hermes",
+    )
+    # Turn 3: Turn 2 re-serialized without _row_id + new Turn 3
+    core.sync_turn(
+        "s-ts-phantom",
+        [
+            {"role": "user", "content": "Q2", "timestamp": t2},
+            {"role": "assistant", "content": "A2-reply"},
+            {"_row_id": 1211714, "role": "user", "content": "Q3", "timestamp": t3},
+            {"_row_id": 1211715, "role": "assistant", "content": "A3-reply", "timestamp": t3},
+        ],
+        host="hermes",
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    event_ids = [str(m.get("event_id") or "") for m in captured_meta]
+    assert not any(eid.startswith(("ts:", "fb:")) for eid in event_ids)
+    assert event_ids == ["1211702", "1211711", "1211712", "1211713", "1211714", "1211715"]
+    assert len(flushed_qa) == 2
+    assert [(p["q_msg_id"], p["q"], p["a"]) for _, p in flushed_qa] == [
+        ("1211702", "重启完成", "A1-reply"),
+        ("1211712", "Q2", "A2-reply"),
+    ]
+    assert all(p["a"].strip() for _, p in flushed_qa)
+
+
+def test_cross_restart_ts_user_and_fb_assistant_pair_creates_zero_phantom_empty_qa(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+    t0 = "2026-12-21T16:40:00.100000+00:00"
+    t1 = "2026-12-21T16:45:00.200000+00:00"
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+        def has_reliable_user_message(self, session_id, content, *, host="", timestamp=None):
+            return content.strip() == "Q0-before-restart" and timestamp is not None
+
+        def has_reliable_assistant_content(self, session_id, content, *, host="", anchor_user_event_id="", anchor_user_content=""):
+            return content.strip() == "A0-before-restart"
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pend: flushed_qa.append((sid, dict(pend))) or True)
+
+    core.sync_turn(
+        "s-restart-ts",
+        [
+            {"role": "user", "content": "Q0-before-restart", "timestamp": t0},
+            {"role": "assistant", "content": "A0-before-restart"},
+            {"_row_id": 1211702, "role": "user", "content": "Q1", "timestamp": t1},
+            {"_row_id": 1211711, "role": "assistant", "content": "A1", "timestamp": t1},
+        ],
+        host="hermes",
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    assert [str(m.get("event_id") or "") for m in captured_meta] == ["1211702", "1211711"]
+    assert flushed_qa == []
+    ctx = core.get_session_context("s-restart-ts", create=False)
+    open_pending = core._get_context_pending(ctx, "hermes")
+    assert open_pending is not None
+    assert open_pending["q_msg_id"] == "1211702"
+    assert open_pending["a"] == "A1"
+
+
+def test_pure_ts_host_without_provider_ids_still_pairs_repeated_questions(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+        def has_reliable_user_message(self, *_a, **_kw):
+            return False
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pend: flushed_qa.append((sid, dict(pend))) or True)
+
+    t1 = "2026-12-21T16:45:00+00:00"
+    t2 = "2026-12-21T16:46:00+00:00"
+    core.sync_turn(
+        "s-pure-ts",
+        [
+            {"role": "user", "content": "继续", "timestamp": t1},
+            {"role": "assistant", "content": "好的1", "timestamp": t1},
+        ],
+        host="purets",
+    )
+    core.sync_turn(
+        "s-pure-ts",
+        [
+            {"role": "user", "content": "继续", "timestamp": t1},
+            {"role": "assistant", "content": "好的1", "timestamp": t1},
+            {"role": "user", "content": "继续", "timestamp": t2},
+            {"role": "assistant", "content": "好的2", "timestamp": t2},
+        ],
+        host="purets",
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    assert len([m for m in captured_meta if m.get("role") == "user"]) == 2
+    assert len(flushed_qa) == 1
+    assert flushed_qa[0][1]["q"] == "继续"
+    assert flushed_qa[0][1]["a"] == "好的1"
+    ctx = core.get_session_context("s-pure-ts", create=False)
+    open_pending = core._get_context_pending(ctx, "purets")
+    assert open_pending is not None and open_pending["a"] == "好的2"

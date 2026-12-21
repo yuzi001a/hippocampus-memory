@@ -1493,6 +1493,80 @@ class PgEmbedStore:
                 pass
             return False
 
+    def has_reliable_user_message(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        host: str = "",
+        timestamp: Any = None,
+    ) -> bool:
+        """Read-only check whether ``conversation_stream`` already holds a
+        provider-ID (non-``fb:``, non-``ts:``) user row matching content (and timestamp if given).
+        """
+        sid = str(session_id or "").strip()
+        body = str(content or "").strip()
+        if not sid or not body:
+            return False
+        _host = str(host or "").strip() or "legacy"
+        ts_val = _normalize_timestamp(timestamp)
+        conn = None
+        try:
+            with self.lease() as conn:
+                if not conn:
+                    return False
+                with conn.cursor() as cur:
+                    if ts_val is not None:
+                        cur.execute(
+                            """
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM public.conversation_stream
+                                WHERE session_id = %s
+                                  AND COALESCE(host, 'legacy') = %s
+                                  AND role = 'user'
+                                  AND event_id IS NOT NULL
+                                  AND event_id NOT LIKE 'fb:%%'
+                                  AND event_id NOT LIKE 'ts:%%'
+                                  AND timestamp >= (%s::timestamptz - INTERVAL '10 milliseconds')
+                                  AND timestamp <= (%s::timestamptz + INTERVAL '10 milliseconds')
+                                  AND BTRIM(content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
+                            )
+                            """,
+                            (sid, _host, ts_val, ts_val, body),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM (
+                                    SELECT content
+                                    FROM public.conversation_stream
+                                    WHERE session_id = %s
+                                      AND COALESCE(host, 'legacy') = %s
+                                      AND role = 'user'
+                                      AND event_id IS NOT NULL
+                                      AND event_id NOT LIKE 'fb:%%'
+                                      AND event_id NOT LIKE 'ts:%%'
+                                    ORDER BY id DESC
+                                    LIMIT 20
+                                ) recent
+                                WHERE BTRIM(recent.content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
+                            )
+                            """,
+                            (sid, _host, body),
+                        )
+                    res = cur.fetchone()
+                    return bool(res and res[0])
+        except Exception:
+            try:
+                if conn is not None and getattr(conn, "autocommit", None) is not True:
+                    conn.rollback()
+            except Exception:
+                pass
+            return False
+
     def has_reliable_assistant_content(
         self,
         session_id: str,
@@ -1518,7 +1592,7 @@ class PgEmbedStore:
                 if not conn:
                     return False
                 with conn.cursor() as cur:
-                    if _anchor_eid and not _anchor_eid.startswith("fb:"):
+                    if _anchor_eid and not _anchor_eid.startswith(("fb:", "ts:")):
                         cur.execute(
                             """
                             SELECT id
@@ -1620,6 +1694,80 @@ class PgEmbedStore:
                         """,
                         (sid, _host, body),
                     )
+                    res = cur.fetchone()
+                    return bool(res and res[0])
+        except Exception:
+            try:
+                if conn is not None and getattr(conn, "autocommit", None) is not True:
+                    conn.rollback()
+            except Exception:
+                pass
+            return False
+
+    def has_reliable_user_message(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        host: str = "",
+        timestamp: Any = None,
+    ) -> bool:
+        """Read-only check whether ``conversation_stream`` already holds a
+        provider-ID (non-``fb:``, non-``ts:``) user row matching content (and timestamp if given).
+        """
+        sid = str(session_id or "").strip()
+        body = str(content or "").strip()
+        if not sid or not body:
+            return False
+        _host = str(host or "").strip() or "legacy"
+        ts_val = _normalize_timestamp(timestamp)
+        conn = None
+        try:
+            with self.lease() as conn:
+                if not conn:
+                    return False
+                with conn.cursor() as cur:
+                    if ts_val is not None:
+                        cur.execute(
+                            """
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM public.conversation_stream
+                                WHERE session_id = %s
+                                  AND COALESCE(host, 'legacy') = %s
+                                  AND role = 'user'
+                                  AND event_id IS NOT NULL
+                                  AND event_id NOT LIKE 'fb:%%'
+                                  AND event_id NOT LIKE 'ts:%%'
+                                  AND timestamp >= (%s::timestamptz - INTERVAL '10 milliseconds')
+                                  AND timestamp <= (%s::timestamptz + INTERVAL '10 milliseconds')
+                                  AND BTRIM(content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
+                            )
+                            """,
+                            (sid, _host, ts_val, ts_val, body),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT EXISTS (
+                                SELECT 1
+                                FROM (
+                                    SELECT content
+                                    FROM public.conversation_stream
+                                    WHERE session_id = %s
+                                      AND COALESCE(host, 'legacy') = %s
+                                      AND role = 'user'
+                                      AND event_id IS NOT NULL
+                                      AND event_id NOT LIKE 'fb:%%'
+                                      AND event_id NOT LIKE 'ts:%%'
+                                    ORDER BY id DESC
+                                    LIMIT 20
+                                ) recent
+                                WHERE BTRIM(recent.content, ' ' || CHR(9) || CHR(10) || CHR(13)) = BTRIM(%s, ' ' || CHR(9) || CHR(10) || CHR(13))
+                            )
+                            """,
+                            (sid, _host, body),
+                        )
                     res = cur.fetchone()
                     return bool(res and res[0])
         except Exception:
