@@ -34,7 +34,7 @@ V3_GET_SCHEMA = {
                 "enum": [
                     "status", "search", "overview", "hand帐", "prefetch",
                     "message", "handbook", "hm", "memory", "topic_timeline",
-                    "checkpoint", "checkpoints", "crl_status", "handoff",
+                    "checkpoint", "checkpoints", "crl_status", "handoff", "delivery_baseline",
                 ],
                 "description": (
                     "查询目标: status=系统状态, search=搜索卡库, overview=手帐总览, "
@@ -45,7 +45,8 @@ V3_GET_SCHEMA = {
                     "topic_timeline=按 topic_id 查询 Topic V2 claim 时序轨迹 (支持 as_of/from_ts/to_ts/basis), "
                     "checkpoint=查询会话任务检查点, checkpoints=列出跨会话检查点, "
                     "crl_status=查询当前 CRL 主动回忆状态与统计, "
-                    "handoff=组装跨会话/跨宿主任务接手包 (支持 task_id/session_id/parent_session_id)"
+                    "handoff=组装跨会话/跨宿主任务接手包 (支持 task_id/session_id/parent_session_id), "
+                    "delivery_baseline=查询脱敏记忆投递基线回执与聚合统计 (零 PII)"
                 ),
             },
             "query": {"type": "string", "description": "搜索关键词 (search/prefetch mode)"},
@@ -197,6 +198,8 @@ def handle_v3_get(args: dict, **kw) -> str:
             return _handle_crl_status(args, **kw)
         elif target == "handoff":
             return _handle_handoff(args, **kw)
+        elif target == "delivery_baseline":
+            return _handle_delivery_baseline(args, **kw)
         else:
             return json.dumps({"success": False, "error": f"unknown target: {target}"}, ensure_ascii=False)
     except Exception as e:
@@ -412,6 +415,30 @@ def _handle_handoff(args: dict, **kw) -> str:
             "success": True,
             "handoff": packet.to_dict(),
             "block": packet.format_handoff_block(),
+        },
+        ensure_ascii=False,
+    )
+
+
+def _handle_delivery_baseline(args: dict, **kw) -> str:
+    """Handle ``v3_get(target='delivery_baseline')`` without PII or DB writes."""
+    from ..delivery_baseline import get_delivery_baseline_tracker
+
+    core = kw.get("core")
+    sid = str(args.get("session_id") or "*").strip() or "*"
+    try:
+        limit = max(1, min(50, int(args.get("limit", 10) or 10)))
+    except Exception:
+        limit = 10
+    if core is not None and callable(getattr(core, "get_delivery_baseline", None)):
+        return json.dumps(core.get_delivery_baseline(session_id=sid, limit=limit), ensure_ascii=False)
+    tracker = get_delivery_baseline_tracker()
+    return json.dumps(
+        {
+            "success": True,
+            "session_id": sid,
+            "summary": tracker.summary(session_id=sid, window=50),
+            "recent": tracker.recent(session_id=sid, limit=limit),
         },
         ensure_ascii=False,
     )

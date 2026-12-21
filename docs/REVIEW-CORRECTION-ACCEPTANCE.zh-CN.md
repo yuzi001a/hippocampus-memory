@@ -17,3 +17,14 @@
 3. 分别加入“要不要改用 IndigoCache？”、“刚才说错了：样例项目缓存一律使用 IndigoCache”两轮。通过真实宿主入口分别在更正前、**更正刚提交**、**E1 重建后**追问缓存和日志格式。检查实际发给宿主的有效记忆片段，不仅看最终回答或健康状态。
 4. 通过标准：假设没有替换 TealCache；确认后旧值不作为当前态注入；原日志结论仍可取到；再次追问不复活已废止的值；旧 QA/旧印仍在历史；本状态目录的重建回执随完整生成更新。
 5. 重跑“助手建议、用户没确认”的对照。若这条导致退役，或者确认后立即/重建后的实际上下文仍用旧值，停在测试宿主，不升级生产。
+
+## 一键自动化验收入口
+
+可使用 `eval.review_acceptance_harness` 在完全隔离环境执行 6 场景闭环验收（内建 fail-closed 护栏，拒绝非回环地址、`5433` 端口、`v3embeddings` 库及默认生产 profile 目录）：
+
+- **离线 CI 自检（零网络、零数据库）**：
+  `cd src/v3-core && PYTHONPATH=src python -m eval.review_acceptance_harness --offline`
+- **隔离真实 LLM + 临时库验收**：
+  `cd src/v3-core && PYTHONPATH=src python -m eval.review_acceptance_harness --real-llm --dsn "host=127.0.0.1 port=55441 dbname=accept_test user=postgres password=..." --config /path/to/isolated_config.yaml`
+
+同时可通过 `v3_get(target="delivery_baseline")` 或 `v3_health` 的 `checks.delivery_baseline` 查看脱敏后的真实上下文投递回执（零 PII，仅含层级计数、source_id、截断原因与派生挂起状态）。

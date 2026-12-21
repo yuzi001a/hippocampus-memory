@@ -1,0 +1,297 @@
+"""Offline deterministic tests for 4.23.4:
+  - Part A: fb:assistant| reverse-order promotion & whitespace shadow dedupe
+  - Part B: PII-free delivery baseline observability (v3_get + v3_health)
+  - Part C: 6-scenario isolated acceptance harness (--offline + prod guards)
+"""
+from __future__ import annotations
+
+import json
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+_V3CORE_ROOT = Path(__file__).resolve().parents[1]
+if str(_V3CORE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_V3CORE_ROOT))
+
+
+# ── Part A: fb:assistant| reverse-order promotion & double-answer guard ─────
+
+def test_reverse_order_fb_assistant_promotes_in_livebuffer_before_flush(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pend: flushed_qa.append((sid, dict(pend))) or True)
+
+    # Turn 1 arrives before Hermes stamps _row_id/timestamp on assistant message
+    r1 = core.sync_turn(
+        "s-rev-lb",
+        [
+            {"_row_id": 1001, "role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "A1-reply"},
+        ],
+        host="hermes",
+    )
+    assert r1["ok"] is True
+
+    # Turn 2 reloads Turn 1 WITH numeric _row_id=1002 while Turn 1 is still pending in LiveBuffer
+    r2 = core.sync_turn(
+        "s-rev-lb",
+        [
+            {"_row_id": 1001, "role": "user", "content": "Q1"},
+            {"_row_id": 1002, "role": "assistant", "content": "A1-reply"},
+            {"_row_id": 1003, "role": "user", "content": "Q2"},
+            {"_row_id": 1004, "role": "assistant", "content": "A2-reply"},
+        ],
+        host="hermes",
+    )
+    assert r2["ok"] is True
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    event_ids = [str(m.get("event_id") or "") for m in captured_meta]
+    assert event_ids == ["1001", "1002", "1003", "1004"]
+    assert not any(eid.startswith("fb:") for eid in event_ids)
+    assert len(flushed_qa) == 1
+    assert flushed_qa[0][1]["a"] == "A1-reply"
+    assert flushed_qa[0][1]["a_event_ids"] == ["1002"]
+
+
+def test_reverse_order_fb_assistant_promotes_in_pg_across_restart(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    promoted_calls: list[dict] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+        def promote_fallback_event_id(
+            self,
+            session_id,
+            fb_event_id,
+            canonical_event_id,
+            *,
+            host="",
+            anchor_user_event_id="",
+            timestamp=None,
+        ):
+            promoted_calls.append(
+                {
+                    "session_id": session_id,
+                    "fb_event_id": fb_event_id,
+                    "canonical_event_id": canonical_event_id,
+                    "host": host,
+                    "anchor_user_event_id": anchor_user_event_id,
+                }
+            )
+            return True
+
+    # Simulate fresh V3Core after restart (no in-memory _fallback_assistant_fps)
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+
+    r = core.sync_turn(
+        "s-rev-pg",
+        [
+            {"_row_id": 2001, "role": "user", "content": "Q1"},
+            {"_row_id": 2002, "role": "assistant", "content": "A1-reply"},
+        ],
+        host="hermes",
+    )
+    assert r["ok"] is True
+    assert len(promoted_calls) == 1
+    assert promoted_calls[0]["anchor_user_event_id"] == "2001"
+    assert promoted_calls[0]["canonical_event_id"] == "2002"
+    assert promoted_calls[0]["fb_event_id"].startswith("fb:assistant|")
+
+    # Only Q1 (2001) should be enqueued as new; 2002 was promoted from existing fb row
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+    assert [str(m.get("event_id") or "") for m in captured_meta] == ["2001"]
+
+
+def test_fb_shadow_dedupe_normalizes_whitespace(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+
+    core.sync_turn(
+        "s-ws-dedupe",
+        [
+            {"_row_id": 3001, "role": "user", "content": "Q1"},
+            {"_row_id": 3002, "role": "assistant", "content": "A1-reply"},
+            {"role": "assistant", "content": "A1-reply\n"},
+        ],
+        host="hermes",
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    assert [str(m.get("event_id") or "") for m in captured_meta] == ["3001", "3002"]
+
+
+def test_late_merge_into_qa_does_not_double_identical_fb_answer():
+    from v3core import V3Core
+
+    core = V3Core.__new__(V3Core)
+    remembered = []
+    res = core._late_merge_into_qa(
+        pg=object(),
+        qa_row=(99, "A1-reply", ["fb:assistant|deadbeef"], "Q1"),
+        msg_id="1002",
+        content="A1-reply\n",
+        remember=lambda: remembered.append(True),
+    )
+    assert res == "already_merged"
+    assert remembered == [True]
+
+
+# ── Part B: PII-free delivery baseline observability ────────────────────────
+
+def test_delivery_baseline_records_receipts_and_is_pii_free(tmp_path):
+    from v3core import V3Core
+    from v3core._deadline import PrefetchDeadline, PrefetchDeadlineExceeded
+    from v3core.delivery_baseline import get_delivery_baseline_tracker
+    from v3core.tools.api_get import V3_GET_SCHEMA, handle_v3_get
+    from v3core.tools.health import handle_v3_health
+
+    assert "delivery_baseline" in V3_GET_SCHEMA["parameters"]["properties"]["target"]["enum"]
+
+    tracker = get_delivery_baseline_tracker()
+    tracker.reset()
+
+    (tmp_path / "identity_block.md").write_text("SECRET_MEMORY_TOKEN_XYZ 身份核心", encoding="utf-8")
+
+    core = V3Core.__new__(V3Core)
+    core._config = {"basePath": str(tmp_path), "inject": {"max_chars": 10000}}
+    core._active_session_id = "s-obs-1"
+    core._session_contexts = {}
+    core._injector = None
+    core._pg_pool = None
+    core._pg = None
+    core._pg_was_connected = False
+    core._identity_block = None
+    core._identity_block_mtime = 0.0
+    core._situation_overview = None
+    core._situation_overview_mtime = 0.0
+    core._derived_context_status = {}
+    core._get_base_path = lambda: tmp_path
+    core.store = SimpleNamespace(get_index=lambda: {"files": {}})
+    core.recall_pool = lambda *_a, **_kw: [
+        {
+            "kind": "qa",
+            "source_id": "qa_sync/hermes/s-obs-1/1",
+            "title": "t",
+            "content": "SECRET_MEMORY_TOKEN_XYZ 回答内容",
+            "score": 0.9,
+        }
+    ]
+
+    secret_query = "SECRET_QUERY_PII_ABC"
+    out = core.build_memory_context(secret_query, session_id="s-obs-1")
+    assert "SECRET_MEMORY_TOKEN_XYZ" in out
+
+    # Timeout path also records a degraded receipt before re-raising PDE
+    expired = PrefetchDeadline(budget_s=0.0)
+    with pytest.raises(PrefetchDeadlineExceeded):
+        core.build_memory_context(secret_query, session_id="s-obs-1", deadline=expired)
+
+    api_res = json.loads(
+        handle_v3_get({"target": "delivery_baseline", "session_id": "s-obs-1", "limit": 5}, core=core)
+    )
+    assert api_res["success"] is True
+    assert api_res["summary"]["sample_count"] == 2
+    assert api_res["summary"]["timeout_count"] == 1
+    assert api_res["summary"]["degraded_count"] == 1
+    serialized = json.dumps(api_res, ensure_ascii=False)
+    assert secret_query not in serialized
+    assert "SECRET_MEMORY_TOKEN_XYZ" not in serialized
+
+    health_res = json.loads(handle_v3_health({}, core=core, effective_config=core._config))
+    assert "delivery_baseline" in health_res["checks"]
+    assert health_res["checks"]["delivery_baseline"]["sample_count"] == 2
+
+
+# ── Part C: 6-scenario acceptance harness & production safety guards ────────
+
+def test_acceptance_harness_prod_guards_and_offline_6_scenarios(tmp_path):
+    from eval.review_acceptance_harness import (
+        run_acceptance,
+        validate_isolated_base_path,
+        validate_isolated_dsn,
+    )
+
+    with pytest.raises(ValueError):
+        validate_isolated_dsn("host=10.0.0.5 port=55441 dbname=test")
+    with pytest.raises(ValueError):
+        validate_isolated_dsn("host=127.0.0.1 port=5433 dbname=test")
+    with pytest.raises(ValueError):
+        validate_isolated_dsn("host=127.0.0.1 port=55441 dbname=v3embeddings")
+    with pytest.raises(ValueError):
+        validate_isolated_base_path(Path.home() / ".v3-core" / "profiles" / "default")
+
+    ok_fields = validate_isolated_dsn("host=127.0.0.1 port=55441 dbname=accept_tmp user=postgres")
+    assert ok_fields["port"] == "55441"
+    assert validate_isolated_base_path(tmp_path) == tmp_path.resolve()
+
+    report = run_acceptance(mode="offline")
+    assert report["verdict"] == "PASS"
+    assert report["passed_count"] == 6
+    assert report["failed_count"] == 0
+    assert len(report["scenarios"]) == 6
+    assert all(s["passed"] is True for s in report["scenarios"])

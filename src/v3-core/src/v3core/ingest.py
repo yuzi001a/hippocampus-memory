@@ -118,6 +118,7 @@ class LiveBuffer:
         # is the in-process idempotency cache.
         self._pending_jobs: set[str] = set()
         self._pending_identities: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+        self._promoted_event_ids: dict[tuple[str, str, str], tuple[str, Any]] = {}
         self._pending_jobs_lock = threading.Lock()
 
         # 从 config 提取 (V3Config / dict / None)
@@ -289,6 +290,32 @@ class LiveBuffer:
                     if self._pending_identities.get(ident_key) == norm_attr:
                         self._pending_identities.pop(ident_key, None)
             return False
+        return True
+
+    def promote_pending_event_id(
+        self,
+        session_id: str,
+        fb_event_id: str,
+        canonical_event_id: str,
+        *,
+        host: str = "",
+        timestamp: Any = None,
+    ) -> bool:
+        """Promote a queued fallback ``fb:assistant|...`` event_id before PG flush."""
+        sid = str(session_id or "").strip()
+        fb_eid = str(fb_event_id or "").strip()
+        canon_eid = str(canonical_event_id or "").strip()
+        if not sid or not fb_eid.startswith("fb:assistant|") or not canon_eid or canon_eid.startswith("fb:"):
+            return False
+        host_key = str(host or "").strip()
+        fb_ident = _identity_key(host_key, sid, fb_eid)
+        canon_ident = _identity_key(host_key, sid, canon_eid)
+        with self._pending_jobs_lock:
+            existing_attr = self._pending_identities.get(fb_ident)
+            if existing_attr is None:
+                return False
+            self._promoted_event_ids[(host_key, sid, fb_eid)] = (canon_eid, timestamp)
+            self._pending_identities[canon_ident] = existing_attr
         return True
     
     def _start_writer(self):
@@ -943,6 +970,7 @@ class LiveBuffer:
         flushed = 0
         deduped = 0
         acked_items = []
+        promoted_ack_items = []
         for item in items:
             if len(item) < 2:
                 continue
@@ -964,7 +992,21 @@ class LiveBuffer:
                 except Exception:
                     pass
                 continue
-            source_id = f'live/{session_id}/{msg_id}'
+            _flush_host = str(item[8]).strip() if len(item) > 8 and item[8] else ""
+            effective_msg_id = msg_id
+            with self._pending_jobs_lock:
+                _promo = self._promoted_event_ids.pop((_flush_host, session_id, msg_id), None)
+            if _promo is not None:
+                _promo_eid, _promo_ts = _promo
+                if _promo_eid:
+                    effective_msg_id = str(_promo_eid)
+                if ts_value is None and _promo_ts is not None:
+                    try:
+                        from . import _parse_msg_timestamp
+                        ts_value = _parse_msg_timestamp(_promo_ts)
+                    except Exception:
+                        pass
+            source_id = f'live/{session_id}/{effective_msg_id}'
             # check fence before embedding
             if getattr(self, '_fenced', False) or getattr(self, '_closed', False):
                 break
@@ -1039,8 +1081,8 @@ class LiveBuffer:
                     metadata["project_id"] = _flush_attr[1]
                 if _flush_attr[2]:
                     metadata["agent_id"] = _flush_attr[2]
-            if msg_id:
-                metadata["event_id"] = msg_id
+            if effective_msg_id:
+                metadata["event_id"] = effective_msg_id
             # check fence before PG lease
             if getattr(self, '_fenced', False) or getattr(self, '_closed', False):
                 break
@@ -1054,6 +1096,10 @@ class LiveBuffer:
                     flushed += 1
                     _inserted = True
                     acked_items.append(item)
+                    if effective_msg_id != msg_id:
+                        _p_list = list(item)
+                        _p_list[1] = effective_msg_id
+                        promoted_ack_items.append(tuple(_p_list))
                     break
                 except Exception as _e:
                     from .pg_store import (
@@ -1089,6 +1135,10 @@ class LiveBuffer:
                         deduped += 1
                         _inserted = True
                         acked_items.append(item)
+                        if effective_msg_id != msg_id:
+                            _p_list = list(item)
+                            _p_list[1] = effective_msg_id
+                            promoted_ack_items.append(tuple(_p_list))
                         break
                     # if fenced during retry, stop
                     if getattr(self, '_fenced', False) or getattr(self, '_closed', False):
@@ -1101,6 +1151,17 @@ class LiveBuffer:
         for it in acked_items:
             try:
                 self._ack_live_item(it)
+            except Exception:
+                pass
+        for pit in promoted_ack_items:
+            try:
+                self._persist_live_accepted(pit)
+                _p_host = str(pit[8]) if len(pit) > 8 and pit[8] else ""
+                _p_sid = str(pit[0]) if len(pit) > 0 else ""
+                _p_eid = str(pit[1]) if len(pit) > 1 else ""
+                _p_ident = _identity_key(_p_host, _p_sid, _p_eid)
+                with self._pending_jobs_lock:
+                    self._pending_identities.pop(_p_ident, None)
             except Exception:
                 pass
         if flushed:

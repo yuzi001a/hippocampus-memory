@@ -917,6 +917,16 @@ def handle_v3_health(args: dict, **kw) -> str:
         result["checks"]["crl"] = {
             "error": _safe_err(e)[:160],
         }
+    # 20. Delivery baseline observability (in-memory, PII-free, informational)
+    try:
+        from ..delivery_baseline import get_delivery_baseline_tracker
+
+        result["checks"]["delivery_baseline"] = get_delivery_baseline_tracker().summary(window=50)
+    except Exception as e:
+        result["checks"]["delivery_baseline"] = {
+            "sample_count": 0,
+            "error": _safe_err(e)[:160],
+        }
     from ..pipeline_progress import collect_pipeline_progress
 
     try:

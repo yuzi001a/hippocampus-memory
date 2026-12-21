@@ -258,6 +258,11 @@ def _parse_msg_timestamp(ts: Any) -> Optional["datetime"]:
     return None
 
 
+def _assistant_content_digest(text: str) -> str:
+    """Normalized SHA-256 digest for assistant shadow/reverse-order dedupe."""
+    return hashlib.sha256(str(text or "").strip().encode("utf-8", errors="ignore")).hexdigest()
+
+
 def _stable_message_key(msg: dict) -> tuple[str, bool]:
     """Return ``(stable_key, reliable)`` for a sync_turn message.
 
@@ -4512,21 +4517,111 @@ class V3Core:
             deadline.check(context="build_memory_context")
         session_id = session_id or getattr(self, "_active_session_id", "")
         read_context = recall_read_context(getattr(self, "config", None), session_id=session_id)
-        with self._user_recall_priority():
-            if read_context is not None:
-                return self.prefetch_to_context_block(
-                    query, session_id, deadline=deadline, read_context=read_context
+        _t0 = time.monotonic()
+        _inj_ref = None
+        _raw_trace = None
+        _trace_sink = None
+        _char_budget = 10000
+        try:
+            from .injector import _read_max_chars
+            from .recall_v2.contracts import QueryContext, QueryPlan
+            from .recall_v2.engine import LegacyTraceSink
+            from .recall_v2.trace import RecallTrace
+
+            _char_budget = _read_max_chars(self)
+            _raw_trace = RecallTrace(
+                query_context=QueryContext(raw_query=""),
+                query_plan=QueryPlan(max_chars=_char_budget),
+            )
+            _trace_sink = LegacyTraceSink(_raw_trace)
+        except Exception:
+            _raw_trace = None
+            _trace_sink = None
+
+        def _record_delivery(*, delivered_chars: int, timed_out: bool = False, timeout_context: str = "") -> None:
+            try:
+                from .delivery_baseline import build_receipt_from_trace, get_delivery_baseline_tracker
+
+                _derived_status = {}
+                _supp_degraded = False
+                if _inj_ref is not None:
+                    _derived_status = getattr(_inj_ref, "last_derived_context_status", None) or {}
+                    _supp_degraded = bool(getattr(_inj_ref, "last_suppression_degraded", False))
+                if not _derived_status:
+                    _derived_status = getattr(self, "_derived_context_status", None) or {}
+                _host_val = ""
+                if read_context is not None:
+                    _host_val = str(getattr(read_context, "host", "") or "")
+                _rec = build_receipt_from_trace(
+                    _raw_trace,
+                    session_id=session_id,
+                    entry_point="prefetch_to_context_block" if read_context is not None else "build_memory_context",
+                    host=_host_val,
+                    strategy=str(strategy or getattr(_inj_ref, "_strategy", "") or ""),
+                    scope_mode="scoped" if read_context is not None else "unscoped",
+                    char_budget=_char_budget,
+                    delivered_chars=delivered_chars,
+                    derived_context_status=_derived_status,
+                    suppression_degraded=_supp_degraded,
+                    timed_out=timed_out,
+                    timeout_context=timeout_context,
+                    elapsed_ms=(time.monotonic() - _t0) * 1000.0,
                 )
-            if strategy is not None:
-                # 临时策略, 不影响 injector 内部缓存
-                inj = MemoryInjector(self, strategy=strategy)
-                if deadline is None:
-                    return inj.build_context(query, session_id=session_id)
-                return inj.build_context(query, session_id=session_id, deadline=deadline)
-            injector = self.get_injector()
-            if deadline is None:
-                return injector.build_context(query, session_id=session_id)
-            return injector.build_context(query, session_id=session_id, deadline=deadline)
+                get_delivery_baseline_tracker().record(_rec)
+            except Exception:
+                pass
+
+        with self._user_recall_priority():
+            try:
+                if read_context is not None:
+                    try:
+                        _out = self.prefetch_to_context_block(
+                            query, session_id, deadline=deadline, read_context=read_context,
+                            trace=_trace_sink,
+                        )
+                    except TypeError:
+                        _out = self.prefetch_to_context_block(
+                            query, session_id, deadline=deadline, read_context=read_context,
+                        )
+                    _record_delivery(delivered_chars=len(_out or ""))
+                    return _out
+                if strategy is not None:
+                    # 临时策略, 不影响 injector 内部缓存
+                    _inj_ref = MemoryInjector(self, strategy=strategy)
+                else:
+                    _inj_ref = self.get_injector()
+                _call_kw: dict[str, Any] = {"session_id": session_id}
+                if deadline is not None:
+                    _call_kw["deadline"] = deadline
+                if _trace_sink is not None:
+                    _call_kw["trace"] = _trace_sink
+                try:
+                    _out = _inj_ref.build_context(query, **_call_kw)
+                except TypeError:
+                    _call_kw.pop("trace", None)
+                    _out = _inj_ref.build_context(query, **_call_kw)
+                _record_delivery(delivered_chars=len(_out or ""))
+                return _out
+            except PrefetchDeadlineExceeded as _pde:
+                _record_delivery(
+                    delivered_chars=0,
+                    timed_out=True,
+                    timeout_context=str(getattr(_pde, "context", "") or ""),
+                )
+                raise
+
+    def get_delivery_baseline(self, *, session_id: str = "*", limit: int = 10) -> dict:
+        """Return sanitized recent delivery receipts and aggregate summary."""
+        from .delivery_baseline import get_delivery_baseline_tracker
+
+        sid = str(session_id or "*").strip() or "*"
+        tracker = get_delivery_baseline_tracker()
+        return {
+            "success": True,
+            "session_id": sid,
+            "summary": tracker.summary(session_id=sid, window=50),
+            "recent": tracker.recent(session_id=sid, limit=limit),
+        }
 
     def reset_injector(self, session_id: str | None = None) -> None:
         """Reset injection dedupe for one session (or the active legacy session)."""
@@ -5332,11 +5427,20 @@ class V3Core:
         if not isinstance(_session_rel_fps_map, dict):
             _session_rel_fps_map = {}
             self._reliable_assistant_fps = _session_rel_fps_map
+        _session_fb_fps_map = getattr(self, "_fallback_assistant_fps", None)
+        if not isinstance(_session_fb_fps_map, dict):
+            _session_fb_fps_map = {}
+            self._fallback_assistant_fps = _session_fb_fps_map
         with self._qa_lock:
             _known_reliable_fps: set[tuple[str, str, str, str]] = set(
                 _session_rel_fps_map.get(session_id) or ()
             )
+            _known_fallback_fps: dict[tuple[str, str, str, str], str] = dict(
+                _session_fb_fps_map.get(session_id) or {}
+            )
         _snapshot_reliable_fps: set[tuple[str, str, str, str]] = set()
+        _snapshot_fallback_fps: dict[tuple[str, str, str, str], str] = {}
+        _promoted_fallback_fps: set[tuple[str, str, str, str]] = set()
         _scan_anchor = ""
         for _smsg in messages:
             if not isinstance(_smsg, dict):
@@ -5359,7 +5463,7 @@ class V3Core:
                 _scan_anchor = f"b:{_skey}"
             if _srel and _srole == "assistant" and _scontent.strip():
                 _shost = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
-                _sdigest = hashlib.sha256(_scontent.encode("utf-8", errors="ignore")).hexdigest()
+                _sdigest = _assistant_content_digest(_scontent)
                 _snapshot_reliable_fps.add((_shost, _scan_anchor, _srole, _sdigest))
         _reliable_segment_fps = _known_reliable_fps | _snapshot_reliable_fps
         _segment_anchor = ""
@@ -5414,7 +5518,7 @@ class V3Core:
             # the identical groups (C2.3/C2.4).
             _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             if not _reliable and role == "assistant" and _content.strip():
-                _fb_digest = hashlib.sha256(_content.encode("utf-8", errors="ignore")).hexdigest()
+                _fb_digest = _assistant_content_digest(_content)
                 if (_row_host, _segment_anchor, role, _fb_digest) in _reliable_segment_fps:
                     _fb_attr = self._resolve_msg_trusted_attribution(msg)
                     _receipt["duplicate"].append(key)
@@ -5468,6 +5572,76 @@ class V3Core:
                 processed_this_call.add(cursor_key)
                 processed_attributions[cursor_key] = _msg_attr
                 continue
+            if (
+                _reliable
+                and role == "assistant"
+                and _content.strip()
+                and _kind == HOST_EVENT_NORMAL_ASSISTANT
+            ):
+                _rel_digest = _assistant_content_digest(_content)
+                _rel_fp_key = (_row_host, _segment_anchor, role, _rel_digest)
+                _prior_fb_key = _known_fallback_fps.get(_rel_fp_key) or _snapshot_fallback_fps.get(_rel_fp_key)
+                _anchor_uid = _segment_anchor[2:] if _segment_anchor.startswith("u:") else ""
+                _cand_fb_keys: list[str] = []
+                if _prior_fb_key:
+                    _cand_fb_keys.append(_prior_fb_key)
+                elif _anchor_uid:
+                    _raw_h = hashlib.sha256(_content.encode("utf-8", errors="ignore")).hexdigest()
+                    _cand_fb_keys.append(f"fb:assistant|{_raw_h}")
+                    if _content != _content.strip():
+                        _cand_fb_keys.append(f"fb:assistant|{_rel_digest}")
+                _promoted_fb_key = ""
+                _rel_ts = _parse_msg_timestamp(msg.get("timestamp"))
+                _lb = getattr(self, "_live_buffer", None)
+                for _cfb in _cand_fb_keys:
+                    if _lb is not None and callable(getattr(_lb, "promote_pending_event_id", None)):
+                        try:
+                            if _lb.promote_pending_event_id(
+                                session_id,
+                                _cfb,
+                                key,
+                                host=_row_host,
+                                timestamp=_rel_ts,
+                            ):
+                                _promoted_fb_key = _cfb
+                                break
+                        except Exception:
+                            pass
+                    _pg_target = getattr(self, "_pg", None) or getattr(self, "pg", None)
+                    if _pg_target is not None and callable(getattr(_pg_target, "promote_fallback_event_id", None)):
+                        try:
+                            if _pg_target.promote_fallback_event_id(
+                                session_id,
+                                _cfb,
+                                key,
+                                host=_row_host,
+                                anchor_user_event_id=_anchor_uid,
+                                timestamp=_rel_ts,
+                            ):
+                                _promoted_fb_key = _cfb
+                                break
+                        except Exception:
+                            pass
+                if _promoted_fb_key or _prior_fb_key:
+                    _matched_fb = _promoted_fb_key or _prior_fb_key
+                    with self._qa_lock:
+                        _p_cur = self._get_context_pending(context, _row_host)
+                        if isinstance(_p_cur, dict):
+                            _m_ids = _p_cur.get("a_event_ids")
+                            if isinstance(_m_ids, list) and _matched_fb in _m_ids:
+                                _m_ids[_m_ids.index(_matched_fb)] = key
+                    if _open_delivery is not None and _matched_fb in _open_delivery.event_ids:
+                        _d_idx = _open_delivery.event_ids.index(_matched_fb)
+                        _open_delivery.event_ids[_d_idx] = key
+                        if _d_idx < len(_open_delivery.segments) and _open_delivery.segments[_d_idx][0] == _matched_fb:
+                            _open_delivery.segments[_d_idx] = (key, _open_delivery.segments[_d_idx][1])
+                    _receipt["duplicate"].append(key)
+                    _receipt["events"][key] = "duplicate"
+                    processed_this_call.add(cursor_key)
+                    processed_attributions[cursor_key] = _msg_attr
+                    _snapshot_reliable_fps.add(_rel_fp_key)
+                    _promoted_fallback_fps.add(_rel_fp_key)
+                    continue
             processed_attributions[cursor_key] = _msg_attr
             # NON-LIVE-SYNC-BY-DESIGN: Hermes compression may inject a
             # synthetic user turn tagged ``_todo_snapshot_synthetic=True``
@@ -5813,6 +5987,16 @@ class V3Core:
                             # This very event is already merged into this pending:
                             # nothing to append, no double content.
                             _append_status = "already_merged"
+                        elif (
+                            pending.get("a")
+                            and any(str(m).startswith("fb:assistant|") for m in _members)
+                            and content.strip() == str(pending.get("a") or "").strip()
+                        ):
+                            for _mi, _mv in enumerate(_members):
+                                if str(_mv).startswith("fb:assistant|"):
+                                    _members[_mi] = msg_id
+                                    break
+                            _append_status = "already_merged"
                         else:
                             if pending.get("a"):
                                 pending["a"] += "\n" + content
@@ -5897,6 +6081,10 @@ class V3Core:
                 _receipt["duplicate"].append(msg_id)
             else:
                 _receipt["accepted"].append(msg_id)
+            if not _reliable and _content.strip():
+                _snapshot_fallback_fps[
+                    (_row_host, _segment_anchor, role, _assistant_content_digest(_content))
+                ] = msg_id
             processed_this_call.add(cursor_key)
             processed_attributions[cursor_key] = _msg_attr
         # End-of-snapshot cursor commit (A): ONLY now do we advance the
@@ -5913,6 +6101,13 @@ class V3Core:
                 if len(_cur_fps) > 512:
                     _cur_fps.clear()
                 _cur_fps.update(_snapshot_reliable_fps)
+            if _snapshot_fallback_fps or _promoted_fallback_fps:
+                _cur_fb_fps = _session_fb_fps_map.setdefault(session_id, {})
+                if len(_cur_fb_fps) > 512:
+                    _cur_fb_fps.clear()
+                for _pfp in _promoted_fallback_fps:
+                    _cur_fb_fps.pop(_pfp, None)
+                _cur_fb_fps.update(_snapshot_fallback_fps)
         # ── P0-C2: persist derived autonomous deliveries (idempotent) ──
         # Only derive when every source enqueue in this snapshot succeeded or
         # was already durable.  Otherwise retry the whole snapshot later; a
@@ -6323,6 +6518,13 @@ class V3Core:
             members = _jsonb_str_list(qa_row[2])
             question = qa_row[3] or ""
             if msg_id in members:
+                remember()
+                return "already_merged"
+            if (
+                old_answer
+                and any(str(m).startswith("fb:assistant|") for m in members)
+                and content.strip() == old_answer.strip()
+            ):
                 remember()
                 return "already_merged"
             new_answer = content if not old_answer else old_answer + "\n" + content

@@ -323,6 +323,19 @@ class MemoryInjector:
                     "build_context: 跳过超额完整单元 (sep_cost=%d, unit_len=%d, remain_budget=%d)",
                     sep_cost, len(p), budget,
                 )
+                if trace is not None:
+                    _drop_fn = getattr(trace, "drop", None)
+                    if callable(_drop_fn):
+                        _drop_kind = (
+                            "identity" if p == identity
+                            else "situation" if p == situation
+                            else "checkpoint" if checkpoint_block and p == checkpoint_block
+                            else "recall"
+                        )
+                        try:
+                            _drop_fn(_drop_kind, "CHAR_BUDGET", stage="injection")
+                        except Exception:
+                            pass
                 continue
             chosen.append(p)
             seen_parts.add(p)
@@ -400,6 +413,13 @@ class MemoryInjector:
                                     "build_context: 跳过超额首轮 unit (unit_len=%d, remain=%d)",
                                     len(unit), budget,
                                 )
+                                if trace is not None:
+                                    _drop_fn = getattr(trace, "drop", None)
+                                    if callable(_drop_fn):
+                                        try:
+                                            _drop_fn("first_round", "CHAR_BUDGET", stage="injection")
+                                        except Exception:
+                                            pass
                                 continue
                             chosen.append(unit)
                             seen_parts.add(unit)
