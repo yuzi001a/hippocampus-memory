@@ -287,7 +287,7 @@ def create_delivery_trace(
         QueryPlan,
         canonical_algorithm_snapshot,
     )
-    from .recall_v2.engine import LegacyTraceSink
+    from .recall_v2.engine import LegacySink
     from .recall_v2.trace import RecallTrace
 
     lim = max(1, int(limit or 8))
@@ -325,7 +325,7 @@ def create_delivery_trace(
         algorithm=canonical_algorithm_snapshot(),
     )
     trace = RecallTrace(query_context=qc, query_plan=qp)
-    return trace, LegacyTraceSink(trace)
+    return trace, LegacySink(trace)
 
 
 __all__ = [

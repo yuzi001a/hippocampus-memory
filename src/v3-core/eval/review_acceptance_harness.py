@@ -170,10 +170,23 @@ def _make_offline_core(
             def rollback(self):
                 return None
 
+        class _MemLease(_MemConn):
+            @property
+            def connection(self):
+                return self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def close(self):
+                return None
+
         class _MemPool:
-            @contextmanager
             def lease(self, timeout=None):
-                yield _MemConn()
+                return _MemLease()
 
         class _MemPg:
             pool = _MemPool()
