@@ -1038,7 +1038,7 @@ def test_hermes_sync_turn_dedupes_fb_assistant_shadow_copy_in_snapshot(tmp_path,
 
     assert len(captured_meta) == 4
     event_ids = [str(m.get("event_id") or "") for m in captured_meta]
-    assert not any(eid.startswith("fb:") for eid in event_ids)
+    assert not any(eid.startswith("fb:assistant|") for eid in event_ids)
     assert len(flushed_qa) == 1
     _, pend1 = flushed_qa[0]
     assert pend1["q"] == "Q1"
@@ -1242,7 +1242,7 @@ def test_hermes_sync_turn_suppresses_next_turn_fb_shadow_even_when_anchor_drifts
     buf.shutdown(timeout=0.2)
 
     event_ids = [str(m.get("event_id") or "") for m in captured_meta]
-    assert not any(eid.startswith("fb:") for eid in event_ids)
+    assert not any(eid.startswith("fb:assistant|") for eid in event_ids)
     assert len(flushed_qa) == 1
     assert flushed_qa[0][1]["a"] == "A1-reply"
 

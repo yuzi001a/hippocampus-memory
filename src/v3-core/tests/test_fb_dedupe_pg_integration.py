@@ -5,8 +5,10 @@ import hashlib
 import os
 import uuid
 
+import psycopg2
 import pytest
 
+_REAL_CONNECT = psycopg2.connect
 _TEST_DSN = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "").strip()
 pytestmark = pytest.mark.skipif(
     not _TEST_DSN,
@@ -39,10 +41,13 @@ def _pg_cfg() -> dict:
 
 
 def test_pg16_has_reliable_assistant_content_and_promote_fallback_event_id():
+    from v3core.pg_pool import PgPool
     from v3core.pg_store import PgEmbedStore
 
     sid = f"test-fb-pg16-{uuid.uuid4().hex[:10]}"
-    pg = PgEmbedStore(_pg_cfg())
+    cfg = _pg_cfg()
+    pool = PgPool(cfg, connect_fn=_REAL_CONNECT)
+    pg = PgEmbedStore(cfg, pool=pool)
     try:
         # 1. Insert U0 (1211551), A0 (1211561, "prior reply"), U1 (1211562, no reply yet)
         assert pg.insert_message(
@@ -122,3 +127,4 @@ def test_pg16_has_reliable_assistant_content_and_promote_fallback_event_id():
         except Exception:
             pass
         pg.close()
+        pool.close()
