@@ -20,6 +20,8 @@
 - `embedding_backfill.py` 新增 `--yield-ms` 与 `--pause-file`（底层支持 `yield_seconds` / `foreground_active` / `pause_check`），支持批次间让路前台并在暂停后安全续跑。
 - `pipeline_progress.py` 新增 `oldest_pending_live_age_s`、`oldest_pending_qa_age_s` 与 `accounting.markers_and_rows_may_overlap = true`，明确本地待确认标记与 PG 已持久化行数不可直接相加。
 
+- 正式受管模式见[跨宿主持久回填操作手册](M5-MANAGED-BACKFILL.zh-CN.md)，默认关闭。
+
 ## 4. 容量与恢复限制清单
 | 项目 | 已验证范围 | 限制说明 |
 | --- | --- | --- |

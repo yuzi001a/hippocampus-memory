@@ -525,18 +525,25 @@ class _Handler(BaseHTTPRequestHandler):
                     include_scopes=None if inc is None else tuple(inc),
                 )
 
+            from ._deadline import PrefetchDeadline, foreground_signal_enabled, resolve_internal_prefetch_budget
+
+            opts = {}
+            if foreground_signal_enabled():
+                opts["deadline"] = PrefetchDeadline(
+                    budget_s=resolve_internal_prefetch_budget(getattr(self.core, "config", None)), foreground=True,
+                )
             hits: list[Any] = []
             if read_ctx is not None and callable(getattr(self.core, "prefetch", None)):
                 try:
-                    hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx) or []
+                    hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx, **opts) or []
                     from .prefetch import format_scoped_recall
                     block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
                 except TypeError:
                     if caller_scoped:
                         raise
-                    block = self.core.prefetch_to_context_block(query, session_id)
+                    block = self.core.prefetch_to_context_block(query, session_id, **opts)
             else:
-                block = self.core.prefetch_to_context_block(query, session_id)
+                block = self.core.prefetch_to_context_block(query, session_id, **opts)
 
             if not include_diagnostics:
                 self._send_json(200, {"ok": True, "block": block})
