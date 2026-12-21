@@ -1,0 +1,280 @@
+"""PII-free observable delivery baseline for memory context injection.
+
+Records sanitized per-turn delivery receipts in a bounded thread-safe ring
+buffer so ``v3_get(target="delivery_baseline")`` and ``v3_health`` can inspect
+what layers, source IDs, drop reasons, derived-context suspensions, and budget
+utilization actually reached the host — without storing query text, memory
+content, or secrets.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+
+def _utc_iso(ts: float | None = None) -> str:
+    if ts is None:
+        dt = datetime.now(timezone.utc)
+    else:
+        dt = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _sanitize_derived_status(raw: Any) -> dict[str, dict[str, Any]]:
+    """Keep only booleans and short reason codes from derived_context_status."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for artifact, info in raw.items():
+        if not isinstance(info, dict):
+            continue
+        reasons = info.get("reasons") or info.get("reason") or ()
+        if isinstance(reasons, str):
+            reason_list = [reasons[:80]] if reasons else []
+        elif isinstance(reasons, (list, tuple, set)):
+            reason_list = [str(r)[:80] for r in reasons if r]
+        else:
+            reason_list = []
+        out[str(artifact)[:64]] = {
+            "stale": bool(info.get("stale", False)),
+            "suspended": bool(info.get("suspended", False) or info.get("stale", False)),
+            "rebuild_requested": bool(info.get("rebuild_requested", False)),
+            "reasons": reason_list[:8],
+        }
+    return out
+
+
+@dataclass
+class DeliveryReceipt:
+    """Sanitized delivery receipt for a single host context assembly call."""
+
+    recorded_at: str = field(default_factory=lambda: _utc_iso())
+    session_id: str = ""
+    entry_point: str = "build_memory_context"
+    host: str = ""
+    strategy: str = ""
+    scope_mode: str = "unscoped"
+    char_budget: int = 0
+    delivered_chars: int = 0
+    delivered_unit_count: int = 0
+    admitted_source_ids: list[str] = field(default_factory=list)
+    admitted_layers: dict[str, int] = field(default_factory=dict)
+    candidate_count: int = 0
+    dropped_total: int = 0
+    dropped_by_reason: dict[str, int] = field(default_factory=dict)
+    derived_context_status: dict[str, dict[str, Any]] = field(default_factory=dict)
+    timed_out: bool = False
+    timeout_context: str = ""
+    degraded: bool = False
+    degraded_reasons: list[str] = field(default_factory=list)
+    elapsed_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        budget = max(0, int(self.char_budget))
+        chars = max(0, int(self.delivered_chars))
+        util = round(min(1.0, chars / budget), 4) if budget > 0 else 0.0
+        return {
+            "recorded_at": self.recorded_at,
+            "session_id": self.session_id,
+            "entry_point": self.entry_point,
+            "host": self.host,
+            "strategy": self.strategy,
+            "scope_mode": self.scope_mode,
+            "char_budget": budget,
+            "delivered_chars": chars,
+            "budget_utilization": util,
+            "delivered_unit_count": int(self.delivered_unit_count),
+            "admitted_source_ids": list(self.admitted_source_ids),
+            "admitted_layers": dict(self.admitted_layers),
+            "candidate_count": int(self.candidate_count),
+            "dropped_total": int(self.dropped_total),
+            "dropped_by_reason": dict(self.dropped_by_reason),
+            "derived_context_status": dict(self.derived_context_status),
+            "timed_out": bool(self.timed_out),
+            "timeout_context": self.timeout_context,
+            "degraded": bool(self.degraded),
+            "degraded_reasons": list(self.degraded_reasons),
+            "elapsed_ms": round(max(0.0, float(self.elapsed_ms)), 2),
+        }
+
+
+def build_receipt_from_trace(
+    trace: Any,
+    *,
+    session_id: str = "",
+    entry_point: str = "build_memory_context",
+    host: str = "",
+    strategy: str = "",
+    scope_mode: str = "unscoped",
+    char_budget: int = 0,
+    delivered_chars: int = 0,
+    derived_context_status: Any = None,
+    suppression_degraded: bool = False,
+    timed_out: bool = False,
+    timeout_context: str = "",
+    elapsed_ms: float = 0.0,
+) -> DeliveryReceipt:
+    """Build a sanitized ``DeliveryReceipt`` from a ``RecallTrace``."""
+    admitted_ids: list[str] = []
+    seen_ids: set[str] = set()
+    admitted_layers: dict[str, int] = {}
+    dropped_by_reason: dict[str, int] = {}
+    candidate_count = 0
+    dropped_total = 0
+
+    if trace is not None:
+        snaps = getattr(trace, "candidate_snapshots", None)
+        if isinstance(snaps, dict):
+            candidate_count = len(snaps)
+        layout = getattr(trace, "injection_layout", None)
+        if isinstance(layout, list):
+            for entry in layout:
+                if not isinstance(entry, dict):
+                    continue
+                uid = str(entry.get("unit_id") or "").strip()
+                ukind = str(entry.get("unit_kind") or "").strip() or "unknown"
+                admitted_layers[ukind] = admitted_layers.get(ukind, 0) + 1
+                if uid and uid not in seen_ids and len(admitted_ids) < 32:
+                    seen_ids.add(uid)
+                    admitted_ids.append(uid[:128])
+        drops = getattr(trace, "drop_events", None)
+        if isinstance(drops, list):
+            dropped_total = len(drops)
+            for de in drops:
+                code = getattr(de, "code", None)
+                code_str = getattr(code, "value", None) or str(code or "UNKNOWN")
+                dropped_by_reason[code_str] = dropped_by_reason.get(code_str, 0) + 1
+
+    sanitized_derived = _sanitize_derived_status(derived_context_status)
+    degraded_reasons: list[str] = []
+    if timed_out:
+        degraded_reasons.append("prefetch_deadline_exceeded")
+    if suppression_degraded:
+        degraded_reasons.append("suppression_sidecar_degraded")
+    for art, info in sanitized_derived.items():
+        if info.get("suspended"):
+            degraded_reasons.append(f"derived_suspended:{art}")
+
+    return DeliveryReceipt(
+        recorded_at=_utc_iso(time.time()),
+        session_id=str(session_id or "")[:128],
+        entry_point=str(entry_point or "build_memory_context")[:64],
+        host=str(host or "")[:64],
+        strategy=str(strategy or "")[:64],
+        scope_mode=str(scope_mode or "unscoped")[:32],
+        char_budget=max(0, int(char_budget or 0)),
+        delivered_chars=max(0, int(delivered_chars or 0)),
+        delivered_unit_count=sum(admitted_layers.values()),
+        admitted_source_ids=admitted_ids,
+        admitted_layers=admitted_layers,
+        candidate_count=candidate_count,
+        dropped_total=dropped_total,
+        dropped_by_reason=dropped_by_reason,
+        derived_context_status=sanitized_derived,
+        timed_out=bool(timed_out),
+        timeout_context=str(timeout_context or "")[:120],
+        degraded=bool(degraded_reasons),
+        degraded_reasons=degraded_reasons,
+        elapsed_ms=max(0.0, float(elapsed_ms or 0.0)),
+    )
+
+
+class DeliveryBaselineTracker:
+    """Thread-safe bounded ring buffer of ``DeliveryReceipt`` records."""
+
+    def __init__(self, capacity: int = 100) -> None:
+        self._capacity = max(1, int(capacity))
+        self._lock = threading.Lock()
+        self._records: deque[DeliveryReceipt] = deque(maxlen=self._capacity)
+
+    def record(self, receipt: DeliveryReceipt) -> DeliveryReceipt:
+        with self._lock:
+            self._records.append(receipt)
+        return receipt
+
+    def reset(self) -> None:
+        with self._lock:
+            self._records.clear()
+
+    def _filtered(self, session_id: str = "*") -> list[DeliveryReceipt]:
+        sid = str(session_id or "*").strip() or "*"
+        with self._lock:
+            items = list(self._records)
+        if sid == "*":
+            return items
+        return [r for r in items if r.session_id == sid]
+
+    def recent(self, session_id: str = "*", limit: int = 10) -> list[dict[str, Any]]:
+        lim = max(1, min(50, int(limit or 10)))
+        items = self._filtered(session_id)[-lim:]
+        return [r.to_dict() for r in reversed(items)]
+
+    def summary(self, session_id: str = "*", window: int = 50) -> dict[str, Any]:
+        w = max(1, int(window or 50))
+        items = self._filtered(session_id)[-w:]
+        count = len(items)
+        if count == 0:
+            return {
+                "sample_count": 0,
+                "empty_delivery_count": 0,
+                "timeout_count": 0,
+                "degraded_count": 0,
+                "derived_suspensions_count": 0,
+                "avg_delivered_chars": 0.0,
+                "max_delivered_chars": 0,
+                "avg_budget_utilization": 0.0,
+                "admitted_layers": {},
+                "dropped_by_reason": {},
+                "latest": None,
+            }
+
+        admitted_layers: dict[str, int] = {}
+        dropped_by_reason: dict[str, int] = {}
+        util_sum = 0.0
+        util_n = 0
+        derived_susp = 0
+        for r in items:
+            for k, v in r.admitted_layers.items():
+                admitted_layers[k] = admitted_layers.get(k, 0) + int(v)
+            for k, v in r.dropped_by_reason.items():
+                dropped_by_reason[k] = dropped_by_reason.get(k, 0) + int(v)
+            if r.char_budget > 0:
+                util_sum += min(1.0, r.delivered_chars / r.char_budget)
+                util_n += 1
+            if any(v.get("suspended") for v in r.derived_context_status.values()):
+                derived_susp += 1
+
+        chars_list = [r.delivered_chars for r in items]
+        return {
+            "sample_count": count,
+            "empty_delivery_count": sum(1 for r in items if r.delivered_chars == 0),
+            "timeout_count": sum(1 for r in items if r.timed_out),
+            "degraded_count": sum(1 for r in items if r.degraded),
+            "derived_suspensions_count": derived_susp,
+            "avg_delivered_chars": round(sum(chars_list) / count, 2),
+            "max_delivered_chars": max(chars_list),
+            "avg_budget_utilization": round(util_sum / util_n, 4) if util_n else 0.0,
+            "admitted_layers": admitted_layers,
+            "dropped_by_reason": dropped_by_reason,
+            "latest": items[-1].to_dict(),
+        }
+
+
+_DEFAULT_DELIVERY_TRACKER = DeliveryBaselineTracker(capacity=100)
+
+
+def get_delivery_baseline_tracker() -> DeliveryBaselineTracker:
+    """Return the process-wide delivery baseline tracker singleton."""
+    return _DEFAULT_DELIVERY_TRACKER
+
+
+__all__ = [
+    "DeliveryReceipt",
+    "DeliveryBaselineTracker",
+    "build_receipt_from_trace",
+    "get_delivery_baseline_tracker",
+]

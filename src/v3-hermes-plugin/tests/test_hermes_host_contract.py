@@ -1123,6 +1123,69 @@ def test_hermes_sync_turn_keeps_legitimate_fallback_and_cross_turn_identical_rep
     assert pend_b["a_event_ids"] == ["2005", "2006"]
 
 
+def test_hermes_sync_turn_promotes_reverse_order_fb_assistant_without_doubling_qa(tmp_path, monkeypatch):
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pending: flushed_qa.append((sid, dict(pending))) or True)
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = core
+    provider._live_session_source = "cli"
+
+    # Turn 1: assistant reply arrives without _row_id/timestamp
+    provider.sync_turn(
+        "Q1",
+        "A1-reply",
+        session_id="s-hermes-rev",
+        messages=[
+            {"_row_id": 3001, "role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "A1-reply"},
+        ],
+    )
+    # Turn 2: Turn 1's assistant reply now arrives with persisted _row_id=3002
+    provider.sync_turn(
+        "Q2",
+        "A2-reply",
+        session_id="s-hermes-rev",
+        messages=[
+            {"_row_id": 3001, "role": "user", "content": "Q1"},
+            {"_row_id": 3002, "role": "assistant", "content": "A1-reply"},
+            {"_row_id": 3003, "role": "user", "content": "Q2"},
+            {"role": "assistant", "content": "A2-reply"},
+        ],
+    )
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    assert len(captured_meta) == 4
+    event_ids = [str(m.get("event_id") or "") for m in captured_meta]
+    assert event_ids[:3] == ["3001", "3002", "3003"]
+    assert len(flushed_qa) == 1
+    assert flushed_qa[0][1]["a"] == "A1-reply"
+    assert flushed_qa[0][1]["a_event_ids"] == ["3002"]
+
+
 def test_hermes_scoped_omitted_scope_defaults_safely_and_handoff_and_crl_shadow(tmp_path: Path):
     import json as _json
     from v3core import V3Core

@@ -109,6 +109,7 @@ jobs:
               "v3core.tools.extract_tool",
               "v3core.tools.store",
               "v3core.tools.write_tool",
+              "v3core.delivery_baseline",
               "v3core.tools.health",
           ):
               importlib.import_module(mod)
@@ -332,7 +333,8 @@ jobs:
               tests/test_v411_temporal_intelligence_and_compaction.py \
               tests/test_m04_temporal_read.py \
               tests/test_phase3b_crl_and_checkpoints.py \
-              tests/test_phase4_shared_brain_and_dim.py
+              tests/test_phase4_shared_brain_and_dim.py \
+              tests/test_delivery_baseline_and_acceptance.py
 
       - name: focused-tests-g5b-evaluator
         working-directory: src/v3-core

@@ -7,6 +7,12 @@
 
 ---
 
+## [4.23.4] - 2026-12-21
+
+- **`fb:assistant|` 逆序晋升与空白规范化去重**：修复 `sync_turn` 在 Turn N 先收到无 `_row_id`/timestamp 的助手回复（`fb:assistant|...`）、Turn N+1 再收到带持久化数字 `_row_id` 的同一回复时重复写入 `conversation_stream` 的问题。支持在 `LiveBuffer` 落盘前与 `PgEmbedStore` 落库后按所属 user 锚点窗口原位晋升为规范 `event_id`（不改正文），并防止 `pending["a"]` 与 `_late_merge_into_qa` 双拼同一答案。
+- **零 PII 记忆投递基线可观测性**：新增 `v3core.delivery_baseline`，在 `V3Core.build_memory_context` 与 `MemoryInjector.build_context` 中记录脱敏投递回执（入围层级、source_id、截断/预算丢弃原因、派生挂起状态、超时与耗时，零 query/正文 PII），并通过 `v3_get(target="delivery_baseline")` 与 `v3_health`（`checks.delivery_baseline`）只读暴露。
+- **6 场景隔离验收脚本**：新增 `eval.review_acceptance_harness`（支持 `--offline` CI 自检与 `--real-llm` 隔离临时库验收，内置 fail-closed 生产库/profile 防护栏），覆盖确立决定、仅建议未采纳、明确改口与派生暂停/E1 重建闭环、按日期换方案、未完成任务与有效偏好分离、以及长文尾部约束完整投递。
+
 ## [4.23.3] - 2026-12-21
 
 - Topic V2 只允许用户明确确认、且能核对到新结论的变更退役旧主张。先解析替换目标，再校验 QA ID 与写入时间；待确认候选保留供审阅，不进入当前结论、向量索引与 E1。旧候选投影在召回时隔离，随后由 Topic V2 重新投影。
