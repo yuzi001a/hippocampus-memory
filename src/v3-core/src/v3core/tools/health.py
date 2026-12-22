@@ -927,6 +927,21 @@ def handle_v3_health(args: dict, **kw) -> str:
             "sample_count": 0,
             "error": _safe_err(e)[:160],
         }
+    # 21. M2 evidence selection config visibility (informational)
+    try:
+        from ..config_model import resolve_m2_option
+
+        result["checks"]["m2"] = {
+            "shadow_mode": bool(resolve_m2_option(cfg, "m2_shadow_mode", False)),
+            "rerank_window": bool(resolve_m2_option(cfg, "m2_rerank_window", False)),
+            "source_dedupe": bool(resolve_m2_option(cfg, "m2_source_dedupe", False)),
+            "bounded_complement": bool(resolve_m2_option(cfg, "m2_bounded_complement", False)),
+            "last_slot_rerank": bool(resolve_m2_option(cfg, "m2_last_slot_rerank", True)),
+            "extra_injection_passage": bool(resolve_m2_option(cfg, "m2_extra_injection_passage", True)),
+            "qa_tail_reclaim": bool(resolve_m2_option(cfg, "m2_qa_tail_reclaim", True)),
+        }
+    except Exception as e:
+        result["checks"]["m2"] = {"error": _safe_err(e)[:160]}
     from ..pipeline_progress import collect_pipeline_progress
 
     try:

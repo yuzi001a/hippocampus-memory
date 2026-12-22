@@ -1306,16 +1306,18 @@ class PgEmbedStore:
                 else:
                     sql = (
                         "SELECT source_id, title, content, cosine, is_yin, id, created_at FROM ("
-                        "SELECT yin_version AS source_id, section AS title, content, "
+                        "(SELECT yin_version AS source_id, section AS title, content, "
                         "1 - (embedding <=> %s::vector) AS cosine, TRUE AS is_yin, id, created_at "
                         "FROM yin_paragraphs WHERE embedding IS NOT NULL "
+                        "ORDER BY embedding <=> %s::vector LIMIT %s) "
                         "UNION ALL "
-                        "SELECT version AS source_id, COALESCE(links->>'title', ''), content, "
+                        "(SELECT version AS source_id, COALESCE(links->>'title', ''), content, "
                         "1 - (embedding <=> %s::vector) AS cosine, FALSE AS is_yin, id, created_at "
-                        "FROM observation_notes WHERE embedding IS NOT NULL"
+                        "FROM observation_notes WHERE embedding IS NOT NULL "
+                        "ORDER BY embedding <=> %s::vector LIMIT %s)"
                         ") effective ORDER BY cosine DESC LIMIT %s"
                     )
-                    params = [emb_str, emb_str, limit]
+                    params = [emb_str, emb_str, limit, emb_str, emb_str, limit, limit]
                 if exact_table is not None:
                     rows, _ = query_with_exact_fallback(
                         cur, sql, params, table=exact_table,

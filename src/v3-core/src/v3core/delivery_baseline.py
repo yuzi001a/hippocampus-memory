@@ -49,6 +49,31 @@ def _sanitize_derived_status(raw: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _sanitize_m2_shadow(raw: Any) -> dict[str, Any] | None:
+    """Keep only PII-free aggregate counts and bounded source IDs from m2_shadow."""
+    if not isinstance(raw, dict):
+        return None
+    def _id_list(val: Any) -> list[str]:
+        if not isinstance(val, (list, tuple)):
+            return []
+        return [str(x)[:128] for x in val[:16] if x]
+
+    return {
+        "baseline_count": int(raw.get("baseline_count", 0) or 0),
+        "shadow_count": int(raw.get("shadow_count", 0) or 0),
+        "changed": bool(raw.get("changed", False)),
+        "same_source_ratio": round(float(raw.get("same_source_ratio", 0.0) or 0.0), 4),
+        "valid_state_ratio": round(float(raw.get("valid_state_ratio", 1.0) or 1.0), 4),
+        "stale_suppressed_count": int(raw.get("stale_suppressed_count", 0) or 0),
+        "deduped_count": int(raw.get("deduped_count", 0) or 0),
+        "long_docs_in_rerank": int(raw.get("long_docs_in_rerank", 0) or 0),
+        "window_rescued_count": int(raw.get("window_rescued_count", 0) or 0),
+        "added_ids": _id_list(raw.get("added_ids")),
+        "dropped_ids": _id_list(raw.get("dropped_ids")),
+        "window_rescued_ids": _id_list(raw.get("window_rescued_ids")),
+    }
+
+
 @dataclass
 class DeliveryReceipt:
     """Sanitized delivery receipt for a single host context assembly call."""
@@ -73,12 +98,13 @@ class DeliveryReceipt:
     degraded: bool = False
     degraded_reasons: list[str] = field(default_factory=list)
     elapsed_ms: float = 0.0
+    m2_shadow: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         budget = max(0, int(self.char_budget))
         chars = max(0, int(self.delivered_chars))
         util = round(min(1.0, chars / budget), 4) if budget > 0 else 0.0
-        return {
+        out = {
             "recorded_at": self.recorded_at,
             "session_id": self.session_id,
             "entry_point": self.entry_point,
@@ -101,6 +127,9 @@ class DeliveryReceipt:
             "degraded_reasons": list(self.degraded_reasons),
             "elapsed_ms": round(max(0.0, float(self.elapsed_ms)), 2),
         }
+        if self.m2_shadow is not None:
+            out["m2_shadow"] = dict(self.m2_shadow)
+        return out
 
 
 def build_receipt_from_trace(
@@ -149,6 +178,14 @@ def build_receipt_from_trace(
                 code = getattr(de, "code", None)
                 code_str = getattr(code, "value", None) or str(code or "UNKNOWN")
                 dropped_by_reason[code_str] = dropped_by_reason.get(code_str, 0) + 1
+        shadow_diffs = getattr(trace, "shadow_diffs", None)
+        m2_shadow = (
+            _sanitize_m2_shadow(shadow_diffs.get("m2_shadow"))
+            if isinstance(shadow_diffs, dict)
+            else None
+        )
+    else:
+        m2_shadow = None
 
     sanitized_derived = _sanitize_derived_status(derived_context_status)
     degraded_reasons: list[str] = []
@@ -181,6 +218,7 @@ def build_receipt_from_trace(
         degraded=bool(degraded_reasons),
         degraded_reasons=degraded_reasons,
         elapsed_ms=max(0.0, float(elapsed_ms or 0.0)),
+        m2_shadow=m2_shadow,
     )
 
 
@@ -230,6 +268,16 @@ class DeliveryBaselineTracker:
                 "avg_budget_utilization": 0.0,
                 "admitted_layers": {},
                 "dropped_by_reason": {},
+                "m2_shadow": {
+                    "sample_count": 0,
+                    "changed_count": 0,
+                    "deduped_total": 0,
+                    "stale_suppressed_total": 0,
+                    "window_rescued_total": 0,
+                    "long_docs_in_rerank_total": 0,
+                    "avg_same_source_ratio": 0.0,
+                    "avg_valid_state_ratio": 0.0,
+                },
                 "latest": None,
             }
 
@@ -238,6 +286,14 @@ class DeliveryBaselineTracker:
         util_sum = 0.0
         util_n = 0
         derived_susp = 0
+        m2_n = 0
+        m2_changed = 0
+        m2_deduped = 0
+        m2_stale = 0
+        m2_rescued = 0
+        m2_long_docs = 0
+        m2_same_sum = 0.0
+        m2_valid_sum = 0.0
         for r in items:
             for k, v in r.admitted_layers.items():
                 admitted_layers[k] = admitted_layers.get(k, 0) + int(v)
@@ -248,6 +304,16 @@ class DeliveryBaselineTracker:
                 util_n += 1
             if any(v.get("suspended") for v in r.derived_context_status.values()):
                 derived_susp += 1
+            if isinstance(r.m2_shadow, dict):
+                m2_n += 1
+                if r.m2_shadow.get("changed"):
+                    m2_changed += 1
+                m2_deduped += int(r.m2_shadow.get("deduped_count", 0) or 0)
+                m2_stale += int(r.m2_shadow.get("stale_suppressed_count", 0) or 0)
+                m2_rescued += int(r.m2_shadow.get("window_rescued_count", 0) or 0)
+                m2_long_docs += int(r.m2_shadow.get("long_docs_in_rerank", 0) or 0)
+                m2_same_sum += float(r.m2_shadow.get("same_source_ratio", 0.0) or 0.0)
+                m2_valid_sum += float(r.m2_shadow.get("valid_state_ratio", 1.0) or 1.0)
 
         chars_list = [r.delivered_chars for r in items]
         return {
@@ -261,6 +327,16 @@ class DeliveryBaselineTracker:
             "avg_budget_utilization": round(util_sum / util_n, 4) if util_n else 0.0,
             "admitted_layers": admitted_layers,
             "dropped_by_reason": dropped_by_reason,
+            "m2_shadow": {
+                "sample_count": m2_n,
+                "changed_count": m2_changed,
+                "deduped_total": m2_deduped,
+                "stale_suppressed_total": m2_stale,
+                "window_rescued_total": m2_rescued,
+                "long_docs_in_rerank_total": m2_long_docs,
+                "avg_same_source_ratio": round(m2_same_sum / m2_n, 4) if m2_n else 0.0,
+                "avg_valid_state_ratio": round(m2_valid_sum / m2_n, 4) if m2_n else 0.0,
+            },
             "latest": items[-1].to_dict(),
         }
 

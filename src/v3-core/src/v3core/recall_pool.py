@@ -1030,6 +1030,10 @@ def _qa_snapshot_load(
                         cache["by_id"] = new_by_id
                     else:
                         cache["by_id"] = {r[0]: r for r in cache["rows"]}
+                    if not isinstance(cache.get("term_cache"), dict):
+                        cache["term_cache"] = {}
+                    if cache.get("term_cache_lock") is None:
+                        cache["term_cache_lock"] = threading.Lock()
                     cache["ids_sorted"] = True
                     cache["version"] = version
                     return cache
@@ -1089,6 +1093,9 @@ def _qa_snapshot_load(
         cache["rows"] = prepped
         cache["scan_rows"] = scan_rows
         cache["by_id"] = by_id
+        cache["term_cache"] = {}
+        if cache.get("term_cache_lock") is None:
+            cache["term_cache_lock"] = threading.Lock()
         cache["ids_sorted"] = True
         cache["scope_key"] = scope_key
         cache["version"] = version
@@ -1234,10 +1241,19 @@ def _qa_snapshot_cache_for_pool(
     try:
         cache = getattr(owner, "_prefetch_qa_snapshot_cache", None)
         if not isinstance(cache, dict):
-            cache = {"version": None, "scope_key": scope_key, "rows": None, "lock": threading.RLock()}
+            cache = {
+                "version": None,
+                "scope_key": scope_key,
+                "rows": None,
+                "lock": threading.RLock(),
+                "term_cache": {},
+                "term_cache_lock": threading.Lock(),
+            }
             setattr(owner, "_prefetch_qa_snapshot_cache", cache)
         if cache.get("lock") is None:
             cache["lock"] = threading.RLock()
+        if cache.get("term_cache_lock") is None:
+            cache["term_cache_lock"] = threading.Lock()
         if not preserve_on_mismatch and (
             cache.get("version") != version or cache.get("scope_key") != scope_key
         ):
@@ -1245,6 +1261,7 @@ def _qa_snapshot_cache_for_pool(
             cache["version"] = version
             cache["scope_key"] = scope_key
             cache["rows"] = None
+            cache["term_cache"] = {}
         return cache
     except Exception:
         return None
@@ -1479,6 +1496,33 @@ def _qa_snapshot_lookup_automaton(
         return None
 
 
+def _qa_snapshot_lookup_fast_nested(
+    scan_rows,
+    unique_terms: list[str],
+    *,
+    max_admit: int,
+    bound=None,
+) -> tuple[list[int], list[list[int]]]:
+    """Single-scan nested substring lookup over precomputed ``scan_rows``."""
+    n_terms = len(unique_terms)
+    freq_by_idx = [0] * n_terms
+    elig_by_idx: list[list[int]] = [[] for _ in range(n_terms)]
+    indexed = list(enumerate(unique_terms))
+    for _i, (rid, is_elig, qa_low) in enumerate(scan_rows):
+        if bound is not None and _QA_SNAPSHOT_SCAN_CHECK_EVERY and (
+            _i % _QA_SNAPSHOT_SCAN_CHECK_EVERY == 0
+        ):
+            bound.check(context="qa_snapshot_lookup scan")
+        for idx, needle in indexed:
+            if needle in qa_low:
+                freq_by_idx[idx] += 1
+                if is_elig:
+                    bucket = elig_by_idx[idx]
+                    if len(bucket) < max_admit:
+                        bucket.append(rid)
+    return freq_by_idx, elig_by_idx
+
+
 def _qa_snapshot_lookup(
     snapshot,
     terms,
@@ -1560,35 +1604,155 @@ def _qa_snapshot_lookup(
     # (>= threshold) go through Aho.  When the Aho call returns None
     # for any other reason (import failure, build failure, per-row
     # exception) the nested fallback still runs.
-    auto_result: tuple | None = None
-    if len(term_lower) >= _QA_SNAPSHOT_AUTOMATON_MIN_TERMS:
-        auto_result = _qa_snapshot_lookup_automaton(
-            snapshot, terms,
-            rare_limit=rare_limit,
-            per_term_limit=per_term_limit,
-            freq_limit=freq_limit,
-            tail_quota=tail_quota,
-            bound=bound,
-            matched_terms_out=matched_terms_out,
+    scan_rows = snapshot.get("scan_rows")
+    can_single_scan = bool(
+        scan_rows is not None
+        and len(scan_rows) == len(rows)
+        and bool(snapshot.get("ids_sorted"))
+        and not any("\x00" in tl for tl in term_lower)
+    )
+    if can_single_scan:
+        max_admit = (
+            max(int(rare_limit), int(per_term_limit), int(freq_limit), 1)
+            + _clamp_qa_tail_quota(tail_quota)
         )
-    if auto_result is not None:
-        frequencies, eligible_per_term, _ = auto_result
+        unique_to_indices: dict[str, list[int]] = {}
+        for idx, tl in enumerate(term_lower):
+            if not tl:
+                continue
+            unique_to_indices.setdefault(tl, []).append(idx)
+
+        term_cache = snapshot.get("term_cache") if snapshot.get("version") is not None else None
+        term_cache_lock = snapshot.get("term_cache_lock")
+        resolved: dict[str, tuple[int, list[int]]] = {}
+        n_scan = len(scan_rows)
+
+        if isinstance(term_cache, dict) and unique_to_indices:
+            if term_cache_lock is not None:
+                with term_cache_lock:
+                    cached_snapshot = {
+                        tl: term_cache.get(tl)
+                        for tl in unique_to_indices
+                        if tl in term_cache
+                    }
+            else:
+                cached_snapshot = {
+                    tl: term_cache.get(tl)
+                    for tl in unique_to_indices
+                    if tl in term_cache
+                }
+            updated_entries: dict[str, tuple[int, int, list[int], int]] = {}
+            for tl, entry in cached_snapshot.items():
+                if not isinstance(entry, tuple) or len(entry) != 4:
+                    continue
+                scanned_len, prev_freq, prev_elig, cap_limit = entry
+                if 0 <= scanned_len <= n_scan and cap_limit >= max_admit:
+                    if scanned_len == n_scan:
+                        resolved[tl] = (prev_freq, list(prev_elig[:max_admit]))
+                    else:
+                        new_freq = int(prev_freq)
+                        new_elig = list(prev_elig)
+                        delta_rows = scan_rows[scanned_len:]
+                        for _di, (rid, is_elig, qa_low) in enumerate(delta_rows):
+                            if bound is not None and _QA_SNAPSHOT_SCAN_CHECK_EVERY and (
+                                _di % _QA_SNAPSHOT_SCAN_CHECK_EVERY == 0
+                            ):
+                                bound.check(context="qa_snapshot_lookup scan")
+                            if tl in qa_low:
+                                new_freq += 1
+                                if is_elig and len(new_elig) < cap_limit:
+                                    new_elig.append(rid)
+                        updated_entries[tl] = (n_scan, new_freq, new_elig, cap_limit)
+                        resolved[tl] = (new_freq, list(new_elig[:max_admit]))
+            if updated_entries:
+                if term_cache_lock is not None:
+                    with term_cache_lock:
+                        if snapshot.get("scan_rows") is scan_rows:
+                            term_cache.update(updated_entries)
+                else:
+                    term_cache.update(updated_entries)
+
+        uncached_terms = [tl for tl in unique_to_indices if tl not in resolved]
+        if uncached_terms:
+            new_entries: dict[str, tuple[int, int, list[int], int]] = {}
+            auto_uncached = None
+            if len(uncached_terms) >= _QA_SNAPSHOT_AUTOMATON_MIN_TERMS:
+                auto_uncached = _qa_snapshot_lookup_automaton(
+                    snapshot,
+                    uncached_terms,
+                    rare_limit=rare_limit,
+                    per_term_limit=per_term_limit,
+                    freq_limit=freq_limit,
+                    tail_quota=tail_quota,
+                    bound=bound,
+                    matched_terms_out=None,
+                )
+            if auto_uncached is not None:
+                u_freqs, u_eligs, _ = auto_uncached
+                for idx, tl in enumerate(uncached_terms):
+                    el = list(u_eligs[idx])
+                    fr = int(u_freqs.get(tl, 0))
+                    resolved[tl] = (fr, el)
+                    new_entries[tl] = (n_scan, fr, el, max_admit)
+            else:
+                u_freq_list, u_elig_list = _qa_snapshot_lookup_fast_nested(
+                    scan_rows,
+                    uncached_terms,
+                    max_admit=max_admit,
+                    bound=bound,
+                )
+                for idx, tl in enumerate(uncached_terms):
+                    el = u_elig_list[idx]
+                    fr = u_freq_list[idx]
+                    resolved[tl] = (fr, el)
+                    new_entries[tl] = (n_scan, fr, list(el), max_admit)
+            if isinstance(term_cache, dict) and new_entries:
+                def _store_entries() -> None:
+                    if len(term_cache) + len(new_entries) > 512:
+                        overflow = (len(term_cache) + len(new_entries)) - 512
+                        for _old_k in list(term_cache.keys())[:overflow]:
+                            term_cache.pop(_old_k, None)
+                    term_cache.update(new_entries)
+
+                if term_cache_lock is not None:
+                    with term_cache_lock:
+                        if snapshot.get("scan_rows") is scan_rows:
+                            _store_entries()
+                else:
+                    _store_entries()
+
+        frequencies = {tl: 0 for tl in term_lower}
+        eligible_per_term: list[list[int]] = [[] for _ in term_lower]
+        for tl, indices in unique_to_indices.items():
+            fr, el = resolved.get(tl, (0, []))
+            frequencies[tl] = fr * len(indices)
+            for idx in indices:
+                eligible_per_term[idx] = el
     else:
-        # Fail-safe fallback.  Also the default path for short queries
-        # (below ``_QA_SNAPSHOT_AUTOMATON_MIN_TERMS``) where Aho's
-        # per-call construction cost dominates.  Does not meet
-        # long-query SLO; the dependency is required at runtime
-        # precisely to avoid this on the long-query path.
-        frequencies, eligible_per_term, per_row_hits = _qa_snapshot_lookup_nested(
-            snapshot, terms,
-            rare_limit=rare_limit,
-            per_term_limit=per_term_limit,
-            freq_limit=freq_limit,
-            bound=bound,
-        )
-        if matched_terms_out is not None:
-            matched_terms_out.clear()
-            matched_terms_out.update(per_row_hits)
+        auto_result: tuple | None = None
+        if len(term_lower) >= _QA_SNAPSHOT_AUTOMATON_MIN_TERMS:
+            auto_result = _qa_snapshot_lookup_automaton(
+                snapshot, terms,
+                rare_limit=rare_limit,
+                per_term_limit=per_term_limit,
+                freq_limit=freq_limit,
+                tail_quota=tail_quota,
+                bound=bound,
+                matched_terms_out=matched_terms_out,
+            )
+        if auto_result is not None:
+            frequencies, eligible_per_term, _ = auto_result
+        else:
+            frequencies, eligible_per_term, per_row_hits = _qa_snapshot_lookup_nested(
+                snapshot, terms,
+                rare_limit=rare_limit,
+                per_term_limit=per_term_limit,
+                freq_limit=freq_limit,
+                bound=bound,
+            )
+            if matched_terms_out is not None:
+                matched_terms_out.clear()
+                matched_terms_out.update(per_row_hits)
 
     cached_by_id = snapshot.get("by_id")
     by_id = (
@@ -1599,6 +1763,7 @@ def _qa_snapshot_lookup(
     ids_sorted_flag = bool(snapshot.get("ids_sorted"))
     tail = _clamp_qa_tail_quota(tail_quota)
     rows_by_term = []
+    admitted_rids: set[int] = set()
     for idx, ids in enumerate(eligible_per_term):
         ids_sorted = ids if ids_sorted_flag else sorted(ids)  # id ASC, mirror ORDER BY id ASC in SQL
         freq = frequencies[term_lower[idx]]
@@ -1612,6 +1777,9 @@ def _qa_snapshot_lookup(
         # 2026-10-08 P0-B3: head cap C + bounded tail T, contiguous id ASC.
         # T=0 -> ids_sorted[:cap] (byte-identical to the pre-P0-B3 slice).
         admitted = cap + tail
+        chosen_ids = ids_sorted[:admitted]
+        if matched_terms_out is not None and can_single_scan:
+            admitted_rids.update(chosen_ids)
         rows_by_term.append(
             [
                 (
@@ -1620,9 +1788,21 @@ def _qa_snapshot_lookup(
                     by_id[rid][2],
                     by_id[rid][3],
                 )
-                for rid in ids_sorted[:admitted]
+                for rid in chosen_ids
             ]
         )
+    if matched_terms_out is not None and can_single_scan:
+        matched_terms_out.clear()
+        if admitted_rids:
+            active_all = [(idx, tl) for idx, tl in enumerate(term_lower) if tl]
+            for rid in admitted_rids:
+                ent = by_id.get(rid)
+                if ent is None:
+                    continue
+                qa_low = f"{ent[5]}\x00{ent[6]}" if ent[5] and ent[6] else (ent[5] or ent[6])
+                row_hits = [idx for idx, tl in active_all if tl in qa_low]
+                if row_hits:
+                    matched_terms_out[rid] = row_hits
     return frequencies, rows_by_term
 
 
@@ -2380,6 +2560,28 @@ _OBSERVATION_CHILD_LIMIT_FACTOR = 4
 _OBSERVATION_NOTE_COSINE_FLOOR = 0.30
 
 
+_OBS_EMBED_CHUNKS_CACHE_TTL_S = 30.0
+_OBS_EMBED_CHUNKS_CACHE: dict[str, tuple[float, bool]] = {}
+_OBS_EMBED_CHUNKS_CACHE_LOCK = threading.Lock()
+
+
+def _has_observation_embedding_chunks_table(cur: Any) -> bool:
+    dsn_key = str(getattr(getattr(cur, "connection", None), "dsn", "") or "")
+    real_pg = _is_real_pg_cursor(cur) and bool(dsn_key)
+    if real_pg:
+        now = time.monotonic()
+        with _OBS_EMBED_CHUNKS_CACHE_LOCK:
+            cached = _OBS_EMBED_CHUNKS_CACHE.get(dsn_key)
+            if cached is not None and (now - cached[0]) < _OBS_EMBED_CHUNKS_CACHE_TTL_S:
+                return cached[1]
+    cur.execute("SELECT to_regclass('observation_embedding_chunks')")
+    present = bool((cur.fetchone() or [None])[0])
+    if real_pg:
+        with _OBS_EMBED_CHUNKS_CACHE_LOCK:
+            _OBS_EMBED_CHUNKS_CACHE[dsn_key] = (time.monotonic(), present)
+    return present
+
+
 def _fetch_observation_child_candidates(cur, emb_str: str, limit: int) -> list:
     """Fetch sidecar child candidates; [] when the table is absent.
 
@@ -2388,9 +2590,7 @@ def _fetch_observation_child_candidates(cur, emb_str: str, limit: int) -> list:
     by the merge step, never interpolated.
     """
     try:
-        cur.execute("SELECT to_regclass('observation_embedding_chunks')")
-        _probe = cur.fetchone()
-        if not (_probe and _probe[0]):
+        if not _has_observation_embedding_chunks_table(cur):
             return []
         _child_limit = max(int(limit or 0), 3) * _OBSERVATION_CHILD_LIMIT_FACTOR
         cur.execute(
@@ -4004,503 +4204,718 @@ def _recall_pool_impl(
             _timings["embed_ms"] = round(float(_resolved_embed_ms), 2)
     _t_vec0 = time.perf_counter()
     _probe(trace, 'lane_start', 'vector')
-    if include_card_vector:
-        if deadline is not None:
-            deadline.check(context="topic vector path")
-        try:
-            # 2026-09-09 P2a: active-memory vector retrieval at the candidate-
-            # collection seam. Reuses the same `pg` + bound deadline + the
-            # caller's already-computed q_emb (no embedding provider call).
-            # Adds hits to the existing vec_ids set so the existing
-            # VEC_RRF_WEIGHT=1.0 path picks them up unchanged.
+    _bg_vec_executor = None
+    _bg_vec_future = None
+    _bg_vec_reservation = None
+    if (
+        not scoped
+        and q_emb
+        and pg is not None
+        and _pg_pool is not None
+        and (include_message_vector or include_effective or include_yin or include_notes)
+    ):
+        _bg_owner = _pg_pool
+        while isinstance(_bg_owner, DeadlinePoolView):
+            _bg_owner = getattr(_bg_owner, "_pool", None)
+        if _bg_owner is not None and hasattr(_bg_owner, "try_reserve_workers"):
             try:
-                if deadline is not None:
-                    deadline.check(context="active memory vector path")
-                _am_vec_reader_seen = True
-                _am_vec_reader_present = bool(q_emb)
-                if q_emb:
-                    _am_reader_v = _active_memory_reader_for(pg, deadline)
-                    if _am_reader_v is not None:
-                        _am_vec_reader_present = True
+                _bg_sig = inspect.signature(_bg_owner.try_reserve_workers)
+                _bg_has_co = (
+                    "current_outer" in _bg_sig.parameters
+                    or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in _bg_sig.parameters.values())
+                )
+            except (TypeError, ValueError):
+                _bg_has_co = False
+            _bg_vec_reservation = (
+                _bg_owner.try_reserve_workers(desired=2, minimum=2, current_outer=outer_admitted)
+                if _bg_has_co
+                else _bg_owner.try_reserve_workers(desired=2, minimum=2)
+            )
+            if _bg_vec_reservation.granted >= 2:
+                def _run_bg_vector_and_yin_notes() -> dict[str, Any]:
+                    out: dict[str, Any] = {
+                        "msg_hits": [],
+                        "eff_hits": [],
+                        "yin_hits": [],
+                        "obs_hits": [],
+                        "obs_drops": [],
+                        "obs_sup_degraded": False,
+                        "yin_notes_ms": 0.0,
+                        "errors": [],
+                        "msg_warn": "",
+                    }
+                    _vec_lim = max(rerank_top_n or 0, limit * 3)
+                    if include_message_vector:
+                        if deadline is not None:
+                            deadline.check(context="message vector path")
                         try:
-                            _am_vec_rows = _am_reader_v.search_vector(
-                                q_emb, limit=max(rerank_top_n or 0, limit * 3),
-                                read_context=explicit_reader, query_text=original_query,
-                            )
+                            out["msg_hits"] = list(pg.search(q_emb, kind="message", limit=_vec_lim) or [])
                         except PrefetchDeadlineExceeded:
-                            # A8 (G6B Slice B): record the lane timeout
-                            # BEFORE the raise.
-                            try:
-                                _probe(trace, 'lane_finish', 'explicit', timed_out=True, reason='deadline')
-                            except Exception:
-                                pass
                             raise
-                        except Exception as _am_vec_exc:
-                            # A7 (G6B Slice B): record the degradation
-                            # in the trace BEFORE the existing logger.
-                            try:
-                                _probe(trace, 'error', 'lane=explicit: ' + str(_am_vec_exc)[:200])
-                            except Exception:
-                                pass
-                            logger.debug(
-                                "active-memory vector search failed: %s",
-                                _safe_err(_am_vec_exc)[:200],
-                            )
-                            _am_vec_rows = []
-                        for _row_rank, _row in enumerate((_am_vec_rows or []), start=1):
-                            try:
-                                _mid = _row.get("memory_id") or _row.get("source_id")
-                            except Exception:
-                                _mid = None
-                            if isinstance(_mid, str) and _mid:
-                                _am_vec_ids_for_probe.append(_mid)
-                                if _row_rank == 1 and _row.get("matched_content"):
-                                    _top_explicit_passage_id = _mid
-                                if _am_vec_rank_for_trace is not None:
-                                    _am_vec_rank_for_trace.setdefault(_mid, _row_rank)
-                                    try:
-                                        _raw_score = float(_row.get("cosine"))
-                                        if math.isfinite(_raw_score):
-                                            _am_vec_score_for_trace.setdefault(_mid, _raw_score)
-                                    except (AttributeError, TypeError, ValueError):
-                                        pass
-                        _add_active_memory_to_hits(
-                            _am_vec_rows,
-                            hits=hits,
-                            target_ids=vec_ids,
-                            with_cosine=True,
-                        )
-            except PrefetchDeadlineExceeded:
-                # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
-                try:
-                    _probe(trace, 'lane_finish', 'explicit', timed_out=True, reason='deadline')
-                except Exception:
-                    pass
-                raise
-            except Exception as _am_vec_outer:
-                # A7 (G6B Slice B): record the degradation in the trace
-                # BEFORE the existing logger call.
-                try:
-                    _probe(trace, 'error', 'lane=explicit: ' + str(_am_vec_outer)[:200])
-                except Exception:
-                    pass
-                logger.debug(
-                    "active-memory vector seam failed: %s",
-                    _safe_err(_am_vec_outer)[:200],
-                )
-                _am_vec_ids_for_probe = []
-                _top_explicit_passage_id = None
-            # G6B Slice D (D2): the explicit lane now always finishes below,
-            # outside the ``if include_card_vector:`` branch.
-            _vec_mult = int((config.get("recall") or {}).get("vector_top_mult", 4)) if isinstance(config, dict) else 4
-            if include_topic:
-                _emb_cfg = _extract_embed(config) if config is not None else None
-                # Runtime cache when a real runtime-backed Core is passed; legacy
-                # core._topic_recall and core=None temporary fallback unchanged.
-                if deadline is None:
-                    _tr = _resolve_topic_recall(core, _emb_cfg, pg)
-                else:
-                    _tr = _resolve_topic_recall(core, _emb_cfg, pg, deadline=deadline)
-                # 2026-08-17: 把上游已算好的 q_emb 透传给 TopicRecall.match,
-                # 避免长 query (>1000 字符) 因 cache key 与上游 call_embedding 不同
-                # 而再次调 provider embedding (实测多耗 0.5-1.9s). q_emb 缺失时
-                # match 仍走旧路径 (内部 call_embedding(query[:1000], ...)).
-                _tm = _tr.match(
-                    query,
-                    threshold=0.4,
-                    top_k=max(rerank_top_n or 0, limit * _vec_mult),
-                    query_embedding=q_emb,
-                    deadline=deadline,
-                )
-                for _sim, _t in _tm:
-                    _tid = _t.get('id')
-                    if _tid is None:
-                        continue
-                    _sid = f"topic_{_tid}"
-                    vec_ids.add(_sid)
-                    if _sid in hits:
-                        if _sim > hits[_sid].cosine:
-                            hits[_sid].cosine = float(_sim)
-                    else:
-                        _full = (_t.get('body', '') or _t.get('summary', ''))  # 2026-08-09: body 优先 — summary 丢细节 (Sweden 案例)
-                        hits[_sid] = RecallHit(
-                            source_id=_sid,
-                            title=_t.get('title', ''),
-                            content_preview=_full[:500],
-                            content=_full,  # 2026-08-08: 全文通道
-                            category='topic',
-                            tags=[],
-                            cosine=float(_sim),
-                            rrf_score=0.0,
-                            kind='topic',
-                            created_at='',
-                        )
-
-            # 2026-08-09: QA 原文向量检索 (措辞不同时兜底: speech vs event)
-            # 关键词匹配对措辞敏感 (school event ≠ speech), 向量语义匹配兜住
-            # qa_pairs 有 embedding 时, 用 query 向量查 hnsw
-            if scoped and resolve_scoped_qa_recall(config) and q_emb and pg is not None and _pg_is_connected(pg, deadline):
-                try:
-                    for _hit in _search_scoped_qa_vector(
-                        pg, q_emb, explicit_reader, max(rerank_top_n or 0, limit * _vec_mult)
-                    ):
-                        vec_ids.add(_hit.source_id)
-                        _qa_vec_ids_for_probe.append(_hit.source_id)
-                        if _hit.source_id in hits:
-                            if _hit.cosine > hits[_hit.source_id].cosine:
-                                hits[_hit.source_id].cosine = _hit.cosine
-                        else:
-                            hits[_hit.source_id] = _hit
-                except PrefetchDeadlineExceeded:
-                    raise
-                except Exception as _sq_vec_err:
-                    logger.debug("scoped QA vector search failed: %s", _safe_err(_sq_vec_err)[:160])
-
-            if not scoped and q_emb and pg is not None and _pg_is_connected(pg, deadline):
-                try:
-                    with _lease_pg_connection(pg) as _qa_conn:
-                        if _qa_conn:
-                            try:
-                                _emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
-                                with _qa_conn.cursor() as _qa_cur:
-                                    _has_qa_chunks = _has_qa_embedding_chunks_table(_qa_cur)
-                                    _qa_limit = max(rerank_top_n or 0, limit * _vec_mult)
-                                    _per_leg_limit = max(_qa_limit * 3, 90)
-                                    _qa_scope_sql = ""
-                                    _qa_scope_params: tuple[Any, ...] = ()
-                                    if has_table_scope_columns(_qa_cur, "qa_pairs"):
-                                        _qa_scope_sql, _qa_scope_params = qa_scope_sql_filter(None)
-                                    _qa_scope_and = f" AND {_qa_scope_sql}" if _qa_scope_sql else ""
-                                    _qa_scope_q_sql, _ = (
-                                        qa_scope_sql_filter(None, alias="q") if _qa_scope_sql else ("", ())
-                                    )
-                                    _qa_scope_q_and = f" AND {_qa_scope_q_sql}" if _qa_scope_q_sql else ""
-                                    if _has_qa_chunks:
-                                        _qa_sql = (
-                                            "WITH qa_base AS ("
-                                            " SELECT id, timestamp, question, answer, "
-                                            " 1 - (embedding <=> %s::vector) AS cosine "
-                                            " FROM qa_pairs WHERE embedding IS NOT NULL "
-                                            " AND NULLIF(BTRIM(answer), '') IS NOT NULL "
-                                            " AND session_id NOT LIKE '%%.trajectory%%'"
-                                            f"{_qa_scope_and}"
-                                            " ORDER BY embedding <=> %s::vector LIMIT %s"
-                                            "), chunk_top AS ("
-                                            " SELECT qa_id, 1 - (embedding <=> %s::vector) AS cosine "
-                                            " FROM qa_embedding_chunks WHERE embedding IS NOT NULL "
-                                            " ORDER BY embedding <=> %s::vector LIMIT %s"
-                                            "), qa_chunk AS ("
-                                            " SELECT q.id, q.timestamp, q.question, q.answer, c.cosine "
-                                            " FROM chunk_top c "
-                                            " JOIN qa_pairs q ON q.id = c.qa_id "
-                                            " WHERE NULLIF(BTRIM(q.answer), '') IS NOT NULL "
-                                            " AND q.session_id NOT LIKE '%%.trajectory%%'"
-                                            f"{_qa_scope_q_and}"
-                                            "), qa_hits AS ("
-                                            " SELECT id, timestamp, question, answer, cosine FROM qa_base "
-                                            " UNION ALL "
-                                            " SELECT id, timestamp, question, answer, cosine FROM qa_chunk"
-                                            ") SELECT id, timestamp, question, answer, MAX(cosine) AS cosine "
-                                            "FROM qa_hits GROUP BY id, timestamp, question, answer "
-                                            "ORDER BY MAX(cosine) DESC LIMIT %s"
-                                        )
-                                        _qa_params = (
-                                            _emb_str, *_qa_scope_params, _emb_str, _per_leg_limit,
-                                            _emb_str, _emb_str, _per_leg_limit,
-                                            *_qa_scope_params,
-                                            _qa_limit,
-                                        )
-                                    else:
-                                        _qa_sql = (
-                                            "SELECT id, timestamp, question, answer, "
-                                            " 1 - (embedding <=> %s::vector) AS cosine "
-                                            "FROM qa_pairs WHERE embedding IS NOT NULL "
-                                            "AND NULLIF(BTRIM(answer), '') IS NOT NULL "
-                                            "AND session_id NOT LIKE '%%.trajectory%%'"
-                                            f"{_qa_scope_and}"
-                                            " ORDER BY embedding <=> %s::vector LIMIT %s"
-                                        )
-                                        _qa_params = (_emb_str, *_qa_scope_params, _emb_str, _qa_limit)
-                                    _qa_cur.execute(_qa_sql, _qa_params)
-                                    for _qid, _qts, _qq, _qa, _cos in _qa_cur.fetchall():
-                                        _sim = float(_cos or 0)
-                                        if _sim < 0.35:  # 低阈值 — 语义兜底, 宁可多召回
-                                            continue
-                                        if not str(_qa or "").strip():
-                                            continue
-                                        _qsid = f"qa_{_qid}"
-                                        vec_ids.add(_qsid)
-                                        # G6B Slice H: also record this id in
-                                        # the qa-lane probe list so the trace
-                                        # captures QA-vector-only hits.  The
-                                        # existing vec_ids.add(...) call above
-                                        # is unchanged - this id still flows
-                                        # through qa_vec_rank as before.
-                                        _qa_vec_ids_for_probe.append(_qsid)
-                                        _qfull = f"[{str(_qts or '')}] Q: {_qq}\nA: {_qa}"
-                                        if _qsid in hits:
-                                            if _sim > hits[_qsid].cosine:
-                                                hits[_qsid].cosine = _sim
-                                        else:
-                                            hits[_qsid] = RecallHit(
-                                                source_id=_qsid,
-                                                title=(_qq or '')[:50],
-                                                content_preview=_qfull[:500],
-                                                content=_qfull,
-                                                category='qa',
-                                                tags=[],
-                                                cosine=_sim,
-                                                rrf_score=0.0,
-                                                kind='qa',
-                                                created_at=str(_qts or ''),
-                                            )
-                                    try:
-                                        from .assistant_delivery import vector_delivery_candidates
-
-                                        _dvec_rows = vector_delivery_candidates(
-                                            _qa_cur, _emb_str,
-                                            limit=min(_qa_limit, 20),
-                                            min_cosine=0.35,
-                                        )
-                                        for _drow in _dvec_rows:
-                                            _dsid = str(_drow.get("source_id") or "")
-                                            _dcontent = str(_drow.get("content") or "")
-                                            _dsim = float(_drow.get("cosine") or 0.0)
-                                            if not _dsid or not _dcontent or _dsim < 0.35:
-                                                continue
-                                            _dkind = str(_drow.get("trigger_kind") or "")
-                                            _dts = _drow.get("created_at")
-                                            if hasattr(_dts, "isoformat"):
-                                                _dts = _dts.isoformat()
-                                            vec_ids.add(_dsid)
-                                            if _dsid in hits:
-                                                if _dsim > hits[_dsid].cosine:
-                                                    hits[_dsid].cosine = _dsim
-                                            else:
-                                                hits[_dsid] = RecallHit(
-                                                    source_id=_dsid,
-                                                    title=(f"assistant delivery ({_dkind})"
-                                                           if _dkind else "assistant delivery"),
-                                                    content_preview=_dcontent[:500],
-                                                    content=_dcontent,
-                                                    category="assistant_delivery",
-                                                    tags=[],
-                                                    cosine=_dsim,
-                                                    rrf_score=0.0,
-                                                    kind="assistant_delivery",
-                                                    created_at=str(_dts or ""),
-                                                )
-                                    except PrefetchDeadlineExceeded:
-                                        raise
-                                    except Exception as _dvec_err:
+                        except Exception as _me:
+                            out["errors"].append(("vector", _me))
+                            out["msg_warn"] = _safe_err(_me)[:200]
+                    if include_effective:
+                        if deadline is not None:
+                            deadline.check(context="effective path")
+                        try:
+                            out["eff_hits"] = list(pg.search_effective(q_emb, limit=_vec_lim) or [])
+                        except (ValueError, PrefetchDeadlineExceeded):
+                            raise
+                        except Exception as _ee:
+                            out["errors"].append(("vector", _ee))
+                    if include_yin or include_notes:
+                        _t_bg_yn0 = time.perf_counter()
+                        try:
+                            if deadline is not None:
+                                deadline.check(context="yin and notes path")
+                            with _lease_pg_connection(pg) as _yn_conn:
+                                if _yn_conn:
+                                    if include_yin:
                                         try:
-                                            _qa_conn.rollback()
-                                        except Exception:
-                                            pass
-                                        logger.debug(
-                                            "assistant-delivery vector lookup failed: %s",
-                                            _safe_err(_dvec_err)[:100],
-                                        )
+                                            from .yin_pool import search_yin
+                                            out["yin_hits"] = list(
+                                                search_yin(q_emb, keyword=query[:60], pg=_yn_conn, limit=max(limit, 3)) or []
+                                            )
+                                        except (ValueError, PrefetchDeadlineExceeded):
+                                            raise
+                                        except Exception as _ye:
+                                            try:
+                                                _yn_conn.rollback()
+                                            except Exception:
+                                                pass
+                                            out["errors"].append(("vector", _ye))
+                                    if include_notes:
+                                        if deadline is not None:
+                                            deadline.check(context="observation notes path")
+                                        try:
+                                            _emb_s = "[" + ",".join(str(x) for x in q_emb) + "]"
+                                            _obs_lim = max(limit, 3)
+                                            with _yn_conn.cursor() as _ncur:
+                                                _ncur.execute(
+                                                    "WITH recent_days AS ("
+                                                    " SELECT DISTINCT created_at::date AS d"
+                                                    " FROM observation_notes"
+                                                    " WHERE embedding IS NOT NULL"
+                                                    " ORDER BY d DESC LIMIT %s"
+                                                    ") "
+                                                    "SELECT DISTINCT ON (n.created_at::date) n.id, n.version, n.content, "
+                                                    " 1 - (n.embedding <=> %s::vector) AS cosine, n.created_at, n.source_qa_range "
+                                                    "FROM observation_notes n "
+                                                    "JOIN recent_days r ON n.created_at::date = r.d "
+                                                    "WHERE n.embedding IS NOT NULL "
+                                                    "ORDER BY n.created_at::date DESC, n.embedding <=> %s::vector LIMIT %s",
+                                                    (_obs_lim, _emb_s, _emb_s, _obs_lim),
+                                                )
+                                                _obs_parent_rows = list(_ncur.fetchall() or [])
+                                                _obs_child_rows = _fetch_observation_child_candidates(_ncur, _emb_s, limit)
+                                                from .derived_suppression import (
+                                                    DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
+                                                    read_suppression_cursor as _m03_read_sup_cur,
+                                                    table_installed as _m03_inv_table_installed,
+                                                )
+                                                if _m03_inv_table_installed(_ncur):
+                                                    _obs_sup = _m03_read_sup_cur(_ncur, _M03_KIND_OBS_NOTE)
+                                                    if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
+                                                        out["obs_sup_degraded"] = True
+                                                    if _obs_sup.ids:
+                                                        _kept_p = []
+                                                        for _pr in _obs_parent_rows:
+                                                            if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
+                                                                out["obs_drops"].append(f"note:{_pr[1]}")
+                                                                continue
+                                                            _kept_p.append(_pr)
+                                                        _obs_parent_rows = _kept_p
+                                                        _kept_c = []
+                                                        for _cr in _obs_child_rows:
+                                                            if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
+                                                                out["obs_drops"].append(f"note:{_cr[1]}")
+                                                                continue
+                                                            _kept_c.append(_cr)
+                                                        _obs_child_rows = _kept_c
+                                            out["obs_hits"] = _merge_observation_note_hits(
+                                                _obs_parent_rows, _obs_child_rows, limit=limit
+                                            )
+                                        except PrefetchDeadlineExceeded:
+                                            raise
+                                        except Exception as _ne:
+                                            out["errors"].append(("vector", _ne))
+                        finally:
+                            out["yin_notes_ms"] = round((time.perf_counter() - _t_bg_yn0) * 1000.0, 2)
+                    return out
+
+                _bg_vec_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v3-vec")
+                _bg_vec_future = _bg_vec_executor.submit(
+                    contextvars.copy_context().run, _run_bg_vector_and_yin_notes
+                )
+            else:
+                _bg_vec_reservation.close()
+                _bg_vec_reservation = None
+
+    _bg_vec_result = None
+    try:
+        if include_card_vector:
+            if deadline is not None:
+                deadline.check(context="topic vector path")
+            try:
+                # 2026-09-09 P2a: active-memory vector retrieval at the candidate-
+                # collection seam. Reuses the same `pg` + bound deadline + the
+                # caller's already-computed q_emb (no embedding provider call).
+                # Adds hits to the existing vec_ids set so the existing
+                # VEC_RRF_WEIGHT=1.0 path picks them up unchanged.
+                try:
+                    if deadline is not None:
+                        deadline.check(context="active memory vector path")
+                    _am_vec_reader_seen = True
+                    _am_vec_reader_present = bool(q_emb)
+                    if q_emb:
+                        _am_reader_v = _active_memory_reader_for(pg, deadline)
+                        if _am_reader_v is not None:
+                            _am_vec_reader_present = True
+                            try:
+                                _am_vec_rows = _am_reader_v.search_vector(
+                                    q_emb, limit=max(rerank_top_n or 0, limit * 3),
+                                    read_context=explicit_reader, query_text=original_query,
+                                )
                             except PrefetchDeadlineExceeded:
-                                # A8 (G6B Slice B): record the lane
-                                # timeout BEFORE the raise.  Inside the
-                                # QA vector cursor block.
+                                # A8 (G6B Slice B): record the lane timeout
+                                # BEFORE the raise.
                                 try:
-                                    _probe(trace, 'lane_finish', 'qa', timed_out=True, reason='deadline')
+                                    _probe(trace, 'lane_finish', 'explicit', timed_out=True, reason='deadline')
                                 except Exception:
                                     pass
                                 raise
-                            except Exception:
-                                pass
+                            except Exception as _am_vec_exc:
+                                # A7 (G6B Slice B): record the degradation
+                                # in the trace BEFORE the existing logger.
+                                try:
+                                    _probe(trace, 'error', 'lane=explicit: ' + str(_am_vec_exc)[:200])
+                                except Exception:
+                                    pass
+                                logger.debug(
+                                    "active-memory vector search failed: %s",
+                                    _safe_err(_am_vec_exc)[:200],
+                                )
+                                _am_vec_rows = []
+                            for _row_rank, _row in enumerate((_am_vec_rows or []), start=1):
+                                try:
+                                    _mid = _row.get("memory_id") or _row.get("source_id")
+                                except Exception:
+                                    _mid = None
+                                if isinstance(_mid, str) and _mid:
+                                    _am_vec_ids_for_probe.append(_mid)
+                                    if _row_rank == 1 and _row.get("matched_content"):
+                                        _top_explicit_passage_id = _mid
+                                    if _am_vec_rank_for_trace is not None:
+                                        _am_vec_rank_for_trace.setdefault(_mid, _row_rank)
+                                        try:
+                                            _raw_score = float(_row.get("cosine"))
+                                            if math.isfinite(_raw_score):
+                                                _am_vec_score_for_trace.setdefault(_mid, _raw_score)
+                                        except (AttributeError, TypeError, ValueError):
+                                            pass
+                            _add_active_memory_to_hits(
+                                _am_vec_rows,
+                                hits=hits,
+                                target_ids=vec_ids,
+                                with_cosine=True,
+                            )
                 except PrefetchDeadlineExceeded:
-                    # A8 (G6B Slice B): record the lane timeout BEFORE
-                    # the raise.  QA collection outer handler.
+                    # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
                     try:
-                        _probe(trace, 'lane_finish', 'qa', timed_out=True, reason='deadline')
+                        _probe(trace, 'lane_finish', 'explicit', timed_out=True, reason='deadline')
                     except Exception:
                         pass
                     raise
-                except Exception as _qe:
-                    # A7 (G6B Slice B): record the degradation in the
-                    # trace BEFORE the existing logger call.  This is
-                    # the QA-collection block embedded in the vector
-                    # topic path.
+                except Exception as _am_vec_outer:
+                    # A7 (G6B Slice B): record the degradation in the trace
+                    # BEFORE the existing logger call.
                     try:
-                        _probe(trace, 'error', 'lane=qa: ' + str(_qe)[:200])
+                        _probe(trace, 'error', 'lane=explicit: ' + str(_am_vec_outer)[:200])
                     except Exception:
                         pass
-                    logger.debug("QA vector recall failed: %s", str(_qe)[:100])
-        except ValueError:
-            raise
-        except PrefetchDeadlineExceeded:
-            # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
-            # Vector topic path top-level handler.
-            try:
-                _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
-            except Exception:
-                pass
-            raise
-        except Exception as e:
-            # A7 (G6B Slice B): record the degradation in the trace
-            # BEFORE the existing logger call.  This is the vector
-            # topic path's top-level except.
-            try:
-                _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
-            except Exception:
-                pass
-            logger.debug("vector topic recall failed: %s", _safe_err(e)[:200])
-
-    # G6B Slice D (D2): always finish the explicit lane, regardless of
-    # ``include_card_vector``.  The lane_finish ALWAYS lands: with the real
-    # active-memory candidate count when at least one seam ran, or with
-    # skipped=True + a precise reason otherwise.
-    try:
-        _explicit_ids = list(
-            dict.fromkeys(_am_kw_ids_for_probe + _am_vec_ids_for_probe)
-        )
-    except Exception:
-        _explicit_ids = []
-    _probe(trace, 'lane_candidates', 'explicit', _explicit_ids)
-    if trace is not None:
-        for _sid in _explicit_ids:
-            _kw_rank = (_am_kw_rank_for_trace or {}).get(_sid)
-            _vec_rank = (_am_vec_rank_for_trace or {}).get(_sid)
-            if _kw_rank is not None:
-                _probe(
-                    trace,
-                    'lane_evidence',
-                    _sid,
-                    'explicit',
-                    present=True,
-                    raw_rank=_kw_rank,
-                    raw_score=None,
-                    rrf_contribution=0.0,
-                    path='explicit_keyword',
-                )
-            if _vec_rank is not None:
-                _probe(
-                    trace,
-                    'lane_evidence',
-                    _sid,
-                    'explicit',
-                    present=True,
-                    raw_rank=_vec_rank,
-                    raw_score=(_am_vec_score_for_trace or {}).get(_sid),
-                    rrf_contribution=0.0,
-                    path='explicit_vector',
-                )
-            if _kw_rank is None and _vec_rank is None:
-                _probe(
-                    trace,
-                    'lane_evidence',
-                    _sid,
-                    'explicit',
-                    present=True,
-                    rrf_contribution=0.0,
-                    path='explicit_untyped',
-                )
-    if not (_am_kw_reader_seen or _am_vec_reader_seen):
-        # Neither kw nor vec seam ran at all (e.g. include_keyword=False AND
-        # include_card_vector=False).
-        _probe(trace, 'lane_finish', 'explicit',
-               skipped=True, reason='active_memory_paths_disabled')
-    elif (not _am_kw_reader_present) and (not _am_vec_reader_present):
-        # At least one seam's reader resolver ran but resolved to None.
-        _probe(trace, 'lane_finish', 'explicit',
-               skipped=True, reason='no_active_memory_reader')
-    else:
-        _probe(trace, 'lane_finish', 'explicit',
-               candidate_count=len(_explicit_ids))
-
-    # Vector message path (j/) + noise filter
-    if include_message_vector and pg and q_emb:
-        if deadline is not None:
-            deadline.check(context="message vector path")
-        try:
-            msg_hits = pg.search(q_emb, kind="message", limit=max(rerank_top_n or 0, limit * 3))
-            for vh in msg_hits:
-                sid = vh.get("source_id", "")
-                cos = vh.get("cosine", 0)
-                if cos < 0.3:  # P1: cosine 下限 — 同 card 路径, 低于 0.3 的 message 向量不进入 RRF
-                    continue
-                preview = vh.get("content_preview", "") or vh.get("title", "")
-                msg_ids.add(sid)
-                if sid in hits:
-                    hits[sid].cosine = cos
-                else:
-                    hits[sid] = RecallHit(
-                        source_id=sid,
-                        title=vh.get("title", ""),
-                        content_preview=preview,
-                        content=vh.get("content", "") or preview,  # 2026-08-08: 全文通道
-                        cosine=cos,
-                        rrf_score=0.0,
-                        kind="message",
-                        created_at=vh.get("created_at", ""),
+                    logger.debug(
+                        "active-memory vector seam failed: %s",
+                        _safe_err(_am_vec_outer)[:200],
                     )
-        except PrefetchDeadlineExceeded:
-            # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
-            # Vector message path handler.
-            try:
-                _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
-            except Exception:
-                pass
-            raise
-        except Exception as e:
-            # A7 (G6B Slice B): record the degradation in the trace
-            # BEFORE the existing logger call.  This is the vector
-            # message path's except — part of the vector lane family.
-            try:
-                _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
-            except Exception:
-                pass
-            logger.warning("message vector recall failed: %s", _safe_err(e)[:200])
-
-    # Effective pool path
-    if include_effective and pg and q_emb:
-        if deadline is not None:
-            deadline.check(context="effective path")
-        try:
-            eff_hits = pg.search_effective(q_emb, limit=max(rerank_top_n or 0, limit * 3))
-            for eh in eff_hits:
-                sid = eh.get("source_id", "")
-                cos = eh.get("cosine", 0)
-                if cos < 0.3:  # P1: cosine 下限 — 有效池项目也需过 cosine 闸门
-                    continue
-                eff_ids.add(sid)
-                if sid in hits:
-                    hits[sid].cosine = max(hits[sid].cosine, cos)
-                else:
-                    _eff_full = eh.get("content", "") or ""
-                    hits[sid] = RecallHit(
-                        source_id=sid,
-                        title=eh.get("title", ""),
-                        content_preview=_eff_full[:500],
-                        content=_eff_full,  # 2026-08-08: 全文通道
-                        cosine=cos,
-                        rrf_score=0.0,
-                        kind="effective",
-                        created_at=eh.get("created_at", ""),
+                    _am_vec_ids_for_probe = []
+                    _top_explicit_passage_id = None
+                # G6B Slice D (D2): the explicit lane now always finishes below,
+                # outside the ``if include_card_vector:`` branch.
+                _vec_mult = int((config.get("recall") or {}).get("vector_top_mult", 4)) if isinstance(config, dict) else 4
+                if include_topic:
+                    _emb_cfg = _extract_embed(config) if config is not None else None
+                    # Runtime cache when a real runtime-backed Core is passed; legacy
+                    # core._topic_recall and core=None temporary fallback unchanged.
+                    if deadline is None:
+                        _tr = _resolve_topic_recall(core, _emb_cfg, pg)
+                    else:
+                        _tr = _resolve_topic_recall(core, _emb_cfg, pg, deadline=deadline)
+                    # 2026-08-17: 把上游已算好的 q_emb 透传给 TopicRecall.match,
+                    # 避免长 query (>1000 字符) 因 cache key 与上游 call_embedding 不同
+                    # 而再次调 provider embedding (实测多耗 0.5-1.9s). q_emb 缺失时
+                    # match 仍走旧路径 (内部 call_embedding(query[:1000], ...)).
+                    _tm = _tr.match(
+                        query,
+                        threshold=0.4,
+                        top_k=max(rerank_top_n or 0, limit * _vec_mult),
+                        query_embedding=q_emb,
+                        deadline=deadline,
                     )
-        except ValueError:
-            raise
-        except PrefetchDeadlineExceeded:
-            # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
-            # Effective pool path handler.
+                    for _sim, _t in _tm:
+                        _tid = _t.get('id')
+                        if _tid is None:
+                            continue
+                        _sid = f"topic_{_tid}"
+                        vec_ids.add(_sid)
+                        if _sid in hits:
+                            if _sim > hits[_sid].cosine:
+                                hits[_sid].cosine = float(_sim)
+                        else:
+                            _full = (_t.get('body', '') or _t.get('summary', ''))  # 2026-08-09: body 优先 — summary 丢细节 (Sweden 案例)
+                            hits[_sid] = RecallHit(
+                                source_id=_sid,
+                                title=_t.get('title', ''),
+                                content_preview=_full[:500],
+                                content=_full,  # 2026-08-08: 全文通道
+                                category='topic',
+                                tags=[],
+                                cosine=float(_sim),
+                                rrf_score=0.0,
+                                kind='topic',
+                                created_at='',
+                            )
+
+                # 2026-08-09: QA 原文向量检索 (措辞不同时兜底: speech vs event)
+                # 关键词匹配对措辞敏感 (school event ≠ speech), 向量语义匹配兜住
+                # qa_pairs 有 embedding 时, 用 query 向量查 hnsw
+                if scoped and resolve_scoped_qa_recall(config) and q_emb and pg is not None and _pg_is_connected(pg, deadline):
+                    try:
+                        for _hit in _search_scoped_qa_vector(
+                            pg, q_emb, explicit_reader, max(rerank_top_n or 0, limit * _vec_mult)
+                        ):
+                            vec_ids.add(_hit.source_id)
+                            _qa_vec_ids_for_probe.append(_hit.source_id)
+                            if _hit.source_id in hits:
+                                if _hit.cosine > hits[_hit.source_id].cosine:
+                                    hits[_hit.source_id].cosine = _hit.cosine
+                            else:
+                                hits[_hit.source_id] = _hit
+                    except PrefetchDeadlineExceeded:
+                        raise
+                    except Exception as _sq_vec_err:
+                        logger.debug("scoped QA vector search failed: %s", _safe_err(_sq_vec_err)[:160])
+
+                if not scoped and q_emb and pg is not None and _pg_is_connected(pg, deadline):
+                    try:
+                        with _lease_pg_connection(pg) as _qa_conn:
+                            if _qa_conn:
+                                try:
+                                    _emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
+                                    with _qa_conn.cursor() as _qa_cur:
+                                        _has_qa_chunks = _has_qa_embedding_chunks_table(_qa_cur)
+                                        _qa_limit = max(rerank_top_n or 0, limit * _vec_mult)
+                                        _per_leg_limit = max(_qa_limit * 3, 90)
+                                        _qa_scope_sql = ""
+                                        _qa_scope_params: tuple[Any, ...] = ()
+                                        if has_table_scope_columns(_qa_cur, "qa_pairs"):
+                                            _qa_scope_sql, _qa_scope_params = qa_scope_sql_filter(None)
+                                        _qa_scope_and = f" AND {_qa_scope_sql}" if _qa_scope_sql else ""
+                                        _qa_scope_q_sql, _ = (
+                                            qa_scope_sql_filter(None, alias="q") if _qa_scope_sql else ("", ())
+                                        )
+                                        _qa_scope_q_and = f" AND {_qa_scope_q_sql}" if _qa_scope_q_sql else ""
+                                        if _has_qa_chunks:
+                                            _qa_sql = (
+                                                "WITH qa_base AS ("
+                                                " SELECT id, timestamp, question, answer, "
+                                                " 1 - (embedding <=> %s::vector) AS cosine "
+                                                " FROM qa_pairs WHERE embedding IS NOT NULL "
+                                                " AND NULLIF(BTRIM(answer), '') IS NOT NULL "
+                                                " AND session_id NOT LIKE '%%.trajectory%%'"
+                                                f"{_qa_scope_and}"
+                                                " ORDER BY embedding <=> %s::vector LIMIT %s"
+                                                "), chunk_top AS ("
+                                                " SELECT qa_id, 1 - (embedding <=> %s::vector) AS cosine "
+                                                " FROM qa_embedding_chunks WHERE embedding IS NOT NULL "
+                                                " ORDER BY embedding <=> %s::vector LIMIT %s"
+                                                "), qa_chunk AS ("
+                                                " SELECT q.id, q.timestamp, q.question, q.answer, c.cosine "
+                                                " FROM chunk_top c "
+                                                " JOIN qa_pairs q ON q.id = c.qa_id "
+                                                " WHERE NULLIF(BTRIM(q.answer), '') IS NOT NULL "
+                                                " AND q.session_id NOT LIKE '%%.trajectory%%'"
+                                                f"{_qa_scope_q_and}"
+                                                "), qa_hits AS ("
+                                                " SELECT id, timestamp, question, answer, cosine FROM qa_base "
+                                                " UNION ALL "
+                                                " SELECT id, timestamp, question, answer, cosine FROM qa_chunk"
+                                                ") SELECT id, timestamp, question, answer, MAX(cosine) AS cosine "
+                                                "FROM qa_hits GROUP BY id, timestamp, question, answer "
+                                                "ORDER BY MAX(cosine) DESC LIMIT %s"
+                                            )
+                                            _qa_params = (
+                                                _emb_str, *_qa_scope_params, _emb_str, _per_leg_limit,
+                                                _emb_str, _emb_str, _per_leg_limit,
+                                                *_qa_scope_params,
+                                                _qa_limit,
+                                            )
+                                        else:
+                                            _qa_sql = (
+                                                "SELECT id, timestamp, question, answer, "
+                                                " 1 - (embedding <=> %s::vector) AS cosine "
+                                                "FROM qa_pairs WHERE embedding IS NOT NULL "
+                                                "AND NULLIF(BTRIM(answer), '') IS NOT NULL "
+                                                "AND session_id NOT LIKE '%%.trajectory%%'"
+                                                f"{_qa_scope_and}"
+                                                " ORDER BY embedding <=> %s::vector LIMIT %s"
+                                            )
+                                            _qa_params = (_emb_str, *_qa_scope_params, _emb_str, _qa_limit)
+                                        _qa_cur.execute(_qa_sql, _qa_params)
+                                        for _qid, _qts, _qq, _qa, _cos in _qa_cur.fetchall():
+                                            _sim = float(_cos or 0)
+                                            if _sim < 0.35:  # 低阈值 — 语义兜底, 宁可多召回
+                                                continue
+                                            if not str(_qa or "").strip():
+                                                continue
+                                            _qsid = f"qa_{_qid}"
+                                            vec_ids.add(_qsid)
+                                            # G6B Slice H: also record this id in
+                                            # the qa-lane probe list so the trace
+                                            # captures QA-vector-only hits.  The
+                                            # existing vec_ids.add(...) call above
+                                            # is unchanged - this id still flows
+                                            # through qa_vec_rank as before.
+                                            _qa_vec_ids_for_probe.append(_qsid)
+                                            _qfull = f"[{str(_qts or '')}] Q: {_qq}\nA: {_qa}"
+                                            if _qsid in hits:
+                                                if _sim > hits[_qsid].cosine:
+                                                    hits[_qsid].cosine = _sim
+                                            else:
+                                                hits[_qsid] = RecallHit(
+                                                    source_id=_qsid,
+                                                    title=(_qq or '')[:50],
+                                                    content_preview=_qfull[:500],
+                                                    content=_qfull,
+                                                    category='qa',
+                                                    tags=[],
+                                                    cosine=_sim,
+                                                    rrf_score=0.0,
+                                                    kind='qa',
+                                                    created_at=str(_qts or ''),
+                                                )
+                                        try:
+                                            from .assistant_delivery import vector_delivery_candidates
+
+                                            _dvec_rows = vector_delivery_candidates(
+                                                _qa_cur, _emb_str,
+                                                limit=min(_qa_limit, 20),
+                                                min_cosine=0.35,
+                                            )
+                                            for _drow in _dvec_rows:
+                                                _dsid = str(_drow.get("source_id") or "")
+                                                _dcontent = str(_drow.get("content") or "")
+                                                _dsim = float(_drow.get("cosine") or 0.0)
+                                                if not _dsid or not _dcontent or _dsim < 0.35:
+                                                    continue
+                                                _dkind = str(_drow.get("trigger_kind") or "")
+                                                _dts = _drow.get("created_at")
+                                                if hasattr(_dts, "isoformat"):
+                                                    _dts = _dts.isoformat()
+                                                vec_ids.add(_dsid)
+                                                if _dsid in hits:
+                                                    if _dsim > hits[_dsid].cosine:
+                                                        hits[_dsid].cosine = _dsim
+                                                else:
+                                                    hits[_dsid] = RecallHit(
+                                                        source_id=_dsid,
+                                                        title=(f"assistant delivery ({_dkind})"
+                                                               if _dkind else "assistant delivery"),
+                                                        content_preview=_dcontent[:500],
+                                                        content=_dcontent,
+                                                        category="assistant_delivery",
+                                                        tags=[],
+                                                        cosine=_dsim,
+                                                        rrf_score=0.0,
+                                                        kind="assistant_delivery",
+                                                        created_at=str(_dts or ""),
+                                                    )
+                                        except PrefetchDeadlineExceeded:
+                                            raise
+                                        except Exception as _dvec_err:
+                                            try:
+                                                _qa_conn.rollback()
+                                            except Exception:
+                                                pass
+                                            logger.debug(
+                                                "assistant-delivery vector lookup failed: %s",
+                                                _safe_err(_dvec_err)[:100],
+                                            )
+                                except PrefetchDeadlineExceeded:
+                                    # A8 (G6B Slice B): record the lane
+                                    # timeout BEFORE the raise.  Inside the
+                                    # QA vector cursor block.
+                                    try:
+                                        _probe(trace, 'lane_finish', 'qa', timed_out=True, reason='deadline')
+                                    except Exception:
+                                        pass
+                                    raise
+                                except Exception:
+                                    pass
+                    except PrefetchDeadlineExceeded:
+                        # A8 (G6B Slice B): record the lane timeout BEFORE
+                        # the raise.  QA collection outer handler.
+                        try:
+                            _probe(trace, 'lane_finish', 'qa', timed_out=True, reason='deadline')
+                        except Exception:
+                            pass
+                        raise
+                    except Exception as _qe:
+                        # A7 (G6B Slice B): record the degradation in the
+                        # trace BEFORE the existing logger call.  This is
+                        # the QA-collection block embedded in the vector
+                        # topic path.
+                        try:
+                            _probe(trace, 'error', 'lane=qa: ' + str(_qe)[:200])
+                        except Exception:
+                            pass
+                        logger.debug("QA vector recall failed: %s", str(_qe)[:100])
+            except ValueError:
+                raise
+            except PrefetchDeadlineExceeded:
+                # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
+                # Vector topic path top-level handler.
+                try:
+                    _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
+                except Exception:
+                    pass
+                raise
+            except Exception as e:
+                # A7 (G6B Slice B): record the degradation in the trace
+                # BEFORE the existing logger call.  This is the vector
+                # topic path's top-level except.
+                try:
+                    _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                except Exception:
+                    pass
+                logger.debug("vector topic recall failed: %s", _safe_err(e)[:200])
+
+        # G6B Slice D (D2): always finish the explicit lane, regardless of
+        # ``include_card_vector``.  The lane_finish ALWAYS lands: with the real
+        # active-memory candidate count when at least one seam ran, or with
+        # skipped=True + a precise reason otherwise.
+        try:
+            _explicit_ids = list(
+                dict.fromkeys(_am_kw_ids_for_probe + _am_vec_ids_for_probe)
+            )
+        except Exception:
+            _explicit_ids = []
+        _probe(trace, 'lane_candidates', 'explicit', _explicit_ids)
+        if trace is not None:
+            for _sid in _explicit_ids:
+                _kw_rank = (_am_kw_rank_for_trace or {}).get(_sid)
+                _vec_rank = (_am_vec_rank_for_trace or {}).get(_sid)
+                if _kw_rank is not None:
+                    _probe(
+                        trace,
+                        'lane_evidence',
+                        _sid,
+                        'explicit',
+                        present=True,
+                        raw_rank=_kw_rank,
+                        raw_score=None,
+                        rrf_contribution=0.0,
+                        path='explicit_keyword',
+                    )
+                if _vec_rank is not None:
+                    _probe(
+                        trace,
+                        'lane_evidence',
+                        _sid,
+                        'explicit',
+                        present=True,
+                        raw_rank=_vec_rank,
+                        raw_score=(_am_vec_score_for_trace or {}).get(_sid),
+                        rrf_contribution=0.0,
+                        path='explicit_vector',
+                    )
+                if _kw_rank is None and _vec_rank is None:
+                    _probe(
+                        trace,
+                        'lane_evidence',
+                        _sid,
+                        'explicit',
+                        present=True,
+                        rrf_contribution=0.0,
+                        path='explicit_untyped',
+                    )
+        if not (_am_kw_reader_seen or _am_vec_reader_seen):
+            # Neither kw nor vec seam ran at all (e.g. include_keyword=False AND
+            # include_card_vector=False).
+            _probe(trace, 'lane_finish', 'explicit',
+                   skipped=True, reason='active_memory_paths_disabled')
+        elif (not _am_kw_reader_present) and (not _am_vec_reader_present):
+            # At least one seam's reader resolver ran but resolved to None.
+            _probe(trace, 'lane_finish', 'explicit',
+                   skipped=True, reason='no_active_memory_reader')
+        else:
+            _probe(trace, 'lane_finish', 'explicit',
+                   candidate_count=len(_explicit_ids))
+
+        # Vector message path (j/) + noise filter
+        if _bg_vec_future is not None:
             try:
-                _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
-            except Exception:
-                pass
-            raise
-        except Exception as e:
-            # A7 (G6B Slice B): record the degradation in the trace
-            # BEFORE the existing logger call.  This is the effective
-            # pool path's except — part of the vector lane family.
-            try:
-                _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
-            except Exception:
-                pass
-            logger.debug("effective recall failed: %s", _safe_err(e)[:100])
+                _bg_vec_result = _bg_vec_future.result()
+            except PrefetchDeadlineExceeded:
+                try:
+                    _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
+                except Exception:
+                    pass
+                raise
+            if _bg_vec_result is not None:
+                for _err_lane, _err_exc in _bg_vec_result.get("errors") or ():
+                    try:
+                        _probe(trace, 'error', f'lane={_err_lane}: ' + str(_err_exc)[:200])
+                    except Exception:
+                        pass
+                if _bg_vec_result.get("msg_warn"):
+                    logger.warning("message vector recall failed: %s", _bg_vec_result["msg_warn"])
+                if include_message_vector:
+                    for vh in _bg_vec_result.get("msg_hits") or ():
+                        sid = vh.get("source_id", "")
+                        cos = vh.get("cosine", 0)
+                        if cos < 0.3:
+                            continue
+                        preview = vh.get("content_preview", "") or vh.get("title", "")
+                        msg_ids.add(sid)
+                        if sid in hits:
+                            hits[sid].cosine = cos
+                        else:
+                            hits[sid] = RecallHit(
+                                source_id=sid,
+                                title=vh.get("title", ""),
+                                content_preview=preview,
+                                content=vh.get("content", "") or preview,
+                                cosine=cos,
+                                rrf_score=0.0,
+                                kind="message",
+                                created_at=vh.get("created_at", ""),
+                            )
+                if include_effective:
+                    for eh in _bg_vec_result.get("eff_hits") or ():
+                        sid = eh.get("source_id", "")
+                        cos = eh.get("cosine", 0)
+                        if cos < 0.3:
+                            continue
+                        eff_ids.add(sid)
+                        if sid in hits:
+                            hits[sid].cosine = max(hits[sid].cosine, cos)
+                        else:
+                            _eff_full = eh.get("content", "") or ""
+                            hits[sid] = RecallHit(
+                                source_id=sid,
+                                title=eh.get("title", ""),
+                                content_preview=_eff_full[:500],
+                                content=_eff_full,
+                                cosine=cos,
+                                rrf_score=0.0,
+                                kind="effective",
+                                created_at=eh.get("created_at", ""),
+                            )
+        else:
+            if include_message_vector and pg and q_emb:
+                if deadline is not None:
+                    deadline.check(context="message vector path")
+                try:
+                    msg_hits = pg.search(q_emb, kind="message", limit=max(rerank_top_n or 0, limit * 3))
+                    for vh in msg_hits:
+                        sid = vh.get("source_id", "")
+                        cos = vh.get("cosine", 0)
+                        if cos < 0.3:  # P1: cosine 下限 — 同 card 路径, 低于 0.3 的 message 向量不进入 RRF
+                            continue
+                        preview = vh.get("content_preview", "") or vh.get("title", "")
+                        msg_ids.add(sid)
+                        if sid in hits:
+                            hits[sid].cosine = cos
+                        else:
+                            hits[sid] = RecallHit(
+                                source_id=sid,
+                                title=vh.get("title", ""),
+                                content_preview=preview,
+                                content=vh.get("content", "") or preview,  # 2026-08-08: 全文通道
+                                cosine=cos,
+                                rrf_score=0.0,
+                                kind="message",
+                                created_at=vh.get("created_at", ""),
+                            )
+                except PrefetchDeadlineExceeded:
+                    # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
+                    # Vector message path handler.
+                    try:
+                        _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
+                    except Exception:
+                        pass
+                    raise
+                except Exception as e:
+                    # A7 (G6B Slice B): record the degradation in the trace
+                    # BEFORE the existing logger call.  This is the vector
+                    # message path's except — part of the vector lane family.
+                    try:
+                        _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                    except Exception:
+                        pass
+                    logger.warning("message vector recall failed: %s", _safe_err(e)[:200])
+
+            # Effective pool path
+            if include_effective and pg and q_emb:
+                if deadline is not None:
+                    deadline.check(context="effective path")
+                try:
+                    eff_hits = pg.search_effective(q_emb, limit=max(rerank_top_n or 0, limit * 3))
+                    for eh in eff_hits:
+                        sid = eh.get("source_id", "")
+                        cos = eh.get("cosine", 0)
+                        if cos < 0.3:  # P1: cosine 下限 — 有效池项目也需过 cosine 闸门
+                            continue
+                        eff_ids.add(sid)
+                        if sid in hits:
+                            hits[sid].cosine = max(hits[sid].cosine, cos)
+                        else:
+                            _eff_full = eh.get("content", "") or ""
+                            hits[sid] = RecallHit(
+                                source_id=sid,
+                                title=eh.get("title", ""),
+                                content_preview=_eff_full[:500],
+                                content=_eff_full,  # 2026-08-08: 全文通道
+                                cosine=cos,
+                                rrf_score=0.0,
+                                kind="effective",
+                                created_at=eh.get("created_at", ""),
+                            )
+                except ValueError:
+                    raise
+                except PrefetchDeadlineExceeded:
+                    # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
+                    # Effective pool path handler.
+                    try:
+                        _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
+                    except Exception:
+                        pass
+                    raise
+                except Exception as e:
+                    # A7 (G6B Slice B): record the degradation in the trace
+                    # BEFORE the existing logger call.  This is the effective
+                    # pool path's except — part of the vector lane family.
+                    try:
+                        _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                    except Exception:
+                        pass
+                    logger.debug("effective recall failed: %s", _safe_err(e)[:100])
+    finally:
+        if _bg_vec_executor is not None:
+            _bg_vec_executor.shutdown(wait=True)
+        if _bg_vec_reservation is not None:
+            _bg_vec_reservation.close()
 
     # Topic recall path (5th RRF path) — 层次化主题召回, 权重最高
     if _timings is not None:
@@ -4587,7 +5002,142 @@ def _recall_pool_impl(
     if _timings is not None:
         _timings["topic_ms"] = round((time.perf_counter() - _t_topic0) * 1000.0, 2)
     _t_yn0 = time.perf_counter()
-    if include_yin and pg is not None:
+    if _bg_vec_result is not None:
+        if include_yin:
+            for yh in _bg_vec_result.get("yin_hits") or ():
+                sid = f"yin:{yh['yin_version']}#{yh['section']}"
+                yin_ids.add(sid)
+                if sid not in hits:
+                    hits[sid] = RecallHit(
+                        source_id=sid,
+                        title=f"印·{yh['section']}",
+                        content_preview=(yh.get("content") or "")[:500],
+                        content=yh.get("content") or "",
+                        category="yin",
+                        tags=[],
+                        cosine=float(yh.get("score") or 0.0),
+                        rrf_score=0.0,
+                        kind="yin",
+                        created_at=str(yh.get("created_at") or ""),
+                    )
+        if include_notes:
+            if _bg_vec_result.get("obs_sup_degraded"):
+                _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool observation_notes lane)')
+            for _drop_sid in _bg_vec_result.get("obs_drops") or ():
+                _probe(trace, 'drop', _drop_sid, 'M03_INVALIDATED', stage='suppression')
+            for _obs_hit in _bg_vec_result.get("obs_hits") or ():
+                _sid = _obs_hit.source_id
+                notes_ids.add(_sid)
+                if _sid not in hits:
+                    hits[_sid] = _obs_hit
+    elif (include_yin or include_notes) and pg is not None and q_emb:
+        if deadline is not None:
+            deadline.check(context="yin and notes path")
+        try:
+            with _lease_pg_connection(pg) as _yn_conn:
+                if _yn_conn:
+                    if include_yin:
+                        try:
+                            from .yin_pool import search_yin
+                            yin_hits = search_yin(q_emb, keyword=query[:60], pg=_yn_conn, limit=max(limit, 3))
+                            for yh in yin_hits:
+                                sid = f"yin:{yh['yin_version']}#{yh['section']}"
+                                yin_ids.add(sid)
+                                if sid not in hits:
+                                    hits[sid] = RecallHit(
+                                        source_id=sid,
+                                        title=f"印·{yh['section']}",
+                                        content_preview=(yh.get("content") or "")[:500],
+                                        content=yh.get("content") or "",
+                                        category="yin",
+                                        tags=[],
+                                        cosine=float(yh.get("score") or 0.0),
+                                        rrf_score=0.0,
+                                        kind="yin",
+                                        created_at=str(yh.get("created_at") or ""),
+                                    )
+                        except (ValueError, PrefetchDeadlineExceeded):
+                            raise
+                        except Exception as e:
+                            try:
+                                _yn_conn.rollback()
+                            except Exception:
+                                pass
+                            try:
+                                _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                            except Exception:
+                                pass
+                            logger.debug("yin recall failed: %s", _safe_err(e)[:200])
+                    if include_notes:
+                        if deadline is not None:
+                            deadline.check(context="observation notes path")
+                        try:
+                            emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
+                            _obs_lim = max(limit, 3)
+                            with _yn_conn.cursor() as cur:
+                                cur.execute(
+                                    "WITH recent_days AS ("
+                                    " SELECT DISTINCT created_at::date AS d"
+                                    " FROM observation_notes"
+                                    " WHERE embedding IS NOT NULL"
+                                    " ORDER BY d DESC LIMIT %s"
+                                    ") "
+                                    "SELECT DISTINCT ON (n.created_at::date) n.id, n.version, n.content, "
+                                    " 1 - (n.embedding <=> %s::vector) AS cosine, n.created_at, n.source_qa_range "
+                                    "FROM observation_notes n "
+                                    "JOIN recent_days r ON n.created_at::date = r.d "
+                                    "WHERE n.embedding IS NOT NULL "
+                                    "ORDER BY n.created_at::date DESC, n.embedding <=> %s::vector LIMIT %s",
+                                    (_obs_lim, emb_str, emb_str, _obs_lim),
+                                )
+                                _obs_parent_rows = list(cur.fetchall() or [])
+                                _obs_child_rows = _fetch_observation_child_candidates(
+                                    cur, emb_str, limit)
+                                from .derived_suppression import (
+                                    DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
+                                    read_suppression_cursor as _m03_read_sup_cur,
+                                    table_installed as _m03_inv_table_installed,
+                                )
+                                if _m03_inv_table_installed(cur):
+                                    _obs_sup = _m03_read_sup_cur(cur, _M03_KIND_OBS_NOTE)
+                                    if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
+                                        _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool observation_notes lane)')
+                                    if _obs_sup.ids:
+                                        _kept_parents = []
+                                        for _pr in _obs_parent_rows:
+                                            if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
+                                                _probe(trace, 'drop', f"note:{_pr[1]}", 'M03_INVALIDATED', stage='suppression')
+                                                continue
+                                            _kept_parents.append(_pr)
+                                        _obs_parent_rows = _kept_parents
+                                        _kept_children = []
+                                        for _cr in _obs_child_rows:
+                                            if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
+                                                _probe(trace, 'drop', f"note:{_cr[1]}", 'M03_INVALIDATED', stage='suppression')
+                                                continue
+                                            _kept_children.append(_cr)
+                                        _obs_child_rows = _kept_children
+                            for _obs_hit in _merge_observation_note_hits(
+                                    _obs_parent_rows, _obs_child_rows, limit=limit):
+                                _sid = _obs_hit.source_id
+                                notes_ids.add(_sid)
+                                if _sid not in hits:
+                                    hits[_sid] = _obs_hit
+                        except PrefetchDeadlineExceeded:
+                            raise
+                        except Exception as e:
+                            try:
+                                _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                            except Exception:
+                                pass
+                            logger.debug("observation_notes recall failed: %s", _safe_err(e)[:200])
+        except PrefetchDeadlineExceeded:
+            try:
+                _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
+            except Exception:
+                pass
+            raise
+    if _bg_vec_result is None and not q_emb and include_yin and pg is not None:
         if deadline is not None:
             deadline.check(context="yin path")
         try:
@@ -4661,7 +5211,7 @@ def _recall_pool_impl(
     # ── 2026-08-06: 观察者印召回 (observation_notes — 滚动叙事, 比主题卡更细) ──
     # 观察者印是滚动承接(每版≈上版+增量) — 同一天多版高度重复, 只取每天最新一版
     # (DISTINCT ON date): 历史每天都有代表(不丢), 同天不冗余(不污染)。
-    if include_notes and pg is not None and q_emb:
+    if _bg_vec_result is None and not q_emb and include_notes and pg is not None and q_emb:
         if deadline is not None:
             deadline.check(context="observation notes path")
         try:
@@ -4818,7 +5368,10 @@ def _recall_pool_impl(
 
     # PG fail detection
     if _timings is not None:
-        _timings["yin_notes_ms"] = round((time.perf_counter() - _t_yn0) * 1000.0, 2)
+        if _bg_vec_result is not None:
+            _timings["yin_notes_ms"] = float(_bg_vec_result.get("yin_notes_ms") or 0.0)
+        else:
+            _timings["yin_notes_ms"] = round((time.perf_counter() - _t_yn0) * 1000.0, 2)
     if deadline is not None:
         deadline.check(context="before RRF")
     _t_fus0 = time.perf_counter()

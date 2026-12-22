@@ -678,3 +678,75 @@ def test_pure_ts_host_without_provider_ids_still_pairs_repeated_questions(tmp_pa
     ctx = core.get_session_context("s-pure-ts", create=False)
     open_pending = core._get_context_pending(ctx, "purets")
     assert open_pending is not None and open_pending["a"] == "好的2"
+
+
+def test_delivery_baseline_aggregates_m2_shadow_diffs_pii_free():
+    from v3core.delivery_baseline import (
+        DeliveryBaselineTracker,
+        build_receipt_from_trace,
+        create_delivery_trace,
+    )
+    from v3core.recall_pool import RecallHit, recall_pool
+
+    class _FakeCur:
+        def execute(self, *a, **kw):
+            pass
+
+        def fetchall(self):
+            return []
+
+        def fetchone(self):
+            return (False,)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _FakeConn:
+        autocommit = True
+
+        def cursor(self):
+            return _FakeCur()
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def lease(self, timeout=5.0):
+            @contextmanager
+            def _ctx():
+                yield _FakeConn()
+            return _ctx()
+
+        def search(self, *a, **kw):
+            return [
+                {"source_id": "m1", "title": "t1", "content": "SECRET_RAW_TEXT dup", "cosine": 0.9},
+                {"source_id": "m1", "title": "t1", "content": "SECRET_RAW_TEXT dup", "cosine": 0.85},
+            ]
+
+    trace, sink = create_delivery_trace(max_chars=10000, limit=5)
+    hits, pg_fail = recall_pool(
+        "SECRET_USER_QUERY",
+        pg=_FakePg(),
+        q_emb=[0.1, 0.2],
+        include_keyword=False,
+        include_card_vector=False,
+        include_topic=False,
+        include_yin=False,
+        include_notes=False,
+        include_message_vector=True,
+        limit=5,
+        config={"prefetch": {"m2_shadow_mode": True}},
+        trace=sink,
+    )
+    assert pg_fail is False and hits
+    rec = build_receipt_from_trace(trace, session_id="s-m2-shadow", char_budget=10000, delivered_chars=500)
+    tracker = DeliveryBaselineTracker()
+    tracker.record(rec)
+    summary = tracker.summary()
+    m2 = summary["m2_shadow"]
+    assert m2["sample_count"] == 1
+    assert "SECRET_USER_QUERY" not in json.dumps(summary)
+    assert "SECRET_RAW_TEXT" not in json.dumps(summary)
