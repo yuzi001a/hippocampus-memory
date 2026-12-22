@@ -276,3 +276,157 @@ def test_resolution_uses_exact_pythonpath(tmp_path):
     assert res.v3core_file and "one" in res.v3core_file.replace("\\", "/")
     res2 = probe_environment(sys.executable, pythonpath=f"{sp2}{os.pathsep}{sp1}")
     assert res2.v3core_file and "two" in res2.v3core_file.replace("\\", "/")
+
+
+def test_delegated_non_python_launcher_verifies_child_worker(tmp_path):
+    """Non-Python parent launcher delegates to its v3core-bearing child worker."""
+    sp = tmp_path / "gen_sp"
+    _write_package(sp, "APPROVED-BUILD")
+    approved = approved_from_wheel(
+        _make_wheel(tmp_path / "rel" / "v3_core-4.0.0-py3-none-any.whl", "APPROVED-BUILD"),
+        tag="v4.24.1",
+    )
+    launcher = ProcessInfo(
+        role="gateway",
+        pid=4100,
+        ppid=1,
+        name="hermes.exe",
+        executable=None,
+        cmdline="hermes gateway run",
+        cwd=None,
+        pythonpath="",
+        virtual_env="",
+        path_present=True,
+        path_entry_count=1,
+        started_at="2099-01-01 00:00:00",
+    )
+    child = _fake_process(pythonpath=str(sp), role="gateway", pid=4101)
+    child.ppid = 4100
+    report = build_report(extra_roots=[sp], approved=approved, processes=[launcher, child])
+    assert report.verdict == VERDICT_HEALTHY
+    assert report.severity == "info"
+    assert len(report.live_processes) == 1
+    assert report.live_processes[0].process.pid == 4101
+    assert "delegated_from_launcher_pid=4100" in report.live_processes[0].notes
+    assert report.details["delegated_launchers"] == [
+        {
+            "role": "gateway",
+            "pid": 4100,
+            "name": "hermes.exe",
+            "executable": None,
+            "delegated_to_pids": [4101],
+        }
+    ]
+
+
+def test_delegated_python_launcher_without_v3core_verifies_child_and_flags_bad_child(tmp_path, monkeypatch):
+    """Python launcher without v3core delegates to child, and never masks a bad child."""
+    from v3core.runtime_integrity import contract
+    from v3core.runtime_integrity.models import ResolutionResult
+
+    real_probe = contract.probe_environment
+    sp_approved = tmp_path / "gen_sp"
+    _write_package(sp_approved, "APPROVED-BUILD")
+    sp_legacy = tmp_path / "legacy_sp"
+    _write_package(sp_legacy, "LEGACY-BUILD")
+    approved = approved_from_wheel(
+        _make_wheel(tmp_path / "rel" / "v3_core-4.0.0-py3-none-any.whl", "APPROVED-BUILD"),
+        tag="v4.24.1",
+    )
+
+    launcher = _fake_process(pythonpath="", role="gateway", pid=4200)
+    launcher.ppid = 1
+    child_ok = _fake_process(pythonpath=str(sp_approved), role="gateway", pid=4201)
+    child_ok.ppid = 4200
+
+    def _fake_probe(py, *, pythonpath, cwd=None, timeout=120.0):
+        if pythonpath == "":
+            return ResolutionResult(
+                python_executable=py,
+                pythonpath=pythonpath,
+                cwd=cwd,
+                error="ModuleNotFoundError: No module named 'v3core'",
+            )
+        return real_probe(py, pythonpath=pythonpath, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(contract, "probe_environment", _fake_probe)
+
+    r_ok = build_report(extra_roots=[sp_approved], approved=approved, processes=[launcher, child_ok])
+    assert r_ok.verdict == VERDICT_HEALTHY
+    assert len(r_ok.live_processes) == 1
+    assert r_ok.live_processes[0].process.pid == 4201
+    assert r_ok.details["delegated_launchers"][0]["delegated_to_pids"] == [4201]
+
+    child_bad = _fake_process(pythonpath=f"{sp_legacy}{os.pathsep}{sp_approved}", role="gateway", pid=4202)
+    child_bad.ppid = 4200
+    r_bad = build_report(
+        extra_roots=[sp_legacy, sp_approved],
+        approved=approved,
+        processes=[launcher, child_bad],
+    )
+    assert r_bad.verdict == VERDICT_SHADOWED
+    assert r_bad.severity == "error"
+    assert len(r_bad.live_processes) == 1
+    assert r_bad.live_processes[0].process.pid == 4202
+
+
+def test_launcher_without_verified_child_stays_unverified():
+    """Fail-closed: a launcher with no v3core-resolving child remains unverified."""
+    launcher = ProcessInfo(
+        role="gateway",
+        pid=4300,
+        ppid=1,
+        name="hermes.exe",
+        executable=None,
+        cmdline="hermes gateway run",
+        cwd=None,
+        pythonpath="",
+        virtual_env="",
+        path_present=True,
+        path_entry_count=1,
+        started_at="2099-01-01 00:00:00",
+    )
+    report = build_report(extra_roots=[], processes=[launcher])
+    assert report.verdict == VERDICT_PROCESS_UNVERIFIED
+    assert len(report.live_processes) == 1
+    assert report.details["delegated_launchers"] == []
+
+
+def test_live_discovery_follows_child_across_intermediate_shim(tmp_path, monkeypatch):
+    """Live discovery resolves child across intermediate shim (4400 -> 4401 -> 4402)."""
+    from v3core.runtime_integrity import contract
+
+    sp = tmp_path / "gen_sp"
+    _write_package(sp, "APPROVED-BUILD")
+    approved = approved_from_wheel(
+        _make_wheel(tmp_path / "rel" / "v3_core-4.0.0-py3-none-any.whl", "APPROVED-BUILD"),
+        tag="v4.24.1",
+    )
+    launcher = ProcessInfo(
+        role="gateway",
+        pid=4400,
+        ppid=1,
+        name="hermes.exe",
+        executable=None,
+        cmdline="hermes gateway run",
+        cwd=None,
+        pythonpath="",
+        virtual_env="",
+        path_present=True,
+        path_entry_count=1,
+        started_at="2099-01-01 00:00:00",
+    )
+    grandchild = _fake_process(pythonpath=str(sp), role="gateway", pid=4402)
+    grandchild.ppid = 4401
+
+    monkeypatch.setattr(contract, "discover_processes", lambda extra_pids=None: ([launcher], []))
+    monkeypatch.setattr(
+        contract,
+        "_discover_child_python_processes",
+        lambda parent_pid, *, role, exclude_pids, degraded: [grandchild] if parent_pid == 4400 else [],
+    )
+    report = build_report(extra_roots=[sp], approved=approved)
+    assert report.verdict == VERDICT_HEALTHY
+    assert report.severity == "info"
+    assert [pr.process.pid for pr in report.live_processes] == [4402]
+    assert report.details["delegated_launchers"][0]["delegated_to_pids"] == [4402]

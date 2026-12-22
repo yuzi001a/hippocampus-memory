@@ -4599,7 +4599,17 @@ class V3Core:
                 except TypeError:
                     _call_kw.pop("trace", None)
                     _out = _inj_ref.build_context(query, **_call_kw)
-                _record_delivery(delivered_chars=len(_out or ""))
+                _inj_timed_out = bool(getattr(_inj_ref, "last_recall_timed_out", False))
+                _inj_timeout_ctx = (
+                    str(getattr(_inj_ref, "last_recall_timeout_context", "") or "")
+                    if _inj_timed_out
+                    else ""
+                )
+                _record_delivery(
+                    delivered_chars=len(_out or ""),
+                    timed_out=_inj_timed_out,
+                    timeout_context=_inj_timeout_ctx,
+                )
                 return _out
             except PrefetchDeadlineExceeded as _pde:
                 _record_delivery(
