@@ -7,6 +7,12 @@
 
 ---
 
+## [4.24.2] - 2026-12-23
+
+- **收紧 `doctor --runtime` 父子进程边界发现**：
+  - `_role_for_cmdline` 与 `_is_doctor_or_probe_cmdline` 不再误过滤 Hermes `python -I -c ... runpy ... 'gateway', 'run'` 重启动子进程（仅排除 `doctor` / `--runtime` / `v3core.cli` / `__probe_json__` / `pytest`）；
+  - `_discover_child_python_processes` 改为最多 2 跳的有界 BFS，跳过 shell 进程（`cmd` / `powershell` / `pwsh` / `bash` / `sh` 等）并在找到首个 Python worker 后停止向下递归，彻底避免将工作进程派生的终端工具 Python 子进程误判为 `RUNTIME_RELEASE_MISMATCH`。
+
 ## [4.24.1] - 2026-12-22
 
 - **修复 `doctor --runtime` 父子双进程漏检**：`runtime_integrity.contract` 在发现无 `v3core` 的 `gateway`/`serve` 父 launcher 时，现会递归追踪其加载 `v3core` 的 Python 子工作进程并补全其所在 generation site-packages 视图；仅当子进程完成验证且存在时才在最终进程列表中折叠父 launcher（并在 `details.delegated_launchers` 记录委派关系），否则保持 fail-closed，子进程的 mismatch/shadowed/editable 告警也绝不屏蔽。
