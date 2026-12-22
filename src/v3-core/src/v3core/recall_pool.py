@@ -2582,6 +2582,35 @@ def _has_observation_embedding_chunks_table(cur: Any) -> bool:
     return present
 
 
+def _execute_observation_notes_query(cur: Any, emb_str: str, obs_lim: int) -> list:
+    """Query newest-per-day observation_notes, using recent_days CTE on real PG."""
+    if _is_real_pg_cursor(cur):
+        cur.execute(
+            "WITH recent_days AS ("
+            " SELECT DISTINCT created_at::date AS d"
+            " FROM observation_notes"
+            " WHERE embedding IS NOT NULL"
+            " ORDER BY d DESC LIMIT %s"
+            ") "
+            "SELECT DISTINCT ON (n.created_at::date) n.id, n.version, n.content, "
+            " 1 - (n.embedding <=> %s::vector) AS cosine, n.created_at, n.source_qa_range "
+            "FROM observation_notes n "
+            "JOIN recent_days r ON n.created_at::date = r.d "
+            "WHERE n.embedding IS NOT NULL "
+            "ORDER BY n.created_at::date DESC, n.embedding <=> %s::vector LIMIT %s",
+            (obs_lim, emb_str, emb_str, obs_lim),
+        )
+    else:
+        cur.execute(
+            "SELECT DISTINCT ON (created_at::date) id, version, content, "
+            " 1 - (embedding <=> %s::vector) AS cosine, created_at, source_qa_range "
+            " FROM observation_notes WHERE embedding IS NOT NULL "
+            " ORDER BY created_at::date DESC, embedding <=> %s::vector LIMIT %s",
+            (emb_str, emb_str, obs_lim),
+        )
+    return list(cur.fetchall() or [])
+
+
 def _fetch_observation_child_candidates(cur, emb_str: str, limit: int) -> list:
     """Fetch sidecar child candidates; [] when the table is absent.
 
@@ -4292,22 +4321,9 @@ def _recall_pool_impl(
                                             _emb_s = "[" + ",".join(str(x) for x in q_emb) + "]"
                                             _obs_lim = max(limit, 3)
                                             with _yn_conn.cursor() as _ncur:
-                                                _ncur.execute(
-                                                    "WITH recent_days AS ("
-                                                    " SELECT DISTINCT created_at::date AS d"
-                                                    " FROM observation_notes"
-                                                    " WHERE embedding IS NOT NULL"
-                                                    " ORDER BY d DESC LIMIT %s"
-                                                    ") "
-                                                    "SELECT DISTINCT ON (n.created_at::date) n.id, n.version, n.content, "
-                                                    " 1 - (n.embedding <=> %s::vector) AS cosine, n.created_at, n.source_qa_range "
-                                                    "FROM observation_notes n "
-                                                    "JOIN recent_days r ON n.created_at::date = r.d "
-                                                    "WHERE n.embedding IS NOT NULL "
-                                                    "ORDER BY n.created_at::date DESC, n.embedding <=> %s::vector LIMIT %s",
-                                                    (_obs_lim, _emb_s, _emb_s, _obs_lim),
+                                                _obs_parent_rows = _execute_observation_notes_query(
+                                                    _ncur, _emb_s, _obs_lim
                                                 )
-                                                _obs_parent_rows = list(_ncur.fetchall() or [])
                                                 _obs_child_rows = _fetch_observation_child_candidates(_ncur, _emb_s, limit)
                                                 from .derived_suppression import (
                                                     DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
@@ -4349,7 +4365,7 @@ def _recall_pool_impl(
                     contextvars.copy_context().run, _run_bg_vector_and_yin_notes
                 )
             else:
-                _bg_vec_reservation.close()
+                _bg_vec_reservation.token.close()
                 _bg_vec_reservation = None
 
     _bg_vec_result = None
@@ -4915,7 +4931,7 @@ def _recall_pool_impl(
         if _bg_vec_executor is not None:
             _bg_vec_executor.shutdown(wait=True)
         if _bg_vec_reservation is not None:
-            _bg_vec_reservation.close()
+            _bg_vec_reservation.token.close()
 
     # Topic recall path (5th RRF path) — 层次化主题召回, 权重最高
     if _timings is not None:
@@ -5075,22 +5091,9 @@ def _recall_pool_impl(
                             emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
                             _obs_lim = max(limit, 3)
                             with _yn_conn.cursor() as cur:
-                                cur.execute(
-                                    "WITH recent_days AS ("
-                                    " SELECT DISTINCT created_at::date AS d"
-                                    " FROM observation_notes"
-                                    " WHERE embedding IS NOT NULL"
-                                    " ORDER BY d DESC LIMIT %s"
-                                    ") "
-                                    "SELECT DISTINCT ON (n.created_at::date) n.id, n.version, n.content, "
-                                    " 1 - (n.embedding <=> %s::vector) AS cosine, n.created_at, n.source_qa_range "
-                                    "FROM observation_notes n "
-                                    "JOIN recent_days r ON n.created_at::date = r.d "
-                                    "WHERE n.embedding IS NOT NULL "
-                                    "ORDER BY n.created_at::date DESC, n.embedding <=> %s::vector LIMIT %s",
-                                    (_obs_lim, emb_str, emb_str, _obs_lim),
+                                _obs_parent_rows = _execute_observation_notes_query(
+                                    cur, emb_str, _obs_lim
                                 )
-                                _obs_parent_rows = list(cur.fetchall() or [])
                                 _obs_child_rows = _fetch_observation_child_candidates(
                                     cur, emb_str, limit)
                                 from .derived_suppression import (
@@ -5207,79 +5210,6 @@ def _recall_pool_impl(
             except Exception:
                 pass
             logger.debug("yin recall failed: %s", _safe_err(e)[:200])
-
-    # ── 2026-08-06: 观察者印召回 (observation_notes — 滚动叙事, 比主题卡更细) ──
-    # 观察者印是滚动承接(每版≈上版+增量) — 同一天多版高度重复, 只取每天最新一版
-    # (DISTINCT ON date): 历史每天都有代表(不丢), 同天不冗余(不污染)。
-    if _bg_vec_result is None and not q_emb and include_notes and pg is not None and q_emb:
-        if deadline is not None:
-            deadline.check(context="observation notes path")
-        try:
-            emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
-            with _lease_pg_connection(pg) as conn:
-                if conn:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "SELECT DISTINCT ON (created_at::date) id, version, content, "
-                            " 1 - (embedding <=> %s::vector) AS cosine, created_at, source_qa_range "
-                            " FROM observation_notes WHERE embedding IS NOT NULL "
-                            " ORDER BY created_at::date DESC, embedding <=> %s::vector LIMIT %s",
-                            (emb_str, emb_str, max(limit, 3)),
-                        )
-                        _obs_parent_rows = list(cur.fetchall() or [])
-                        _obs_child_rows = _fetch_observation_child_candidates(
-                            cur, emb_str, limit)
-                        from .derived_suppression import (
-                            DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
-                            read_suppression_cursor as _m03_read_sup_cur,
-                            table_installed as _m03_inv_table_installed,
-                        )
-                        if _m03_inv_table_installed(cur):
-                            _obs_sup = _m03_read_sup_cur(cur, _M03_KIND_OBS_NOTE)
-                            if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
-                                _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool observation_notes lane)')
-                            if _obs_sup.ids:
-                                _kept_parents = []
-                                for _pr in _obs_parent_rows:
-                                    if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
-                                        _probe(trace, 'drop', f"note:{_pr[1]}", 'M03_INVALIDATED', stage='suppression')
-                                        continue
-                                    _kept_parents.append(_pr)
-                                _obs_parent_rows = _kept_parents
-                                _kept_children = []
-                                for _cr in _obs_child_rows:
-                                    if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
-                                        _probe(trace, 'drop', f"note:{_cr[1]}", 'M03_INVALIDATED', stage='suppression')
-                                        continue
-                                    _kept_children.append(_cr)
-                                _obs_child_rows = _kept_children
-                    # parent/child union merge (full parent content, one hit
-                    # per parent, newest-per-day, 0.30 floor); sidecar absent
-                    # → parent-only legacy result.
-                    for _obs_hit in _merge_observation_note_hits(
-                            _obs_parent_rows, _obs_child_rows, limit=limit):
-                        _sid = _obs_hit.source_id
-                        notes_ids.add(_sid)
-                        if _sid not in hits:
-                            hits[_sid] = _obs_hit
-        except PrefetchDeadlineExceeded:
-            # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
-            # observation_notes handler — part of the vector lane family.
-            try:
-                _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
-            except Exception:
-                pass
-            raise
-        except Exception as e:
-            # A7 (G6B Slice B): record the degradation in the trace
-            # BEFORE the existing logger call.  This is the
-            # observation_notes block's except — part of the vector
-            # lane family.
-            try:
-                _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
-            except Exception:
-                pass
-            logger.debug("observation_notes recall failed: %s", _safe_err(e)[:200])
 
     # ── Vector lane summary (union of vec_ids + msg_ids + eff_ids + yin_ids + notes_ids) ──
     # Yin and notes are vector-family retrieval but land in the 'vector' lane

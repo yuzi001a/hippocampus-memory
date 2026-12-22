@@ -905,10 +905,10 @@ def test_recall_pool_parallel_vector_and_yin_notes_overlap_and_writer_reserve(mo
         def execute(self, sql, params=None):
             s = " ".join(str(sql).split())
             if "FROM qa_pairs WHERE embedding IS NOT NULL" in s:
-                time.sleep(0.06)
+                time.sleep(0.08)
                 self._rows = [(99, "2026-12-22", "Q99", "A99", 0.91)]
             elif "FROM observation_notes" in s:
-                time.sleep(0.06)
+                time.sleep(0.08)
                 self._rows = [(7, "v7", "obs note 7", 0.85, "2026-12-22T00:00:00Z", None)]
             else:
                 self._rows = []
@@ -955,7 +955,7 @@ def test_recall_pool_parallel_vector_and_yin_notes_overlap_and_writer_reserve(mo
     monkeypatch.setattr("v3core.derived_suppression.table_installed", lambda cur: False)
 
     tracker = RecallLatencyTracker()
-    monkeypatch.setattr(rp, "get_recall_telemetry", lambda: tracker)
+    monkeypatch.setattr("v3core.recall_telemetry.get_recall_telemetry", lambda: tracker)
 
     pg = _FakeStore(pool)
     try:
@@ -978,10 +978,10 @@ def test_recall_pool_parallel_vector_and_yin_notes_overlap_and_writer_reserve(mo
         sids = {h.source_id for h in hits}
         assert "qa_99" in sids
         assert "note:v7" in sids
-        assert elapsed_ms < 115.0, f"expected parallel overlap (<115ms), got {elapsed_ms:.1f}ms"
+        assert elapsed_ms < 145.0, f"expected parallel overlap (<145ms), got {elapsed_ms:.1f}ms"
         assert pool._worker_reserved == 0
         snap = tracker.snapshot()
-        assert snap["stages"]["yin_notes_ms"]["max_ms"] >= 45.0
+        assert snap["stages"]["yin_notes_ms"]["max_ms"] >= 60.0
     finally:
         pool.shutdown()
 
