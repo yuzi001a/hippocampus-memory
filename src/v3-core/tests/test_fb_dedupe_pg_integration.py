@@ -190,3 +190,77 @@ def test_pg16_has_reliable_user_message():
             pass
         pg.close()
         pool.shutdown()
+
+
+def test_pg16_search_effective_union_pushdown_and_observation_recent_days_cte():
+    from datetime import datetime, timedelta, timezone
+    from v3core.pg_pool import PgPool
+    from v3core.pg_store import PgEmbedStore
+
+    sid = f"test-eff-pg16-{uuid.uuid4().hex[:10]}"
+    cfg = _pg_cfg()
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    pg = PgEmbedStore(cfg, pool=pool)
+    vec_q = "[" + ",".join(["1.0"] + ["0.0"] * 1023) + "]"
+    vec_hi = "[" + ",".join(["0.95", "0.05"] + ["0.0"] * 1022) + "]"
+    vec_lo = "[" + ",".join(["0.1", "0.9"] + ["0.0"] * 1022) + "]"
+    now = datetime.now(timezone.utc)
+    try:
+        with pg.lease(timeout=5.0) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO yin_paragraphs (yin_version, section, content, embedding, created_at) "
+                    "VALUES (%s, %s, %s, %s::vector, %s)",
+                    (f"{sid}-y1", "sec1", "yin high", vec_hi, now),
+                )
+                for day_off, ver, body, vlit in (
+                    (0, f"{sid}-n0-lo", "obs day0 lo", vec_lo),
+                    (0, f"{sid}-n0-hi", "obs day0 hi", vec_hi),
+                    (1, f"{sid}-n1", "obs day1", vec_lo),
+                    (2, f"{sid}-n2", "obs day2", vec_hi),
+                    (3, f"{sid}-n3", "obs day3 old", vec_hi),
+                ):
+                    cur.execute(
+                        "INSERT INTO observation_notes (version, content, embedding, created_at) "
+                        "VALUES (%s, %s, %s::vector, %s)",
+                        (ver, body, vlit, now - timedelta(days=day_off)),
+                    )
+            conn.commit()
+
+        # 1. search_effective pushed-down UNION ALL returns top-3 ordered by cosine DESC
+        eff = pg.search_effective([1.0] + [0.0] * 1023, limit=3)
+        assert len(eff) == 3
+        assert any(h["source_id"] == f"{sid}-y1" for h in eff)
+        assert all(eff[i]["cosine"] >= eff[i + 1]["cosine"] for i in range(len(eff) - 1))
+
+        # 2. recent_days CTE on observation_notes picks newest 3 dates and best per date
+        with pg.lease(timeout=5.0) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "WITH recent_days AS ("
+                    " SELECT DISTINCT created_at::date AS d"
+                    " FROM observation_notes"
+                    " WHERE embedding IS NOT NULL AND version LIKE %s"
+                    " ORDER BY d DESC LIMIT %s"
+                    ") "
+                    "SELECT DISTINCT ON (n.created_at::date) n.version, "
+                    " 1 - (n.embedding <=> %s::vector) AS cosine "
+                    "FROM observation_notes n "
+                    "JOIN recent_days r ON n.created_at::date = r.d "
+                    "WHERE n.embedding IS NOT NULL AND n.version LIKE %s "
+                    "ORDER BY n.created_at::date DESC, n.embedding <=> %s::vector LIMIT %s",
+                    (f"{sid}-%", 3, vec_q, f"{sid}-%", vec_q, 3),
+                )
+                cte_rows = cur.fetchall()
+        assert [r[0] for r in cte_rows] == [f"{sid}-n0-hi", f"{sid}-n1", f"{sid}-n2"]
+    finally:
+        try:
+            with pg.lease(timeout=5.0) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM yin_paragraphs WHERE yin_version LIKE %s", (f"{sid}%",))
+                    cur.execute("DELETE FROM observation_notes WHERE version LIKE %s", (f"{sid}%",))
+                conn.commit()
+        except Exception:
+            pass
+        pg.close()
+        pool.shutdown()

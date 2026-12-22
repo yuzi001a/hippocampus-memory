@@ -802,3 +802,215 @@ def test_has_table_scope_columns_ttl_cache_and_mock_bypass(monkeypatch):
     assert ms.has_table_scope_columns(c_mock, "qa_pairs") is True
     assert ms.has_table_scope_columns(c_mock, "qa_pairs") is True
     assert len(calls) == 4
+
+
+def test_qa_snapshot_incremental_term_cache_matches_nested_across_delta_append():
+    from v3core import recall_pool as rp
+    from v3core.pg_pool import PgPool
+
+    def _make_entry(rid: int, q: str, a: str, sess: str = "sess-main"):
+        return (rid, "2026-12-22", q, a, sess, q.lower(), a.lower())
+
+    rows = [
+        _make_entry(i, f"question {i}", f"answer {i} " + ("alpha " if i % 3 == 0 else "beta"))
+        for i in range(1, 21)
+    ]
+
+    class _Cur:
+        def __init__(self, current_rows):
+            self._rows = current_rows
+            self._res = []
+
+        def execute(self, sql, params=None):
+            s = " ".join(str(sql).split())
+            if "SELECT id, timestamp, question, answer, session_id FROM qa_pairs WHERE id >" in s:
+                min_id = int(params[0]) if params else 0
+                self._res = [(r[0], r[1], r[2], r[3], r[4]) for r in self._rows if r[0] > min_id]
+            elif "SELECT id, timestamp, question, answer, session_id FROM qa_pairs" in s:
+                self._res = [(r[0], r[1], r[2], r[3], r[4]) for r in self._rows]
+            elif "to_regclass" in s or "information_schema" in s:
+                self._res = [(False,)]
+            else:
+                self._res = []
+
+        def fetchall(self):
+            return list(self._res)
+
+        def fetchone(self):
+            return self._res[0] if self._res else None
+
+    pool = PgPool(connect=lambda: None, max_connections=2, min_connections=0)
+    try:
+        cur1 = _Cur(rows)
+        snap1 = rp._qa_snapshot_load(None, pool, cur1, (20, 20), {})
+        terms = ["alpha", "ALPHA", "beta", "gamma"]
+        m1: dict = {}
+        f1, r1 = rp._qa_snapshot_lookup(
+            snap1, terms, rare_limit=4, per_term_limit=5, freq_limit=12, tail_quota=1, matched_terms_out=m1
+        )
+        assert "alpha" in snap1["term_cache"] and "beta" in snap1["term_cache"]
+        nf1, nel1, nm1 = rp._qa_snapshot_lookup_nested(
+            snap1, terms, rare_limit=4, per_term_limit=5, freq_limit=12
+        )
+        assert f1 == nf1
+        for i in range(len(terms)):
+            assert [x[0] for x in r1[i]] == sorted(nel1[i])[: (4 if nf1[terms[i].lower()] <= 3 else max(5, min(nf1[terms[i].lower()], 12))) + 1]
+            for x in r1[i]:
+                assert m1[x[0]] == nm1[x[0]]
+
+        # Incremental delta append: term_cache MUST be preserved and advance on delta rows
+        rows2 = list(rows) + [
+            _make_entry(21, "question 21", "answer 21 alpha gamma"),
+            _make_entry(22, "question 22", "answer 22 beta"),
+        ]
+        cur2 = _Cur(rows2)
+        snap2 = rp._qa_snapshot_load(None, pool, cur2, (22, 22), {})
+        assert snap2["term_cache"]  # preserved across incremental append
+        m2: dict = {}
+        f2, r2 = rp._qa_snapshot_lookup(
+            snap2, terms, rare_limit=4, per_term_limit=5, freq_limit=12, tail_quota=1, matched_terms_out=m2
+        )
+        nf2, nel2, nm2 = rp._qa_snapshot_lookup_nested(
+            snap2, terms, rare_limit=4, per_term_limit=5, freq_limit=12
+        )
+        assert f2 == nf2
+        for i in range(len(terms)):
+            assert [x[0] for x in r2[i]] == sorted(nel2[i])[: (4 if nf2[terms[i].lower()] <= 3 else max(5, min(nf2[terms[i].lower()], 12))) + 1]
+            for x in r2[i]:
+                assert m2[x[0]] == nm2[x[0]]
+
+        # Full reload (shrunk count) clears term_cache
+        cur3 = _Cur(rows[:5])
+        snap3 = rp._qa_snapshot_load(None, pool, cur3, (5, 5), {})
+        assert snap3["term_cache"] == {}
+    finally:
+        pool.shutdown()
+
+
+def test_recall_pool_parallel_vector_and_yin_notes_overlap_and_writer_reserve(monkeypatch):
+    import time
+    from v3core import recall_pool as rp
+    from v3core.pg_pool import PgPool
+    from v3core.recall_telemetry import RecallLatencyTracker
+
+    class _FakeCur:
+        def __init__(self):
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            s = " ".join(str(sql).split())
+            if "FROM qa_pairs WHERE embedding IS NOT NULL" in s:
+                time.sleep(0.08)
+                self._rows = [(99, "2026-12-22", "Q99", "A99", 0.91)]
+            elif "FROM observation_notes" in s:
+                time.sleep(0.08)
+                self._rows = [(7, "v7", "obs note 7", 0.85, "2026-12-22T00:00:00Z", None)]
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def fetchone(self):
+            return (False,)
+
+    class _FakeConn:
+        autocommit = True
+
+        def cursor(self):
+            return _FakeCur()
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    pool = PgPool(connect=lambda: _FakeConn(), max_connections=4, min_connections=0)
+
+    class _FakeStore:
+        def __init__(self, p):
+            self.pool = p
+
+        def is_connected(self):
+            return True
+
+        def lease(self, timeout=5.0):
+            return self.pool.lease(timeout=timeout)
+
+        def search(self, q_emb, kind="message", limit=10):
+            return [{"source_id": "m1", "title": "t1", "content": "msg1", "cosine": 0.8}]
+
+        def search_effective(self, q_emb, limit=10):
+            return []
+
+    monkeypatch.setattr(rp, "_has_qa_embedding_chunks_table", lambda cur: False)
+    monkeypatch.setattr(rp, "_has_observation_embedding_chunks_table", lambda cur: False)
+    monkeypatch.setattr("v3core.yin_pool.search_yin", lambda *a, **k: [])
+    monkeypatch.setattr("v3core.derived_suppression.table_installed", lambda cur: False)
+
+    tracker = RecallLatencyTracker()
+    monkeypatch.setattr("v3core.recall_telemetry.get_recall_telemetry", lambda: tracker)
+
+    pg = _FakeStore(pool)
+    try:
+        t0 = time.perf_counter()
+        hits, pg_fail = rp.recall_pool(
+            "hello",
+            pg=pg,
+            q_emb=[0.1, 0.2, 0.3],
+            include_keyword=False,
+            include_card_vector=True,
+            include_topic=False,
+            include_message_vector=True,
+            include_effective=True,
+            include_yin=True,
+            include_notes=True,
+            limit=5,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert pg_fail is False
+        sids = {h.source_id for h in hits}
+        assert "qa_99" in sids
+        assert "note:v7" in sids
+        assert elapsed_ms < 145.0, f"expected parallel overlap (<145ms), got {elapsed_ms:.1f}ms"
+        assert pool._worker_reserved == 0
+        snap = tracker.snapshot()
+        assert snap["stages"]["yin_notes_ms"]["max_ms"] >= 60.0
+    finally:
+        pool.shutdown()
+
+
+def test_has_observation_embedding_chunks_table_ttl_cache_and_mock_bypass(monkeypatch):
+    from v3core import recall_pool as rp
+
+    with rp._OBS_EMBED_CHUNKS_CACHE_LOCK:
+        rp._OBS_EMBED_CHUNKS_CACHE.clear()
+    monkeypatch.setattr(rp, "_is_real_pg_cursor", lambda cur: True)
+    calls = []
+
+    class _Cur:
+        def __init__(self, dsn: str):
+            self.connection = SimpleNamespace(dsn=dsn, autocommit=True)
+
+        def execute(self, sql, params=None):
+            calls.append(self.connection.dsn)
+
+        def fetchone(self):
+            return (True,)
+
+    c_real = _Cur("host=127.0.0.1 dbname=test")
+    assert rp._has_observation_embedding_chunks_table(c_real) is True
+    assert rp._has_observation_embedding_chunks_table(c_real) is True
+    assert len(calls) == 1
+
+    c_mock = _Cur("")
+    assert rp._has_observation_embedding_chunks_table(c_mock) is True
+    assert rp._has_observation_embedding_chunks_table(c_mock) is True
+    assert len(calls) == 3

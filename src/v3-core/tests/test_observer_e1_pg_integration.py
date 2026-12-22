@@ -1746,7 +1746,7 @@ def test_pg_prb_correction_propagates_to_all_derived_layers_and_next_turn_contex
         core._situation_overview_mtime = 0.0
         core._e1_scheduler = None
         core._session_contexts = {}
-        core._topic_recall = TopicRecall(cfg, pool=pg_pool)
+        core._topic_recall = TopicRecall(emb_mod.safe_embed_cfg(cfg), pool=pg_pool)
         core.prefetch_to_context_block = lambda *a, **kw: ""
 
         assert core._compress_yin_to_identity() == ""

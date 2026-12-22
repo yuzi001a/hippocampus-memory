@@ -1304,26 +1304,36 @@ class PgEmbedStore:
                     params.append(limit)
                     exact_table = "observation_notes"
                 else:
-                    sql = (
-                        "SELECT source_id, title, content, cosine, is_yin, id, created_at FROM ("
+                    yin_sql = (
                         "SELECT yin_version AS source_id, section AS title, content, "
                         "1 - (embedding <=> %s::vector) AS cosine, TRUE AS is_yin, id, created_at "
                         "FROM yin_paragraphs WHERE embedding IS NOT NULL "
-                        "UNION ALL "
+                        "ORDER BY embedding <=> %s::vector LIMIT %s"
+                    )
+                    obs_sql = (
                         "SELECT version AS source_id, COALESCE(links->>'title', ''), content, "
                         "1 - (embedding <=> %s::vector) AS cosine, FALSE AS is_yin, id, created_at "
-                        "FROM observation_notes WHERE embedding IS NOT NULL"
-                        ") effective ORDER BY cosine DESC LIMIT %s"
+                        "FROM observation_notes WHERE embedding IS NOT NULL "
+                        "ORDER BY embedding <=> %s::vector LIMIT %s"
                     )
-                    params = [emb_str, emb_str, limit]
+                    yin_rows, _ = query_with_exact_fallback(
+                        cur, yin_sql, [emb_str, emb_str, limit], table="yin_paragraphs",
+                        context="pg_store.search_effective",
+                    )
+                    obs_rows, _ = query_with_exact_fallback(
+                        cur, obs_sql, [emb_str, emb_str, limit], table="observation_notes",
+                        context="pg_store.search_effective",
+                    )
+                    rows = sorted(
+                        list(yin_rows) + list(obs_rows),
+                        key=lambda r: float(r[3]) if r[3] is not None else -1.0,
+                        reverse=True,
+                    )[: max(int(limit or 0), 0)]
                 if exact_table is not None:
                     rows, _ = query_with_exact_fallback(
                         cur, sql, params, table=exact_table,
                         context="pg_store.search_effective",
                     )
-                else:
-                    cur.execute(sql, params)
-                    rows = cur.fetchall()
                 suppressed_notes: frozenset[str] = frozenset()
                 if pool_role != "yin_segment" and callable(getattr(cur, "fetchone", None)):
                     from .derived_suppression import (

@@ -7,6 +7,15 @@
 
 ---
 
+## [4.24.0] - 2026-12-22
+
+- **召回延迟优化（零新 DDL、语义等价）**：
+  - `PgEmbedStore.search_effective`（混合路径）将 `ORDER BY embedding <=> ... LIMIT %s` 下推到 `yin_paragraphs` 与 `observation_notes` 两个 `UNION ALL` 分支，避免全表向量距离排序；
+  - `recall_pool` 的 `observation_notes` 路径改用 `recent_days` CTE 先定位最近 N 个有向量的日期再做 `DISTINCT ON` 排序，并新增 `to_regclass('observation_embedding_chunks')` 的 30 秒 TTL 缓存（mock 游标旁路）；
+  - `qa_snapshot` 新增按词增量缓存（`term_cache`）与单次 `scan_rows` 扫描，增量加载 `qa_pairs` 时保留已缓存词项仅补扫新增尾部行；
+  - 当 `PgPool` 具备并发预留配额（`try_reserve_workers >= 2`）时，`recall_pool` 将 `message`、`effective`、`yin`、`observation_notes` 与主线程 `explicit`/`topic`/`qa_pairs` 向量检索并发重叠执行，并在单条租约内复用 `yin` 与 `observation_notes` 连接。
+- **M2 Shadow 与配置可观测性**：`DeliveryReceipt` / `DeliveryBaselineTracker.summary()` 新增零 PII 的 `m2_shadow` 聚合字段（`changed_count`、`deduped_total`、`stale_suppressed_total`、`window_rescued_total` 等）；`v3_health` 新增 `checks.m2` 开关状态回报，方便在 `default` profile 上开启 `m2_shadow_mode` 与 `crl_shadow_only` 灰度观测。
+
 ## [4.23.7] - 2026-12-22
 
 - **消除 `ts:<ISO>|user` 幽灵空答案 QA 与 Topic V2 900s 假性卡顿**：修复上一轮已结束的 `(U_k, A_k)` 在下一轮重序列化去掉 `_row_id` 后，`A_k` 被 `4.23.6` 拦截而 `U_k` 退化成 `ts:<ISO>|user` 仍开启空 `pending` 并刷出重复空答案 `qa_pairs`（进而触发 `topic_v2` 900 秒 grace-window 暂停等待）的问题。`V3Core.sync_turn` 现对已有对应 provider-ID 用户行的 `ts:`/`fb:` 影子 user 统一判重跳过（含跨重启只读 PG 核对 `PgEmbedStore.has_reliable_user_message`），同时保留纯 `ts:` 宿主与合法重复提问语义。
