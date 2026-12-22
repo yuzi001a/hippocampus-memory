@@ -330,7 +330,9 @@ def test_build_memory_context_degrades_to_base_layers_on_query_recall_timeout(tm
     assert api_res["summary"]["sample_count"] == 2
     assert api_res["summary"]["timeout_count"] == 2
     assert api_res["summary"]["empty_delivery_count"] == 1
-    first_rec = api_res["recent"][0]
+    non_empty = [r for r in api_res["recent"] if r["delivered_chars"] > 0]
+    assert len(non_empty) == 1
+    first_rec = non_empty[0]
     assert first_rec["delivered_chars"] > 0
     assert first_rec["timed_out"] is True
     assert first_rec["timeout_context"] == "SQL"
