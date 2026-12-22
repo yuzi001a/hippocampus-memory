@@ -7,6 +7,11 @@
 
 ---
 
+## [4.24.1] - 2026-12-22
+
+- **修复 `doctor --runtime` 父子双进程漏检**：`runtime_integrity.contract` 在发现无 `v3core` 的 `gateway`/`serve` 父 launcher 时，现会递归追踪其加载 `v3core` 的 Python 子工作进程并补全其所在 generation site-packages 视图；仅当子进程完成验证且存在时才在最终进程列表中折叠父 launcher（并在 `details.delegated_launchers` 记录委派关系），否则保持 fail-closed，子进程的 mismatch/shadowed/editable 告警也绝不屏蔽。
+- **`build_memory_context` 超时基础层保底降级**：`MemoryInjector.build_context` 在首轮或 query recall 阶段触发 `PrefetchDeadlineExceeded` 时，若已构建非空基础层（`identity` / `situation` / `checkpoint`），改为降级交付基础层并记录 `timed_out=true` + `timeout_context` 到 `delivery_baseline`，避免冷启动外部 embed 抖动导致单轮上下文退化成 0 字；若基础层也为空则保持原样抛出异常并回滚 session 去重状态。
+
 ## [4.24.0] - 2026-12-22
 
 - **召回延迟优化（零新 DDL、语义等价）**：

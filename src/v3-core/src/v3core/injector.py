@@ -151,6 +151,8 @@ class MemoryInjector:
         # sidecar — surfaced for observability, never used to change behaviour.
         self.last_suppression_degraded: bool = False
         self.last_derived_context_status: dict[str, Any] = {}
+        self.last_recall_timed_out: bool = False
+        self.last_recall_timeout_context: str = ""
 
     def _get_session_context(self, session_id: str, *, create: bool = True):
         """Return a real Core-owned Context, or None for legacy fake cores."""
@@ -192,6 +194,9 @@ class MemoryInjector:
             deadline.check(context="injector")
         max_chars = _read_max_chars(self._core)
         sep_len = len("\n\n")
+        self.last_recall_timed_out = False
+        self.last_recall_timeout_context = ""
+        _degraded_timeout_exc: PrefetchDeadlineExceeded | None = None
         # Create the Core-owned context for both paths so a successful
         # deadline-bound first call can persist first_round_done/tail_given.
         # The snapshot is restored on every PDE edge below, so a failed
@@ -200,12 +205,16 @@ class MemoryInjector:
         dedupe_snapshot = None
         if deadline is not None and context is not None:
             dedupe_snapshot = dict(context.injection_dedupe)
+        _last_id_snap = self._last_identity_injected
+        _last_sit_snap = self._last_situation_injected
 
         def _restore_deadline_state() -> None:
-            if dedupe_snapshot is None or context is None:
-                return
-            context.injection_dedupe.clear()
-            context.injection_dedupe.update(dedupe_snapshot)
+            if dedupe_snapshot is not None and context is not None:
+                context.injection_dedupe.clear()
+                context.injection_dedupe.update(dedupe_snapshot)
+            elif context is None:
+                self._last_identity_injected = _last_id_snap
+                self._last_situation_injected = _last_sit_snap
 
         try:
             identity = self._get_identity(context)
@@ -251,9 +260,20 @@ class MemoryInjector:
                     )
                 if deadline is not None:
                     deadline.check(context="after new-session recall")
-            except PrefetchDeadlineExceeded:
-                _restore_deadline_state()
-                raise
+            except PrefetchDeadlineExceeded as _fr_pde:
+                if any((identity, situation, checkpoint_block)):
+                    first_round_header = ""
+                    first_round_units = []
+                    self.last_recall_timed_out = True
+                    self.last_recall_timeout_context = str(getattr(_fr_pde, "context", "") or "")
+                    _degraded_timeout_exc = _fr_pde
+                    logger.warning(
+                        "build_context: 首轮召回超时 (context=%s); 降级交付已构建的基础层",
+                        self.last_recall_timeout_context or "-",
+                    )
+                else:
+                    _restore_deadline_state()
+                    raise
             if not first_round_units:
                 # 没有任何首轮内容 unit → 不标记 session_id, 允许下一轮重试
                 first_round_header = ""
@@ -278,7 +298,7 @@ class MemoryInjector:
 
         # ── Query recall（每个 query 都跑；传入前置块后的剩余预算）
         recall = ""
-        if query and query.strip():
+        if query and query.strip() and not self.last_recall_timed_out:
             recall_kwargs = {
                 "session_id": session_id,
                 "max_chars": max(0, recall_max_chars),
@@ -289,13 +309,19 @@ class MemoryInjector:
                 recall_kwargs["trace"] = trace
             try:
                 recall = self._get_recall(query, **recall_kwargs)
-            except PrefetchDeadlineExceeded:
-                _restore_deadline_state()
-                raise
-            if deadline is not None:
-                try:
+                if deadline is not None:
                     deadline.check(context="after query recall")
-                except PrefetchDeadlineExceeded:
+            except PrefetchDeadlineExceeded as _qr_pde:
+                if any((identity, situation, checkpoint_block, first_round_units)):
+                    recall = ""
+                    self.last_recall_timed_out = True
+                    self.last_recall_timeout_context = str(getattr(_qr_pde, "context", "") or "")
+                    _degraded_timeout_exc = _qr_pde
+                    logger.warning(
+                        "build_context: 查询召回超时 (context=%s); 降级交付已构建的基础层",
+                        self.last_recall_timeout_context or "-",
+                    )
+                else:
                     _restore_deadline_state()
                     raise
 
@@ -446,6 +472,11 @@ class MemoryInjector:
             else:
                 self._first_round_done.add(session_id)
         final_text = "\n\n".join(chosen)
+        if self.last_recall_timed_out and not final_text and _degraded_timeout_exc is not None:
+            self.last_recall_timed_out = False
+            self.last_recall_timeout_context = ""
+            _restore_deadline_state()
+            raise _degraded_timeout_exc
         if trace is not None:
             shift_fn = getattr(trace, "shift_injection_offsets", None)
             inj_pos_fn = getattr(trace, "injection_position", None)

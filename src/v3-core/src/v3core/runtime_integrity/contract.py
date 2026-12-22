@@ -26,7 +26,7 @@ from .models import (
     worst_severity,
 )
 from .resolver import probe_environment
-from .shadow import annotate_states, verdict_for_process
+from .shadow import annotate_states, find_copy_for_resolution, verdict_for_process
 
 try:  # psutil is present on supported Hermes hosts; degrade gracefully otherwise.
     import psutil  # type: ignore
@@ -66,6 +66,143 @@ def _role_for_cmdline(cmd: str) -> str | None:
     return None
 
 
+def _is_python_executable(exe: str | None) -> bool:
+    return bool(exe and "python" in exe.lower() and Path(exe).exists())
+
+
+def _is_doctor_or_ephemeral_cmdline(cmd: str) -> bool:
+    padded = f" {cmd.lower()} "
+    return any(
+        tok in padded
+        for tok in (" doctor ", "--runtime", "v3core.cli", " -c ", " pytest ")
+    )
+
+
+def _build_process_info(proc, *, role: str, degraded: list[str]) -> ProcessInfo | None:
+    try:
+        info = proc.info if hasattr(proc, "info") else None
+        if info is None:
+            info = proc.as_dict(attrs=["pid", "ppid", "name", "cmdline", "create_time", "exe"])
+        cmd = " ".join(info.get("cmdline") or [])
+        env: dict = {}
+        cwd = None
+        try:
+            env = proc.environ()
+        except Exception:
+            degraded.append(f"pid {info['pid']}: environment unreadable")
+        try:
+            cwd = proc.cwd()
+        except Exception:
+            cwd = None
+        path_val = env.get("PATH", "")
+        return ProcessInfo(
+            role=role,
+            pid=info["pid"],
+            ppid=info.get("ppid"),
+            name=info.get("name") or "",
+            executable=info.get("exe"),
+            cmdline=cmd[:400],
+            cwd=cwd,
+            pythonpath=env.get("PYTHONPATH", ""),
+            virtual_env=env.get("VIRTUAL_ENV", ""),
+            path_present=bool(path_val),
+            path_entry_count=(path_val.count(os.pathsep) + 1) if path_val else 0,
+            started_at=dt.datetime.fromtimestamp(info["create_time"]).strftime("%Y-%m-%d %H:%M:%S") if info.get("create_time") else None,
+        )
+    except Exception:
+        return None
+
+
+def _discover_child_python_processes(
+    parent_pid: int,
+    *,
+    role: str,
+    exclude_pids: set[int],
+    degraded: list[str],
+) -> list[ProcessInfo]:
+    """Return live Python descendant processes of a launcher PID."""
+    if psutil is None:
+        return []
+    try:
+        children = psutil.Process(parent_pid).children(recursive=True)
+    except Exception:
+        return []
+    out: list[ProcessInfo] = []
+    self_pid = os.getpid()
+    for cp in children:
+        try:
+            if cp.pid in exclude_pids or cp.pid == self_pid:
+                continue
+            exe = cp.exe()
+            cmd = " ".join(cp.cmdline() or [])
+        except Exception:
+            continue
+        if not _is_python_executable(exe) or _is_doctor_or_ephemeral_cmdline(cmd):
+            continue
+        pi = _build_process_info(cp, role=role, degraded=degraded)
+        if pi is not None:
+            out.append(pi)
+    out.sort(key=lambda x: x.pid)
+    return out
+
+
+def _augment_copies_for_resolution(
+    copies: list,
+    resolution,
+    *,
+    approved: ApprovedArtifact | None,
+    scope: str,
+) -> None:
+    """Ensure the active generation site-packages of a probed child is in ``copies``."""
+    if resolution.v3core_file is None or find_copy_for_resolution(copies, resolution) is not None:
+        return
+    pkg_root = (
+        Path(resolution.v3core_package_root)
+        if resolution.v3core_package_root
+        else Path(resolution.v3core_file).parent
+    )
+    site_root = pkg_root.parent
+    if not site_root.is_dir():
+        return
+    existing = {
+        (c.package, c.package_root.replace("\\", "/").lower())
+        for c in copies
+    }
+    for c in discover_copies(extra_roots=[site_root], approved=approved, scope=scope):
+        key = (c.package, c.package_root.replace("\\", "/").lower())
+        if key not in existing:
+            copies.append(c)
+            existing.add(key)
+
+
+def _descendant_v3core_resolutions(
+    launcher_pid: int,
+    resolutions: list[ProcessResolution],
+    discovered_parent_map: dict[int, int],
+) -> list[ProcessResolution]:
+    """Find probed descendant processes that actually resolve ``v3core``."""
+    ppid_map = {pr.process.pid: pr.process.ppid for pr in resolutions}
+    matched: list[ProcessResolution] = []
+    for pr in resolutions:
+        pid = pr.process.pid
+        if pid == launcher_pid or pr.resolution is None or pr.resolution.v3core_file is None:
+            continue
+        if discovered_parent_map.get(pid) == launcher_pid:
+            matched.append(pr)
+            continue
+        cur_ppid = pr.process.ppid
+        visited: set[int] = {pid}
+        for _ in range(6):
+            if cur_ppid is None or cur_ppid <= 0 or cur_ppid in visited:
+                break
+            if cur_ppid == launcher_pid:
+                matched.append(pr)
+                break
+            visited.add(cur_ppid)
+            cur_ppid = ppid_map.get(cur_ppid)
+    return matched
+
+
 def discover_processes(extra_pids: list[int] | None = None) -> tuple[list[ProcessInfo], list[str]]:
     """Discover Hermes production processes. Returns (processes, degraded_notes)."""
     degraded: list[str] = []
@@ -74,41 +211,23 @@ def discover_processes(extra_pids: list[int] | None = None) -> tuple[list[Proces
         degraded.append("psutil unavailable: live process discovery skipped")
         return out, degraded
     wanted_extra = set(extra_pids or [])
+    self_pid = os.getpid()
     for p in psutil.process_iter(["pid", "ppid", "name", "cmdline", "create_time", "exe"]):
         try:
             info = p.info
-            name = (info.get("name") or "").lower()
+            if info["pid"] == self_pid:
+                continue
             cmd = " ".join(info.get("cmdline") or [])
             role = _role_for_cmdline(cmd)
             if role is None and info["pid"] not in wanted_extra:
                 continue
+            if role is not None and info["pid"] not in wanted_extra and _is_doctor_or_ephemeral_cmdline(cmd):
+                continue
             if role is None:
                 role = "worker"
-            env: dict = {}
-            cwd = None
-            try:
-                env = p.environ()
-            except Exception:
-                degraded.append(f"pid {info['pid']}: environment unreadable")
-            try:
-                cwd = p.cwd()
-            except Exception:
-                cwd = None
-            path_val = env.get("PATH", "")
-            out.append(ProcessInfo(
-                role=role,
-                pid=info["pid"],
-                ppid=info.get("ppid"),
-                name=info.get("name") or "",
-                executable=info.get("exe"),
-                cmdline=cmd[:400],
-                cwd=cwd,
-                pythonpath=env.get("PYTHONPATH", ""),
-                virtual_env=env.get("VIRTUAL_ENV", ""),
-                path_present=bool(path_val),
-                path_entry_count=(path_val.count(os.pathsep) + 1) if path_val else 0,
-                started_at=dt.datetime.fromtimestamp(info["create_time"]).strftime("%Y-%m-%d %H:%M:%S") if info.get("create_time") else None,
-            ))
+            pi = _build_process_info(p, role=role, degraded=degraded)
+            if pi is not None:
+                out.append(pi)
         except Exception:
             continue
     out.sort(key=lambda x: (x.role, x.pid))
@@ -117,7 +236,7 @@ def discover_processes(extra_pids: list[int] | None = None) -> tuple[list[Proces
 
 def _probe_python_for(proc: ProcessInfo) -> str | None:
     exe = proc.executable
-    if exe and "python" in exe.lower() and Path(exe).exists():
+    if _is_python_executable(exe):
         return exe
     return None
 
@@ -144,31 +263,106 @@ def build_report(
     copies = discover_copies(hermes_home=hh, checkout=co, extra_roots=extra, approved=approved, scope=scope)
 
     # Layer D — live processes (or caller-supplied)
-    if processes is None:
+    live_discovery = processes is None
+    if live_discovery:
         procs, proc_degraded = discover_processes(extra_pids=extra_pids)
         degraded.extend(proc_degraded)
     else:
         procs = processes
 
     # Layer C per process — probe under each process's EXACT environment.
-    process_resolutions: list[ProcessResolution] = []
+    probed: list[ProcessResolution] = []
+    seen_pids: set[int] = set()
+    discovered_parent_map: dict[int, int] = {}
     for proc in procs:
+        seen_pids.add(proc.pid)
         py = _probe_python_for(proc)
         if py is None:
-            process_resolutions.append(ProcessResolution(
+            probed.append(ProcessResolution(
                 process=proc, resolution=None,
                 verdict=VERDICT_PROCESS_UNVERIFIED, severity=SEVERITY_WARN,
                 notes=["no usable python executable recorded for this process"],
             ))
             continue
         res = probe_environment(py, pythonpath=proc.pythonpath, cwd=proc.cwd, timeout=probe_timeout)
+        if live_discovery and res.v3core_file is not None:
+            _augment_copies_for_resolution(copies, res, approved=approved, scope=scope)
         verdict, severity, notes, details = verdict_for_process(
             res, copies, approved, process_started=proc.started_at
         )
         pr = ProcessResolution(process=proc, resolution=res, verdict=verdict, severity=severity, notes=notes)
         if details:
             pr.notes = pr.notes + [f"{k}={v}" for k, v in sorted(details.items())]
-        process_resolutions.append(pr)
+        probed.append(pr)
+
+    # Live child-worker discovery pass: follow launcher -> generation-venv child.
+    if live_discovery:
+        for pr in list(probed):
+            if pr.process.role not in ("gateway", "serve"):
+                continue
+            if pr.resolution is not None and pr.resolution.v3core_file is not None:
+                continue
+            if _descendant_v3core_resolutions(pr.process.pid, probed, discovered_parent_map):
+                continue
+            child_procs = _discover_child_python_processes(
+                pr.process.pid,
+                role=pr.process.role,
+                exclude_pids=seen_pids,
+                degraded=degraded,
+            )
+            for cproc in child_procs:
+                seen_pids.add(cproc.pid)
+                cres = probe_environment(
+                    cproc.executable,
+                    pythonpath=cproc.pythonpath,
+                    cwd=cproc.cwd,
+                    timeout=probe_timeout,
+                )
+                if cres.v3core_file is None:
+                    continue
+                _augment_copies_for_resolution(copies, cres, approved=approved, scope=scope)
+                c_verdict, c_severity, c_notes, c_details = verdict_for_process(
+                    cres, copies, approved, process_started=cproc.started_at
+                )
+                cpr = ProcessResolution(
+                    process=cproc,
+                    resolution=cres,
+                    verdict=c_verdict,
+                    severity=c_severity,
+                    notes=c_notes,
+                )
+                if c_details:
+                    cpr.notes = cpr.notes + [f"{k}={v}" for k, v in sorted(c_details.items())]
+                probed.append(cpr)
+                discovered_parent_map[cproc.pid] = pr.process.pid
+
+    # Launcher delegation collapse pass: only collapse launchers with a verified-v3core child.
+    delegated_launcher_pids: set[int] = set()
+    delegated_launchers: list[dict] = []
+    for pr in probed:
+        if pr.process.role not in ("gateway", "serve"):
+            continue
+        if pr.resolution is not None and pr.resolution.v3core_file is not None:
+            continue
+        children = _descendant_v3core_resolutions(pr.process.pid, probed, discovered_parent_map)
+        if not children:
+            continue
+        delegated_launcher_pids.add(pr.process.pid)
+        delegated_launchers.append({
+            "role": pr.process.role,
+            "pid": pr.process.pid,
+            "name": pr.process.name,
+            "executable": pr.process.executable,
+            "delegated_to_pids": sorted(c.process.pid for c in children),
+        })
+        note = f"delegated_from_launcher_pid={pr.process.pid}"
+        for c in children:
+            if note not in c.notes:
+                c.notes.append(note)
+
+    process_resolutions: list[ProcessResolution] = [
+        pr for pr in probed if pr.process.pid not in delegated_launcher_pids
+    ]
 
     annotate_states(copies, process_resolutions, approved)
 
@@ -202,6 +396,7 @@ def build_report(
         "copy_count_v3core": len(v3core_copies),
         "duplicate_approved_copies": duplicate_approved,
         "editable_marker_copies": [c.package_root for c in copies if c.install_type in ("editable", "source_tree")],
+        "delegated_launchers": delegated_launchers,
     }
     summary = {
         VERDICT_HEALTHY: "runtime verified: live processes resolve to approved content",

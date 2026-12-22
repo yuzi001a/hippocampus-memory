@@ -276,6 +276,71 @@ def test_delivery_baseline_records_receipts_and_is_pii_free(tmp_path):
     assert health_res["checks"]["delivery_baseline"]["sample_count"] == 2
 
 
+def test_build_memory_context_degrades_to_base_layers_on_query_recall_timeout(tmp_path):
+    from v3core import V3Core
+    from v3core._deadline import PrefetchDeadline, PrefetchDeadlineExceeded
+    from v3core.delivery_baseline import get_delivery_baseline_tracker
+    from v3core.tools.api_get import handle_v3_get
+
+    tracker = get_delivery_baseline_tracker()
+    tracker.reset()
+
+    (tmp_path / "identity_block.md").write_text("身份核心：稳态锚点", encoding="utf-8")
+
+    core = V3Core.__new__(V3Core)
+    core._config = {"basePath": str(tmp_path), "inject": {"max_chars": 10000}}
+    core._active_session_id = "s-timeout-fallback"
+    core._session_contexts = {}
+    core._injector = None
+    core._pg_pool = None
+    core._pg = None
+    core._pg_was_connected = False
+    core._identity_block = None
+    core._identity_block_mtime = 0.0
+    core._situation_overview = None
+    core._situation_overview_mtime = 0.0
+    core._derived_context_status = {}
+    core._get_base_path = lambda: tmp_path
+    core._store = SimpleNamespace(get_index=lambda: {"files": {}})
+
+    def _timeout_prefetch(query, session_id="", *, max_chars=None, deadline=None, read_context=None, trace=None, **_kw):
+        raise PrefetchDeadlineExceeded("sql timeout", deadline=deadline, context="SQL")
+
+    core.prefetch_to_context_block = _timeout_prefetch
+
+    # Turn 1: identity base layer is available -> degrade gracefully instead of returning 0 chars
+    out = core.build_memory_context(
+        "query 1",
+        session_id="s-timeout-fallback",
+        deadline=PrefetchDeadline(budget_s=6.5),
+    )
+    assert "身份核心：稳态锚点" in out
+
+    # Turn 2 on same session: identity deduped -> no base layer left -> must raise PDE
+    with pytest.raises(PrefetchDeadlineExceeded):
+        core.build_memory_context(
+            "query 2",
+            session_id="s-timeout-fallback",
+            deadline=PrefetchDeadline(budget_s=6.5),
+        )
+
+    api_res = json.loads(
+        handle_v3_get({"target": "delivery_baseline", "session_id": "s-timeout-fallback", "limit": 5}, core=core)
+    )
+    assert api_res["summary"]["sample_count"] == 2
+    assert api_res["summary"]["timeout_count"] == 2
+    assert api_res["summary"]["empty_delivery_count"] == 1
+    non_empty = [r for r in api_res["recent"] if r["delivered_chars"] > 0]
+    assert len(non_empty) == 1
+    first_rec = non_empty[0]
+    assert first_rec["delivered_chars"] > 0
+    assert first_rec["timed_out"] is True
+    assert first_rec["timeout_context"] == "SQL"
+    assert first_rec["degraded"] is True
+    assert "prefetch_deadline_exceeded" in first_rec["degraded_reasons"]
+    assert "identity" in first_rec["admitted_layers"]
+
+
 # ── Part C: 6-scenario acceptance harness & production safety guards ────────
 
 def test_acceptance_harness_prod_guards_and_offline_6_scenarios(tmp_path):
