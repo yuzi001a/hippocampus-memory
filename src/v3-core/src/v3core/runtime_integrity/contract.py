@@ -59,9 +59,20 @@ def _role_for_cmdline(cmd: str) -> str | None:
     cl = cmd.lower()
     if "hermes_cli.main" not in cl and "hermes" not in cl:
         return None
-    if " gateway " in cl or cl.rstrip().endswith("gateway run") or "gateway run" in cl:
+    if (
+        " gateway " in cl
+        or cl.rstrip().endswith("gateway run")
+        or "gateway run" in cl
+        or (("'gateway'" in cl or '"gateway"' in cl) and ("'run'" in cl or '"run"' in cl))
+    ):
         return "gateway"
-    if " serve " in cl or cl.rstrip().endswith("serve") or "serve --host" in cl:
+    if (
+        " serve " in cl
+        or cl.rstrip().endswith("serve")
+        or "serve --host" in cl
+        or "'serve'" in cl
+        or '"serve"' in cl
+    ):
         return "serve"
     return None
 
@@ -70,11 +81,43 @@ def _is_python_executable(exe: str | None) -> bool:
     return bool(exe and "python" in exe.lower() and Path(exe).exists())
 
 
-def _is_doctor_or_ephemeral_cmdline(cmd: str) -> bool:
+_SHELL_BASENAMES = frozenset({
+    "cmd",
+    "powershell",
+    "pwsh",
+    "bash",
+    "sh",
+    "zsh",
+    "fish",
+    "dash",
+    "ash",
+    "conhost",
+    "wt",
+    "windowsterminal",
+    "mintty",
+    "git-bash",
+    "wsl",
+})
+
+
+def _is_shell_executable(name: str, exe: str | None) -> bool:
+    candidates = []
+    if name:
+        candidates.append(name.strip().lower())
+    if exe:
+        candidates.append(Path(exe).name.strip().lower())
+    for raw in candidates:
+        stem = raw[:-4] if raw.endswith(".exe") else raw
+        if stem in _SHELL_BASENAMES:
+            return True
+    return False
+
+
+def _is_doctor_or_probe_cmdline(cmd: str) -> bool:
     padded = f" {cmd.lower()} "
     return any(
         tok in padded
-        for tok in (" doctor ", "--runtime", "v3core.cli", " -c ", " pytest ")
+        for tok in (" doctor ", "--runtime", "v3core.cli", "__probe_json__", " pytest ")
     )
 
 
@@ -120,28 +163,61 @@ def _discover_child_python_processes(
     exclude_pids: set[int],
     degraded: list[str],
 ) -> list[ProcessInfo]:
-    """Return live Python descendant processes of a launcher PID."""
+    """Return bounded child Python worker processes of a launcher PID.
+
+    Traverses at most 2 hops through non-shell launcher shims (e.g. ``uv.exe`` /
+    ``hermes.exe``) and stops descending as soon as a Python worker is found so
+    terminal tool-call Python subprocesses spawned by the worker are never
+    adopted as gateway/serve workers.
+    """
     if psutil is None:
         return []
     try:
-        children = psutil.Process(parent_pid).children(recursive=True)
+        root_proc = psutil.Process(parent_pid)
     except Exception:
         return []
     out: list[ProcessInfo] = []
     self_pid = os.getpid()
-    for cp in children:
+    queue: list[tuple[object, int]] = [(root_proc, 0)]
+    visited: set[int] = {parent_pid}
+    while queue:
+        cur_proc, depth = queue.pop(0)
+        if depth >= 2:
+            continue
         try:
-            if cp.pid in exclude_pids or cp.pid == self_pid:
-                continue
-            exe = cp.exe()
-            cmd = " ".join(cp.cmdline() or [])
+            direct_children = cur_proc.children(recursive=False)
         except Exception:
             continue
-        if not _is_python_executable(exe) or _is_doctor_or_ephemeral_cmdline(cmd):
-            continue
-        pi = _build_process_info(cp, role=role, degraded=degraded)
-        if pi is not None:
-            out.append(pi)
+        for cp in direct_children:
+            try:
+                cpid = cp.pid
+            except Exception:
+                continue
+            if cpid in visited or cpid in exclude_pids or cpid == self_pid:
+                continue
+            visited.add(cpid)
+            try:
+                name = cp.name() or ""
+            except Exception:
+                name = ""
+            try:
+                exe = cp.exe()
+            except Exception:
+                exe = None
+            try:
+                cmd = " ".join(cp.cmdline() or [])
+            except Exception:
+                cmd = ""
+            if _is_doctor_or_probe_cmdline(cmd) or _is_shell_executable(name, exe):
+                continue
+            if _is_python_executable(exe):
+                pi = _build_process_info(cp, role=role, degraded=degraded)
+                if pi is not None:
+                    out.append(pi)
+                # Stop at the Python worker; never descend into its tool subprocesses.
+                continue
+            if depth + 1 < 2:
+                queue.append((cp, depth + 1))
     out.sort(key=lambda x: x.pid)
     return out
 
@@ -221,7 +297,7 @@ def discover_processes(extra_pids: list[int] | None = None) -> tuple[list[Proces
             role = _role_for_cmdline(cmd)
             if role is None and info["pid"] not in wanted_extra:
                 continue
-            if role is not None and info["pid"] not in wanted_extra and _is_doctor_or_ephemeral_cmdline(cmd):
+            if role is not None and info["pid"] not in wanted_extra and _is_doctor_or_probe_cmdline(cmd):
                 continue
             if role is None:
                 role = "worker"

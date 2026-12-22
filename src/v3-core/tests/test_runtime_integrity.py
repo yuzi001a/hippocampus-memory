@@ -430,3 +430,105 @@ def test_live_discovery_follows_child_across_intermediate_shim(tmp_path, monkeyp
     assert report.severity == "info"
     assert [pr.process.pid for pr in report.live_processes] == [4402]
     assert report.details["delegated_launchers"][0]["delegated_to_pids"] == [4402]
+
+
+def test_role_for_cmdline_and_probe_filter_allow_isolated_runpy_gateway():
+    from v3core.runtime_integrity import contract
+
+    gw_cmd = 'python -I -c "import runpy; sys.argv=[\'hermes\', \'gateway\', \'run\']"'
+    srv_cmd = 'python -I -c "import runpy; sys.argv=[\'hermes\', \'serve\']"'
+    assert contract._role_for_cmdline(gw_cmd) == "gateway"
+    assert contract._role_for_cmdline(srv_cmd) == "serve"
+    assert contract._is_doctor_or_probe_cmdline(gw_cmd) is False
+    assert contract._is_doctor_or_probe_cmdline("python -m v3core.cli doctor --runtime") is True
+    assert contract._is_doctor_or_probe_cmdline("python -c \"print('__PROBE_JSON__')\"") is True
+
+
+def _make_fake_psutil_tree(nodes: dict[int, dict]):
+    class _FakeProc:
+        def __init__(self, pid: int):
+            self.pid = pid
+            self._d = nodes[pid]
+            self.info = {
+                "pid": pid,
+                "ppid": self._d.get("ppid", 1),
+                "name": self._d.get("name", ""),
+                "cmdline": list(self._d.get("cmdline", [])),
+                "create_time": 1_700_000_000.0,
+                "exe": self._d.get("exe"),
+            }
+
+        def name(self):
+            return self._d.get("name", "")
+
+        def exe(self):
+            return self._d.get("exe")
+
+        def cmdline(self):
+            return list(self._d.get("cmdline", []))
+
+        def environ(self):
+            return dict(self._d.get("env", {}))
+
+        def cwd(self):
+            return self._d.get("cwd")
+
+        def children(self, recursive=False):
+            assert recursive is False
+            return [_FakeProc(cpid) for cpid in self._d.get("children", [])]
+
+    class _FakePsutil:
+        @staticmethod
+        def Process(pid: int):
+            return _FakeProc(pid)
+
+    return _FakePsutil()
+
+
+def test_discover_child_python_processes_keeps_runpy_worker_and_ignores_tool_subprocesses(monkeypatch):
+    from v3core.runtime_integrity import contract
+
+    tree = {
+        7684: {"name": "python.exe", "exe": sys.executable, "children": [3924, 9002]},
+        3924: {
+            "ppid": 7684,
+            "name": "python.exe",
+            "exe": sys.executable,
+            "cmdline": ["python", "-I", "-c", "import runpy; sys.argv=['hermes', 'gateway', 'run']"],
+            "children": [13064, 9001],
+        },
+        13064: {
+            "ppid": 3924,
+            "name": "python.exe",
+            "exe": sys.executable,
+            "cmdline": ["python", "-c", "print('tool')"],
+            "children": [],
+        },
+        9001: {"ppid": 3924, "name": "cmd.exe", "exe": "cmd.exe", "cmdline": ["cmd", "/c", "python"], "children": [17292]},
+        17292: {"ppid": 9001, "name": "python.exe", "exe": sys.executable, "cmdline": ["python", "script.py"], "children": []},
+        9002: {"ppid": 7684, "name": "powershell.exe", "exe": "powershell.exe", "cmdline": ["powershell"], "children": [17293]},
+        17293: {"ppid": 9002, "name": "python.exe", "exe": sys.executable, "cmdline": ["python", "other.py"], "children": []},
+    }
+    monkeypatch.setattr(contract, "psutil", _make_fake_psutil_tree(tree))
+    found = contract._discover_child_python_processes(7684, role="gateway", exclude_pids={7684}, degraded=[])
+    assert [p.pid for p in found] == [3924]
+
+
+def test_discover_child_python_processes_traverses_non_shell_shim_and_stops_at_worker(monkeypatch):
+    from v3core.runtime_integrity import contract
+
+    tree = {
+        4400: {"name": "hermes.exe", "exe": None, "children": [4401]},
+        4401: {"ppid": 4400, "name": "uv.exe", "exe": "uv.exe", "cmdline": ["uv", "run", "hermes"], "children": [4402]},
+        4402: {
+            "ppid": 4401,
+            "name": "python.exe",
+            "exe": sys.executable,
+            "cmdline": ["python", "-I", "-c", "import runpy; sys.argv=['hermes', 'gateway', 'run']"],
+            "children": [4403],
+        },
+        4403: {"ppid": 4402, "name": "python.exe", "exe": sys.executable, "cmdline": ["python", "tool.py"], "children": []},
+    }
+    monkeypatch.setattr(contract, "psutil", _make_fake_psutil_tree(tree))
+    found = contract._discover_child_python_processes(4400, role="gateway", exclude_pids={4400}, degraded=[])
+    assert [p.pid for p in found] == [4402]
