@@ -888,6 +888,7 @@ def test_qa_snapshot_incremental_term_cache_matches_nested_across_delta_append()
 
 
 def test_recall_pool_parallel_vector_and_yin_notes_overlap_and_writer_reserve(monkeypatch):
+    import time
     from v3core import recall_pool as rp
     from v3core.pg_pool import PgPool
     from v3core.recall_telemetry import RecallLatencyTracker

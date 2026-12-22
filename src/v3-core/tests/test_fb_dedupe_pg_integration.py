@@ -230,6 +230,7 @@ def test_pg16_search_effective_union_pushdown_and_observation_recent_days_cte():
         # 1. search_effective pushed-down UNION ALL returns top-3 ordered by cosine DESC
         eff = pg.search_effective([1.0] + [0.0] * 1023, limit=3)
         assert len(eff) == 3
+        assert any(h["source_id"] == f"{sid}-y1" for h in eff)
         assert all(eff[i]["cosine"] >= eff[i + 1]["cosine"] for i in range(len(eff) - 1))
 
         # 2. recent_days CTE on observation_notes picks newest 3 dates and best per date
