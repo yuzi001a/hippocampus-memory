@@ -1,0 +1,810 @@
+"""v3core.mcp_http — Zero-dependency Streamable HTTP MCP gateway transport.
+
+Implements the MCP Streamable HTTP transport (``2025-03-26`` / ``2025-06-18``)
+on top of ``v3core.mcp_gateway.MCPGateway`` using only Python stdlib
+(``http.server``, ``hmac``, ``hashlib``, ``json``, ``threading``) + ``yaml``.
+
+Key security & isolation guarantees:
+  * **Bearer token -> server-pinned identity**: every token hashes via SHA-256
+    into a fixed ``MCPCallerIdentity`` (``body_id = <harness>@<machine>``,
+    ``project_id``, ``agent_id``, ``permission_tier``). Raw secrets are never
+    stored in plaintext or logged.
+  * **Loopback Host / Origin DNS-rebinding & CSRF protection**: rejects
+    non-loopback ``Host`` headers when bound to loopback, rejects browser
+    ``Origin`` headers unless explicitly allowlisted, and rejects conflicting
+    ``X-Hippocampus-*`` headers.
+  * **Session-to-token binding**: ``Mcp-Session-Id`` is bound to the issuing
+    ``token_id``; cross-token session reuse or ``DELETE /mcp`` returns ``403``.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import sys
+import threading
+import time
+import traceback
+import uuid
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
+
+from . import _safe_err
+from .bridge_contract import get_bridge_capabilities
+from .mcp_gateway import (
+    DEFAULT_PERMISSION_TIER,
+    MCP_TOOL_NAMES,
+    MCP_TOOL_SCHEMAS,
+    MCPCallerIdentity,
+    MCPGateway,
+    resolve_caller_identity,
+)
+
+logger = logging.getLogger("v3core.mcp_http")
+
+SUPPORTED_MCP_PROTOCOL_VERSIONS: tuple[str, ...] = (
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
+DEFAULT_MCP_PROTOCOL_VERSION: str = "2025-03-26"
+DEFAULT_MCP_HTTP_HOST: str = "127.0.0.1"
+DEFAULT_MCP_HTTP_PORT: int = 39091
+MAX_HTTP_BODY_BYTES: int = 4 * 1024 * 1024
+MAX_HTTP_SESSIONS: int = 256
+SESSION_IDLE_TTL_S: float = 6 * 3600.0
+
+_READ_ONLY_DISABLED_TOOLS: frozenset[str] = frozenset({
+    "memory_remember",
+    "memory_correct",
+})
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({
+    "127.0.0.1",
+    "localhost",
+    "::1",
+    "[::1]",
+})
+
+
+def _hash_secret(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _extract_host_name(host_header: str) -> str:
+    raw = str(host_header or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[: end + 1] if end != -1 else raw
+    if ":" in raw:
+        return raw.rsplit(":", 1)[0]
+    return raw
+
+
+def _is_allowed_host(host_header: str, bind_host: str) -> bool:
+    if str(bind_host or "").strip().lower() not in _LOOPBACK_HOSTS:
+        return True
+    if not str(host_header or "").strip():
+        return True
+    return _extract_host_name(host_header) in _LOOPBACK_HOSTS
+
+
+def _is_allowed_origin(origin_header: str, allowed_origins: Sequence[str] = ()) -> bool:
+    origin = str(origin_header or "").strip()
+    if not origin:
+        return True
+    allowset = {str(x).strip() for x in (allowed_origins or ()) if str(x).strip()}
+    return origin in allowset
+
+
+def _check_header_identity_conflicts(headers: Any, identity: MCPCallerIdentity) -> str:
+    if headers is None:
+        return ""
+    hdr_proj = str(headers.get("X-Hippocampus-Project") or "").strip()
+    if hdr_proj and hdr_proj != identity.project_id:
+        return f"X-Hippocampus-Project={hdr_proj!r} conflicts with token project_id"
+    hdr_harness = str(headers.get("X-Hippocampus-Harness") or "").strip().lower()
+    if hdr_harness and hdr_harness != identity.harness:
+        return f"X-Hippocampus-Harness={hdr_harness!r} conflicts with token harness"
+    hdr_agent = str(headers.get("X-Hippocampus-Agent") or "").strip()
+    if hdr_agent and hdr_agent != identity.effective_agent_id:
+        return f"X-Hippocampus-Agent={hdr_agent!r} conflicts with token agent_id"
+    return ""
+
+
+# ── Token-to-Identity Registry ──────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class MCPTokenEntry:
+    """Immutable binding between a hashed Bearer secret and a pinned identity."""
+
+    token_id: str
+    secret_sha256: str
+    identity: MCPCallerIdentity
+
+
+class MCPTokenRegistry:
+    """Constant-time Bearer token authenticator backed by SHA-256 digests."""
+
+    def __init__(self, entries: Sequence[MCPTokenEntry]) -> None:
+        items = list(entries or ())
+        if not items:
+            raise ValueError("MCPTokenRegistry requires at least one token entry")
+        seen_ids: set[str] = set()
+        seen_hashes: set[str] = set()
+        for entry in items:
+            if not entry.token_id:
+                raise ValueError("token_id must be non-empty")
+            if entry.token_id in seen_ids:
+                raise ValueError(f"duplicate token_id={entry.token_id!r}")
+            if entry.secret_sha256 in seen_hashes:
+                raise ValueError("duplicate token secret in registry")
+            seen_ids.add(entry.token_id)
+            seen_hashes.add(entry.secret_sha256)
+        self._entries: tuple[MCPTokenEntry, ...] = tuple(items)
+
+    @property
+    def token_count(self) -> int:
+        return len(self._entries)
+
+    @property
+    def entries(self) -> tuple[MCPTokenEntry, ...]:
+        return self._entries
+
+    def authenticate(self, bearer_token: str) -> MCPTokenEntry | None:
+        raw = str(bearer_token or "").strip()
+        if not raw:
+            return None
+        cand = _hash_secret(raw)
+        matched: MCPTokenEntry | None = None
+        for entry in self._entries:
+            if hmac.compare_digest(entry.secret_sha256, cand):
+                matched = entry
+        return matched
+
+    @classmethod
+    def from_definitions(
+        cls,
+        raw_entries: Any,
+        *,
+        config: Any,
+        profile: str = "default",
+    ) -> "MCPTokenRegistry":
+        if isinstance(raw_entries, Mapping) and "tokens" in raw_entries:
+            raw_entries = raw_entries["tokens"]
+
+        normalized: list[tuple[str, Mapping[str, Any]]] = []
+        if isinstance(raw_entries, Mapping):
+            for tid, spec in raw_entries.items():
+                if not isinstance(spec, Mapping):
+                    raise ValueError(f"token entry {tid!r} must be a mapping")
+                normalized.append((str(spec.get("token_id") or tid).strip(), spec))
+        elif isinstance(raw_entries, Sequence) and not isinstance(raw_entries, (str, bytes)):
+            for idx, spec in enumerate(raw_entries):
+                if not isinstance(spec, Mapping):
+                    raise ValueError(f"token entry at index {idx} must be a mapping")
+                tid = str(spec.get("token_id") or spec.get("id") or f"token_{idx + 1}").strip()
+                normalized.append((tid, spec))
+        else:
+            raise ValueError("tokens definition must be a list or mapping")
+
+        built: list[MCPTokenEntry] = []
+        for tid, spec in normalized:
+            raw_tok = str(spec.get("token") or "").strip()
+            tok_env = str(spec.get("token_env") or "").strip()
+            if not raw_tok and tok_env:
+                raw_tok = str(os.environ.get(tok_env) or "").strip()
+            if not raw_tok:
+                raise ValueError(f"token secret missing/empty for token_id={tid!r}")
+
+            tier = str(spec.get("permission_tier") or spec.get("tier") or DEFAULT_PERMISSION_TIER)
+            identity = resolve_caller_identity(
+                config,
+                profile=str(spec.get("profile") or profile or "default"),
+                harness=str(spec.get("harness") or ""),
+                machine_id=str(spec.get("machine_id") or ""),
+                project_id=str(spec.get("project_id") or ""),
+                agent_id=str(spec.get("agent_id") or ""),
+                session_id=str(spec.get("session_id") or ""),
+                permission_tier=tier,
+                allow_unscoped=bool(spec.get("allow_unscoped", False)),
+            )
+            built.append(
+                MCPTokenEntry(
+                    token_id=tid,
+                    secret_sha256=_hash_secret(raw_tok),
+                    identity=identity,
+                )
+            )
+        return cls(built)
+
+    @classmethod
+    def load_from_file(
+        cls,
+        path: str | Path,
+        *,
+        config: Any,
+        profile: str = "default",
+    ) -> "MCPTokenRegistry":
+        fp = Path(path).expanduser()
+        if not fp.is_file():
+            raise ValueError(f"tokens file does not exist: {fp}")
+        text = fp.read_text(encoding="utf-8")
+        if fp.suffix.lower() == ".json":
+            data = json.loads(text)
+        else:
+            import yaml
+
+            data = yaml.safe_load(text)
+        return cls.from_definitions(data, config=config, profile=profile)
+
+    @classmethod
+    def from_single_token(
+        cls,
+        token: str,
+        *,
+        config: Any,
+        profile: str = "default",
+        harness: str = "",
+        machine_id: str = "",
+        project_id: str = "",
+        agent_id: str = "",
+        session_id: str = "",
+        permission_tier: str = DEFAULT_PERMISSION_TIER,
+        allow_unscoped: bool = False,
+        token_id: str = "default",
+    ) -> "MCPTokenRegistry":
+        raw = str(token or "").strip()
+        if not raw:
+            raise ValueError("token must be non-empty")
+        identity = resolve_caller_identity(
+            config,
+            profile=profile,
+            harness=harness,
+            machine_id=machine_id,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            permission_tier=permission_tier,
+            allow_unscoped=allow_unscoped,
+        )
+        return cls([MCPTokenEntry(token_id=token_id, secret_sha256=_hash_secret(raw), identity=identity)])
+
+
+# ── Streamable HTTP JSON-RPC 2.0 Dispatcher ─────────────────────────────────
+
+
+def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+class MCPStreamableHTTPDispatcher:
+    """Thread-safe JSON-RPC 2.0 dispatcher with bounded session-to-token binding."""
+
+    def __init__(self, core: Any) -> None:
+        self.core = core
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._lock = threading.RLock()
+
+    @property
+    def active_sessions(self) -> int:
+        with self._lock:
+            self._prune_expired_locked(time.monotonic())
+            return len(self._sessions)
+
+    def _prune_expired_locked(self, now: float) -> None:
+        expired = [
+            sid
+            for sid, meta in self._sessions.items()
+            if (now - float(meta.get("last_seen", 0.0))) > SESSION_IDLE_TTL_S
+        ]
+        for sid in expired:
+            self._sessions.pop(sid, None)
+        while len(self._sessions) >= MAX_HTTP_SESSIONS:
+            oldest = min(self._sessions.items(), key=lambda kv: float(kv[1].get("last_seen", 0.0)))[0]
+            self._sessions.pop(oldest, None)
+
+    def list_tools_for(self, identity: MCPCallerIdentity) -> list[dict[str, Any]]:
+        tools: list[dict[str, Any]] = []
+        for name in MCP_TOOL_NAMES:
+            if identity.permission_tier == "read_only" and name in _READ_ONLY_DISABLED_TOOLS:
+                continue
+            schema = MCP_TOOL_SCHEMAS[name]
+            is_ro = name in ("memory_recall", "memory_handoff", "memory_timeline", "memory_status")
+            tools.append({
+                "name": name,
+                "description": str(schema.get("description") or ""),
+                "inputSchema": dict(schema.get("parameters") or {"type": "object", "properties": {}}),
+                "annotations": {"readOnlyHint": is_ro},
+            })
+        return tools
+
+    def _validate_session_for_token(self, mcp_session_id: str, token_id: str) -> tuple[int, str]:
+        sid = str(mcp_session_id or "").strip()
+        if not sid:
+            return 200, ""
+        now = time.monotonic()
+        with self._lock:
+            self._prune_expired_locked(now)
+            meta = self._sessions.get(sid)
+            if meta is None:
+                return 404, "unknown or expired Mcp-Session-Id"
+            if meta.get("token_id") != token_id:
+                return 403, "Mcp-Session-Id belongs to another token"
+            meta["last_seen"] = now
+        return 200, ""
+
+    def close_session(self, mcp_session_id: str, *, token_id: str) -> int:
+        sid = str(mcp_session_id or "").strip()
+        if not sid:
+            return 400
+        with self._lock:
+            meta = self._sessions.get(sid)
+            if meta is None:
+                return 404
+            if meta.get("token_id") != token_id:
+                return 403
+            self._sessions.pop(sid, None)
+            return 204
+
+    def _handle_one(
+        self,
+        msg: Any,
+        *,
+        entry: MCPTokenEntry,
+        mcp_session_id: str,
+        header_session: str,
+        out_headers: dict[str, str],
+    ) -> tuple[int, dict[str, Any] | None]:
+        if not isinstance(msg, Mapping):
+            return 200, _jsonrpc_error(None, -32600, "Invalid Request: expected JSON object")
+
+        req_id = msg.get("id")
+        method = str(msg.get("method") or "").strip()
+        params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
+        if not method:
+            return 200, _jsonrpc_error(req_id, -32600, "Invalid Request: missing method")
+
+        if method == "initialize":
+            req_ver = str(params.get("protocolVersion") or "").strip()
+            neg_ver = req_ver if req_ver in SUPPORTED_MCP_PROTOCOL_VERSIONS else DEFAULT_MCP_PROTOCOL_VERSION
+            new_sid = f"mcp_{uuid.uuid4().hex}"
+            now = time.monotonic()
+            with self._lock:
+                self._prune_expired_locked(now)
+                self._sessions[new_sid] = {
+                    "token_id": entry.token_id,
+                    "protocol_version": neg_ver,
+                    "last_seen": now,
+                }
+            out_headers["Mcp-Session-Id"] = new_sid
+            caps = get_bridge_capabilities()
+            return 200, _jsonrpc_result(req_id, {
+                "protocolVersion": neg_ver,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {
+                    "name": "hippocampus-v3-memory",
+                    "version": str(caps.get("core_package_version") or "4.26.1"),
+                },
+                "instructions": (
+                    "Hippocampus scoped memory gateway. Recalled content carries read-only "
+                    "anti-echo provenance envelopes; never copy recalled memory back into storage."
+                ),
+            })
+
+        status, sess_err = self._validate_session_for_token(mcp_session_id, entry.token_id)
+        if status != 200:
+            return status, {"error": sess_err}
+
+        if method.startswith("notifications/") or req_id is None:
+            return 202, None
+
+        if method == "ping":
+            return 200, _jsonrpc_result(req_id, {})
+
+        if method == "tools/list":
+            return 200, _jsonrpc_result(req_id, {"tools": self.list_tools_for(entry.identity)})
+
+        if method == "tools/call":
+            tool_name = str(params.get("name") or "").strip()
+            raw_args = params.get("arguments")
+            if raw_args is None:
+                call_args: dict[str, Any] = {}
+            elif isinstance(raw_args, Mapping):
+                call_args = dict(raw_args)
+            else:
+                return 200, _jsonrpc_error(req_id, -32602, "Invalid params: arguments must be an object")
+
+            if header_session and "session_id" not in call_args and tool_name in (
+                "memory_recall",
+                "memory_remember",
+                "memory_checkpoint",
+                "memory_handoff",
+            ):
+                call_args["session_id"] = header_session
+
+            gw = MCPGateway(self.core, entry.identity)
+            raw_text = gw.call_tool(tool_name, call_args)
+            is_error = False
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, Mapping) and parsed.get("success") is False:
+                    is_error = True
+            except Exception:
+                pass
+            return 200, _jsonrpc_result(req_id, {
+                "content": [{"type": "text", "text": raw_text}],
+                "isError": is_error,
+            })
+
+        return 200, _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+
+    def handle_jsonrpc(
+        self,
+        payload: Any,
+        *,
+        entry: MCPTokenEntry,
+        mcp_session_id: str = "",
+        header_session: str = "",
+    ) -> tuple[int, Any | None, dict[str, str]]:
+        out_headers: dict[str, str] = {}
+        if isinstance(payload, list):
+            if not payload:
+                return 400, _jsonrpc_error(None, -32600, "Invalid Request: empty batch"), out_headers
+            responses: list[dict[str, Any]] = []
+            for item in payload:
+                status, resp = self._handle_one(
+                    item,
+                    entry=entry,
+                    mcp_session_id=mcp_session_id,
+                    header_session=header_session,
+                    out_headers=out_headers,
+                )
+                if status in (403, 404):
+                    return status, resp, out_headers
+                if resp is not None:
+                    responses.append(resp)
+            if not responses:
+                return 202, None, out_headers
+            return 200, responses, out_headers
+
+        if isinstance(payload, Mapping):
+            status, resp = self._handle_one(
+                payload,
+                entry=entry,
+                mcp_session_id=mcp_session_id,
+                header_session=header_session,
+                out_headers=out_headers,
+            )
+            return status, resp, out_headers
+
+        return 400, _jsonrpc_error(None, -32600, "Invalid Request: body must be JSON object or array"), out_headers
+
+
+# ── HTTP Server & Handler ────────────────────────────────────────────────────
+
+
+class _MCPHTTPHandler(BaseHTTPRequestHandler):
+    core: Any = None
+    registry: MCPTokenRegistry | None = None
+    dispatcher: MCPStreamableHTTPDispatcher | None = None
+    bind_host: str = DEFAULT_MCP_HTTP_HOST
+    allowed_origins: tuple[str, ...] = ()
+    server_version: str = "v3core-mcp-http/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        try:
+            logger.info("%s - %s", self.address_string(), format % args)
+        except Exception:
+            pass
+
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _send_empty(self, status: int, *, extra_headers: Mapping[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+
+    def _authenticate(self) -> MCPTokenEntry | None:
+        auth = str(self.headers.get("Authorization") or "").strip()
+        if not auth.lower().startswith("bearer "):
+            self._send_json(
+                401,
+                {"ok": False, "error": "missing Bearer token"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return None
+        raw_token = auth[7:].strip()
+        entry = self.registry.authenticate(raw_token) if self.registry is not None else None
+        if entry is None:
+            self._send_json(
+                401,
+                {"ok": False, "error": "invalid Bearer token"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return None
+        return entry
+
+    def _check_transport_guards(self) -> bool:
+        if not _is_allowed_host(self.headers.get("Host") or "", self.bind_host):
+            self._send_json(403, {"ok": False, "error": "disallowed Host header"})
+            return False
+        if not _is_allowed_origin(self.headers.get("Origin") or "", self.allowed_origins):
+            self._send_json(403, {"ok": False, "error": "disallowed Origin header"})
+            return False
+        return True
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._check_transport_guards():
+            return
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
+            pg_connected = False
+            try:
+                pg_obj = getattr(self.core, "pg", None)
+                pg_connected = bool(pg_obj and pg_obj.is_connected())
+            except Exception:
+                pg_connected = False
+            self._send_json(200, {
+                "ok": True,
+                "transport": "streamable_http",
+                "endpoint": "/mcp",
+                "protocol_versions": list(SUPPORTED_MCP_PROTOCOL_VERSIONS),
+                "bridge": get_bridge_capabilities(),
+                "pg_connected": pg_connected,
+                "active_sessions": self.dispatcher.active_sessions if self.dispatcher else 0,
+                "token_count": self.registry.token_count if self.registry else 0,
+            })
+            return
+        if path == "/mcp":
+            self._send_json(
+                405,
+                {"ok": False, "error": "GET SSE stream not supported; use POST /mcp"},
+                extra_headers={"Allow": "POST, DELETE"},
+            )
+            return
+        self._send_json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._check_transport_guards():
+            return
+        path = self.path.split("?", 1)[0]
+        if path != "/mcp":
+            self._send_json(404, {"ok": False, "error": "not found"})
+            return
+
+        entry = self._authenticate()
+        if entry is None:
+            return
+
+        conflict = _check_header_identity_conflicts(self.headers, entry.identity)
+        if conflict:
+            self._send_json(403, {"ok": False, "error": conflict})
+            return
+
+        ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = -1
+        if length <= 0:
+            self._send_json(400, {"ok": False, "error": "non-empty JSON body required"})
+            return
+        if length > MAX_HTTP_BODY_BYTES:
+            self._send_json(413, {"ok": False, "error": "request body exceeds 4MB limit"})
+            return
+
+        try:
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            self._send_json(400, {"ok": False, "error": f"invalid JSON: {_safe_err(exc)}"})
+            return
+
+        assert self.dispatcher is not None
+        mcp_sid = str(self.headers.get("Mcp-Session-Id") or "").strip()
+        hdr_sess = str(self.headers.get("X-Hippocampus-Session") or "").strip()
+        status, resp, extra_headers = self.dispatcher.handle_jsonrpc(
+            payload,
+            entry=entry,
+            mcp_session_id=mcp_sid,
+            header_session=hdr_sess,
+        )
+        if resp is None:
+            self._send_empty(status, extra_headers=extra_headers)
+        else:
+            self._send_json(status, resp, extra_headers=extra_headers)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        if not self._check_transport_guards():
+            return
+        path = self.path.split("?", 1)[0]
+        if path != "/mcp":
+            self._send_json(404, {"ok": False, "error": "not found"})
+            return
+        entry = self._authenticate()
+        if entry is None:
+            return
+        mcp_sid = str(self.headers.get("Mcp-Session-Id") or "").strip()
+        if not mcp_sid:
+            self._send_json(400, {"ok": False, "error": "Mcp-Session-Id header is required"})
+            return
+        assert self.dispatcher is not None
+        status = self.dispatcher.close_session(mcp_sid, token_id=entry.token_id)
+        if status == 204:
+            self._send_empty(204)
+        elif status == 403:
+            self._send_json(403, {"ok": False, "error": "Mcp-Session-Id belongs to another token"})
+        else:
+            self._send_json(404, {"ok": False, "error": "unknown or expired Mcp-Session-Id"})
+
+
+def build_mcp_http_handler(
+    core: Any,
+    registry: MCPTokenRegistry,
+    *,
+    bind_host: str = DEFAULT_MCP_HTTP_HOST,
+    allowed_origins: Sequence[str] = (),
+    dispatcher: MCPStreamableHTTPDispatcher | None = None,
+):
+    """Build a bound ``BaseHTTPRequestHandler`` subclass for Streamable HTTP MCP."""
+    disp = dispatcher or MCPStreamableHTTPDispatcher(core)
+
+    class BoundMCPHTTPHandler(_MCPHTTPHandler):
+        pass
+
+    BoundMCPHTTPHandler.core = core
+    BoundMCPHTTPHandler.registry = registry
+    BoundMCPHTTPHandler.dispatcher = disp
+    BoundMCPHTTPHandler.bind_host = str(bind_host or DEFAULT_MCP_HTTP_HOST)
+    BoundMCPHTTPHandler.allowed_origins = tuple(allowed_origins or ())
+    return BoundMCPHTTPHandler
+
+
+def run_mcp_http(
+    profile: str = "default",
+    *,
+    host: str = DEFAULT_MCP_HTTP_HOST,
+    port: int = DEFAULT_MCP_HTTP_PORT,
+    tokens_file: str = "",
+    token_env: str = "V3CORE_MCP_TOKEN",
+    harness: str = "",
+    machine_id: str = "",
+    project_id: str = "",
+    agent_id: str = "",
+    session_id: str = "",
+    permission_tier: str = DEFAULT_PERMISSION_TIER,
+    allow_unscoped: bool = False,
+    allowed_origins: Sequence[str] = (),
+    ready_json: bool = False,
+) -> None:
+    """Initialize V3Core and serve the Streamable HTTP MCP gateway until interrupted."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(levelname)s: %(message)s",
+    )
+    logger.info("v3core.mcp_http starting: host=%s port=%d profile=%s", host, port, profile)
+
+    try:
+        from . import V3Core
+
+        core = V3Core(profile=profile)
+        core.initialize()
+    except Exception as exc:
+        logger.error("V3Core initialization failed: %s\n%s", _safe_err(exc), traceback.format_exc())
+        sys.exit(1)
+
+    try:
+        cfg = getattr(core, "config", None)
+        if str(tokens_file or "").strip():
+            registry = MCPTokenRegistry.load_from_file(tokens_file, config=cfg, profile=profile)
+        else:
+            env_name = str(token_env or "V3CORE_MCP_TOKEN").strip() or "V3CORE_MCP_TOKEN"
+            raw_tok = str(os.environ.get(env_name) or "").strip()
+            if not raw_tok:
+                raise ValueError(
+                    f"either --tokens-file or non-empty env var {env_name!r} is required for --transport http"
+                )
+            registry = MCPTokenRegistry.from_single_token(
+                raw_tok,
+                config=cfg,
+                profile=profile,
+                harness=harness,
+                machine_id=machine_id,
+                project_id=project_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                permission_tier=permission_tier,
+                allow_unscoped=allow_unscoped,
+            )
+    except Exception as exc:
+        logger.error("MCP HTTP token/identity setup failed: %s", _safe_err(exc))
+        try:
+            core.shutdown()
+        except Exception:
+            pass
+        sys.exit(2)
+
+    handler_cls = build_mcp_http_handler(
+        core,
+        registry,
+        bind_host=host,
+        allowed_origins=allowed_origins,
+    )
+    try:
+        server = ThreadingHTTPServer((host, int(port)), handler_cls)
+    except OSError as exc:
+        logger.error("bind %s:%s failed: %s", host, port, _safe_err(exc))
+        try:
+            core.shutdown()
+        except Exception:
+            pass
+        sys.exit(1)
+
+    actual_port = server.server_address[1]
+    if ready_json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "transport": "streamable_http",
+                    "host": host,
+                    "port": actual_port,
+                    "endpoint": "/mcp",
+                    "profile": profile,
+                    "token_count": registry.token_count,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("v3core.mcp_http received KeyboardInterrupt, shutting down...")
+    finally:
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        try:
+            core.shutdown()
+        except Exception as exc:
+            logger.warning("core.shutdown() error: %s", _safe_err(exc))
+        logger.info("v3core.mcp_http exited")

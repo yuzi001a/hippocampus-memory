@@ -1,6 +1,6 @@
 # Current status
 
-_Last updated: 2026-12-07_
+_Last updated: 2026-12-23_
 
 This page is the maintained public snapshot of what Hippocampus currently supports. It intentionally separates **current product capability** from older milestone/evidence documents retained in the repository.
 
@@ -136,6 +136,14 @@ The host-adapter milestone is complete enough to stop making integrations the de
 - **Phase 5B (`v4.9.0`) — Claim-Aware Structured Topic Recall & Quantitative Eval**:
   - **Claim-Aware Recall (`v3core.claim_recall`)**: selects top relevant `status='active'` claims from `public.topic_claims` + `topic_claim_evidence` with `effective_at` & `#qa_id` lineage (`prefetch.claim_aware_topic_recall`, default `true`), eliminating superseded-claim leakage from bloated dossiers.
   - **Quantitative A/B Benchmark & PG16 E2E**: added `eval.locomo_recall_v2.benchmark_v490` and closed PG16 integration coverage for multi-version `explicit_memories` M04-2 interval reads, M03 Topic V2 invalidation propagation, and `correct_claim + effective_at` timelines.
+- **M1–M5 & Evidence Selection (`v4.21`–`v4.24.2`)**:
+  - **M1–M5 Foundation**: provenance audit & `m1_scope_attribution` schema, M2 bounded evidence selection (`rerank_window` + `source_dedupe` active in production), M3 revision/temporal continuity, M4 cross-host `TaskHandoff`, and M5 scale/recovery verification.
+  - **Recall Latency & Runtime Integrity**: vector/snapshot latency optimization, timeout fallback to base layers (`identity` / `situation` / `checkpoint`), and bounded parent-child launcher verification in `hippocampus doctor --runtime`.
+- **Scoped Rollout & Zero-Leak Isolation (`v4.25.0`–`v4.25.1`)**:
+  - Scoped `build_memory_context` session continuity, IVFFLAT-safe `WITH scoped_candidates AS MATERIALIZED (...)` pre-filtering, `hippocampus doctor --scope`, and strict `4.25.1` isolation keeping legacy unscoped `explicit_memories` owned by `default` (never implicitly inherited as `global` by scoped callers).
+- **Universal Scoped MCP Gateway (`v4.26.0`–`v4.26.1`)**:
+  - **Focused 7-Tool Kernel (`v4.26.0`)**: `v3core.mcp_gateway` exposes `memory_recall`, `memory_remember`, `memory_correct`, `memory_checkpoint`, `memory_handoff`, `memory_timeline`, and `memory_status` with server-pinned `body_id`/`project_id`/`permission_tier` (`read_only` / `scoped_write` / `full`) and anti-echo provenance envelopes.
+  - **Streamable HTTP Transport (`v4.26.1`)**: `v3core.mcp_http` adds zero-dependency Streamable HTTP (`POST /mcp`, `DELETE /mcp`, `GET /health`) with SHA-256 Bearer token-to-identity binding, `Mcp-Session-Id` ownership enforcement, and Host/Origin CSRF protection so multiple hosts share one `V3Core` + `PgPool`.
 
 **Next milestone:**
 

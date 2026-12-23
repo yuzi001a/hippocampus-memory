@@ -242,9 +242,22 @@ def main():
     migrate_p = sub.add_parser("migrate", help="从 yjby 迁移数据")
     migrate_p.add_argument("source", help="源目录 (如 ~/柚Deep/yjby)")
     migrate_p.add_argument("target", nargs="?", default=None, help="目标目录 (默认 ~/.v3-core/profiles/<profile>); 实际默认由 config.yaml basePath 决定")
-    mcp_p = sub.add_parser("mcp", help="MCP server 模式 (stdio) — 让外部进程通过 MCP 协议调用 v3 记忆能力")
+    mcp_p = sub.add_parser("mcp", help="MCP server 模式 (stdio / Streamable HTTP) — 让外部进程通过 MCP 协议调用 v3 记忆能力")
     mcp_p.add_argument("--profile", default=os.environ.get("V3CORE_MCP_PROFILE", "default"),
                        help="V3Core profile (默认 default 或 V3CORE_MCP_PROFILE)")
+    mcp_p.add_argument("--transport", choices=["stdio", "http"],
+                       default=os.environ.get("V3CORE_MCP_TRANSPORT", "stdio"),
+                       help="传输模式: stdio (默认) 或 http (Streamable HTTP)")
+    mcp_p.add_argument("--host", default=os.environ.get("V3CORE_MCP_HOST", "127.0.0.1"),
+                       help="Streamable HTTP 监听地址 (默认 127.0.0.1)")
+    mcp_p.add_argument("--port", type=int, default=int(os.environ.get("V3CORE_MCP_PORT", "39091")),
+                       help="Streamable HTTP 监听端口 (默认 39091)")
+    mcp_p.add_argument("--tokens-file", default=os.environ.get("V3CORE_MCP_TOKENS_FILE", ""),
+                       help="Streamable HTTP 多 token 身份映射文件 (JSON/YAML)")
+    mcp_p.add_argument("--token-env", default=os.environ.get("V3CORE_MCP_TOKEN_ENV", "V3CORE_MCP_TOKEN"),
+                       help="Streamable HTTP 单 token 环境变量名 (默认 V3CORE_MCP_TOKEN)")
+    mcp_p.add_argument("--ready-json", action="store_true",
+                       help="Streamable HTTP 绑定成功后打印一行确定性 ready JSON (含实际端口)")
     mcp_p.add_argument("--harness", default=os.environ.get("V3CORE_MCP_HARNESS", ""),
                        help="服务端锁定宿主标识 (如 codex/claude-code/antigravity/cursor)")
     mcp_p.add_argument("--machine", default=os.environ.get("V3CORE_MCP_MACHINE", ""),
@@ -319,18 +332,36 @@ def main():
     elif args.command == "migrate":
         sys.exit(_do_migrate(args.source, args.target))
     elif args.command == "mcp":
-        from .mcp_server import run_mcp
-        run_mcp(
-            profile=args.profile,
-            harness=args.harness,
-            machine_id=args.machine,
-            project_id=args.project,
-            agent_id=args.agent,
-            session_id=args.session,
-            permission_tier=args.tier,
-            allow_unscoped=bool(args.allow_unscoped),
-            legacy_tools=bool(args.legacy_tools),
-        )
+        if getattr(args, "transport", "stdio") == "http":
+            from .mcp_http import run_mcp_http
+            run_mcp_http(
+                profile=args.profile,
+                host=args.host,
+                port=args.port,
+                tokens_file=args.tokens_file,
+                token_env=args.token_env,
+                harness=args.harness,
+                machine_id=args.machine,
+                project_id=args.project,
+                agent_id=args.agent,
+                session_id=args.session,
+                permission_tier=args.tier,
+                allow_unscoped=bool(args.allow_unscoped),
+                ready_json=bool(args.ready_json),
+            )
+        else:
+            from .mcp_server import run_mcp
+            run_mcp(
+                profile=args.profile,
+                harness=args.harness,
+                machine_id=args.machine,
+                project_id=args.project,
+                agent_id=args.agent,
+                session_id=args.session,
+                permission_tier=args.tier,
+                allow_unscoped=bool(args.allow_unscoped),
+                legacy_tools=bool(args.legacy_tools),
+            )
     elif args.command == "serve":
         from .serve import serve
         serve(host=args.host, port=args.port, profile=args.profile,
