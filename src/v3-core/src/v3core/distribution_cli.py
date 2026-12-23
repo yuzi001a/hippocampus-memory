@@ -2865,6 +2865,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --runtime: fingerprint every package file instead of the critical set.",
     )
+    doctor.add_argument(
+        "--scope",
+        action="store_true",
+        help="Read-only multi-profile scope & M1 rollout readiness audit across ~/.v3-core/profiles.",
+    )
+    doctor.add_argument(
+        "--profiles-dir",
+        default=None,
+        help="With --scope: override the profiles directory (defaults to ~/.v3-core/profiles).",
+    )
 
     return parser
 
@@ -3269,10 +3279,159 @@ def _render_runtime_human(payload: dict) -> None:
     print("\n".join(out))
 
 
+def cmd_doctor_scope(args) -> int:
+    """Read-only multi-profile scope & M1 rollout readiness check."""
+    import yaml  # type: ignore
+
+    from v3core.config_model import resolve_scoped_qa_recall
+    from v3core.memory_scope import ReadContext, has_table_scope_columns, normalize_rerank_scopes
+
+    raw_dir = getattr(args, "profiles_dir", None)
+    profiles_dir = Path(raw_dir).expanduser() if raw_dir else (Path.home() / ".v3-core" / "profiles")
+
+    profiles: list[dict[str, Any]] = []
+    pg_groups: dict[str, list[str]] = {}
+    all_warnings: list[str] = []
+    errors: list[str] = []
+
+    if profiles_dir.is_dir():
+        for pdir in sorted(profiles_dir.iterdir(), key=lambda p: p.name.lower()):
+            if not pdir.is_dir():
+                continue
+            cfg_path = pdir / "config.yaml"
+            if not cfg_path.is_file():
+                continue
+            try:
+                cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            except Exception as exc:
+                errors.append(f"{pdir.name}: failed to parse config.yaml: {_safe_repr(exc)}")
+                continue
+            if not isinstance(cfg, dict):
+                errors.append(f"{pdir.name}: config.yaml root is not a mapping")
+                continue
+
+            rc = ReadContext.from_config(cfg)
+            is_scoped = bool(rc.agent_id or rc.project_id)
+            body = cfg.get("body") if isinstance(cfg.get("body"), dict) else {}
+            default_scope = str(body.get("default_scope") or "global").strip().lower() or "global"
+            scoped_qa_recall = bool(resolve_scoped_qa_recall(cfg))
+
+            storage = cfg.get("storage") if isinstance(cfg.get("storage"), dict) else {}
+            pg_cfg = storage.get("pg") if isinstance(storage.get("pg"), dict) else None
+            pg_target = None
+            if pg_cfg:
+                host = str(pg_cfg.get("host") or "").strip()
+                port = pg_cfg.get("port") or 5432
+                db = str(pg_cfg.get("database") or pg_cfg.get("dbname") or "").strip()
+                if host or db:
+                    pg_target = f"{host}:{port}/{db}"
+                    pg_groups.setdefault(pg_target, []).append(pdir.name)
+
+            rerank_cfg = storage.get("rerank") if isinstance(storage.get("rerank"), dict) else {}
+            rerank_configured = bool(str(rerank_cfg.get("endpoint") or "").strip())
+            raw_allowed = rerank_cfg.get("allowed_scopes")
+            rerank_allowed = list(
+                normalize_rerank_scopes(raw_allowed if raw_allowed is not None else ("global",))
+            )
+            required_scopes = {
+                s for s, val in (("project", rc.project_id), ("agent", rc.agent_id)) if val
+            }
+            rerank_allowed_for_scope = (
+                None
+                if not rerank_configured
+                else (True if not is_scoped else required_scopes.issubset(set(rerank_allowed)))
+            )
+
+            pw: list[str] = []
+            if is_scoped and not scoped_qa_recall:
+                pw.append("scoped_qa_recall_disabled")
+            if is_scoped and rerank_configured and rerank_allowed_for_scope is False:
+                pw.append("rerank_blocked_by_allowed_scopes")
+            for w in pw:
+                all_warnings.append(f"{pdir.name}:{w}")
+
+            profiles.append({
+                "profile": pdir.name,
+                "mode": "scoped" if is_scoped else "unscoped",
+                "project_id": rc.project_id,
+                "agent_id": rc.agent_id,
+                "default_scope": default_scope,
+                "scoped_qa_recall": scoped_qa_recall,
+                "rerank_configured": rerank_configured,
+                "rerank_allowed_scopes": rerank_allowed,
+                "rerank_allowed_for_current_scope": rerank_allowed_for_scope,
+                "pg_target": pg_target,
+                "warnings": pw,
+            })
+
+    shared_db_groups = {k: v for k, v in pg_groups.items() if len(v) > 1}
+    mode_by_name = {p["profile"]: p["mode"] for p in profiles}
+    mixed_mode_shared_db = any(
+        len({mode_by_name[name] for name in names if name in mode_by_name}) > 1
+        for names in shared_db_groups.values()
+    )
+
+    dsn_raw = getattr(args, "dsn", None)
+    db_check: dict[str, Any] = {"checked": False}
+    if dsn_raw:
+        try:
+            import psycopg2  # type: ignore
+
+            conn = psycopg2.connect(dsn_raw, connect_timeout=5, options="-c default_transaction_read_only=on")
+            try:
+                with conn.cursor() as cur:
+                    cs_ready = bool(has_table_scope_columns(cur, "conversation_stream"))
+                    qa_ready = bool(has_table_scope_columns(cur, "qa_pairs"))
+                    cur.execute("SELECT to_regclass('public.task_events') IS NOT NULL")
+                    te_row = cur.fetchone()
+                    task_events_ready = bool(te_row and te_row[0] is True)
+                db_check = {
+                    "checked": True,
+                    "conversation_stream_scope": cs_ready,
+                    "qa_pairs_scope": qa_ready,
+                    "m1_scope_ready": bool(cs_ready and qa_ready),
+                    "task_events_ready": task_events_ready,
+                }
+                if (any(p["mode"] == "scoped" for p in profiles) or mixed_mode_shared_db) and not db_check["m1_scope_ready"]:
+                    all_warnings.append("m1_scope_columns_missing")
+            finally:
+                conn.close()
+        except Exception as exc:
+            errors.append(f"dsn_probe_failed: {_safe_repr(exc)}")
+            db_check = {"checked": True, "error": _safe_repr(exc)}
+
+    payload = {
+        "command": "doctor",
+        "scope": True,
+        "profiles_dir": str(profiles_dir),
+        "profile_count": len(profiles),
+        "profiles": profiles,
+        "shared_db_groups": shared_db_groups,
+        "mixed_mode_shared_db": mixed_mode_shared_db,
+        "database": db_check,
+        "warnings": all_warnings,
+        "errors": errors,
+        "status": "ok" if (not all_warnings and not errors) else "warn",
+    }
+    if getattr(args, "runtime_json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"scope doctor: {len(profiles)} profile(s), shared_db={len(shared_db_groups)}, mixed_mode={mixed_mode_shared_db}")
+        for p in profiles:
+            print(f"  - {p['profile']}: mode={p['mode']} project={p['project_id'] or '-'} agent={p['agent_id'] or '-'} warnings={p['warnings']}")
+        if all_warnings:
+            print("warnings: " + ", ".join(all_warnings))
+        if errors:
+            print("errors: " + ", ".join(errors))
+    return 0 if (not all_warnings and not errors) else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     if args.command == "doctor":
+        if getattr(args, "scope", False):
+            return cmd_doctor_scope(args)
         if getattr(args, "runtime", False):
             return _doctor_runtime(args)
         if getattr(args, "full", False):

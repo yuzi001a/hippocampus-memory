@@ -17,6 +17,7 @@ names carry no authority — classification is content-first.
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 from pathlib import Path
 
@@ -50,9 +51,30 @@ def _iso(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%dT%H:%M:%S")
 
 
+_SOURCE_SUFFIXES = frozenset({".py", ".sql", ".yaml", ".yml", ".json", ".toml"})
+
+
 def _mtime_of_tree(root: Path) -> str | None:
+    """Return max mtime across source/resource files, ignoring ``__pycache__``/``.pyc``."""
     try:
-        return _iso(root.stat().st_mtime)
+        max_mtime: float | None = None
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+            for fname in filenames:
+                low = fname.lower()
+                if low.endswith((".pyc", ".pyo")):
+                    continue
+                if Path(low).suffix not in _SOURCE_SUFFIXES:
+                    continue
+                try:
+                    st_m = (Path(dirpath) / fname).stat().st_mtime
+                except OSError:
+                    continue
+                if max_mtime is None or st_m > max_mtime:
+                    max_mtime = st_m
+        if max_mtime is None:
+            max_mtime = root.stat().st_mtime
+        return _iso(max_mtime)
     except OSError:
         return None
 

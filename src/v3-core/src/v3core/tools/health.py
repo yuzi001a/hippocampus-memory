@@ -867,7 +867,12 @@ def handle_v3_health(args: dict, **kw) -> str:
     # 18. Scope isolation readiness (read-only, informational)
     try:
         from ..config_model import resolve_scoped_qa_recall
-        from ..memory_scope import ReadContext, has_table_scope_columns, recall_read_context
+        from ..memory_scope import (
+            ReadContext,
+            has_table_scope_columns,
+            normalize_rerank_scopes,
+            recall_read_context,
+        )
 
         configured_scope = ReadContext.from_config(cfg)
         is_scoped = recall_read_context(cfg) is not None
@@ -879,7 +884,8 @@ def handle_v3_health(args: dict, **kw) -> str:
         else:
             default_scope = "global"
 
-        if result["checks"].get("pg", {}).get("connected"):
+        pg_connected = bool(result["checks"].get("pg", {}).get("connected"))
+        if pg_connected:
             with _stage_conn() as conn_s:
                 with conn_s.cursor() as cur_s:
                     cs_ready = bool(has_table_scope_columns(cur_s, "conversation_stream"))
@@ -892,15 +898,65 @@ def handle_v3_health(args: dict, **kw) -> str:
         else:
             schema_ready = {"available": False, "reason": "pg_not_connected"}
 
+        storage_cfg = cfg.get("storage") if isinstance(cfg, dict) else getattr(cfg, "storage", None)
+        rerank_cfg = (
+            storage_cfg.get("rerank") if isinstance(storage_cfg, dict) else getattr(storage_cfg, "rerank", None)
+        ) if storage_cfg is not None else None
+        if isinstance(rerank_cfg, dict):
+            rerank_endpoint = str(rerank_cfg.get("endpoint") or "").strip()
+            raw_allowed = rerank_cfg.get("allowed_scopes")
+        elif rerank_cfg is not None:
+            rerank_endpoint = str(getattr(rerank_cfg, "endpoint", "") or "").strip()
+            raw_allowed = getattr(rerank_cfg, "allowed_scopes", None)
+        else:
+            rerank_endpoint = ""
+            raw_allowed = None
+
+        rerank_configured = bool(rerank_endpoint)
+        rerank_allowed_scopes = list(
+            normalize_rerank_scopes(raw_allowed if raw_allowed is not None else ("global",))
+        )
+        required_scopes = {
+            s
+            for s, val in (("project", configured_scope.project_id), ("agent", configured_scope.agent_id))
+            if val
+        }
+        rerank_allowed_for_current_scope: bool | None = (
+            None
+            if not rerank_configured
+            else (True if not is_scoped else required_scopes.issubset(set(rerank_allowed_scopes)))
+        )
+
+        scoped_qa_enabled = bool(resolve_scoped_qa_recall(cfg))
+        scope_warnings: list[str] = []
+        if is_scoped and pg_connected and not schema_ready.get("all_ready"):
+            scope_warnings.append("m1_scope_columns_missing")
+        if is_scoped and not scoped_qa_enabled:
+            scope_warnings.append("scoped_qa_recall_disabled")
+        if is_scoped and rerank_configured and rerank_allowed_for_current_scope is False:
+            scope_warnings.append("rerank_blocked_by_allowed_scopes")
+
         result["checks"]["scope"] = {
             "mode": "scoped" if is_scoped else "unscoped",
             "project_id": configured_scope.project_id,
             "agent_id": configured_scope.agent_id,
             "host": configured_scope.host,
             "default_scope": default_scope,
-            "scoped_qa_recall": bool(resolve_scoped_qa_recall(cfg)),
+            "scoped_qa_recall": scoped_qa_enabled,
             "e1_paused_by_scope": bool(is_scoped),
             "schema_ready": schema_ready,
+            "rollout_readiness": {
+                "ready_for_scoped_writes": bool(isinstance(schema_ready, dict) and schema_ready.get("all_ready")),
+                "ready_for_scoped_qa_recall": bool(
+                    isinstance(schema_ready, dict)
+                    and schema_ready.get("all_ready")
+                    and scoped_qa_enabled
+                ),
+                "rerank_configured": rerank_configured,
+                "rerank_allowed_scopes": rerank_allowed_scopes,
+                "rerank_allowed_for_current_scope": rerank_allowed_for_current_scope,
+                "warnings": scope_warnings,
+            },
         }
     except Exception as e:
         result["checks"]["scope"] = {

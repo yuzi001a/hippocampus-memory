@@ -1779,6 +1779,15 @@ class V3Core:
             payload.update({k: v for k, v in fields.items() if v is not None})
             cp = SessionCheckpoint.from_dict(payload)
 
+        try:
+            _cp_cfg = ReadContext.from_config(getattr(self, "_config", None), session_id=sid)
+            if _cp_cfg.project_id and not cp.project_id:
+                cp.project_id = _cp_cfg.project_id
+            if _cp_cfg.agent_id and not cp.agent_id:
+                cp.agent_id = _cp_cfg.agent_id
+        except Exception:
+            pass
+
         res = save_checkpoint(
             cp,
             pg=self._checkpoint_pg_target(),
@@ -1804,9 +1813,9 @@ class V3Core:
             return None
         ctx = self.get_session_context(sid, create=False)
         eff_parent = str(parent_session_id or (getattr(ctx, "parent_session_id", "") if ctx else "") or "").strip()
-        body_cfg = getattr(self._config, "body", None)
-        eff_proj = str(project_id or getattr(body_cfg, "project_id", "") or "").strip()
-        eff_agent = str(agent_id or getattr(body_cfg, "agent_id", "") or "").strip()
+        configured = ReadContext.from_config(getattr(self, "_config", None), session_id=sid)
+        eff_proj = str(project_id or configured.project_id or "").strip()
+        eff_agent = str(agent_id or configured.agent_id or "").strip()
         cp = load_latest_checkpoint(
             sid,
             pg=self._checkpoint_pg_target(),
@@ -4573,16 +4582,120 @@ class V3Core:
                 if deadline is not None:
                     deadline.check(context="build_memory_context")
                 if read_context is not None:
-                    try:
-                        _out = self.prefetch_to_context_block(
-                            query, session_id, deadline=deadline, read_context=read_context,
-                            trace=_trace_sink,
+                    checkpoint_id = ""
+                    checkpoint_block = ""
+                    sctx = self.get_session_context(session_id, create=True) if session_id else None
+                    _cfg_obj = getattr(self, "_config", None) or getattr(self, "config", None)
+                    _pf_obj = _cfg_obj.get("prefetch") if isinstance(_cfg_obj, dict) else getattr(_cfg_obj, "prefetch", None)
+                    _cp_enabled = True
+                    if _pf_obj is not None:
+                        _cp_enabled = bool(
+                            _pf_obj.get("include_session_checkpoint", True)
+                            if isinstance(_pf_obj, dict)
+                            else getattr(_pf_obj, "include_session_checkpoint", True)
                         )
-                    except TypeError:
-                        _out = self.prefetch_to_context_block(
-                            query, session_id, deadline=deadline, read_context=read_context,
-                        )
-                    _record_delivery(delivered_chars=len(_out or ""))
+                    if _cp_enabled and session_id and callable(getattr(self, "get_latest_session_checkpoint", None)):
+                        try:
+                            raw_cp = self.get_latest_session_checkpoint(
+                                session_id,
+                                project_id=read_context.project_id,
+                                agent_id=read_context.agent_id,
+                            )
+                        except Exception:
+                            raw_cp = None
+                        if isinstance(raw_cp, dict):
+                            cp_id_cand = str(raw_cp.get("checkpoint_id") or "").strip()
+                            last_cp_id = (
+                                sctx.injection_dedupe.get("last_checkpoint_id", "")
+                                if sctx is not None and hasattr(sctx, "injection_dedupe")
+                                else ""
+                            )
+                            if cp_id_cand and cp_id_cand != last_cp_id:
+                                try:
+                                    from .session_checkpoint import SessionCheckpoint
+                                    formatted_cp = SessionCheckpoint.from_dict(raw_cp).format_context_block(
+                                        max_chars=min(1800, _char_budget)
+                                    )
+                                except Exception:
+                                    formatted_cp = ""
+                                if formatted_cp and len(formatted_cp) <= _char_budget:
+                                    checkpoint_id = cp_id_cand
+                                    checkpoint_block = formatted_cp
+
+                    recall_budget = _char_budget
+                    if checkpoint_block:
+                        recall_budget = max(0, _char_budget - len(checkpoint_block) - 2)
+
+                    recall_block = ""
+                    _scoped_timed_out = False
+                    _scoped_timeout_ctx = ""
+                    if query and query.strip() and recall_budget > 0:
+                        try:
+                            try:
+                                recall_block = self.prefetch_to_context_block(
+                                    query, session_id, max_chars=recall_budget,
+                                    deadline=deadline, read_context=read_context,
+                                    trace=_trace_sink,
+                                )
+                            except TypeError:
+                                try:
+                                    recall_block = self.prefetch_to_context_block(
+                                        query, session_id, deadline=deadline, read_context=read_context,
+                                        trace=_trace_sink,
+                                    )
+                                except TypeError:
+                                    recall_block = self.prefetch_to_context_block(
+                                        query, session_id, deadline=deadline, read_context=read_context,
+                                    )
+                        except PrefetchDeadlineExceeded as _sp_pde:
+                            if checkpoint_block:
+                                recall_block = ""
+                                _scoped_timed_out = True
+                                _scoped_timeout_ctx = str(getattr(_sp_pde, "context", "") or "")
+                                logger.warning(
+                                    "build_memory_context (scoped): 召回超时 (context=%s); 降级交付任务检查点",
+                                    _scoped_timeout_ctx or "-",
+                                )
+                            else:
+                                raise
+
+                    chosen_scoped: list[str] = []
+                    if checkpoint_block:
+                        chosen_scoped.append(checkpoint_block)
+                    if recall_block:
+                        sep_cost = 2 if chosen_scoped else 0
+                        if sep_cost + len(recall_block) <= _char_budget - sum(len(p) for p in chosen_scoped):
+                            chosen_scoped.append(recall_block)
+
+                    _out = "\n\n".join(chosen_scoped)
+                    if checkpoint_block and checkpoint_block in chosen_scoped and checkpoint_id:
+                        if sctx is not None and hasattr(sctx, "injection_dedupe"):
+                            sctx.injection_dedupe["last_checkpoint_id"] = checkpoint_id
+                        if _trace_sink is not None:
+                            if recall_block and recall_block in chosen_scoped:
+                                _shift_fn = getattr(_trace_sink, "shift_injection_offsets", None)
+                                if callable(_shift_fn):
+                                    try:
+                                        _shift_fn(len(checkpoint_block) + 2)
+                                    except Exception:
+                                        pass
+                            _inj_pos_fn = getattr(_trace_sink, "injection_position", None)
+                            if callable(_inj_pos_fn):
+                                try:
+                                    _inj_pos_fn(
+                                        "checkpoint",
+                                        position=0,
+                                        char_offset=0,
+                                        char_len=len(checkpoint_block),
+                                        unit_kind="checkpoint",
+                                    )
+                                except Exception:
+                                    pass
+                    _record_delivery(
+                        delivered_chars=len(_out or ""),
+                        timed_out=_scoped_timed_out,
+                        timeout_context=_scoped_timeout_ctx,
+                    )
                     return _out
                 if strategy is not None:
                     # 临时策略, 不影响 injector 内部缓存
