@@ -2,9 +2,12 @@
 """Isolated PostgreSQL + pgvector acceptance tests for v4.26.0 Scoped MCP Gateway."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
+import threading
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -315,5 +318,208 @@ def test_mcp_gateway_pg16_isolation_permissions_anti_echo_and_cross_harness(tmp_
             def_hits = default_reader.search_keyword("m426_shared_token", limit=20, read_context=ReadContext())
             def_ids = {h["memory_id"] for h in def_hits}
             assert _PREFIX + "default_legacy" in def_ids
+        finally:
+            _cleanup(conn)
+
+
+def _post_mcp_jsonrpc(port: int, payload: dict, *, token: str, mcp_session_id: str = ""):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        if mcp_session_id:
+            headers["Mcp-Session-Id"] = mcp_session_id
+        conn.request("POST", "/mcp", body=json.dumps(payload).encode("utf-8"), headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        return resp.status, dict(resp.getheaders()), (json.loads(raw) if raw else None)
+    finally:
+        conn.close()
+
+
+def test_mcp_http_pg16_multi_client_shared_core_zero_leak(tmp_path: Path):
+    from v3core.mcp_http import MCPTokenRegistry, build_mcp_http_handler
+
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _ensure_ddl(conn)
+        _cleanup(conn)
+        try:
+            proj_alpha = _PREFIX + "http_alpha"
+            proj_beta = _PREFIX + "http_beta"
+            shared_sid = _PREFIX + "http_shared_sid"
+
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=None)
+            r_def = writer.create(
+                category="facts",
+                title="DefaultLegacyHTTP",
+                content="m426_http_token default legacy secret",
+                memory_id=_PREFIX + "http_default_legacy",
+                provenance={"source": "legacy_default"},
+            )
+            assert r_def.success is True
+
+            cfg_shared = _make_pg_cfg(tmp_path / "shared")
+            core_shared = V3Core(effective_config=cfg_shared, pg_pool=pool)
+
+            registry = MCPTokenRegistry.from_definitions(
+                [
+                    {
+                        "token_id": "codex_alpha",
+                        "token": "tok-http-alpha-sw",
+                        "harness": "codex",
+                        "machine_id": "m1",
+                        "project_id": proj_alpha,
+                        "permission_tier": "scoped_write",
+                    },
+                    {
+                        "token_id": "agy_alpha_ro",
+                        "token": "tok-http-alpha-ro",
+                        "harness": "antigravity",
+                        "machine_id": "m2",
+                        "project_id": proj_alpha,
+                        "permission_tier": "read_only",
+                    },
+                    {
+                        "token_id": "cursor_beta",
+                        "token": "tok-http-beta-sw",
+                        "harness": "cursor",
+                        "machine_id": "m3",
+                        "project_id": proj_beta,
+                        "permission_tier": "scoped_write",
+                    },
+                ],
+                config=cfg_shared,
+            )
+
+            handler_cls = build_mcp_http_handler(core_shared, registry, bind_host="127.0.0.1")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1) codex_alpha initializes session and writes project memory + checkpoint
+                st, hdrs, _ = _post_mcp_jsonrpc(
+                    port,
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                    token="tok-http-alpha-sw",
+                )
+                assert st == 200
+                codex_sid = hdrs.get("Mcp-Session-Id") or hdrs.get("mcp-session-id")
+                assert codex_sid
+
+                st, _, resp = _post_mcp_jsonrpc(
+                    port,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_remember",
+                            "arguments": {
+                                "category": "decisions",
+                                "title": "AlphaHTTP",
+                                "content": "m426_http_token alpha shared brain",
+                                "source_id": _PREFIX + "http_alpha_mem",
+                            },
+                        },
+                    },
+                    token="tok-http-alpha-sw",
+                    mcp_session_id=codex_sid,
+                )
+                assert st == 200
+                assert resp["result"]["isError"] is False
+
+                st, _, resp = _post_mcp_jsonrpc(
+                    port,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_checkpoint",
+                            "arguments": {
+                                "action": "save",
+                                "session_id": shared_sid,
+                                "scope": "project",
+                                "goal": "alpha http rollout",
+                            },
+                        },
+                    },
+                    token="tok-http-alpha-sw",
+                    mcp_session_id=codex_sid,
+                )
+                assert st == 200
+                assert resp["result"]["isError"] is False
+
+                # 2) agy_alpha_ro reads codex_alpha's memory & checkpoint, sees 0 default legacy, writes refused
+                st, _, resp = _post_mcp_jsonrpc(
+                    port,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_recall",
+                            "arguments": {"query": "m426_http_token", "session_id": shared_sid},
+                        },
+                    },
+                    token="tok-http-alpha-ro",
+                )
+                assert st == 200
+                rec = json.loads(resp["result"]["content"][0]["text"])
+                rec_sids = {it.get("source_id") for it in rec["items"]}
+                assert _PREFIX + "http_alpha_mem" in rec_sids
+                assert _PREFIX + "http_default_legacy" not in rec_sids
+                assert rec["checkpoint"]["goal"] == "alpha http rollout"
+
+                st, _, resp = _post_mcp_jsonrpc(
+                    port,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_remember",
+                            "arguments": {"category": "facts", "title": "No", "content": "nope"},
+                        },
+                    },
+                    token="tok-http-alpha-ro",
+                )
+                assert st == 200
+                assert resp["result"]["isError"] is True
+                assert json.loads(resp["result"]["content"][0]["text"])["error_code"] == ERR_PERMISSION_DENIED
+
+                # 3) cursor_beta sees neither alpha nor default legacy, and gets 403 reusing codex_sid
+                st, _, _ = _post_mcp_jsonrpc(
+                    port,
+                    {"jsonrpc": "2.0", "id": 6, "method": "ping"},
+                    token="tok-http-beta-sw",
+                    mcp_session_id=codex_sid,
+                )
+                assert st == 403
+
+                st, _, resp = _post_mcp_jsonrpc(
+                    port,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_recall",
+                            "arguments": {"query": "m426_http_token", "session_id": shared_sid},
+                        },
+                    },
+                    token="tok-http-beta-sw",
+                )
+                assert st == 200
+                beta_rec = json.loads(resp["result"]["content"][0]["text"])
+                assert beta_rec["items"] == []
+                assert beta_rec["checkpoint"] is None
+            finally:
+                server.shutdown()
+                server.server_close()
         finally:
             _cleanup(conn)

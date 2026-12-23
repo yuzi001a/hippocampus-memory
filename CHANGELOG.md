@@ -7,6 +7,13 @@
 
 ---
 
+## [4.26.1] - 2026-12-23
+
+- **Streamable HTTP MCP Gateway 传输与多宿主共享大脑（零新核心依赖）**：
+  - 新增 `v3core.mcp_http`（纯标准库 `ThreadingHTTPServer` + `yaml`），在 `v4.26.0` `MCPGateway` 内核上提供 MCP Streamable HTTP（`2025-03-26` / `2025-06-18`）端点 `POST /mcp`、`DELETE /mcp` 与脱敏 `GET /health`；支持单实例常驻共享 `V3Core` 与 `PgPool`，供 Codex / Claude Code / Antigravity / Cursor 等多客户端并发接入。
+  - **Bearer Token → 服务端锁定身份绑定**：新增 `MCPTokenRegistry`（SHA-256 摘要 + `hmac.compare_digest` 常量时间比对，支持 `--tokens-file` JSON/YAML 与 `token_env`），每个 token 绑定独立的 `body_id` / `project_id` / `agent_id` / `permission_tier`；`read_only` token 在 `tools/list` 隐藏写工具且 `tools/call` 仍 fail-closed 拒绝；`Mcp-Session-Id` 绑定签发 token，跨 token 复用或 `DELETE` 返回 `403`。
+  - **HTTP 安全护栏**：强制校验回环 `Host`、拒绝未授权浏览器 `Origin`、拒绝冲突的 `X-Hippocampus-Project` / `Harness` / `Agent` 请求头，并扩展 `v3-core mcp --transport http [--host] [--port] [--tokens-file] [--token-env] [--ready-json]`；同步刷新 `docs/STATUS.md` 与 `docs/FUTURE-UNIVERSAL-MCP-GATEWAY.md`。
+
 ## [4.26.0] - 2026-12-23
 
 - **聚焦型 Scoped MCP Gateway 内核（`stdio` 阶段 1）**：

@@ -113,6 +113,7 @@ jobs:
               "v3core.tools.health",
               "v3core.mcp_gateway",
               "v3core.mcp_server",
+              "v3core.mcp_http",
           ):
               importlib.import_module(mod)
               print(f"import-smoke OK: {mod}")
@@ -338,7 +339,8 @@ jobs:
               tests/test_phase4_shared_brain_and_dim.py \
               tests/test_delivery_baseline_and_acceptance.py \
               tests/test_v425_scoped_rollout_and_hardening.py \
-              tests/test_v426_mcp_gateway.py
+              tests/test_v426_mcp_gateway.py \
+              tests/test_v4261_mcp_http.py
 
       - name: focused-tests-g5b-evaluator
         working-directory: src/v3-core

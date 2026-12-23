@@ -1,6 +1,16 @@
 # Future RFC: Universal Standard MCP Memory Gateway
 
-> **Status:** In Progress — Phase 1 (`v4.26.0`) implemented the focused 7-tool scoped `stdio` kernel (`v3core.mcp_gateway` + `v3core.mcp_server`); Phase 2 (`v4.26.1`) adds Streamable HTTP transport and multi-host live verification.
+> **Status:** Implemented (`v4.26.0` stdio kernel + `v4.26.1` Streamable HTTP transport).
+
+## Quick-Start (`v3-core mcp --transport http`)
+
+```bash
+# Single-token local pilot (scoped_write or read_only)
+export V3CORE_MCP_TOKEN="replace-with-local-secret"
+v3-core mcp --transport http --profile scoped_pilot --harness codex --port 39091 --tier scoped_write --ready-json
+```
+
+Or pass `--tokens-file tokens.yaml` (mapping `token_env` / `token` entries to per-harness `project_id` and `permission_tier` across Codex, Antigravity, Claude Code, and Cursor sharing one `V3Core` + `PgPool`).
 
 ## Goal
 
