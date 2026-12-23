@@ -2830,18 +2830,43 @@ def _merge_observation_note_hits(parent_rows, child_rows, *, limit: int) -> list
     return _out
 
 
+_SCOPED_INV_CACHE_TTL_S = 30.0
+_SCOPED_INV_CACHE: dict[str, tuple[float, bool]] = {}
+_SCOPED_INV_CACHE_LOCK = threading.Lock()
+
+
+def clear_scoped_qa_invalidation_cache() -> None:
+    """Clear the process-local ``_scoped_qa_invalidation_clause`` TTL cache."""
+    with _SCOPED_INV_CACHE_LOCK:
+        _SCOPED_INV_CACHE.clear()
+
+
 def _scoped_qa_invalidation_clause(cur: Any, alias: str = "q") -> str:
-    try:
-        cur.execute("SELECT to_regclass('public.derived_memory_invalidations')")
-        row = cur.fetchone()
-        if row and row[0]:
-            return (
-                f" AND NOT EXISTS ("
-                f"SELECT 1 FROM public.derived_memory_invalidations d "
-                f"WHERE d.canonical_qa_id = {alias}.id)"
-            )
-    except Exception:
-        pass
+    real_cur = _is_real_pg_cursor(cur)
+    dsn_key = str(getattr(getattr(cur, "connection", None), "dsn", "") or "") if real_cur else ""
+    has_inv: bool | None = None
+    if real_cur and dsn_key:
+        now = time.monotonic()
+        with _SCOPED_INV_CACHE_LOCK:
+            cached = _SCOPED_INV_CACHE.get(dsn_key)
+            if cached is not None and (now - cached[0]) < _SCOPED_INV_CACHE_TTL_S:
+                has_inv = cached[1]
+    if has_inv is None:
+        try:
+            cur.execute("SELECT to_regclass('public.derived_memory_invalidations')")
+            row = cur.fetchone()
+            has_inv = bool(row and row[0])
+            if real_cur and dsn_key:
+                with _SCOPED_INV_CACHE_LOCK:
+                    _SCOPED_INV_CACHE[dsn_key] = (time.monotonic(), has_inv)
+        except Exception:
+            has_inv = False
+    if has_inv:
+        return (
+            f" AND NOT EXISTS ("
+            f"SELECT 1 FROM public.derived_memory_invalidations d "
+            f"WHERE d.canonical_qa_id = {alias}.id)"
+        )
     return ""
 
 
@@ -2928,23 +2953,47 @@ def _search_scoped_qa_vector(
                 return out
             scope_sql, scope_params = qa_scope_sql_filter(read_context, alias="q")
             inv_sql = _scoped_qa_invalidation_clause(cur, alias="q")
-            cur.execute(
-                f"""
-                SELECT q.id, q.timestamp, q.question, q.answer, q.session_id,
-                       q.scope, q.project_id, q.agent_id,
-                       1 - (q.embedding <=> %s::vector) AS cosine
-                  FROM public.qa_pairs q
-                 WHERE q.embedding IS NOT NULL
-                   AND NULLIF(BTRIM(q.answer), '') IS NOT NULL
-                   AND COALESCE(q.session_id, '') NOT LIKE '%%.trajectory%%'
-                   AND (q.source_id LIKE 'qa_sync/%%' OR q.source_id LIKE 'qa_import/%%')
-                   AND {scope_sql}
-                   {inv_sql}
-                 ORDER BY q.embedding <=> %s::vector
-                 LIMIT %s
-                """,
-                (emb_str, *scope_params, emb_str, max(int(limit), 1)),
-            )
+            if _is_real_pg_cursor(cur):
+                cur.execute(
+                    f"""
+                    WITH scoped_candidates AS MATERIALIZED (
+                        SELECT q.id, q.timestamp, q.question, q.answer, q.session_id,
+                               q.scope, q.project_id, q.agent_id, q.embedding
+                          FROM public.qa_pairs q
+                         WHERE q.embedding IS NOT NULL
+                           AND NULLIF(BTRIM(q.answer), '') IS NOT NULL
+                           AND COALESCE(q.session_id, '') NOT LIKE '%%.trajectory%%'
+                           AND (q.source_id LIKE 'qa_sync/%%' OR q.source_id LIKE 'qa_import/%%')
+                           AND {scope_sql}
+                           {inv_sql}
+                    )
+                    SELECT id, timestamp, question, answer, session_id,
+                           scope, project_id, agent_id,
+                           1 - (embedding <=> %s::vector) AS cosine
+                      FROM scoped_candidates
+                     ORDER BY embedding <=> %s::vector
+                     LIMIT %s
+                    """,
+                    (*scope_params, emb_str, emb_str, max(int(limit), 1)),
+                )
+            else:
+                cur.execute(
+                    f"""
+                    SELECT q.id, q.timestamp, q.question, q.answer, q.session_id,
+                           q.scope, q.project_id, q.agent_id,
+                           1 - (q.embedding <=> %s::vector) AS cosine
+                      FROM public.qa_pairs q
+                     WHERE q.embedding IS NOT NULL
+                       AND NULLIF(BTRIM(q.answer), '') IS NOT NULL
+                       AND COALESCE(q.session_id, '') NOT LIKE '%%.trajectory%%'
+                       AND (q.source_id LIKE 'qa_sync/%%' OR q.source_id LIKE 'qa_import/%%')
+                       AND {scope_sql}
+                       {inv_sql}
+                     ORDER BY q.embedding <=> %s::vector
+                     LIMIT %s
+                    """,
+                    (emb_str, *scope_params, emb_str, max(int(limit), 1)),
+                )
             for qid, qts, qq, qa_ans, qsess, qscope, qpid, qaid, cos in cur.fetchall():
                 sim = float(cos or 0.0)
                 if sim < 0.35:

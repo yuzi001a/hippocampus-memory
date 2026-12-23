@@ -364,3 +364,68 @@ def test_pg16_data_hygiene_probe_and_empty_answer_vector_exclusion():
         finally:
             _cleanup(conn)
             pool.shutdown(timeout=2.0)
+
+
+def test_m5_pg16_scoped_qa_vector_materialized_prefilter_resists_ivfflat_distractor_collapse():
+    """400 unscoped distractors + 5 scoped rows with IVFFLAT probes=1 -> 5/5 scoped hits."""
+    from v3core.memory_scope import ReadContext
+    from v3core.pg_pool import PgPool
+    from v3core.pg_store import PgEmbedStore
+    from v3core.recall_pool import _search_scoped_qa_vector
+
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    conn = _REAL_CONNECT(_TEST_DSN)
+    conn.autocommit = True
+    _cleanup(conn)
+
+    dim = 1024
+    # Target vector along dim 0; distractors orthogonal along dim 1
+    tgt_vec = [0.0] * dim
+    tgt_vec[0] = 1.0
+    dist_vec = [0.0] * dim
+    dist_vec[1] = 1.0
+    tgt_str = "[" + ",".join(str(x) for x in tgt_vec) + "]"
+    dist_str = "[" + ",".join(str(x) for x in dist_vec) + "]"
+
+    try:
+        with conn.cursor() as cur:
+            # 400 unscoped distractor QA rows
+            for i in range(400):
+                sid = f"{_PREFIX}ivf_dist_{i}"
+                cur.execute(
+                    "INSERT INTO public.qa_pairs (source_id, session_id, turn_id, question, answer, embedding) "
+                    "VALUES (%s, %s, '1', %s, %s, %s::vector)",
+                    (f"qa_sync/hermes/{sid}/{i}", sid, f"dist q {i}", f"dist a {i}", dist_str),
+                )
+            # 5 scoped project rows
+            for i in range(5):
+                sid = f"{_PREFIX}ivf_proj_{i}"
+                cur.execute(
+                    "INSERT INTO public.qa_pairs "
+                    "(source_id, session_id, turn_id, question, answer, embedding, scope, project_id, agent_id) "
+                    "VALUES (%s, %s, '1', %s, %s, %s::vector, 'project', %s, %s)",
+                    (
+                        f"qa_sync/hermes/{sid}/{i}",
+                        sid,
+                        f"scoped q {i}",
+                        f"scoped a {i}",
+                        tgt_str,
+                        f"{_PREFIX}proj_ivf",
+                        f"{_PREFIX}ag_ivf",
+                    ),
+                )
+            cur.execute("CREATE INDEX IF NOT EXISTS qa_pairs_ivf_test_idx ON public.qa_pairs USING ivfflat (embedding vector_cosine_ops) WITH (lists = 20)")
+            cur.execute("SET ivfflat.probes = 1")
+
+        store = PgEmbedStore(_TEST_DSN, pool=pool)
+        ctx = ReadContext(project_id=f"{_PREFIX}proj_ivf", agent_id=f"{_PREFIX}ag_ivf")
+        hits = _search_scoped_qa_vector(store, tgt_vec, ctx, limit=5)
+        assert len(hits) == 5
+        assert all("scoped a" in (h.content or "") for h in hits)
+        assert all("dist a" not in (h.content or "") for h in hits)
+    finally:
+        with conn.cursor() as cur:
+            cur.execute("DROP INDEX IF EXISTS public.qa_pairs_ivf_test_idx")
+        _cleanup(conn)
+        conn.close()
+        pool.shutdown(timeout=2.0)

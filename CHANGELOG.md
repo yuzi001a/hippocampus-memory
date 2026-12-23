@@ -7,6 +7,16 @@
 
 ---
 
+## [4.25.0] - 2026-12-23
+
+- **Scoped 多项目 / 多 Agent 灰度就绪与连续性闭环（零新 PG DDL）**：
+  - `V3Core.build_memory_context` 的 `scoped` 分支新增同作用域 `SessionCheckpoint` 连续性注入、session 级去重、预算扣减，以及召回超时时向检查点降级保底（不泄漏全局 `identity_block.md` / `situation_overview.md`）；修复 `save_session_checkpoint` / `get_latest_session_checkpoint` 对 `dict` 配置 `body.project_id` / `body.agent_id` 的读取。
+  - `qa_scope_sql_filter` 对受限 scoped 读者改用索引友好的等值谓词以命中 `qa_pairs_scope_project_idx` / `qa_pairs_scope_agent_idx`；`_search_scoped_qa_vector` 在真实 PostgreSQL 游标下使用 `WITH scoped_candidates AS MATERIALIZED (...)` 预过滤，消除低选择率项目在全局 IVFFLAT 下的召回塌陷；`_scoped_qa_invalidation_clause` 新增 30 秒 TTL DSN 缓存。
+  - `v3_health` 的 `checks.scope` 新增 `rollout_readiness` 诊断面（检查 `m1_scope_columns_missing`、`scoped_qa_recall_disabled`、`rerank_blocked_by_allowed_scopes`）；新增只读命令行 `hippocampus doctor --scope [--json] [--profiles-dir ...] [--dsn ...]`，用于多 profile 共享库混合模式检查（脱敏不输出密钥）。
+- **生产运行时加固**：
+  - `runtime_integrity.discovery._mtime_of_tree` 仅统计源码/资源文件最大 mtime，排除 `__pycache__`/`.pyc`，消除进程首次导入写入字节码导致的假 `stale_process=True` 告警；
+  - `PgPool` 新增 `max_idle_age`（默认 `300.0` 秒），在 `lease()` 借出前驱逐超龄闲置物理连接并暴露 `stats()["evicted_idle"]`，降低跨夜半开死连接触发 OS TCP 超时尖峰的概率。
+
 ## [4.24.2] - 2026-12-23
 
 - **收紧 `doctor --runtime` 父子进程边界发现**：

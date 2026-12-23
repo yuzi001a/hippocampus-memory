@@ -43,9 +43,11 @@ logger = logging.getLogger(__name__)
 # Default used by every production-facing pool lease.  Callers that are
 # intentionally non-blocking must opt into ``timeout=None`` explicitly.
 DEFAULT_LEASE_TIMEOUT = 5.0
+DEFAULT_MAX_IDLE_AGE = 300.0
 
 __all__ = [
     "DEFAULT_LEASE_TIMEOUT",
+    "DEFAULT_MAX_IDLE_AGE",
     "PgPool",
     "PgLease",
     "PoolTimeout",
@@ -575,6 +577,7 @@ class PgPool:
         min_connections: int = 0,
         *,
         connect_timeout: Optional[float] = None,
+        max_idle_age: Optional[float] = DEFAULT_MAX_IDLE_AGE,
     ) -> None:
         if not callable(connect):
             raise TypeError("connect 必须是可调用工厂 connect() -> connection")
@@ -600,12 +603,23 @@ class PgPool:
         # caller is responsible for configuring the underlying factory/driver
         # with the same maximum.
         self._connect_timeout = connect_timeout
+        if max_idle_age is not None:
+            max_idle_age = float(max_idle_age)
+            if max_idle_age < 0:
+                raise ValueError(
+                    "max_idle_age 必须为非负数秒, got %r" % (max_idle_age,)
+                )
+        self._max_idle_age: Optional[float] = (
+            max_idle_age if (max_idle_age is not None and max_idle_age > 0) else None
+        )
 
         self._cond = threading.Condition()
         self._idle: List[Any] = []          # 可复用空闲物理连接
+        self._idle_since: Dict[int, float] = {}
         self._in_use: Set[Any] = set()      # 已借出的物理连接
         self._creating = 0                  # 已预留槽位、factory 执行中
         self._closed_count = 0              # 累计 close/discard 的物理连接数
+        self._evicted_idle_count = 0        # 因超过 max_idle_age 被驱逐的闲置连接数
         self._shutdown = False
         # P1.3 + A2 — pool-owned admission counters.  These are logical
         # reservations only; no physical connection is held by them.  All
@@ -633,6 +647,7 @@ class PgPool:
                 self._closed_count += 1
                 break
             self._idle.append(conn)
+            self._idle_since[id(conn)] = time.monotonic()
 
     # ── 借出 ──────────────────────────────────────────────────────
 
@@ -705,12 +720,25 @@ class PgPool:
                 if self._shutdown:
                     raise PoolClosed("pg_pool: pool is shut down; new leases rejected")
 
-                if self._idle:
+                while self._idle:
+                    cand = self._idle.pop()
+                    idle_since = self._idle_since.pop(id(cand), None)
+                    if (
+                        self._max_idle_age is not None
+                        and idle_since is not None
+                        and (time.monotonic() - idle_since) > self._max_idle_age
+                    ):
+                        _close_quietly(cand)
+                        self._closed_count += 1
+                        self._evicted_idle_count += 1
+                        continue
                     # 先从 idle 摘出并记入 in_use (锁内), normalize 在锁外做;
                     # 期间该物理连接既不在 idle 也不会被 shutdown 关闭,
                     # total == idle + in_use 计数保持一致。
-                    conn = self._idle.pop()
+                    conn = cand
                     self._in_use.add(conn)
+                    break
+                if conn is not None:
                     break
 
                 # 预留创建槽位后必须在锁外调 factory, 否则会阻塞整个池。
@@ -935,6 +963,7 @@ class PgPool:
                 self._closed_count += 1
             else:
                 self._idle.append(conn)
+                self._idle_since[id(conn)] = time.monotonic()
             cond.notify_all()  # 唤醒等待 lease 的线程与 shutdown 等待者
 
     @staticmethod
@@ -986,6 +1015,7 @@ class PgPool:
             while self._idle:
                 _close_quietly(self._idle.pop())
                 self._closed_count += 1
+            self._idle_since.clear()
             # 唤醒仍在等 lease 的线程, 让它们看到 PoolClosed 而非干等到自身超时。
             cond.notify_all()
             # 等待 active lease 自然释放 + 正在进行的 factory 调用收尾
@@ -1023,6 +1053,7 @@ class PgPool:
                 "idle": len(self._idle),
                 "in_use": len(self._in_use),
                 "closed": self._closed_count,
+                "evicted_idle": self._evicted_idle_count,
             }
 
     # ── 池所有权 admission (P1.3 + A2) ────────────────────────────

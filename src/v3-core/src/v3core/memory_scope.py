@@ -554,15 +554,15 @@ def qa_scope_sql_filter(reader: ReadContext | None, *, alias: str = "") -> tuple
     clauses: list[str] = []
     params: list[Any] = []
     if "global" in allowed:
-        clauses.append(f"lower(btrim({p}scope)) = 'global'")
+        clauses.append(f"{p}scope = 'global'")
     if "project" in allowed and reader.project_id:
-        clauses.append(f"(lower(btrim({p}scope)) = 'project' AND {p}project_id = %s)")
+        clauses.append(f"({p}scope = 'project' AND {p}project_id = %s)")
         params.append(reader.project_id)
     if "agent" in allowed and reader.agent_id:
-        clauses.append(f"(lower(btrim({p}scope)) = 'agent' AND {p}agent_id = %s)")
+        clauses.append(f"({p}scope = 'agent' AND {p}agent_id = %s)")
         params.append(reader.agent_id)
     if "session" in allowed and reader.session_id:
-        clauses.append(f"(lower(btrim({p}scope)) = 'session' AND {p}session_id = %s)")
+        clauses.append(f"({p}scope = 'session' AND {p}session_id = %s)")
         params.append(reader.session_id)
     if not clauses:
         return ("FALSE", ())
