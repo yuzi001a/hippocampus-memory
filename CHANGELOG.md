@@ -7,6 +7,13 @@
 
 ---
 
+## [4.25.1] - 2026-12-23
+
+- **历史无 `scope` 主动记忆严格归属原 `default`（不隐式暴露给 `scoped` 读者）**：
+  - `active_memory_store._read_scope_filter` 与 `qa_scope_sql_filter` 对齐：无 `project_id`/`agent_id`/`session_id` 的 `unscoped`（`default`）读者继续可见自己的历史无 `scope` 主动记忆与显式 `scope='global'` 记录；带 `project_id`/`agent_id`/`session_id` 的 `scoped` 读者不再隐式继承缺少 `provenance.scope` 的历史行，仅可见显式 `scope='global'` 或自身作用域行。
+  - `evidence_selection.PgBoundedComplementProvider._fetch_related_memories` 同步对缺少 `provenance.scope` 的关联主动记忆返回 `memory_scope=None`，防止通过 M2 1 跳补全旁路泄漏给 `scoped` 读者。
+- **修复 `v3_health` 读取 `V3Config.rerank` 漏读**：`tools.health` 现优先读取 `cfg.rerank`（再兼容 `cfg.storage.rerank`），确保 `default` 等 `unscoped` profile 下 `checks.scope.rollout_readiness.rerank_configured` 如实反映配置状态。
+
 ## [4.25.0] - 2026-12-23
 
 - **Scoped 多项目 / 多 Agent 灰度就绪与连续性闭环（零新 PG DDL）**：
