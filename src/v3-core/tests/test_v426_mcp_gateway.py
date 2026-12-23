@@ -448,3 +448,29 @@ def test_cli_mcp_parser_forwards_identity_and_tier_flags(monkeypatch):
         "allow_unscoped": False,
         "legacy_tools": False,
     }
+
+
+def test_active_memory_reader_for_unwraps_pool_backed_pg_store():
+    from v3core import recall_pool
+    from v3core._deadline import PrefetchDeadline, bind_store_deadline
+    from v3core.pg_pool import PgPool
+    from v3core.pg_store import PgEmbedStore
+
+    pool = PgPool(connect=lambda: None, min_connections=0, max_connections=1)
+    pooled_store = PgEmbedStore({}, pool=pool)
+    reader = recall_pool._active_memory_reader_for(pooled_store, None)
+    assert reader is not None
+    assert reader._pool is pool
+    assert reader._pg is pooled_store
+
+    bound_store = bind_store_deadline(pooled_store, PrefetchDeadline(budget_s=5.0))
+    bound_reader = recall_pool._active_memory_reader_for(bound_store, None)
+    assert bound_reader is not None
+    assert bound_reader._pool is bound_store.pool
+    assert bound_reader._pg is bound_store
+
+    unpooled_store = PgEmbedStore({}, pool=None)
+    unpooled_reader = recall_pool._active_memory_reader_for(unpooled_store, None)
+    assert unpooled_reader is not None
+    assert unpooled_reader._pool is None
+    assert unpooled_reader._pg is unpooled_store
