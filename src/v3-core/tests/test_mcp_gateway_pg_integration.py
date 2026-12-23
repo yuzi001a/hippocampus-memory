@@ -1,0 +1,319 @@
+# -*- coding: utf-8 -*-
+"""Isolated PostgreSQL + pgvector acceptance tests for v4.26.0 Scoped MCP Gateway."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+_TEST_DSN = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "").strip()
+if not _TEST_DSN:
+    pytest.skip(
+        "HIPPOCAMPUS_TOPIC_V2_TEST_DSN not set — opt-in isolated-PG MCP gateway acceptance skipped",
+        allow_module_level=True,
+    )
+
+
+def _parse_dsn(dsn: str) -> dict[str, str]:
+    try:
+        from psycopg2.extensions import parse_dsn as _pg_parse_dsn
+
+        parsed = _pg_parse_dsn(dsn)
+        if isinstance(parsed, dict):
+            return {str(k): str(v) for k, v in parsed.items() if v is not None}
+    except Exception:
+        pass
+    out: dict[str, str] = {}
+    for tok in dsn.split():
+        if "=" in tok:
+            k, _, v = tok.partition("=")
+            out[k.strip()] = v.strip()
+    return out
+
+
+_DSN_PARTS = _parse_dsn(_TEST_DSN)
+_DSN_PORT = _DSN_PARTS.get("port", "")
+_DSN_HOST = _DSN_PARTS.get("host", "")
+_DSN_DB = _DSN_PARTS.get("dbname", _DSN_PARTS.get("database", ""))
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "localhost.localdomain"}
+
+if _DSN_PORT == "5433" or _DSN_DB == "v3embeddings":
+    pytest.skip(
+        "HIPPOCAMPUS_TOPIC_V2_TEST_DSN targets production (port 5433 / v3embeddings); refusing to run.",
+        allow_module_level=True,
+    )
+if _DSN_HOST and _DSN_HOST.lower() not in _LOOPBACK_HOSTS:
+    pytest.skip(
+        f"HIPPOCAMPUS_TOPIC_V2_TEST_DSN host={_DSN_HOST!r} is not loopback; refusing to run.",
+        allow_module_level=True,
+    )
+
+_CORE_ROOT = Path(__file__).resolve().parents[1]
+_CORE_SRC = _CORE_ROOT / "src"
+if str(_CORE_SRC) not in sys.path:
+    sys.path.insert(0, str(_CORE_SRC))
+
+import psycopg2  # noqa: E402
+from v3core import V3Core  # noqa: E402
+from v3core.active_memory_store import ActiveMemoryReader, ActiveMemoryWriter  # noqa: E402
+from v3core.mcp_gateway import (  # noqa: E402
+    ERR_ECHO_RECAPTURE_REJECTED,
+    ERR_PERMISSION_DENIED,
+    ERR_SCOPE_OWNERSHIP_CONFLICT,
+    MCPGateway,
+    contains_anti_echo_envelope,
+    resolve_caller_identity,
+)
+from v3core.memory_scope import ReadContext  # noqa: E402
+from v3core.pg_pool import PgPool  # noqa: E402
+from v3core.session_checkpoint import SessionCheckpoint, save_checkpoint  # noqa: E402
+
+_REAL_CONNECT = psycopg2.connect
+_PREFIX = "m426mcp_"
+
+
+def _ensure_ddl(conn) -> None:
+    for rel in ("schema/m1_scope_attribution.sql", "schema/task_events.sql"):
+        sql_path = _CORE_ROOT / rel
+        if sql_path.is_file():
+            with conn.cursor() as cur:
+                cur.execute(sql_path.read_text(encoding="utf-8"))
+    conn.commit()
+
+
+def _cleanup(conn) -> None:
+    conn.rollback()
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM public.memory_relations "
+            "WHERE from_memory_id IN (SELECT memory_id FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s) "
+            "   OR to_memory_id IN (SELECT memory_id FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s)",
+            (_PREFIX + "%", _PREFIX + "%", _PREFIX + "%", _PREFIX + "%"),
+        )
+        cur.execute(
+            "DELETE FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s",
+            (_PREFIX + "%", _PREFIX + "%"),
+        )
+        cur.execute("DELETE FROM public.session_checkpoints WHERE session_id LIKE %s OR project_id LIKE %s", (_PREFIX + "%", _PREFIX + "%"))
+        cur.execute("DELETE FROM public.qa_pairs WHERE session_id LIKE %s", (_PREFIX + "%",))
+        cur.execute("DELETE FROM public.conversation_stream WHERE session_id LIKE %s", (_PREFIX + "%",))
+        cur.execute("SELECT to_regclass('public.task_events')")
+        if cur.fetchone()[0]:
+            cur.execute("DELETE FROM public.task_events WHERE task_id LIKE %s", (_PREFIX + "%",))
+    conn.commit()
+
+
+def _make_pg_cfg(tmp_path: Path, *, project_id: str = "", agent_id: str = "") -> dict:
+    pg_cfg = {
+        "host": _DSN_HOST or "127.0.0.1",
+        "port": int(_DSN_PORT or 5432),
+        "database": _DSN_DB or "v3test_isolated",
+        "user": _DSN_PARTS.get("user", "v3test"),
+        "password": _DSN_PARTS.get("password", ""),
+    }
+    cfg: dict = {
+        "mode": "cloud",
+        "basePath": str(tmp_path),
+        "storage": {"pg": pg_cfg},
+    }
+    if project_id or agent_id:
+        cfg["body"] = {"project_id": project_id, "agent_id": agent_id}
+    return cfg
+
+
+def test_mcp_gateway_pg16_isolation_permissions_anti_echo_and_cross_harness(tmp_path: Path):
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _ensure_ddl(conn)
+        _cleanup(conn)
+        try:
+            proj_alpha = _PREFIX + "alpha"
+            proj_beta = _PREFIX + "beta"
+            shared_sid = _PREFIX + "shared_sid"
+
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=None)
+            default_reader = ActiveMemoryReader(pool=pool)
+
+            # 1) Seed legacy unscoped default row (no provenance.scope), explicit global row, and beta project row
+            r_def = writer.create(
+                category="facts",
+                title="DefaultLegacy",
+                content="m426_shared_token legacy default secret",
+                memory_id=_PREFIX + "default_legacy",
+                provenance={"source": "legacy_default"},
+            )
+            assert r_def.success is True
+
+            r_glob = writer.create(
+                category="rules",
+                title="GlobalRule",
+                content="m426_shared_token explicit global rule",
+                memory_id=_PREFIX + "explicit_global",
+                provenance={"scope": "global"},
+            )
+            assert r_glob.success is True
+
+            r_beta = writer.create(
+                category="decisions",
+                title="BetaDecision",
+                content="m426_shared_token project beta confidential",
+                memory_id=_PREFIX + "beta_proj",
+                provenance={"scope": "project", "project_id": proj_beta, "agent_id": "cursor@m3"},
+            )
+            assert r_beta.success is True
+
+            save_checkpoint(
+                SessionCheckpoint(
+                    checkpoint_id=_PREFIX + "cp_beta",
+                    session_id=shared_sid,
+                    project_id=proj_beta,
+                    agent_id="cursor@m3",
+                    scope="project",
+                    host="cursor",
+                    goal="beta goal must not leak",
+                ),
+                pg=pool,
+                state_dir=tmp_path / "beta_state",
+            )
+
+            # 2) Build V3Core instances sharing the PG pool
+            cfg_alpha = _make_pg_cfg(tmp_path / "alpha", project_id=proj_alpha)
+            core_alpha = V3Core(effective_config=cfg_alpha, pg_pool=pool)
+            cfg_beta = _make_pg_cfg(tmp_path / "beta", project_id=proj_beta)
+            core_beta = V3Core(effective_config=cfg_beta, pg_pool=pool)
+
+            # 3) read_only caller on proj_alpha: sees explicit global, zero default legacy, zero beta, all writes refused
+            ro_ident = resolve_caller_identity(cfg_alpha, harness="codex", machine_id="m1", permission_tier="read_only")
+            ro_gw = MCPGateway(core_alpha, ro_ident)
+
+            ro_recall = json.loads(ro_gw.call_tool("memory_recall", {"query": "m426_shared_token", "session_id": shared_sid}))
+            assert ro_recall["success"] is True
+            recalled_sids = {it.get("source_id") for it in ro_recall["items"]}
+            assert _PREFIX + "explicit_global" in recalled_sids
+            assert _PREFIX + "default_legacy" not in recalled_sids
+            assert _PREFIX + "beta_proj" not in recalled_sids
+            assert ro_recall["checkpoint"] is None  # beta checkpoint with same session_id must NOT leak!
+            assert contains_anti_echo_envelope(ro_recall["envelope_text"])
+
+            ro_write = json.loads(ro_gw.call_tool("memory_remember", {"category": "facts", "title": "Blocked", "content": "nope"}))
+            assert ro_write["success"] is False
+            assert ro_write["error_code"] == ERR_PERMISSION_DENIED
+
+            # 4) scoped_write caller (codex@m1 on proj_alpha): writes project + agent, blocked on global & echo
+            codex_ident = resolve_caller_identity(cfg_alpha, harness="codex", machine_id="m1", permission_tier="scoped_write")
+            codex_gw = MCPGateway(core_alpha, codex_ident)
+
+            w_proj = json.loads(codex_gw.call_tool("memory_remember", {
+                "category": "decisions",
+                "title": "AlphaChoice",
+                "content": "m426_shared_token alpha uses pg16",
+                "source_id": _PREFIX + "alpha_proj",
+            }))
+            assert w_proj["success"] is True
+            assert w_proj["scope"] == "project"
+
+            w_agent = json.loads(codex_gw.call_tool("memory_remember", {
+                "category": "notes",
+                "title": "CodexPrivate",
+                "content": "m426_shared_token codex private note",
+                "scope": "agent",
+                "source_id": _PREFIX + "alpha_agent",
+            }))
+            assert w_agent["success"] is True
+            assert w_agent["scope"] == "agent"
+
+            w_glob_denied = json.loads(codex_gw.call_tool("memory_remember", {
+                "category": "rules",
+                "title": "GlobalBlocked",
+                "content": "should fail",
+                "scope": "global",
+            }))
+            assert w_glob_denied["success"] is False
+            assert w_glob_denied["error_code"] == ERR_PERMISSION_DENIED
+
+            # Anti-echo rejection using real recalled envelope
+            echo_denied = json.loads(codex_gw.call_tool("memory_remember", {
+                "category": "facts",
+                "title": "Echo",
+                "content": ro_recall["envelope_text"],
+            }))
+            assert echo_denied["success"] is False
+            assert echo_denied["error_code"] == ERR_ECHO_RECAPTURE_REJECTED
+
+            # Save project checkpoint from codex@m1
+            cp_saved = json.loads(codex_gw.call_tool("memory_checkpoint", {
+                "action": "save",
+                "session_id": shared_sid,
+                "scope": "project",
+                "goal": "alpha mcp rollout",
+                "summary": "step 1 done",
+            }))
+            assert cp_saved["success"] is True
+
+            # 5) Sibling harness (antigravity@m2 on proj_alpha) sees alpha project memory & checkpoint, NOT codex private agent memory
+            agy_ident = resolve_caller_identity(cfg_alpha, harness="antigravity", machine_id="m2", permission_tier="scoped_write")
+            agy_gw = MCPGateway(core_alpha, agy_ident)
+
+            agy_recall = json.loads(agy_gw.call_tool("memory_recall", {"query": "m426_shared_token", "session_id": shared_sid}))
+            agy_sids = {it.get("source_id") for it in agy_recall["items"]}
+            assert _PREFIX + "alpha_proj" in agy_sids
+            assert _PREFIX + "explicit_global" in agy_sids
+            assert _PREFIX + "alpha_agent" not in agy_sids
+            assert _PREFIX + "default_legacy" not in agy_sids
+            assert _PREFIX + "beta_proj" not in agy_sids
+            assert agy_recall["checkpoint"] is not None
+            assert agy_recall["checkpoint"]["goal"] == "alpha mcp rollout"
+
+            # 6) Correction + timeline on owned proj_alpha memory vs cross-project/default refusal
+            corr_ok = json.loads(agy_gw.call_tool("memory_correct", {
+                "memory_id": _PREFIX + "alpha_proj",
+                "replacement_content": "m426_shared_token alpha uses pg16 + mcp",
+                "correction_reason": "updated architecture",
+            }))
+            assert corr_ok["success"] is True
+            new_alpha_id = corr_ok["new_memory_id"]
+
+            tl_ok = json.loads(agy_gw.call_tool("memory_timeline", {
+                "target": "memory",
+                "memory_id": _PREFIX + "alpha_proj",
+                "mode": "current",
+                "include_history": True,
+            }))
+            assert tl_ok["success"] is True
+            assert tl_ok["resolved_memory_id"] == new_alpha_id
+
+            # proj_beta caller cannot read timeline or correct alpha or default legacy
+            beta_ident = resolve_caller_identity(cfg_beta, harness="cursor", machine_id="m3", permission_tier="full")
+            beta_gw = MCPGateway(core_beta, beta_ident)
+
+            for forbidden_id in (_PREFIX + "alpha_proj", new_alpha_id, _PREFIX + "default_legacy"):
+                tl_bad = json.loads(beta_gw.call_tool("memory_timeline", {"target": "memory", "memory_id": forbidden_id}))
+                assert tl_bad["success"] is False
+                assert tl_bad["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+                corr_bad = json.loads(beta_gw.call_tool("memory_correct", {"memory_id": forbidden_id, "replacement_content": "tamper"}))
+                assert corr_bad["success"] is False
+                assert corr_bad["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+            # 7) full caller on proj_alpha CAN write explicit global memory
+            full_alpha_ident = resolve_caller_identity(cfg_alpha, harness="hermes", machine_id="m1", permission_tier="full")
+            full_alpha_gw = MCPGateway(core_alpha, full_alpha_ident)
+            fg = json.loads(full_alpha_gw.call_tool("memory_remember", {
+                "category": "rules",
+                "title": "GlobalAlpha",
+                "content": "m426_shared_token shared rule from full tier",
+                "scope": "global",
+                "source_id": _PREFIX + "global_from_full",
+            }))
+            assert fg["success"] is True
+            assert fg["scope"] == "global"
+
+            # 8) default unscoped reader still sees its own legacy row
+            def_hits = default_reader.search_keyword("m426_shared_token", limit=20, read_context=ReadContext())
+            def_ids = {h["memory_id"] for h in def_hits}
+            assert _PREFIX + "default_legacy" in def_ids
+        finally:
+            _cleanup(conn)

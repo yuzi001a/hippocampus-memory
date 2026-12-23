@@ -243,7 +243,25 @@ def main():
     migrate_p.add_argument("source", help="源目录 (如 ~/柚Deep/yjby)")
     migrate_p.add_argument("target", nargs="?", default=None, help="目标目录 (默认 ~/.v3-core/profiles/<profile>); 实际默认由 config.yaml basePath 决定")
     mcp_p = sub.add_parser("mcp", help="MCP server 模式 (stdio) — 让外部进程通过 MCP 协议调用 v3 记忆能力")
-    mcp_p.add_argument("--profile", default="default", help="V3Core profile (默认 default)")
+    mcp_p.add_argument("--profile", default=os.environ.get("V3CORE_MCP_PROFILE", "default"),
+                       help="V3Core profile (默认 default 或 V3CORE_MCP_PROFILE)")
+    mcp_p.add_argument("--harness", default=os.environ.get("V3CORE_MCP_HARNESS", ""),
+                       help="服务端锁定宿主标识 (如 codex/claude-code/antigravity/cursor)")
+    mcp_p.add_argument("--machine", default=os.environ.get("V3CORE_MCP_MACHINE", ""),
+                       help="服务端锁定机器标识 (默认 hostname)")
+    mcp_p.add_argument("--project", default=os.environ.get("V3CORE_MCP_PROJECT", ""),
+                       help="服务端锁定 project_id (须与 scoped profile 一致)")
+    mcp_p.add_argument("--agent", default=os.environ.get("V3CORE_MCP_AGENT", ""),
+                       help="服务端锁定 agent_id (默认 <harness>@<machine>)")
+    mcp_p.add_argument("--session", default=os.environ.get("V3CORE_MCP_SESSION", ""),
+                       help="服务端锁定默认 session_id")
+    mcp_p.add_argument("--tier", choices=["read_only", "scoped_write", "full"],
+                       default=os.environ.get("V3CORE_MCP_TIER", "scoped_write"),
+                       help="权限等级: read_only / scoped_write (默认) / full")
+    mcp_p.add_argument("--allow-unscoped", action="store_true",
+                       help="显式允许 unscoped full 访问 (仅限无 project/agent 的 default profile + --tier full)")
+    mcp_p.add_argument("--legacy-tools", action="store_true",
+                       help="兼容模式: 暴露旧版 13 个 v3_* union 工具 (read_only 下禁用)")
     serve_p = sub.add_parser("serve", help="HTTP serve 模式 — 让外部进程通过 HTTP 调用 v3 记忆能力")
     serve_p.add_argument("--host", default="127.0.0.1", help="监听地址 (默认 127.0.0.1)")
     serve_p.add_argument("--port", type=int, default=39090, help="监听端口 (默认 39090)")
@@ -302,7 +320,17 @@ def main():
         sys.exit(_do_migrate(args.source, args.target))
     elif args.command == "mcp":
         from .mcp_server import run_mcp
-        run_mcp(profile=args.profile)
+        run_mcp(
+            profile=args.profile,
+            harness=args.harness,
+            machine_id=args.machine,
+            project_id=args.project,
+            agent_id=args.agent,
+            session_id=args.session,
+            permission_tier=args.tier,
+            allow_unscoped=bool(args.allow_unscoped),
+            legacy_tools=bool(args.legacy_tools),
+        )
     elif args.command == "serve":
         from .serve import serve
         serve(host=args.host, port=args.port, profile=args.profile,

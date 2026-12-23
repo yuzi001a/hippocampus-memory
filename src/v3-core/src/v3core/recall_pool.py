@@ -689,12 +689,19 @@ def _active_memory_reader_for(pg, deadline) -> Any:
     if pg is None:
         return None
     try:
-        from .active_memory_store import ActiveMemoryReader
+        from .active_memory_store import ActiveMemoryReader, _lease_slots
     except Exception as exc:  # pragma: no cover - module presence test
         logger.debug("active_memory_store unavailable: %s", _safe_err(exc)[:200])
         return None
     try:
-        return ActiveMemoryReader(pg=pg, deadline=deadline)
+        pool, pg_slot = _lease_slots(pg)
+        if pool is None:
+            inner_pool = getattr(pg, "pool", None)
+            if inner_pool is not None:
+                inner_pool_slot, _ = _lease_slots(inner_pool)
+                if inner_pool_slot is not None:
+                    pool = inner_pool_slot
+        return ActiveMemoryReader(pool=pool, pg=pg_slot, deadline=deadline)
     except Exception as exc:
         logger.debug("ActiveMemoryReader init failed: %s", _safe_err(exc)[:200])
         return None
