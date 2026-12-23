@@ -317,4 +317,3 @@ def test_mcp_gateway_pg16_isolation_permissions_anti_echo_and_cross_harness(tmp_
             assert _PREFIX + "default_legacy" in def_ids
         finally:
             _cleanup(conn)
-            pool.close()
