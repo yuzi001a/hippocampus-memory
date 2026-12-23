@@ -117,12 +117,14 @@ def _tool_docstring(name: str, *, schemas: list[dict] | None) -> str:
     return "\n".join(lines)
 
 
-def _build_mcp_server(core):
-    """构造 FastMCP 实例 + 注册 13 个工具.
+def _build_mcp_server(core, *, identity=None, legacy_tools: bool = False):
+    """构造 FastMCP 实例并注册工具面。
 
-    每个工具的 MCP description 透传自 v3 schema.description (作为 docstring);
-    每个工具的 MCP parameters = 13 工具 properties 的并集 (全部 Optional),
-    客户端可传任意子集 — 实际参数语义在 _dispatch_tool 里走原有逻辑校验.
+    默认 (`legacy_tools=False`) 注册 7 个聚焦型强类型 scoped MCP 工具:
+      memory_recall / memory_remember / memory_correct /
+      memory_checkpoint / memory_handoff / memory_timeline / memory_status.
+    `legacy_tools=True` 保留旧版 13 工具 union 参数面以兼容既有客户端,
+    但在 `read_only` 权限等级下拒绝启动 (fail-closed).
 
     返回 (mcp_server, tool_names) 二元组.
     """
@@ -135,7 +137,21 @@ def _build_mcp_server(core):
             "若宿主固定了别的 MCP 大版本, 请把本服务装到独立 venv 运行）"
         ) from e
 
+    from .mcp_gateway import MCPGateway, build_typed_tool_handlers, resolve_caller_identity
+
     mcp = FastMCP("v3-memory")
+
+    if not legacy_tools:
+        eff_identity = identity or resolve_caller_identity(getattr(core, "config", None))
+        gateway = MCPGateway(core, eff_identity)
+        registered: list[str] = []
+        for name, description, handler in build_typed_tool_handlers(gateway):
+            mcp.add_tool(handler, name=name, description=description)
+            registered.append(name)
+        return mcp, registered
+
+    if identity is not None and getattr(identity, "permission_tier", "") == "read_only":
+        raise ValueError("legacy_tools=True is forbidden when permission_tier='read_only'")
 
     from .serve import _dispatch_tool
 
@@ -146,7 +162,6 @@ def _build_mcp_server(core):
     for schema in schemas:
         name = schema["name"]
         description = schema.get("description", "")
-        params_schema = schema.get("parameters", {"type": "object", "properties": {}})
 
         # 构造 wrapper — 签名 = union_params (全部 Optional).
         handler = _make_dispatcher_handler(core, name, union_params, _dispatch_tool)
@@ -157,7 +172,18 @@ def _build_mcp_server(core):
     return mcp, [s["name"] for s in schemas]
 
 
-def run_mcp(profile: str = "default") -> None:
+def run_mcp(
+    profile: str = "default",
+    *,
+    harness: str = "",
+    machine_id: str = "",
+    project_id: str = "",
+    agent_id: str = "",
+    session_id: str = "",
+    permission_tier: str = "scoped_write",
+    allow_unscoped: bool = False,
+    legacy_tools: bool = False,
+) -> None:
     """入口 — 初始化 V3Core + 起 stdio MCP server, 阻塞直到客户端断开."""
     logging.basicConfig(
         level=logging.INFO,
@@ -174,9 +200,32 @@ def run_mcp(profile: str = "default") -> None:
         logger.error("V3Core 初始化失败: %s\n%s", _safe_err(e), traceback.format_exc())
         sys.exit(1)
 
-    # 2. 注册工具
+    # 2. 解析并锁定服务端身份与权限等级 (fail-closed)
     try:
-        mcp, tool_names = _build_mcp_server(core)
+        from .mcp_gateway import resolve_caller_identity
+
+        identity = resolve_caller_identity(
+            getattr(core, "config", None),
+            profile=profile,
+            harness=harness,
+            machine_id=machine_id,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            permission_tier=permission_tier,
+            allow_unscoped=allow_unscoped,
+        )
+    except Exception as e:
+        logger.error("MCP 身份/权限校验失败: %s", _safe_err(e))
+        try:
+            core.shutdown()
+        except Exception:
+            pass
+        sys.exit(2)
+
+    # 3. 注册工具
+    try:
+        mcp, tool_names = _build_mcp_server(core, identity=identity, legacy_tools=legacy_tools)
     except Exception as e:
         logger.error("构建 MCP server 失败: %s\n%s", _safe_err(e), traceback.format_exc())
         try:
@@ -185,7 +234,16 @@ def run_mcp(profile: str = "default") -> None:
             pass
         sys.exit(1)
 
-    logger.info("MCP server 已注册 %d 个工具: %s", len(tool_names), ", ".join(tool_names))
+    logger.info(
+        "MCP server 已注册 %d 个工具 (%s): body_id=%s tier=%s scope_mode=%s project_id=%s tools=%s",
+        len(tool_names),
+        "legacy" if legacy_tools else "focused",
+        identity.body_id,
+        identity.permission_tier,
+        "unscoped" if identity.is_unscoped else "scoped",
+        identity.project_id or "-",
+        ", ".join(tool_names),
+    )
     # B01: stdio 面与 HTTP 面共用同一 capability 真值（get_bridge_capabilities）
     try:
         from .bridge_contract import get_bridge_capabilities

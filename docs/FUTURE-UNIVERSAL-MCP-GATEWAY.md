@@ -1,6 +1,6 @@
 # Future RFC: Universal Standard MCP Memory Gateway
 
-> **Status:** Archived / Future RFC — deferred while focusing on core memory engine optimization (`v4.8.0`–`v4.9.0`).
+> **Status:** In Progress — Phase 1 (`v4.26.0`) implemented the focused 7-tool scoped `stdio` kernel (`v3core.mcp_gateway` + `v3core.mcp_server`); Phase 2 (`v4.26.1`) adds Streamable HTTP transport and multi-host live verification.
 
 ## Goal
 

@@ -7,6 +7,13 @@
 
 ---
 
+## [4.26.0] - 2026-12-23
+
+- **聚焦型 Scoped MCP Gateway 内核（`stdio` 阶段 1）**：
+  - 新增传输无关的 `v3core.mcp_gateway` 内核，向现代 MCP 客户端暴露 7 个强类型聚焦工具（`memory_recall`、`memory_remember`、`memory_correct`、`memory_checkpoint`、`memory_handoff`、`memory_timeline`、`memory_status`），替代旧版 13 工具超大并集参数签名；保留 `--legacy-tools` 兼容模式（`read_only` 下禁用）。
+  - **服务端强制身份与三级权限**：支持通过 CLI/环境变量锁定 `--harness` / `--machine`（合成 `body_id = <harness>@<machine>`）、`--project`、`--agent`、`--session` 与 `--tier`（`read_only` / `scoped_write` / `full`）；拒绝工具参数中伪造身份或权限字段（`SCOPE_OWNERSHIP_CONFLICT`），并校验与 profile 配置不冲突。
+  - **严格 `4.25.1` 隔离与防回声信封**：`scoped` 调用方不可读取或修改 `default` 历史无 `scope` 主动记忆、跨项目记忆及跨项目检查点；`memory_recall` / `memory_handoff` / `memory_checkpoint(get)` 输出携带只读 `<!-- hippocampus:recalled_memory ... -->` 防回声信封，`memory_remember` / `memory_correct` 拒绝回声再写入（`ECHO_RECAPTURE_REJECTED`），`memory_checkpoint(save)` 自动剥离内嵌信封并附带告警。
+
 ## [4.25.1] - 2026-12-23
 
 - **历史无 `scope` 主动记忆严格归属原 `default`（不隐式暴露给 `scoped` 读者）**：

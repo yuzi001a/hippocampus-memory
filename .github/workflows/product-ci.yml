@@ -111,6 +111,8 @@ jobs:
               "v3core.tools.write_tool",
               "v3core.delivery_baseline",
               "v3core.tools.health",
+              "v3core.mcp_gateway",
+              "v3core.mcp_server",
           ):
               importlib.import_module(mod)
               print(f"import-smoke OK: {mod}")
@@ -334,7 +336,9 @@ jobs:
               tests/test_m04_temporal_read.py \
               tests/test_phase3b_crl_and_checkpoints.py \
               tests/test_phase4_shared_brain_and_dim.py \
-              tests/test_delivery_baseline_and_acceptance.py
+              tests/test_delivery_baseline_and_acceptance.py \
+              tests/test_v425_scoped_rollout_and_hardening.py \
+              tests/test_v426_mcp_gateway.py
 
       - name: focused-tests-g5b-evaluator
         working-directory: src/v3-core
@@ -494,7 +498,8 @@ jobs:
               tests/test_m4_pg_integration.py \
               tests/test_m5_pg_integration.py \
               tests/test_m5_managed_backfill_pg.py \
-              tests/test_fb_dedupe_pg_integration.py
+              tests/test_fb_dedupe_pg_integration.py \
+              tests/test_mcp_gateway_pg_integration.py
 
   cross-platform-packaging:
     name: packaging-smoke (${{ matrix.os }})
