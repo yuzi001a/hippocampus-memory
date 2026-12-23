@@ -2732,14 +2732,32 @@ def _relation_row_to_dict(row: Any) -> dict[str, Any]:
 
 
 def _read_scope_filter(reader: Any) -> tuple[str, list[Any]]:
-    """SQL visibility for explicit memories, before applying a candidate limit."""
+    """SQL visibility for explicit memories, before applying a candidate limit.
+
+    Unscoped callers (``ReadContext()``) see their own legacy rows without
+    ``provenance.scope`` (excluding legacy ``corrected_from`` corrections) plus
+    explicit ``scope='global'`` rows.  Scoped callers (with ``project_id`` /
+    ``agent_id`` / ``session_id``) NEVER inherit legacy unscoped rows — they
+    only see explicit ``scope='global'`` or their own scoped rows.
+    """
     if reader is None:
         return "", []
 
-    # Legacy corrections could lose the source scope. Keep them out of a
-    # scoped query unless their ownership has already been recorded.
-    scope = ("COALESCE(NULLIF(LOWER(BTRIM(provenance->>'scope')), ''), "
-             "CASE WHEN provenance ? 'corrected_from' THEN NULL ELSE 'global' END)")
+    raw_scope = "NULLIF(LOWER(BTRIM(provenance->>'scope')), '')"
+    is_scoped_reader = bool(
+        getattr(reader, "project_id", "")
+        or getattr(reader, "agent_id", "")
+        or getattr(reader, "session_id", "")
+    )
+    if is_scoped_reader:
+        scope = raw_scope
+    else:
+        # Legacy corrections could lose the source scope. Keep them out unless
+        # their ownership has already been recorded.
+        scope = (
+            f"COALESCE({raw_scope}, "
+            "CASE WHEN provenance ? 'corrected_from' THEN NULL ELSE 'global' END)"
+        )
     clauses = []
     params = []
     if reader.include_scopes is not None:

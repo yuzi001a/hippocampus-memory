@@ -602,7 +602,9 @@ class PgBoundedComplementProvider:
             if mid in anchor_set:
                 continue
             anchor = src_id if src_id in anchor_set else tgt_id
-            scope = MemoryScope.from_mapping(prov if isinstance(prov, Mapping) else {})
+            prov_dict = prov if isinstance(prov, Mapping) else {}
+            raw_s = str(prov_dict.get("scope") or "").strip().lower()
+            scope = MemoryScope.from_mapping(prov_dict) if raw_s else None
             results.append(
                 ComplementCandidate(
                     source_id=str(mid),

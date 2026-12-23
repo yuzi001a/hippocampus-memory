@@ -429,3 +429,66 @@ def test_m5_pg16_scoped_qa_vector_materialized_prefilter_resists_ivfflat_distrac
         _cleanup(conn)
         conn.close()
         pool.shutdown(timeout=2.0)
+
+
+def test_m5_pg16_legacy_unscoped_explicit_memories_stay_in_default_and_never_leak_to_scoped_reader():
+    from v3core.active_memory_store import ActiveMemoryReader
+    from v3core.memory_scope import ReadContext
+    from v3core.pg_pool import PgPool
+
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    conn = _REAL_CONNECT(_TEST_DSN)
+    conn.autocommit = True
+    _cleanup(conn)
+
+    dim = 1024
+    vec = [0.0] * dim
+    vec[0] = 1.0
+    vec_str = "[" + ",".join(str(x) for x in vec) + "]"
+    tok = f"{_PREFIX}legacy_explicit_tok"
+    id_legacy = f"{_PREFIX}mem_legacy_default"
+    id_global = f"{_PREFIX}mem_explicit_global"
+    id_alpha = f"{_PREFIX}mem_proj_alpha"
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO public.explicit_memories "
+                "(memory_id, category, title, content, provenance, status, embedding, embed_model) "
+                "VALUES "
+                "(%s, 'note', %s, %s, '{}'::jsonb, 'active', %s::vector, 'bge-m3'), "
+                "(%s, 'note', %s, %s, '{\"scope\":\"global\"}'::jsonb, 'active', %s::vector, 'bge-m3'), "
+                "(%s, 'note', %s, %s, %s::jsonb, 'active', %s::vector, 'bge-m3')",
+                (
+                    id_legacy, tok, f"{tok} legacy body", vec_str,
+                    id_global, tok, f"{tok} global body", vec_str,
+                    id_alpha, tok, f"{tok} alpha body", f'{{"scope":"project","project_id":"{_PREFIX}alpha"}}', vec_str,
+                ),
+            )
+
+        reader = ActiveMemoryReader(pool=pool)
+        ctx_default = ReadContext()
+        ctx_alpha = ReadContext(project_id=f"{_PREFIX}alpha")
+        ctx_beta = ReadContext(project_id=f"{_PREFIX}beta")
+
+        kw_default = {r["memory_id"] for r in reader.search_keyword(tok, limit=10, read_context=ctx_default)}
+        kw_alpha = {r["memory_id"] for r in reader.search_keyword(tok, limit=10, read_context=ctx_alpha)}
+        kw_beta = {r["memory_id"] for r in reader.search_keyword(tok, limit=10, read_context=ctx_beta)}
+
+        assert {id_legacy, id_global}.issubset(kw_default) and id_alpha not in kw_default
+        assert {id_global, id_alpha}.issubset(kw_alpha) and id_legacy not in kw_alpha
+        assert id_global in kw_beta and id_legacy not in kw_beta and id_alpha not in kw_beta
+
+        vec_default = {r["memory_id"] for r in reader.search_vector(vec, limit=10, read_context=ctx_default)}
+        vec_alpha = {r["memory_id"] for r in reader.search_vector(vec, limit=10, read_context=ctx_alpha)}
+        vec_beta = {r["memory_id"] for r in reader.search_vector(vec, limit=10, read_context=ctx_beta)}
+
+        assert {id_legacy, id_global}.issubset(vec_default) and id_alpha not in vec_default
+        assert {id_global, id_alpha}.issubset(vec_alpha) and id_legacy not in vec_alpha
+        assert id_global in vec_beta and id_legacy not in vec_beta and id_alpha not in vec_beta
+    finally:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM public.explicit_memories WHERE left(memory_id, %s) = %s", (len(_PREFIX), _PREFIX))
+        _cleanup(conn)
+        conn.close()
+        pool.shutdown(timeout=2.0)

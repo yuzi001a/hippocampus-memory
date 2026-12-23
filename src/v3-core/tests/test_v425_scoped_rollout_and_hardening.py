@@ -187,6 +187,21 @@ def test_v3_health_scope_rollout_readiness_warnings(tmp_path: Path):
     assert rr_ok["rerank_allowed_for_current_scope"] is True
     assert rr_ok["warnings"] == []
 
+    # Unscoped V3Config with storage.rerank configured must report rerank_configured=True
+    cfg_unscoped_rerank = from_legacy_dict({
+        "mode": "local",
+        "basePath": str(tmp_path),
+        "storage": {
+            "pg": None,
+            "rerank": {"endpoint": "https://rerank.example/v1", "model": "m"},
+        },
+    })
+    res_ur = json.loads(handle_v3_health({}, effective_config=cfg_unscoped_rerank))
+    rr_ur = res_ur["checks"]["scope"]["rollout_readiness"]
+    assert rr_ur["rerank_configured"] is True
+    assert rr_ur["rerank_allowed_for_current_scope"] is True
+    assert rr_ur["warnings"] == []
+
 
 def test_doctor_scope_cli_detects_mixed_topology_and_redacts_secrets(tmp_path: Path, capsys):
     from v3core.distribution_cli import main
@@ -393,3 +408,43 @@ def test_pg_pool_evicts_expired_idle_connections_and_reuses_fresh():
         assert pool_no_evict.stats()["evicted_idle"] == 0
     finally:
         pool_no_evict.shutdown(timeout=1.0)
+
+
+def test_explicit_memory_read_scope_filter_keeps_legacy_rows_in_default():
+    from v3core.active_memory_store import _read_scope_filter
+    from v3core.evidence_selection import ComplementCandidate, fetch_bounded_complements
+    from v3core.memory_scope import ReadContext
+
+    sql_default, params_default = _read_scope_filter(ReadContext())
+    assert "COALESCE(" in sql_default and "'global'" in sql_default
+    assert params_default == []
+
+    sql_scoped, params_scoped = _read_scope_filter(ReadContext(project_id="pilot"))
+    assert "ELSE 'global'" not in sql_scoped
+    assert "NULLIF(LOWER(BTRIM(provenance->>'scope')), '') = 'global'" in sql_scoped
+    assert params_scoped == ["pilot"]
+
+    class _Provider:
+        def fetch_for_anchors(self, anchors):
+            return [
+                ComplementCandidate(
+                    source_id="mem_legacy_unscoped",
+                    kind="active_memory",
+                    title="legacy",
+                    content="legacy body",
+                    edge_kind="revision_relation",
+                    anchor_source_id="qa_1",
+                    memory_scope=None,
+                    validity_status="active",
+                )
+            ]
+
+    anchors = [SimpleNamespace(source_id="qa_1")]
+    acc_scoped, dec_scoped = fetch_bounded_complements(
+        anchors, reader=ReadContext(project_id="pilot"), provider=_Provider()
+    )
+    assert acc_scoped == []
+    assert any(d["source_id"] == "mem_legacy_unscoped" and d["reason"] == "scope_denied" for d in dec_scoped)
+
+    acc_unscoped, _ = fetch_bounded_complements(anchors, reader=None, provider=_Provider())
+    assert [c.source_id for c in acc_unscoped] == ["mem_legacy_unscoped"]

@@ -898,10 +898,22 @@ def handle_v3_health(args: dict, **kw) -> str:
         else:
             schema_ready = {"available": False, "reason": "pg_not_connected"}
 
-        storage_cfg = cfg.get("storage") if isinstance(cfg, dict) else getattr(cfg, "storage", None)
-        rerank_cfg = (
-            storage_cfg.get("rerank") if isinstance(storage_cfg, dict) else getattr(storage_cfg, "rerank", None)
-        ) if storage_cfg is not None else None
+        if isinstance(cfg, dict):
+            storage_cfg = cfg.get("storage")
+            rerank_cfg = (
+                storage_cfg.get("rerank")
+                if isinstance(storage_cfg, dict)
+                else cfg.get("rerank")
+            )
+        else:
+            rerank_cfg = getattr(cfg, "rerank", None)
+            if rerank_cfg is None:
+                storage_cfg = getattr(cfg, "storage", None)
+                rerank_cfg = (
+                    storage_cfg.get("rerank")
+                    if isinstance(storage_cfg, dict)
+                    else getattr(storage_cfg, "rerank", None)
+                ) if storage_cfg is not None else None
         if isinstance(rerank_cfg, dict):
             rerank_endpoint = str(rerank_cfg.get("endpoint") or "").strip()
             raw_allowed = rerank_cfg.get("allowed_scopes")
