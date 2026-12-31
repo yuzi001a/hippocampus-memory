@@ -170,3 +170,239 @@ def test_prefetch_route_still_uses_the_core(monkeypatch):
     out = serve._dispatch_tool(Core(), "v3_prefetch", {"query": "hello", "limit": 3})
     assert out == "ok"
     assert called == {"q": "hello", "limit": 3}
+
+
+def _invoke_handler(core, method: str, path: str, body: dict | None = None):
+    """Drive serve._Handler directly in-process without opening a socket."""
+    handler_cls = serve.build_handler(core, {})
+    handler = object.__new__(handler_cls)
+    handler.path = path
+    handler.headers = {"Content-Type": "application/json"} if body is not None else {}
+    responses: list[tuple[int, dict]] = []
+    handler._send_json = lambda code, payload: responses.append((code, payload))
+    if method == "GET":
+        handler.do_GET()
+    else:
+        handler._read_body = lambda: body
+        handler.do_POST()
+    assert len(responses) == 1
+    return responses[0]
+
+
+def test_get_checkpoints_with_limit_enforces_profile_scope_and_rejects_conflicts(tmp_path):
+    from v3core import V3Core
+    from v3core.session_checkpoint import SessionCheckpoint, save_checkpoint
+
+    # Seed checkpoints across multiple projects, agents, and unscoped rows.
+    for cp in (
+        SessionCheckpoint(
+            checkpoint_id="cp_alpha_1",
+            session_id="s-alpha-1",
+            goal="alpha-1 goal",
+            project_id="proj-alpha",
+            agent_id="ag-1",
+            scope="project",
+        ),
+        SessionCheckpoint(
+            checkpoint_id="cp_alpha_2",
+            session_id="s-alpha-2",
+            goal="alpha-2 goal",
+            project_id="proj-alpha",
+            agent_id="ag-2",
+            scope="agent",
+        ),
+        SessionCheckpoint(
+            checkpoint_id="cp_beta_1",
+            session_id="s-beta-1",
+            goal="beta-1 goal",
+            project_id="proj-beta",
+            agent_id="ag-1",
+            scope="project",
+        ),
+        SessionCheckpoint(
+            checkpoint_id="cp_unscoped",
+            session_id="s-unscoped",
+            goal="unscoped goal",
+            project_id="",
+            agent_id="",
+            scope="session",
+        ),
+    ):
+        assert save_checkpoint(cp, state_dir=tmp_path)["success"] is True
+
+    scoped_cfg = from_legacy_dict({
+        "mode": "local",
+        "basePath": str(tmp_path),
+        "storage": {"pg": None},
+        "body": {"project_id": "proj-alpha", "agent_id": "ag-1"},
+    })
+    scoped_core = V3Core(effective_config=scoped_cfg)
+
+    # Wildcard listing with limit MUST return only checkpoints matching the profile's project_id & agent_id.
+    code, payload = _invoke_handler(scoped_core, "GET", "/checkpoints?session_id=*&limit=20")
+    assert code == 200
+    assert payload["ok"] is True
+    assert [c["checkpoint_id"] for c in payload["checkpoints"]] == ["cp_alpha_1"]
+
+    # Matching explicit scope params succeed.
+    code_match, payload_match = _invoke_handler(
+        scoped_core,
+        "GET",
+        "/checkpoints?session_id=*&limit=20&project_id=proj-alpha&agent_id=ag-1",
+    )
+    assert code_match == 200
+    assert [c["checkpoint_id"] for c in payload_match["checkpoints"]] == ["cp_alpha_1"]
+
+    # Conflicting project_id or agent_id fails closed with 403 SCOPE_OWNERSHIP_CONFLICT.
+    code_p, err_p = _invoke_handler(
+        scoped_core,
+        "GET",
+        "/checkpoints?session_id=*&limit=20&project_id=proj-beta",
+    )
+    assert code_p == 403
+    assert err_p["ok"] is False
+    assert err_p["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+    code_a, err_a = _invoke_handler(
+        scoped_core,
+        "GET",
+        "/checkpoints?session_id=*&limit=20&agent_id=ag-2",
+    )
+    assert code_a == 403
+    assert err_a["ok"] is False
+    assert err_a["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+    # Unscoped profile continues to work normally and sees all checkpoints.
+    unscoped_cfg = from_legacy_dict({
+        "mode": "local",
+        "basePath": str(tmp_path),
+        "storage": {"pg": None},
+    })
+    unscoped_core = V3Core(effective_config=unscoped_cfg)
+    code_u, payload_u = _invoke_handler(unscoped_core, "GET", "/checkpoints?session_id=*&limit=20")
+    assert code_u == 200
+    assert {c["checkpoint_id"] for c in payload_u["checkpoints"]} == {
+        "cp_alpha_1",
+        "cp_alpha_2",
+        "cp_beta_1",
+        "cp_unscoped",
+    }
+
+
+def test_post_prefetch_profile_scoped_never_falls_back_to_unscoped_on_type_error(monkeypatch):
+    from v3core import prefetch as prefetch_mod
+
+    unscoped_calls: list[tuple] = []
+
+    class _TypeErrorPrefetchCore:
+        config = {"body": {"project_id": "proj-alpha", "agent_id": "ag-1"}}
+
+        def prefetch(self, query, limit=5, read_context=None):
+            raise TypeError("unexpected internal type error")
+
+        def prefetch_to_context_block(self, query, session_id="", **opts):
+            unscoped_calls.append((query, session_id))
+            return "UNSCOPED_LEAK"
+
+    # 1. profile_scoped (caller_scoped=False) when core.prefetch raises TypeError -> fail closed, never unscoped fallback.
+    code, payload = _invoke_handler(
+        _TypeErrorPrefetchCore(),
+        "POST",
+        "/prefetch",
+        {"query": "sensitive query", "session_id": "s1"},
+    )
+    assert code == 500
+    assert payload["ok"] is False
+    assert payload.get("error_code") == "SCOPE_VALIDATION_FAILED"
+    assert unscoped_calls == []
+
+    # 2. profile_scoped when format_scoped_recall raises TypeError -> fail closed, never unscoped fallback.
+    class _FormatErrorCore:
+        config = {"body": {"project_id": "proj-alpha", "agent_id": "ag-1"}}
+
+        def prefetch(self, query, limit=5, read_context=None):
+            return [{"source_id": "qa_1", "title": "t", "content": "c"}]
+
+        def prefetch_to_context_block(self, query, session_id="", **opts):
+            unscoped_calls.append((query, session_id))
+            return "UNSCOPED_LEAK"
+
+    monkeypatch.setattr(
+        prefetch_mod,
+        "format_scoped_recall",
+        lambda hits, config=None: (_ for _ in ()).throw(TypeError("format mismatch")),
+    )
+    code_fmt, payload_fmt = _invoke_handler(
+        _FormatErrorCore(),
+        "POST",
+        "/prefetch",
+        {"query": "sensitive query", "session_id": "s1"},
+    )
+    assert code_fmt == 500
+    assert payload_fmt["ok"] is False
+    assert unscoped_calls == []
+
+    # 3. profile_scoped when core.prefetch is missing -> fail closed, never unscoped fallback.
+    class _MissingPrefetchCore:
+        config = {"body": {"project_id": "proj-alpha", "agent_id": "ag-1"}}
+
+        def prefetch_to_context_block(self, query, session_id="", **opts):
+            unscoped_calls.append((query, session_id))
+            return "UNSCOPED_LEAK"
+
+    code_miss, payload_miss = _invoke_handler(
+        _MissingPrefetchCore(),
+        "POST",
+        "/prefetch",
+        {"query": "sensitive query", "session_id": "s1"},
+    )
+    assert code_miss == 500
+    assert payload_miss["ok"] is False
+    assert payload_miss["error_code"] == "SCOPE_VALIDATION_FAILED"
+    assert unscoped_calls == []
+
+    # 4. Unscoped profile still uses prefetch_to_context_block normally.
+    class _UnscopedCore:
+        config = {}
+
+        def prefetch_to_context_block(self, query, session_id="", **opts):
+            unscoped_calls.append((query, session_id))
+            return f"ok:{query}"
+
+    code_u, payload_u = _invoke_handler(
+        _UnscopedCore(),
+        "POST",
+        "/prefetch",
+        {"query": "hello", "session_id": "s-unscoped"},
+    )
+    assert code_u == 200
+    assert payload_u == {"ok": True, "block": "ok:hello"}
+    assert unscoped_calls == [("hello", "s-unscoped")]
+
+
+def test_post_tool_fails_closed_on_scope_validation_exception(monkeypatch):
+    from v3core import memory_scope
+
+    dispatched: list[tuple] = []
+    monkeypatch.setattr(
+        serve,
+        "_dispatch_tool",
+        lambda core, name, args: dispatched.append((name, dict(args))) or json.dumps({"success": True}),
+    )
+    monkeypatch.setattr(
+        memory_scope.ReadContext,
+        "from_config",
+        classmethod(lambda cls, cfg, session_id="": (_ for _ in ()).throw(RuntimeError("config parse boom"))),
+    )
+
+    core = FakeCore(config={"body": {"project_id": "proj-alpha"}})
+    code, payload = _invoke_handler(
+        core,
+        "POST",
+        "/tool",
+        {"name": "v3_store", "args": {"content": "x"}},
+    )
+    assert code == 500
+    assert payload["ok"] is False
+    assert dispatched == []
+

@@ -1397,6 +1397,81 @@ def test_hermes_sync_turn_suppresses_re_serialized_ts_user_and_fb_assistant_shad
     assert flushed_qa[0][1]["a"] == "A1-reply"
 
 
+def test_hermes_handle_tool_call_fails_closed_when_scope_validation_raises(monkeypatch):
+    import json as _json
+    from v3core import memory_scope
+
+    dispatched: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        v3hermes,
+        "_handle_tool",
+        lambda name, args, **kw: dispatched.append((name, dict(args))) or _json.dumps({"success": True}),
+    )
+
+    core = SimpleNamespace(
+        config={"body": {"project_id": "proj-alpha", "agent_id": "hermes-1"}},
+        pg_pool=object(),
+    )
+    provider = _provider(core=core)
+    provider._current_session_id = "s-fail-closed"
+
+    # 1. Unexpected exception in ReadContext.from_config -> aborts tool dispatch and fails closed.
+    with monkeypatch.context() as m:
+        m.setattr(
+            memory_scope.ReadContext,
+            "from_config",
+            classmethod(lambda cls, cfg, session_id="": (_ for _ in ()).throw(RuntimeError("corrupt scope cfg"))),
+        )
+        for tool_name, tool_args in (
+            ("v3_store", {"category": "note", "title": "t", "content": "secret"}),
+            ("v3_search", {"query": "secret"}),
+        ):
+            res = _json.loads(provider.handle_tool_call(tool_name, tool_args))
+            assert res["success"] is False
+            assert res["durable"] is False
+            assert res["status"] == "DURABLE_FAILED"
+            assert res["error"] == "SCOPE_VALIDATION_FAILED"
+            assert res["error_code"] == "SCOPE_VALIDATION_FAILED"
+            assert "secret" not in _json.dumps(res)
+    assert dispatched == []
+
+    # 2. Unexpected exception in resolve_scoped_write_scope -> aborts tool dispatch and fails closed.
+    with monkeypatch.context() as m:
+        m.setattr(
+            memory_scope,
+            "resolve_scoped_write_scope",
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("write scope resolver boom")),
+        )
+        res_write = _json.loads(
+            provider.handle_tool_call("v3_store", {"category": "note", "title": "t", "content": "c"})
+        )
+        assert res_write["success"] is False
+        assert res_write["durable"] is False
+        assert res_write["status"] == "DURABLE_FAILED"
+        assert res_write["error_code"] == "SCOPE_VALIDATION_FAILED"
+    assert dispatched == []
+
+    # 3. Ownership conflict still returns SCOPE_OWNERSHIP_CONFLICT without dispatching.
+    res_conflict = _json.loads(
+        provider.handle_tool_call("v3_search", {"query": "q", "project_id": "proj-other"})
+    )
+    assert res_conflict["success"] is False
+    assert res_conflict["error"] == "SCOPE_OWNERSHIP_CONFLICT"
+    assert res_conflict["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+    assert dispatched == []
+
+    # 4. Valid scoped call succeeds and binds profile scope; unscoped profile also works normally.
+    res_ok = _json.loads(provider.handle_tool_call("v3_search", {"query": "q"}))
+    assert res_ok["success"] is True
+    assert dispatched[-1] == ("v3_search", {"query": "q", "project_id": "proj-alpha", "agent_id": "hermes-1"})
+
+    unscoped_provider = _provider(core=SimpleNamespace(config={}, pg_pool=object()))
+    res_unscoped = _json.loads(unscoped_provider.handle_tool_call("v3_search", {"query": "q"}))
+    assert res_unscoped["success"] is True
+    assert dispatched[-1] == ("v3_search", {"query": "q"})
+
+
+
 
 
 

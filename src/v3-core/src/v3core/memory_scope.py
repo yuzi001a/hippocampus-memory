@@ -19,6 +19,65 @@ logger = logging.getLogger("v3core.memory_scope")
 VALID_SCOPES: tuple[str, ...] = ("global", "project", "agent", "session")
 DEFAULT_SCOPE: str = "global"
 ERR_SCOPE_OWNERSHIP_CONFLICT: str = "SCOPE_OWNERSHIP_CONFLICT"
+ERR_SCOPE_VALIDATION_FAILED: str = "SCOPE_VALIDATION_FAILED"
+ERR_INVALID_SCOPE: str = "INVALID_SCOPE"
+
+SCOPED_WRITE_TOOL_NAMES: tuple[str, ...] = ("v3_store", "v3_add", "hm_write")
+SCOPED_TOOL_NAMES: tuple[str, ...] = (
+    "v3_store",
+    "v3_add",
+    "hm_write",
+    "v3_search",
+    "v3_get",
+    "v3_update",
+    "v3_topic_correct",
+    "v3_prefetch",
+)
+
+
+class ScopeEnforcementError(ValueError):
+    """Fail-closed scope enforcement error with zero-PII structured payloads."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = ERR_SCOPE_OWNERSHIP_CONFLICT,
+        http_status: int = 403,
+    ) -> None:
+        super().__init__(message)
+        self.message = str(message)
+        self.error_code = str(error_code or ERR_SCOPE_OWNERSHIP_CONFLICT)
+        self.http_status = int(http_status)
+
+    def to_http_payload(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": self.message,
+            "error_code": self.error_code,
+        }
+
+    def to_tool_payload(self) -> dict[str, Any]:
+        return {
+            "success": False,
+            "durable": False,
+            "status": "DURABLE_FAILED",
+            "error": self.error_code,
+            "error_code": self.error_code,
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
+class ResolvedReadScope:
+    """Validated read scope binding returned by :func:`enforce_read_scope`."""
+
+    configured: "ReadContext"
+    read_context: "ReadContext | None"
+    project_id: str
+    agent_id: str
+    profile_scoped: bool
+    caller_scoped: bool
 
 
 @dataclass
@@ -214,6 +273,196 @@ def resolve_scoped_write_scope(
     if default_scope == "project" and configured.project_id:
         return "project", ""
     return ("project" if configured.project_id else "agent"), ""
+
+
+def enforce_read_scope(
+    cfg: Any,
+    *,
+    session_id: str = "",
+    project_id: str = "",
+    agent_id: str = "",
+    include_scopes: Any = None,
+    caller_scoped: bool = False,
+    strict_unscoped_caller: bool = False,
+) -> ResolvedReadScope:
+    """Fail-closed read scope resolution shared by HTTP bridge and V3Core.
+
+    When the active profile configures ``project_id`` or ``agent_id``, any
+    conflicting caller-supplied boundary fails closed with HTTP 403
+    ``SCOPE_OWNERSHIP_CONFLICT``, and omitted boundaries are filled from the
+    trusted profile. Unscoped profiles keep working normally when no boundary
+    is configured.
+    """
+    configured = ReadContext.from_config(cfg, session_id=session_id)
+    profile_scoped = bool(configured.project_id or configured.agent_id)
+    req_project = str(project_id or "").strip()
+    req_agent = str(agent_id or "").strip()
+    eff_caller_scoped = bool(caller_scoped or req_project or req_agent or include_scopes is not None)
+
+    normalized_inc: tuple[str, ...] | None = None
+    if include_scopes is not None:
+        if not isinstance(include_scopes, (list, tuple)) or any(
+            scope not in VALID_SCOPES for scope in include_scopes
+        ):
+            raise ScopeEnforcementError(
+                "invalid include_scopes",
+                error_code=ERR_INVALID_SCOPE,
+                http_status=400,
+            )
+        normalized_inc = tuple(include_scopes)
+
+    if profile_scoped:
+        if (req_project and req_project != configured.project_id) or (
+            req_agent and req_agent != configured.agent_id
+        ):
+            raise ScopeEnforcementError(
+                "scope conflicts with the bridge profile",
+                error_code=ERR_SCOPE_OWNERSHIP_CONFLICT,
+                http_status=403,
+            )
+        eff_project = configured.project_id
+        eff_agent = configured.agent_id
+        read_ctx: ReadContext | None = ReadContext(
+            agent_id=eff_agent,
+            project_id=eff_project,
+            session_id=configured.session_id,
+            host=configured.host,
+            include_scopes=normalized_inc,
+        )
+    elif strict_unscoped_caller and eff_caller_scoped:
+        if req_project or req_agent:
+            raise ScopeEnforcementError(
+                "scope conflicts with the bridge profile",
+                error_code=ERR_SCOPE_OWNERSHIP_CONFLICT,
+                http_status=403,
+            )
+        eff_project = ""
+        eff_agent = ""
+        read_ctx = ReadContext(
+            agent_id="",
+            project_id="",
+            session_id=configured.session_id,
+            host=configured.host,
+            include_scopes=normalized_inc,
+        )
+    else:
+        eff_project = req_project
+        eff_agent = req_agent
+        if eff_caller_scoped:
+            read_ctx = ReadContext(
+                agent_id=eff_agent,
+                project_id=eff_project,
+                session_id=configured.session_id,
+                host=configured.host,
+                include_scopes=normalized_inc,
+            )
+        else:
+            read_ctx = None
+
+    return ResolvedReadScope(
+        configured=configured,
+        read_context=read_ctx,
+        project_id=eff_project,
+        agent_id=eff_agent,
+        profile_scoped=profile_scoped,
+        caller_scoped=eff_caller_scoped,
+    )
+
+
+def enforce_tool_scope(
+    cfg: Any,
+    tool_name: str,
+    args: Mapping[str, Any] | None,
+    *,
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Fail-closed tool dispatch scope enforcement shared by HTTP bridge and Hermes.
+
+    Never mutates the caller's ``args`` mapping. Rejects conflicting scope
+    parameters with :class:`ScopeEnforcementError` before any tool executes.
+    """
+    if args is None:
+        patched: dict[str, Any] = {}
+    elif isinstance(args, Mapping):
+        patched = dict(args)
+    else:
+        raise ScopeEnforcementError(
+            "args must be object",
+            error_code=ERR_SCOPE_VALIDATION_FAILED,
+            http_status=400,
+        )
+
+    eff_sid = str(session_id or patched.get("session_id") or "").strip()
+    configured = ReadContext.from_config(cfg, session_id=eff_sid)
+    if not (configured.project_id or configured.agent_id):
+        return patched
+    if tool_name not in SCOPED_TOOL_NAMES:
+        return patched
+
+    req_project = str(patched.get("project_id") or "").strip()
+    req_agent = str(patched.get("agent_id") or "").strip()
+    req_scope = str(patched.get("scope") or "").strip().lower()
+    scope_err = ""
+    eff_scope = ""
+    if tool_name in SCOPED_WRITE_TOOL_NAMES:
+        eff_scope, scope_err = resolve_scoped_write_scope(
+            cfg,
+            configured,
+            req_scope,
+            session_id=eff_sid,
+        )
+
+    if (
+        (req_project and req_project != configured.project_id)
+        or (req_agent and req_agent != configured.agent_id)
+        or scope_err
+    ):
+        raise ScopeEnforcementError(
+            "scope conflicts with the bridge profile",
+            error_code=ERR_SCOPE_OWNERSHIP_CONFLICT,
+            http_status=403,
+        )
+
+    if configured.project_id and not req_project:
+        patched["project_id"] = configured.project_id
+    if configured.agent_id and not req_agent:
+        patched["agent_id"] = configured.agent_id
+    if eff_scope and not req_scope:
+        patched["scope"] = eff_scope
+    return patched
+
+
+def enforce_checkpoint_write_scope(
+    cfg: Any,
+    fields: Mapping[str, Any],
+    *,
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Fail-closed scope enforcement for checkpoint writes."""
+    patched = dict(fields)
+    configured = ReadContext.from_config(cfg, session_id=session_id)
+    if not (configured.project_id or configured.agent_id):
+        return patched
+
+    req_project = str(patched.get("project_id") or "").strip()
+    req_agent = str(patched.get("agent_id") or "").strip()
+    req_scope = str(patched.get("scope") or "").strip().lower()
+    if (
+        (req_project and req_project != configured.project_id)
+        or (req_agent and req_agent != configured.agent_id)
+        or req_scope == "global"
+    ):
+        raise ScopeEnforcementError(
+            "scope conflicts with the bridge profile",
+            error_code=ERR_SCOPE_OWNERSHIP_CONFLICT,
+            http_status=403,
+        )
+
+    if configured.project_id and not req_project:
+        patched["project_id"] = configured.project_id
+    if configured.agent_id and not req_agent:
+        patched["agent_id"] = configured.agent_id
+    return patched
 
 
 def normalize_rerank_scopes(value: Any) -> tuple[str, ...]:
@@ -573,6 +822,12 @@ __all__ = [
     "VALID_SCOPES",
     "DEFAULT_SCOPE",
     "ERR_SCOPE_OWNERSHIP_CONFLICT",
+    "ERR_SCOPE_VALIDATION_FAILED",
+    "ERR_INVALID_SCOPE",
+    "SCOPED_TOOL_NAMES",
+    "SCOPED_WRITE_TOOL_NAMES",
+    "ScopeEnforcementError",
+    "ResolvedReadScope",
     "MemoryScope",
     "ReadContext",
     "is_visible",
@@ -583,4 +838,7 @@ __all__ = [
     "has_table_scope_columns",
     "qa_scope_sql_filter",
     "resolve_scoped_write_scope",
+    "enforce_read_scope",
+    "enforce_tool_scope",
+    "enforce_checkpoint_write_scope",
 ]

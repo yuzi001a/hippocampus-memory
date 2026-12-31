@@ -254,6 +254,7 @@ def _handle_topic_timeline(args: dict, **kw) -> str:
 def _handle_checkpoint(args: dict, **kw) -> str:
     """Handle ``v3_get(target='checkpoint')``."""
     from ..config import _resolve_data_dir
+    from ..memory_scope import ScopeEnforcementError, enforce_read_scope
     from ..session_checkpoint import list_checkpoints, load_latest_checkpoint
     from .memory_correction import resolve_scope
 
@@ -265,44 +266,122 @@ def _handle_checkpoint(args: dict, **kw) -> str:
     if not sid:
         return json.dumps({"success": False, "error": "session_id is required when no active session"}, ensure_ascii=False)
 
+    cfg = kw.get("effective_config") or (getattr(core, "config", None) if core is not None else None)
+    try:
+        resolved = enforce_read_scope(
+            cfg,
+            session_id=sid,
+            project_id=str(args.get("project_id") or ""),
+            agent_id=str(args.get("agent_id") or ""),
+        )
+    except ScopeEnforcementError as e:
+        return json.dumps({"success": False, "error_code": e.error_code, "error": e.message}, ensure_ascii=False)
+
     if core is not None and callable(getattr(core, "list_session_checkpoints", None)) and args.get("limit"):
-        items = core.list_session_checkpoints(sid, limit=int(args.get("limit", 5)))
+        items = core.list_session_checkpoints(
+            sid,
+            limit=int(args.get("limit", 5)),
+            project_id=resolved.project_id,
+            agent_id=resolved.agent_id,
+        )
         return json.dumps({"success": True, "session_id": sid, "checkpoints": items, "count": len(items)}, ensure_ascii=False)
     if core is not None and callable(getattr(core, "get_latest_session_checkpoint", None)):
-        cp = core.get_latest_session_checkpoint(sid)
+        cp = core.get_latest_session_checkpoint(
+            sid,
+            project_id=resolved.project_id,
+            agent_id=resolved.agent_id,
+        )
         return json.dumps({"success": True, "session_id": sid, "checkpoint": cp}, ensure_ascii=False)
 
     pool, pg, cfg = resolve_scope(kw)
+    try:
+        resolved = enforce_read_scope(
+            cfg,
+            session_id=sid,
+            project_id=str(args.get("project_id") or ""),
+            agent_id=str(args.get("agent_id") or ""),
+        )
+    except ScopeEnforcementError as e:
+        return json.dumps({"success": False, "error_code": e.error_code, "error": e.message}, ensure_ascii=False)
     pg_target = pool if pool is not None else pg
     state_dir = _resolve_data_dir(cfg) if cfg is not None else None
     if args.get("limit"):
-        items = [c.to_dict() for c in list_checkpoints(sid, pg=pg_target, state_dir=state_dir, limit=int(args.get("limit", 5)))]
+        items = [
+            c.to_dict()
+            for c in list_checkpoints(
+                sid,
+                pg=pg_target,
+                state_dir=state_dir,
+                limit=int(args.get("limit", 5)),
+                project_id=resolved.project_id,
+                agent_id=resolved.agent_id,
+            )
+        ]
         return json.dumps({"success": True, "session_id": sid, "checkpoints": items, "count": len(items)}, ensure_ascii=False)
-    cp_obj = load_latest_checkpoint(sid, pg=pg_target, state_dir=state_dir)
+    cp_obj = load_latest_checkpoint(
+        sid,
+        pg=pg_target,
+        state_dir=state_dir,
+        project_id=resolved.project_id,
+        agent_id=resolved.agent_id,
+    )
     return json.dumps({"success": True, "session_id": sid, "checkpoint": cp_obj.to_dict() if cp_obj else None}, ensure_ascii=False)
 
 
 def _handle_checkpoints(args: dict, **kw) -> str:
     """Handle ``v3_get(target='checkpoints')`` across all or filtered sessions."""
     from ..config import _resolve_data_dir
+    from ..memory_scope import ScopeEnforcementError, enforce_read_scope
     from ..session_checkpoint import list_checkpoints
     from .memory_correction import resolve_scope
 
     core = kw.get("core")
     sid = str(args.get("session_id") or "*").strip() or "*"
     lim = int(args.get("limit") or 20)
+    cfg = kw.get("effective_config") or (getattr(core, "config", None) if core is not None else None)
+    try:
+        resolved = enforce_read_scope(
+            cfg,
+            session_id=sid,
+            project_id=str(args.get("project_id") or ""),
+            agent_id=str(args.get("agent_id") or ""),
+        )
+    except ScopeEnforcementError as e:
+        return json.dumps({"success": False, "error_code": e.error_code, "error": e.message}, ensure_ascii=False)
+
     if core is not None and callable(getattr(core, "list_session_checkpoints", None)):
         items = core.list_session_checkpoints(
             sid,
             limit=lim,
             all_sessions=(sid == "*"),
+            project_id=resolved.project_id,
+            agent_id=resolved.agent_id,
         )
         return json.dumps({"success": True, "session_id": sid, "checkpoints": items, "count": len(items)}, ensure_ascii=False)
 
     pool, pg, cfg = resolve_scope(kw)
+    try:
+        resolved = enforce_read_scope(
+            cfg,
+            session_id=sid,
+            project_id=str(args.get("project_id") or ""),
+            agent_id=str(args.get("agent_id") or ""),
+        )
+    except ScopeEnforcementError as e:
+        return json.dumps({"success": False, "error_code": e.error_code, "error": e.message}, ensure_ascii=False)
     pg_target = pool if pool is not None else pg
     state_dir = _resolve_data_dir(cfg) if cfg is not None else None
-    items = [c.to_dict() for c in list_checkpoints(sid, pg=pg_target, state_dir=state_dir, limit=lim)]
+    items = [
+        c.to_dict()
+        for c in list_checkpoints(
+            sid,
+            pg=pg_target,
+            state_dir=state_dir,
+            limit=lim,
+            project_id=resolved.project_id,
+            agent_id=resolved.agent_id,
+        )
+    ]
     return json.dumps({"success": True, "session_id": sid, "checkpoints": items, "count": len(items)}, ensure_ascii=False)
 
 

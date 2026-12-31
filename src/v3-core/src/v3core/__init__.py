@@ -1871,6 +1871,7 @@ class V3Core:
         agent_id: str = "",
         scope: str = "",
     ) -> list[dict[str, Any]]:
+        from .memory_scope import enforce_read_scope
         from .session_checkpoint import list_checkpoints
 
         raw_sid = str(session_id or "").strip()
@@ -1880,13 +1881,19 @@ class V3Core:
             sid = str(raw_sid or getattr(self, "_active_session_id", "") or "").strip()
             if not sid:
                 return []
+        resolved = enforce_read_scope(
+            getattr(self, "_config", None),
+            session_id=sid,
+            project_id=project_id,
+            agent_id=agent_id,
+        )
         cps = list_checkpoints(
             sid,
             pg=self._checkpoint_pg_target(),
             state_dir=self._checkpoint_state_dir(),
             limit=limit,
-            project_id=project_id,
-            agent_id=agent_id,
+            project_id=resolved.project_id,
+            agent_id=resolved.agent_id,
             scope=scope,
         )
         return [c.to_dict() for c in cps]

@@ -498,32 +498,25 @@ class _Handler(BaseHTTPRequestHandler):
         include_diagnostics = body.get("include_diagnostics") is True
         try:
             from .bridge_contract import BRIDGE_PROTOCOL_VERSION
-            from .memory_scope import VALID_SCOPES, ReadContext
+            from .memory_scope import (
+                ERR_SCOPE_VALIDATION_FAILED,
+                ScopeEnforcementError,
+                enforce_read_scope,
+            )
 
-            configured = ReadContext.from_config(getattr(self.core, "config", None), session_id=session_id)
             caller_scoped = any(k in body for k in ("agent_id", "project_id", "include_scopes"))
-            profile_scoped = bool(configured.project_id or configured.agent_id)
-            read_ctx = None
-            if caller_scoped or profile_scoped:
-                inc = body.get("include_scopes")
-                if inc is not None and (
-                    not isinstance(inc, (list, tuple)) or any(scope not in VALID_SCOPES for scope in inc)
-                ):
-                    self._send_json(400, {"ok": False, "error": "invalid include_scopes"})
-                    return
-                agent_id = str(body.get("agent_id") or "").strip()
-                project_id = str(body.get("project_id") or "").strip()
-                if ((agent_id and agent_id != configured.agent_id)
-                        or (project_id and project_id != configured.project_id)):
-                    self._send_json(403, {"ok": False, "error": "scope conflicts with the bridge profile"})
-                    return
-                read_ctx = ReadContext(
-                    agent_id=configured.agent_id,
-                    project_id=configured.project_id,
-                    session_id=configured.session_id,
-                    host=configured.host,
-                    include_scopes=None if inc is None else tuple(inc),
-                )
+            resolved = enforce_read_scope(
+                getattr(self.core, "config", None),
+                session_id=session_id,
+                project_id=str(body.get("project_id") or ""),
+                agent_id=str(body.get("agent_id") or ""),
+                include_scopes=body.get("include_scopes"),
+                caller_scoped=caller_scoped,
+                strict_unscoped_caller=True,
+            )
+            configured = resolved.configured
+            profile_scoped = resolved.profile_scoped
+            read_ctx = resolved.read_context
 
             from ._deadline import PrefetchDeadline, foreground_signal_enabled, resolve_internal_prefetch_budget
 
@@ -533,15 +526,16 @@ class _Handler(BaseHTTPRequestHandler):
                     budget_s=resolve_internal_prefetch_budget(getattr(self.core, "config", None)), foreground=True,
                 )
             hits: list[Any] = []
-            if read_ctx is not None and callable(getattr(self.core, "prefetch", None)):
-                try:
-                    hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx, **opts) or []
-                    from .prefetch import format_scoped_recall
-                    block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
-                except TypeError:
-                    if caller_scoped:
-                        raise
-                    block = self.core.prefetch_to_context_block(query, session_id, **opts)
+            if read_ctx is not None:
+                if not callable(getattr(self.core, "prefetch", None)):
+                    raise ScopeEnforcementError(
+                        "scoped prefetch is unavailable",
+                        error_code=ERR_SCOPE_VALIDATION_FAILED,
+                        http_status=500,
+                    )
+                hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx, **opts) or []
+                from .prefetch import format_scoped_recall
+                block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
             else:
                 block = self.core.prefetch_to_context_block(query, session_id, **opts)
 
@@ -573,9 +567,11 @@ class _Handler(BaseHTTPRequestHandler):
                     },
                 },
             )
+        except ScopeEnforcementError as e:
+            self._send_json(e.http_status, e.to_http_payload())
         except Exception as e:
-            logger.warning("prefetch 失败 (query=%r): %s", query[:50], _safe_err(e))
-            self._send_json(500, {"ok": False, "error": _safe_err(e)})
+            logger.warning("prefetch 失败: %s", _safe_err(e))
+            self._send_json(500, {"ok": False, "error": _safe_err(e), "error_code": "SCOPE_VALIDATION_FAILED"})
 
     def _handle_tool(self, body: dict) -> None:
         name = body.get("name")
@@ -587,44 +583,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "args must be object"})
             return
         try:
-            from .memory_scope import ReadContext, resolve_scoped_write_scope
+            from .memory_scope import ScopeEnforcementError, enforce_tool_scope
 
-            configured = ReadContext.from_config(getattr(self.core, "config", None))
-            if (configured.project_id or configured.agent_id) and name in (
-                "v3_store", "v3_add", "hm_write", "v3_search", "v3_get", "v3_update", "v3_topic_correct"
-            ):
-                req_project = str(args.get("project_id") or "").strip()
-                req_agent = str(args.get("agent_id") or "").strip()
-                req_scope = str(args.get("scope") or "").strip().lower()
-                scope_err = ""
-                eff_scope = ""
-                if name in ("v3_store", "v3_add", "hm_write"):
-                    eff_scope, scope_err = resolve_scoped_write_scope(
-                        getattr(self.core, "config", None),
-                        configured,
-                        req_scope,
-                        session_id=str(args.get("session_id") or ""),
-                    )
-                if ((req_project and req_project != configured.project_id)
-                        or (req_agent and req_agent != configured.agent_id)
-                        or scope_err):
-                    self._send_json(
-                        403,
-                        {
-                            "ok": False,
-                            "error": "scope conflicts with the bridge profile",
-                            "error_code": "SCOPE_OWNERSHIP_CONFLICT",
-                        },
-                    )
-                    return
-                patched = dict(args)
-                if configured.project_id and "project_id" not in patched:
-                    patched["project_id"] = configured.project_id
-                if configured.agent_id and "agent_id" not in patched:
-                    patched["agent_id"] = configured.agent_id
-                if eff_scope and not req_scope:
-                    patched["scope"] = eff_scope
-                args = patched
+            args = enforce_tool_scope(
+                getattr(self.core, "config", None),
+                str(name),
+                args,
+                session_id=str(args.get("session_id") or ""),
+            )
 
             result = _dispatch_tool(self.core, name, args)
             # 兼容: 有些 handler 返回 str, 有些 dict — 一律包成字符串
@@ -634,6 +600,8 @@ class _Handler(BaseHTTPRequestHandler):
                 except Exception:
                     result = str(result)
             self._send_json(200, {"ok": True, "result": result})
+        except ScopeEnforcementError as e:
+            self._send_json(e.http_status, e.to_http_payload())
         except Exception as e:
             logger.warning("tool 失败 (name=%s): %s", name, _safe_err(e))
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
@@ -679,11 +647,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "session_id is required"})
             return
         try:
-            from .memory_scope import ReadContext
+            from .memory_scope import ScopeEnforcementError, enforce_checkpoint_write_scope
 
-            configured = ReadContext.from_config(
-                getattr(self.core, "config", None), session_id=session_id
-            )
             fields = {
                 k: body[k]
                 for k in ("goal", "summary", "decisions", "completed_steps",
@@ -691,19 +656,11 @@ class _Handler(BaseHTTPRequestHandler):
                           "agent_id", "project_id", "scope")
                 if k in body and body[k] is not None
             }
-            if configured.project_id or configured.agent_id:
-                req_project = str(fields.get("project_id") or "").strip()
-                req_agent = str(fields.get("agent_id") or "").strip()
-                req_scope = str(fields.get("scope") or "").strip().lower()
-                if ((req_project and req_project != configured.project_id)
-                        or (req_agent and req_agent != configured.agent_id)
-                        or req_scope == "global"):
-                    self._send_json(403, {"ok": False, "error": "scope conflicts with the bridge profile"})
-                    return
-                if configured.project_id and "project_id" not in fields:
-                    fields["project_id"] = configured.project_id
-                if configured.agent_id and "agent_id" not in fields:
-                    fields["agent_id"] = configured.agent_id
+            fields = enforce_checkpoint_write_scope(
+                getattr(self.core, "config", None),
+                fields,
+                session_id=session_id,
+            )
             res = self.core.save_session_checkpoint(
                 session_id,
                 messages=body.get("messages"),
@@ -713,13 +670,15 @@ class _Handler(BaseHTTPRequestHandler):
                 **fields,
             )
             self._send_json(200, {"ok": bool(res.get("success", True)), **res})
+        except ScopeEnforcementError as e:
+            self._send_json(e.http_status, e.to_http_payload())
         except Exception as e:
             logger.warning("POST /checkpoints 失败: %s", _safe_err(e))
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
     def _handle_get_checkpoints(self) -> None:
         from urllib.parse import parse_qs, urlparse
-        from .memory_scope import ReadContext
+        from .memory_scope import ScopeEnforcementError, enforce_read_scope
 
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
@@ -731,36 +690,39 @@ class _Handler(BaseHTTPRequestHandler):
         if not session_id:
             self._send_json(400, {"ok": False, "error": "session_id query parameter is required"})
             return
-        configured = ReadContext.from_config(
-            getattr(self.core, "config", None), session_id=session_id
-        )
-        if configured.project_id or configured.agent_id:
-            if ((project_id and project_id != configured.project_id)
-                    or (agent_id and agent_id != configured.agent_id)):
-                self._send_json(403, {"ok": False, "error": "scope conflicts with the bridge profile"})
-                return
-            project_id = project_id or configured.project_id
-            agent_id = agent_id or configured.agent_id
         try:
+            resolved = enforce_read_scope(
+                getattr(self.core, "config", None),
+                session_id=session_id,
+                project_id=project_id,
+                agent_id=agent_id,
+            )
             if limit_raw:
-                items = self.core.list_session_checkpoints(session_id, limit=int(limit_raw))
+                items = self.core.list_session_checkpoints(
+                    session_id,
+                    limit=int(limit_raw),
+                    project_id=resolved.project_id,
+                    agent_id=resolved.agent_id,
+                )
                 self._send_json(200, {"ok": True, "session_id": session_id, "checkpoints": items})
             else:
                 cp = self.core.get_latest_session_checkpoint(
                     session_id,
                     parent_session_id=parent_session_id,
                     include_parent=True,
-                    project_id=project_id,
-                    agent_id=agent_id,
+                    project_id=resolved.project_id,
+                    agent_id=resolved.agent_id,
                 )
                 self._send_json(200, {"ok": True, "session_id": session_id, "checkpoint": cp})
+        except ScopeEnforcementError as e:
+            self._send_json(e.http_status, e.to_http_payload())
         except Exception as e:
             logger.warning("GET /checkpoints 失败: %s", _safe_err(e))
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
     def _handle_get_handoff(self) -> None:
         from urllib.parse import parse_qs, urlparse
-        from .memory_scope import ReadContext
+        from .memory_scope import ScopeEnforcementError, enforce_read_scope
 
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
@@ -770,23 +732,18 @@ class _Handler(BaseHTTPRequestHandler):
         project_id = (qs.get("project_id") or [""])[0].strip()
         agent_id = (qs.get("agent_id") or [""])[0].strip()
 
-        configured = ReadContext.from_config(
-            getattr(self.core, "config", None), session_id=session_id
-        )
-        if configured.project_id or configured.agent_id:
-            if ((project_id and project_id != configured.project_id)
-                    or (agent_id and agent_id != configured.agent_id)):
-                self._send_json(403, {"ok": False, "error": "scope conflicts with the bridge profile"})
-                return
-            read_ctx = configured
-        elif project_id or agent_id or session_id:
-            read_ctx = ReadContext(
+        try:
+            resolved = enforce_read_scope(
+                getattr(self.core, "config", None),
+                session_id=session_id,
                 project_id=project_id,
                 agent_id=agent_id,
-                session_id=session_id,
+                caller_scoped=bool(project_id or agent_id or session_id),
             )
-        else:
-            read_ctx = None
+            read_ctx = resolved.read_context
+        except ScopeEnforcementError as e:
+            self._send_json(e.http_status, e.to_http_payload())
+            return
 
         getter = getattr(self.core, "get_task_handoff", None)
         if not callable(getter):
