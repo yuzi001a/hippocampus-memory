@@ -77,6 +77,94 @@ def _identity_key(host: str, session_id: str, msg_id: str) -> tuple[str, str, st
     host_key = str(host or "").strip() or _LEGACY_HOST
     return (host_key, str(session_id or ""), str(msg_id or ""))
 
+
+def _live_identity_hash(session_id: str, msg_id: str) -> str:
+    """Hash only the canonical durable identity, never message content."""
+    identity = f"{session_id}\x00{msg_id}".encode("utf-8", errors="ignore")
+    return hashlib.sha256(identity).hexdigest()
+
+
+def _accepted_tombstone_path(
+    config: Any, session_id: str, msg_id: str, host: str = ""
+) -> tuple[Path | None, Path | None]:
+    """Return ``(accepted_dir, tombstone_path)`` for a canonical identity."""
+    try:
+        base = _resolve_data_dir(config)
+        if not base:
+            return None, None
+        dirp = Path(base) / "j" / "accepted_live_buffer"
+    except Exception:
+        return None, None
+    host_key = str(host or "").strip()
+    ident = _live_identity_hash(session_id, msg_id)
+    if host_key and host_key != _LEGACY_HOST:
+        safe_host = host_key.replace("..", "_").replace("/", "_").replace("\\", "_")
+        return dirp, dirp / safe_host / f"{ident}.json"
+    return dirp, dirp / f"{ident}.json"
+
+
+def persist_accepted_tombstone(
+    config: Any,
+    session_id: str,
+    msg_id: str,
+    host: str = "",
+    *,
+    attribution: Any = None,
+    fallback_event_id: str = "",
+) -> bool:
+    """Persist a canonical accepted-identity tombstone (shared by LiveBuffer and PgEmbedStore)."""
+    try:
+        sid = str(session_id or "").strip()
+        mid = str(msg_id or "").strip()
+        if not sid or not mid:
+            return False
+        dirp, path = _accepted_tombstone_path(config, sid, mid, host)
+        if dirp is None or path is None:
+            return False
+        if path.exists():
+            return True
+        norm_attr = _normalize_attribution(attribution)
+        if not any(norm_attr) and fallback_event_id:
+            _, fb_path = _accepted_tombstone_path(config, sid, str(fallback_event_id).strip(), host)
+            if fb_path is not None and fb_path.exists():
+                try:
+                    fb_data = json.loads(fb_path.read_text(encoding="utf-8"))
+                    norm_attr = _normalize_attribution(fb_data.get("attribution"))
+                except Exception:
+                    pass
+        payload: dict[str, Any] = {
+            "version": 1,
+            "session_id": sid,
+            "msg_id": mid,
+            "accepted": True,
+            "host": str(host or ""),
+        }
+        attr_dict = _attribution_dict(norm_attr)
+        if attr_dict:
+            payload["attribution"] = attr_dict
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(str(tmp), str(path))
+        try:
+            fd = os.open(str(dirp), os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        logger.warning("persist_accepted_tombstone failed: %s", _safe_err(e)[:120])
+        return False
+
 LIVE_BATCH = 8
 LIVE_FLUSH_SEC = 30.0
 # 2026-08-27 pool-owner 回归修复: 断线重连参数显式化
@@ -118,6 +206,7 @@ class LiveBuffer:
         # is the in-process idempotency cache.
         self._pending_jobs: set[str] = set()
         self._pending_identities: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+        self._pending_identity_jobs: dict[tuple[str, str, str], set[str]] = {}
         self._promoted_event_ids: dict[tuple[str, str, str], tuple[str, Any]] = {}
         self._pending_jobs_lock = threading.Lock()
 
@@ -272,6 +361,7 @@ class LiveBuffer:
             with self._pending_jobs_lock:
                 self._pending_jobs.add(job_id)
                 self._pending_identities[ident_key] = norm_attr
+                self._pending_identity_jobs.setdefault(ident_key, set()).add(job_id)
         with self._lock:
             if self._writer is None or not self._writer.is_alive():
                 # do not restart if fenced/closed
@@ -289,8 +379,78 @@ class LiveBuffer:
                     self._pending_jobs.discard(job_id)
                     if self._pending_identities.get(ident_key) == norm_attr:
                         self._pending_identities.pop(ident_key, None)
+                    _jset = self._pending_identity_jobs.get(ident_key)
+                    if _jset is not None:
+                        _jset.discard(job_id)
+                        if not _jset:
+                            self._pending_identity_jobs.pop(ident_key, None)
             return False
         return True
+
+    def _persist_pending_promotion(
+        self,
+        host_key: str,
+        session_id: str,
+        fb_event_id: str,
+        canonical_event_id: str,
+        timestamp: Any = None,
+        *,
+        job_ids: list[str] | None = None,
+    ) -> bool:
+        """Persist a canonical event_id promotion onto the on-disk pending marker(s)."""
+        dirp = self._live_pending_dir()
+        if dirp is None or not dirp.exists():
+            return False
+        fb_ident = _identity_key(host_key, session_id, fb_event_id)
+        updated = False
+        try:
+            with self._durability_lock:
+                candidates: list[Path] = []
+                if job_ids:
+                    for jid in job_ids:
+                        p = dirp / f"{jid}.json"
+                        if p.exists():
+                            candidates.append(p)
+                if not candidates:
+                    candidates = sorted(dirp.glob("*.json"))
+                for path in candidates:
+                    try:
+                        payload = json.loads(path.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    p_ident = _identity_key(
+                        str(payload.get("host") or ""),
+                        str(payload.get("session_id") or ""),
+                        str(payload.get("msg_id") or ""),
+                    )
+                    if p_ident != fb_ident:
+                        continue
+                    payload["promoted_event_id"] = canonical_event_id
+                    if timestamp is not None:
+                        payload["promoted_timestamp"] = str(timestamp)
+                    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                    data = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(data + "\n")
+                        f.flush()
+                        try:
+                            os.fsync(f.fileno())
+                        except Exception:
+                            pass
+                    os.replace(str(tmp), str(path))
+                    updated = True
+                if updated:
+                    try:
+                        fd = os.open(str(dirp), os.O_DIRECTORY)
+                        try:
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.warning("LiveBuffer _persist_pending_promotion failed: %s", _safe_err(e)[:120])
+        return updated
 
     def promote_pending_event_id(
         self,
@@ -314,8 +474,12 @@ class LiveBuffer:
             existing_attr = self._pending_identities.get(fb_ident)
             if existing_attr is None:
                 return False
-            self._promoted_event_ids[(host_key, sid, fb_eid)] = (canon_eid, timestamp)
+            job_ids = list(self._pending_identity_jobs.get(fb_ident) or ())
+            self._promoted_event_ids[fb_ident] = (canon_eid, timestamp)
             self._pending_identities[canon_ident] = existing_attr
+        self._persist_pending_promotion(
+            host_key, sid, fb_eid, canon_eid, timestamp, job_ids=job_ids
+        )
         return True
     
     def _start_writer(self):
@@ -634,6 +798,11 @@ class LiveBuffer:
                 with self._pending_jobs_lock:
                     self._pending_jobs.discard(job_id)
                     self._pending_identities.pop(_ident, None)
+                    _jset = self._pending_identity_jobs.get(_ident)
+                    if _jset is not None:
+                        _jset.discard(job_id)
+                        if not _jset:
+                            self._pending_identity_jobs.pop(_ident, None)
             except Exception:
                 pass
         except Exception:
@@ -685,9 +854,28 @@ class LiveBuffer:
                     try:
                         rid = data.get("job_id") or self._live_job_id(item)
                         ident_key = _identity_key(host, session_id, msg_id)
+                        promo_eid = str(data.get("promoted_event_id") or "").strip()
+                        promo_ts_raw = data.get("promoted_timestamp")
+                        promo_ts = None
+                        if promo_ts_raw:
+                            try:
+                                from . import _parse_msg_timestamp
+                                promo_ts = _parse_msg_timestamp(promo_ts_raw)
+                            except Exception:
+                                promo_ts = promo_ts_raw
                         with self._pending_jobs_lock:
                             self._pending_jobs.add(rid)
                             self._pending_identities[ident_key] = attribution
+                            self._pending_identity_jobs.setdefault(ident_key, set()).add(rid)
+                            if (
+                                promo_eid
+                                and str(msg_id).startswith("fb:assistant|")
+                                and not promo_eid.startswith("fb:")
+                            ):
+                                self._promoted_event_ids[ident_key] = (promo_eid, promo_ts)
+                                self._pending_identities[
+                                    _identity_key(host, session_id, promo_eid)
+                                ] = attribution
                     except Exception:
                         pass
                     # direct put without re-persist
@@ -993,9 +1181,10 @@ class LiveBuffer:
                     pass
                 continue
             _flush_host = str(item[8]).strip() if len(item) > 8 and item[8] else ""
+            _fb_ident = _identity_key(_flush_host, session_id, msg_id)
             effective_msg_id = msg_id
             with self._pending_jobs_lock:
-                _promo = self._promoted_event_ids.pop((_flush_host, session_id, msg_id), None)
+                _promo = self._promoted_event_ids.get(_fb_ident)
             if _promo is not None:
                 _promo_eid, _promo_ts = _promo
                 if _promo_eid:
@@ -1097,6 +1286,8 @@ class LiveBuffer:
                     _inserted = True
                     acked_items.append(item)
                     if effective_msg_id != msg_id:
+                        with self._pending_jobs_lock:
+                            self._promoted_event_ids.pop(_fb_ident, None)
                         _p_list = list(item)
                         _p_list[1] = effective_msg_id
                         promoted_ack_items.append(tuple(_p_list))
@@ -1119,8 +1310,20 @@ class LiveBuffer:
                                 (dirp / f"{self._live_job_id(item)}.json").unlink(missing_ok=True)
                             ident = _identity_key(_flush_host, session_id, msg_id)
                             with self._pending_jobs_lock:
-                                self._pending_jobs.discard(self._live_job_id(item))
+                                _jid = self._live_job_id(item)
+                                self._pending_jobs.discard(_jid)
                                 self._pending_identities.pop(ident, None)
+                                self._promoted_event_ids.pop(ident, None)
+                                _jset = self._pending_identity_jobs.get(ident)
+                                if _jset is not None:
+                                    _jset.discard(_jid)
+                                    if not _jset:
+                                        self._pending_identity_jobs.pop(ident, None)
+                                if effective_msg_id != msg_id:
+                                    self._pending_identities.pop(
+                                        _identity_key(_flush_host, session_id, effective_msg_id),
+                                        None,
+                                    )
                         except Exception:
                             pass
                         break
@@ -1136,6 +1339,8 @@ class LiveBuffer:
                         _inserted = True
                         acked_items.append(item)
                         if effective_msg_id != msg_id:
+                            with self._pending_jobs_lock:
+                                self._promoted_event_ids.pop(_fb_ident, None)
                             _p_list = list(item)
                             _p_list[1] = effective_msg_id
                             promoted_ack_items.append(tuple(_p_list))
