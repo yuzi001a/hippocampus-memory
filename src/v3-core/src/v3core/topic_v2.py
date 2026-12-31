@@ -94,10 +94,11 @@ _EVOLVE_HYPOTHETICAL_RE = re.compile(
 )
 _EVOLVE_USER_AUTHORITY_RE = re.compile(
     r"改用|改为|切换(?:为|到)|迁移(?:至|到)|升级为|当前采用|现在采用|现已采用|"
-    r"从现在起|从今天起|今后|已经采用|决定采用|一律|统一|明确纠正|更正|"
+    r"从现在起|从今天起|今后|已经采用|决定采用|一律|统一|明确纠正|更正|禁止|必须(?:使用|采用)|"
     r"\b(?:switch(?:ed|ing)?\s+to|migrat(?:e|ed|ing)\s+to|"
     r"use\s+\S+\s+(?:now|instead)|now\s+us(?:e|ing)|replace\s+.+?\s+with|"
-    r"start(?:ing)?\s+using|from\s+now\s+on|effective\s+immediately)\b", re.I,
+    r"start(?:ing)?\s+using|stop\s+using|must\s+(?:use|follow)|"
+    r"from\s+now\s+on|effective\s+immediately)\b", re.I,
 )
 _USER_SENTENCE_RE = re.compile(r".+?(?:[。！？!?]|\.(?=\s|$)|$)", re.M)
 
@@ -292,6 +293,7 @@ class TopicDossier:
     status: str = "active"
     embed_model: str = ""
     embedding: list[float] | None = None
+    scope: Any = None
     needs_candidate_projection_repair: bool = field(default=False, repr=False, compare=False)
 
     def authoritative_claims(self) -> list[TopicClaim]:
@@ -378,7 +380,7 @@ class TopicDossier:
         }
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "topic_id": self.topic_id,
             "title": self.title,
             "summary": self.summary,
@@ -391,10 +393,29 @@ class TopicDossier:
             "embed_model": self.embed_model,
             "embedding": list(self.embedding) if self.embedding is not None else None,
         }
+        if self.scope is not None:
+            if hasattr(self.scope, "to_provenance_dict"):
+                out["scope"] = self.scope.to_provenance_dict()
+            elif isinstance(self.scope, Mapping):
+                out["scope"] = dict(self.scope)
+            else:
+                out["scope"] = str(self.scope)
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "TopicDossier":
         raw_emb = data.get("embedding")
+        raw_scope = data.get("scope")
+        parsed_scope: Any = None
+        if raw_scope is not None:
+            from .memory_scope import MemoryScope
+
+            if isinstance(raw_scope, MemoryScope):
+                parsed_scope = raw_scope
+            elif isinstance(raw_scope, Mapping):
+                parsed_scope = MemoryScope.from_mapping(raw_scope)
+            elif isinstance(raw_scope, str) and raw_scope.strip():
+                parsed_scope = MemoryScope(scope=raw_scope.strip())
         return cls(
             topic_id=str(data.get("topic_id") or ""),
             title=str(data.get("title") or ""),
@@ -407,6 +428,7 @@ class TopicDossier:
             status=str(data.get("status") or "active"),
             embed_model=str(data.get("embed_model") or ""),
             embedding=[float(x) for x in raw_emb] if raw_emb is not None else None,
+            scope=parsed_scope,
         )
 
 
@@ -1174,12 +1196,16 @@ class TopicConsolidatorV2:
         top_k_candidates: int = 5,
         embed_model: str = "",
         auto_effective_at: bool = False,
+        actor: Any = None,
+        target_scope: Any = None,
     ) -> None:
         self.embed_fn = embed_fn
         self.llm_fn = llm_fn
         self.top_k_candidates = max(int(top_k_candidates), 1)
         self.embed_model = str(embed_model or "").strip()
         self.auto_effective_at = bool(auto_effective_at)
+        self.actor = actor
+        self.target_scope = target_scope
 
     def seed_from_legacy_topics(self, legacy_topics: Sequence[Mapping[str, Any]]) -> list[TopicDossier]:
         """Convert legacy ``topics`` rows into initial ``TopicDossier`` instances.
@@ -1730,11 +1756,96 @@ class TopicConsolidatorV2:
             effective_at=det_eff,
         )
 
+    @staticmethod
+    def _qa_is_import(qa: Mapping[str, Any]) -> bool:
+        raw_flag = qa.get("is_import")
+        if raw_flag is not None:
+            return bool(raw_flag)
+        prov = qa.get("provenance") if isinstance(qa.get("provenance"), Mapping) else {}
+        if prov.get("is_import") is not None:
+            return bool(prov.get("is_import"))
+        src = str(qa.get("source") or prov.get("source") or "").strip().lower()
+        src_id = str(qa.get("source_id") or prov.get("source_id") or "").strip().lower()
+        return "import" in src or src_id.startswith("qa_import/")
+
+    def _resolve_retiring_scopes(
+        self,
+        qa: Mapping[str, Any],
+        target: TopicDossier,
+        *,
+        actor: Any = None,
+        target_scope: Any = None,
+    ) -> tuple[Any, Any, Any]:
+        from .memory_scope import MemoryScope, ReadContext
+
+        raw_qa_scope = qa.get("scope")
+        if isinstance(raw_qa_scope, MemoryScope):
+            utt_scope = raw_qa_scope
+        else:
+            utt_scope = MemoryScope.from_mapping(qa)
+
+        resolved_target_scope: MemoryScope | None = None
+        if isinstance(target_scope, MemoryScope):
+            resolved_target_scope = target_scope
+        elif isinstance(getattr(target, "target_scope", None), MemoryScope):
+            resolved_target_scope = getattr(target, "target_scope")
+        elif isinstance(getattr(target, "scope", None), MemoryScope):
+            resolved_target_scope = getattr(target, "scope")
+        else:
+            t_scope_val = getattr(target, "scope", None)
+            t_prov = getattr(target, "provenance", None)
+            t_proj = str(getattr(target, "project_id", "") or "").strip()
+            t_agent = str(getattr(target, "agent_id", "") or "").strip()
+            t_host = str(getattr(target, "host", "") or "").strip()
+            t_sess = str(getattr(target, "session_id", "") or "").strip()
+            if (
+                (isinstance(t_scope_val, str) and t_scope_val.strip())
+                or isinstance(t_prov, Mapping)
+                or t_proj
+                or t_agent
+                or t_sess
+            ):
+                resolved_target_scope = MemoryScope.from_mapping(
+                    {
+                        "scope": t_scope_val if isinstance(t_scope_val, str) else "",
+                        "project_id": t_proj,
+                        "agent_id": t_agent,
+                        "host": t_host,
+                        "session_id": t_sess,
+                        "provenance": t_prov if isinstance(t_prov, Mapping) else {},
+                    }
+                )
+            elif isinstance(qa.get("target_scope"), MemoryScope):
+                resolved_target_scope = qa["target_scope"]
+            elif isinstance(self.target_scope, MemoryScope):
+                resolved_target_scope = self.target_scope
+            else:
+                resolved_target_scope = MemoryScope(scope="global")
+
+        if isinstance(actor, ReadContext):
+            resolved_actor = actor
+        elif isinstance(qa.get("actor"), ReadContext):
+            resolved_actor = qa["actor"]
+        elif isinstance(self.actor, ReadContext):
+            resolved_actor = self.actor
+        else:
+            resolved_actor = ReadContext(
+                agent_id=utt_scope.agent_id,
+                project_id=utt_scope.project_id,
+                session_id=utt_scope.session_id,
+                host=utt_scope.host,
+            )
+
+        return utt_scope, resolved_target_scope, resolved_actor
+
     def _verify_retiring_note(
         self,
         note: Phase1Note,
         qa: dict[str, Any],
         target: TopicDossier,
+        *,
+        actor: Any = None,
+        target_scope: Any = None,
     ) -> Any:
         """Verify an incoming retiring proposal (evolve/correct) via revision_guard."""
         from .revision_guard import (
@@ -1753,7 +1864,20 @@ class TopicConsolidatorV2:
         question = str(qa.get("question") or "").strip()
         qid = int(qa.get("id") or note.evidence_qa_id or 0)
         ts = str(qa.get("timestamp") or note.timestamp or "")
-        utterances = [SourceUtterance(qa_id=qid, role="user", text=question, recorded_at=ts)]
+        utt_scope, resolved_target_scope, resolved_actor = self._resolve_retiring_scopes(
+            qa, target, actor=actor, target_scope=target_scope
+        )
+        is_import = self._qa_is_import(qa)
+        utterances = [
+            SourceUtterance(
+                qa_id=qid,
+                role="user",
+                text=question,
+                recorded_at=ts,
+                scope=utt_scope,
+                is_import=is_import,
+            )
+        ]
         active_claims = target.authoritative_claims()
         target_ids = tuple(dict.fromkeys(cid.strip() for cid in note.replaces_claim_ids if cid.strip()))
         claim = _norm_ws(note.claim_text)
@@ -1775,7 +1899,7 @@ class TopicConsolidatorV2:
                 # Prefixes that truly qualify the proposal remain disallowed.
                 if not (correction and _MISSTATEMENT_CUE_RE.search(clause)):
                     continue
-            if not correction and _EVOLVE_HYPOTHETICAL_RE.search(clause):
+            if _EVOLVE_HYPOTHETICAL_RE.search(clause):
                 continue
             if supplied and supplied not in at:
                 continue
@@ -1791,7 +1915,7 @@ class TopicConsolidatorV2:
                     proposed = claim == _norm_ws(expected)
             if not proposed:
                 continue
-            if not correction and not (
+            if not (
                 _EVOLVE_USER_AUTHORITY_RE.search(clause) or _MISSTATEMENT_CUE_RE.search(clause)
             ):
                 continue
@@ -1826,6 +1950,8 @@ class TopicConsolidatorV2:
                 target_claim_ids=target_ids,
                 effective_at=note.effective_at or None,
                 reason=note.reason,
+                actor=resolved_actor,
+                target_scope=resolved_target_scope,
             ),
             utterances=utterances,
             active_claims=active_claims,
