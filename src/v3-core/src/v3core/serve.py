@@ -591,7 +591,7 @@ class _Handler(BaseHTTPRequestHandler):
 
             configured = ReadContext.from_config(getattr(self.core, "config", None))
             if (configured.project_id or configured.agent_id) and name in (
-                "v3_store", "v3_add", "hm_write", "v3_search", "v3_get", "v3_update", "v3_topic_correct"
+                "v3_store", "v3_add", "hm_write", "v3_search", "v3_get", "v3_update", "v3_topic_correct", "v3_delete"
             ):
                 req_project = str(args.get("project_id") or "").strip()
                 req_agent = str(args.get("agent_id") or "").strip()

@@ -566,7 +566,7 @@ class V3HermesProvider(MemoryProvider):
 
             configured = ReadContext.from_config(getattr(core, "config", None), session_id=cur_sid)
             if (configured.project_id or configured.agent_id) and name in (
-                "v3_store", "v3_add", "hm_write", "v3_search", "v3_get", "v3_update", "v3_topic_correct"
+                "v3_store", "v3_add", "hm_write", "v3_search", "v3_get", "v3_update", "v3_topic_correct", "v3_delete"
             ):
                 req_proj = str(args.get("project_id") or "").strip()
                 req_agent = str(args.get("agent_id") or "").strip()

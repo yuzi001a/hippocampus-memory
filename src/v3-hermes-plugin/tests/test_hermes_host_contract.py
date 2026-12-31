@@ -1397,6 +1397,45 @@ def test_hermes_sync_turn_suppresses_re_serialized_ts_user_and_fb_assistant_shad
     assert flushed_qa[0][1]["a"] == "A1-reply"
 
 
+def test_hermes_handle_tool_call_blocks_spoofed_scope_on_v3_delete(monkeypatch):
+    import json
+
+    dispatched = []
+    monkeypatch.setattr(
+        v3hermes,
+        "_handle_tool",
+        lambda name, args, **kw: dispatched.append((name, args, kw)) or '{"success": true}',
+    )
+
+    core = SimpleNamespace(
+        config={"body": {"project_id": "proj-alpha", "agent_id": "hermes-1"}},
+        pg_pool=object(),
+        _active_session_id="s-1",
+    )
+    provider = _provider(core=core)
+
+    res_proj = json.loads(
+        provider.handle_tool_call(
+            "v3_delete",
+            {"source_id": "mem_1", "yes": True, "project_id": "proj-other"},
+        )
+    )
+    assert res_proj["success"] is False
+    assert res_proj["error"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+    res_agent = json.loads(
+        provider.handle_tool_call(
+            "v3_delete",
+            {"source_id": "mem_1", "yes": True, "agent_id": "hermes-other"},
+        )
+    )
+    assert res_agent["success"] is False
+    assert res_agent["error"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+    assert dispatched == [], "spoofed v3_delete must be rejected before tool dispatch"
+
+
+
 
 
 

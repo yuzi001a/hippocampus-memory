@@ -286,8 +286,20 @@ def test_serve_capability_negotiation_diagnostics_handoff_and_scope_refusal():
         st_h403, _ = _req("GET", "/handoff?task_id=task:m4&project_id=proj-other")
         assert st_h403 == 403
 
-        # 4. Tool endpoint refuses conflicting project_id
+        # 4. Tool endpoint refuses conflicting project_id / agent_id (including v3_delete)
         st_t403, t_err = _req("POST", "/tool", {"name": "v3_store", "args": {"project_id": "proj-other", "content": "x"}})
         assert st_t403 == 403 and t_err["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+        st_d403_p, d_err_p = _req(
+            "POST",
+            "/tool",
+            {"name": "v3_delete", "args": {"source_id": "mem_1", "yes": True, "project_id": "proj-other"}},
+        )
+        assert st_d403_p == 403 and d_err_p["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+        st_d403_a, d_err_a = _req(
+            "POST",
+            "/tool",
+            {"name": "v3_delete", "args": {"source_id": "mem_1", "yes": True, "agent_id": "hermes-other"}},
+        )
+        assert st_d403_a == 403 and d_err_a["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
     finally:
         server.shutdown()

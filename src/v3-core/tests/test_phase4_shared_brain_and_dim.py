@@ -266,3 +266,297 @@ def test_configurable_vector_dim_and_cross_platform_installers(monkeypatch):
     sh_uninstall = (REPO_ROOT / "install" / "uninstall.sh").read_text(encoding="utf-8")
     assert "v3_core-*.whl" in sh_install and "v3_hermes_plugin-*.whl" in sh_install
     assert "v3-hermes-plugin" in sh_uninstall
+
+
+def test_can_mutate_fail_closed_matrix():
+    agent_only = ReadContext(agent_id="ag-a")
+    proj_only = ReadContext(project_id="proj-a")
+    full_a = ReadContext(agent_id="ag-a", project_id="proj-a", session_id="s-1")
+    full_b = ReadContext(agent_id="ag-b", project_id="proj-b", session_id="s-2")
+    unrestricted = ReadContext(agent_id="ag-a", unrestricted=True)
+
+    # Project scope requires exact matching project_id (agent-only denied)
+    assert can_mutate(MemoryScope(scope="project", project_id="proj-a"), agent_only) == (
+        False, ERR_SCOPE_OWNERSHIP_CONFLICT
+    )
+    assert can_mutate(MemoryScope(scope="project", project_id="proj-a"), full_b) == (
+        False, ERR_SCOPE_OWNERSHIP_CONFLICT
+    )
+    assert can_mutate(MemoryScope(scope="project", project_id="proj-a"), proj_only) == (True, "")
+    assert can_mutate(MemoryScope(scope="project", project_id="proj-a"), full_a) == (True, "")
+
+    # Agent scope requires exact matching agent_id (project-only denied)
+    assert can_mutate(MemoryScope(scope="agent", agent_id="ag-a"), proj_only) == (
+        False, ERR_SCOPE_OWNERSHIP_CONFLICT
+    )
+    assert can_mutate(MemoryScope(scope="agent", agent_id="ag-a"), full_b) == (
+        False, ERR_SCOPE_OWNERSHIP_CONFLICT
+    )
+    assert can_mutate(MemoryScope(scope="agent", agent_id="ag-a"), agent_only) == (True, "")
+    assert can_mutate(MemoryScope(scope="agent", agent_id="ag-a"), full_a) == (True, "")
+
+    # Session scope requires exact matching session_id
+    assert can_mutate(MemoryScope(scope="session", session_id="s-1"), full_b) == (
+        False, ERR_SCOPE_OWNERSHIP_CONFLICT
+    )
+    assert can_mutate(MemoryScope(scope="session", session_id="s-1"), agent_only) == (
+        False, ERR_SCOPE_OWNERSHIP_CONFLICT
+    )
+    assert can_mutate(MemoryScope(scope="session", session_id="s-1"), full_a) == (True, "")
+
+    # Global, missing, or unknown scope rejected for non-unrestricted scoped actors
+    for bad_scope in (
+        MemoryScope(scope="global"),
+        MemoryScope(scope=""),
+        MemoryScope(scope="unknown"),
+        MemoryScope(scope="project", project_id=""),
+        MemoryScope(scope="agent", agent_id=""),
+        MemoryScope(scope="session", session_id=""),
+    ):
+        assert can_mutate(bad_scope, full_a) == (False, ERR_SCOPE_OWNERSHIP_CONFLICT)
+        assert can_mutate(bad_scope, None) == (True, "")
+        assert can_mutate(bad_scope, unrestricted) == (True, "")
+
+
+def test_writer_archive_and_correct_enforce_scoped_config_automatically():
+    from datetime import datetime, timezone
+
+    class _RecordingPool:
+        def __init__(self, prov):
+            self.prov = prov
+            self.updates = 0
+
+        def lease(self, timeout=5.0):
+            pool = self
+
+            class _Cur:
+                def __init__(self):
+                    self._one = None
+
+                def execute(self, sql, params=None):
+                    sl = " ".join(str(sql).split()).lower()
+                    if sl.startswith("update "):
+                        pool.updates += 1
+                    if "from public.explicit_memories" in sl and "for update" in sl:
+                        dt = datetime(2026, 12, 7, tzinfo=timezone.utc)
+                        self._one = (
+                            "mem_1", "arch", "t", "c", [], pool.prov, "active", dt, dt, None, None,
+                        )
+                    elif "from public.explicit_memories" in sl:
+                        self._one = ("mem_1", "active", pool.prov)
+                    else:
+                        self._one = None
+
+                def fetchone(self):
+                    return self._one
+
+            class _Conn:
+                autocommit = True
+
+                def cursor(self):
+                    return _Cur()
+
+                def rollback(self):
+                    pass
+
+                def commit(self):
+                    pass
+
+            return SimpleNamespace(connection=_Conn(), close=lambda: None)
+
+    scoped_cfg = {"body": {"project_id": "proj-a", "agent_id": "ag-a"}}
+
+    # Foreign project, foreign agent, session without active session_id, global, missing scope -> all denied
+    for foreign_prov in (
+        {"scope": "project", "project_id": "proj-b"},
+        {"scope": "agent", "agent_id": "ag-b"},
+        {"scope": "session", "session_id": "s-other"},
+        {"scope": "global"},
+        {},
+    ):
+        pool = _RecordingPool(foreign_prov)
+        w = ActiveMemoryWriter(pool=pool, config=scoped_cfg, embed_cfg=None)
+        arch = w.archive("mem_1")
+        assert arch.found is True
+        assert arch.hard_rejected is True
+        assert arch.error == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert pool.updates == 0
+
+        corr = w.correct("mem_1", "overwrite", authority=REQUIRED_CORRECTION_AUTHORITY)
+        assert corr["success"] is False
+        assert corr["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert pool.updates == 0
+
+    # Own project and own agent succeed automatically when config matches
+    for own_prov in (
+        {"scope": "project", "project_id": "proj-a"},
+        {"scope": "agent", "agent_id": "ag-a"},
+    ):
+        pool = _RecordingPool(own_prov)
+        w = ActiveMemoryWriter(pool=pool, config=scoped_cfg, embed_cfg=None)
+        arch = w.archive("mem_1")
+        assert arch.archived is True and pool.updates == 1
+
+    # Explicit actor ReadContext enforces session_id ownership
+    sess_pool = _RecordingPool({"scope": "session", "session_id": "s-1"})
+    w_sess = ActiveMemoryWriter(pool=sess_pool, config=scoped_cfg, embed_cfg=None)
+    denied_sess = w_sess.archive(
+        "mem_1",
+        actor=ReadContext(agent_id="ag-a", project_id="proj-a", session_id="s-2"),
+    )
+    assert denied_sess.error == ERR_SCOPE_OWNERSHIP_CONFLICT and sess_pool.updates == 0
+    ok_sess = w_sess.archive(
+        "mem_1",
+        actor=ReadContext(agent_id="ag-a", project_id="proj-a", session_id="s-1"),
+    )
+    assert ok_sess.archived is True and sess_pool.updates == 1
+
+    # Legacy actor_agent_id kwarg on a project record fails closed
+    proj_pool = _RecordingPool({"scope": "project", "project_id": "proj-a"})
+    w_legacy_kw = ActiveMemoryWriter(pool=proj_pool, embed_cfg=None)
+    denied_kw = w_legacy_kw.archive("mem_1", actor_agent_id="ag-a")
+    assert denied_kw.error == ERR_SCOPE_OWNERSHIP_CONFLICT and proj_pool.updates == 0
+
+    # Unscoped legacy profile preserves legacy mutation behavior on global/unscoped rows
+    unscoped_pool = _RecordingPool({"scope": "global"})
+    w_unscoped = ActiveMemoryWriter(pool=unscoped_pool, config={"basePath": "/tmp/legacy"}, embed_cfg=None)
+    assert w_unscoped.archive("mem_1").archived is True
+    assert unscoped_pool.updates == 1
+
+
+def test_handle_v3_delete_and_v3_update_correct_propagate_read_context(tmp_path: Path):
+    from datetime import datetime, timezone
+    from v3core import V3Core
+    from v3core.tools.api_delete import handle_v3_delete
+    from v3core.tools.api_update import handle_v3_update
+
+    class _Pool:
+        def __init__(self, prov):
+            self.prov = prov
+            self.updates = 0
+
+        def lease(self, timeout=5.0):
+            pool = self
+
+            class _Cur:
+                def __init__(self):
+                    self._one = None
+
+                def execute(self, sql, params=None):
+                    sl = " ".join(str(sql).split()).lower()
+                    if sl.startswith("update "):
+                        pool.updates += 1
+                    if "from public.explicit_memories" in sl and "for update" in sl:
+                        dt = datetime(2026, 12, 7, tzinfo=timezone.utc)
+                        self._one = (
+                            "mem_target", "arch", "t", "c", [], pool.prov, "active", dt, dt, None, None,
+                        )
+                    elif "from public.explicit_memories" in sl:
+                        self._one = ("mem_target", "active", pool.prov)
+                    else:
+                        self._one = None
+
+                def fetchone(self):
+                    return self._one
+
+            class _Conn:
+                autocommit = True
+
+                def cursor(self):
+                    return _Cur()
+
+                def rollback(self):
+                    pass
+
+                def commit(self):
+                    pass
+
+            return SimpleNamespace(connection=_Conn(), close=lambda: None)
+
+    # Create a legacy card file with the same id to prove ownership denial never falls back to legacy unlink
+    cards_dir = tmp_path / "cards"
+    cards_dir.mkdir(parents=True)
+    legacy_file = cards_dir / "mem_target.md"
+    legacy_file.write_text("do not delete", encoding="utf-8")
+
+    def _make_core(pool, cfg, sid="s-1"):
+        c = V3Core.__new__(V3Core)
+        c._config = cfg
+        c._pg = None
+        c._pg_pool = pool
+        c._active_session_id = sid
+        return c
+
+    scoped_cfg = {
+        "basePath": str(tmp_path),
+        "body": {"project_id": "proj-a", "agent_id": "ag-a"},
+    }
+
+    for foreign_prov in (
+        {"scope": "project", "project_id": "proj-b"},
+        {"scope": "agent", "agent_id": "ag-b"},
+        {"scope": "session", "session_id": "s-2"},
+        {"scope": "global"},
+    ):
+        pool = _Pool(foreign_prov)
+        core = _make_core(pool, scoped_cfg, sid="s-1")
+
+        del_res = json.loads(
+            handle_v3_delete(
+                {"source_id": "mem_target", "yes": True},
+                core=core,
+                effective_config=scoped_cfg,
+                pool=pool,
+            )
+        )
+        assert del_res["success"] is False
+        assert del_res["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert pool.updates == 0
+        assert legacy_file.exists(), "ownership conflict must never fall back to legacy deletion"
+
+        corr_res = json.loads(
+            handle_v3_update(
+                {
+                    "action": "correct",
+                    "memory_id": "mem_target",
+                    "replacement_content": "hijacked",
+                },
+                core=core,
+                effective_config=scoped_cfg,
+                pool=pool,
+                runtime_context=True,
+            )
+        )
+        assert corr_res["success"] is False
+        assert corr_res["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert pool.updates == 0
+
+    # Own session record succeeds because active session_id is propagated via ReadContext
+    own_sess_pool = _Pool({"scope": "session", "session_id": "s-1"})
+    own_core = _make_core(own_sess_pool, scoped_cfg, sid="s-1")
+    ok_del = json.loads(
+        handle_v3_delete(
+            {"source_id": "mem_target", "yes": True},
+            core=own_core,
+            effective_config=scoped_cfg,
+            pool=own_sess_pool,
+        )
+    )
+    assert ok_del["success"] is True and ok_del["mode"] == "archived"
+    assert own_sess_pool.updates == 1
+
+    # Unscoped legacy profile continues to archive global memories even with an active session
+    unscoped_cfg = {"basePath": str(tmp_path)}
+    unscoped_pool = _Pool({"scope": "global"})
+    unscoped_core = _make_core(unscoped_pool, unscoped_cfg, sid="s-1")
+    ok_legacy = json.loads(
+        handle_v3_delete(
+            {"source_id": "mem_target", "yes": True},
+            core=unscoped_core,
+            effective_config=unscoped_cfg,
+            pool=unscoped_pool,
+        )
+    )
+    assert ok_legacy["success"] is True and ok_legacy["mode"] == "archived"
+    assert unscoped_pool.updates == 1
+

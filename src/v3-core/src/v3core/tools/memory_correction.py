@@ -653,6 +653,18 @@ def handle_correct_action(args: dict, **kw) -> str:
             call["source_conversation_stream_id"] = src_stream
         if src_qa is not None:
             call["source_qa_id"] = src_qa
+        from ..memory_scope import ReadContext
+
+        core = kw.get("core")
+        active_sid = str(
+            kw.get("session_id")
+            or (getattr(core, "_active_session_id", "") if core is not None else "")
+            or args.get("session_id")
+            or ""
+        ).strip()
+        configured = ReadContext.from_config(cfg, session_id=active_sid)
+        if configured.project_id or configured.agent_id:
+            call["actor"] = configured
         raw = correct(memory_id, **call)
         result = _as_result(raw)
     except Exception as exc:  # noqa: BLE001
