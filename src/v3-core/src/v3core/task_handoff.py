@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .derived_suppression import DERIVED_KIND_TOPIC, read_suppression
+from .reliability.redaction import sanitize_text
 from .memory_scope import VALID_SCOPES, MemoryScope, ReadContext, is_visible, limits_recall
 from .revision_guard import filter_stale_checkpoint
 from .session_checkpoint import SessionCheckpoint, load_latest_checkpoint
@@ -775,7 +776,7 @@ def _load_invalidated_handoff_refs(pg: Any) -> tuple[list[str], list[int]]:
                             if qint > 0:
                                 superseded_qas.add(qint)
     except Exception as exc:
-        logger.debug("load invalidated handoff refs skipped: %s", exc)
+        logger.debug("load invalidated handoff refs skipped: %s", sanitize_text(str(exc), max_len=160))
     return sorted(inv_memories), sorted(superseded_qas)
 
 
