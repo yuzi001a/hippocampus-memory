@@ -588,7 +588,9 @@ class _Handler(BaseHTTPRequestHandler):
         except ScopeEnforcementError as e:
             self._send_json(e.http_status, e.to_http_payload())
         except Exception as e:
-            logger.warning("prefetch 失败: %s", _safe_err(e))
+            from .reliability.redaction import query_fingerprint
+
+            logger.warning("prefetch 失败 (%s): %s", query_fingerprint(query), _safe_err(e))
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
     def _handle_tool(self, body: dict) -> None:
@@ -816,7 +818,13 @@ def serve(host: str = "127.0.0.1", port: int = 39090, profile: str = "default",
         core = V3Core(profile=profile)
         core.initialize()
     except Exception as e:
-        logger.error("V3Core 初始化失败: %s\n%s", _safe_err(e), traceback.format_exc())
+        from .reliability.redaction import sanitize_text
+
+        logger.error(
+            "V3Core 初始化失败: %s\n%s",
+            _safe_err(e),
+            sanitize_text(traceback.format_exc(), max_len=2000),
+        )
         sys.exit(1)
 
     # 2. 起 ThreadingHTTPServer

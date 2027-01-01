@@ -3464,8 +3464,13 @@ def _recall_pool_impl(
             else _maybe_expand_query(query, deadline=deadline)
         )
     if expanded != query:
-        logger.info("recall_pool: query expanded: '%s' -> '%s'",
-                     query[:30], expanded[:60])
+        from .reliability.redaction import query_fingerprint
+
+        logger.info(
+            "recall_pool: query expanded: %s -> %s",
+            query_fingerprint(query),
+            query_fingerprint(expanded),
+        )
         query = expanded
 
     from .tokenizer import build_query_tokens

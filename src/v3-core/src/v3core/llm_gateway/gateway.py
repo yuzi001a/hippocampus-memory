@@ -147,14 +147,17 @@ def invoke(
                 )
 
             if providers.is_retryable_status(resp.status_code) and idx + 1 < attempts:
+                from ..reliability.redaction import sanitize_text
+
                 delay = _compute_retry_delay(idx, request, resp)
+                raw_body = (getattr(resp, "text", "") or "").replace("\n", " ")
                 logger.warning(
                     "llm_gateway: HTTP %s, 重试 %d/%d (%.1fs 后): %s",
                     resp.status_code,
                     idx + 1,
                     attempts,
                     delay,
-                    (getattr(resp, "text", "") or "")[:100],
+                    sanitize_text(raw_body, max_len=100),
                 )
                 sleeper(delay)
                 continue

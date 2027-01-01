@@ -138,11 +138,7 @@ logger = logging.getLogger("v3core")
 # source gate was removed.
 
 
-# -- 日志脱敏 (v3-hermes-plugin 依赖 _safe_err) --
-_PWD_SIG = re.compile(r'(password|passwd|pwd)\s*[=:]\s*\S+', re.IGNORECASE)
-_DSN_SIG = re.compile(r'://[^:]+:[^@]+@')
-_BEARER_SIG = re.compile(r'Bearer\s+\S+', re.IGNORECASE)
-_APIKEY_SIG = re.compile(r'(api[_-]?key)\s*[=:]\s*\S+', re.IGNORECASE)
+# -- 日志脱敏 (v3-hermes-plugin 依赖 _safe_err; 统一委托至 reliability.redaction.sanitize_text) --
 
 
 # -- 系统态势总览注入前缀 (手帐机制 C) --
@@ -206,13 +202,10 @@ def _resolve_rerank_top_n(rerank_cfg: dict | None, *, default: int = 30) -> int 
 
 
 def _safe_err(e: Exception, max_len: int = 80) -> str:
-    """脱敏异常信息 -- 屏蔽 password/DSN/Bearer/apiKey"""
-    s = str(e)[:200]
-    s = _DSN_SIG.sub('://***:***@', s)
-    s = _PWD_SIG.sub(r'\1=***', s)
-    s = _BEARER_SIG.sub('Bearer ***', s)
-    s = _APIKEY_SIG.sub(r'\1=***', s)
-    return s[:max_len]
+    """脱敏异常信息 -- 屏蔽 password/DSN/Bearer/apiKey/token/secret 与 JSON 凭据"""
+    from .reliability.redaction import sanitize_text
+
+    return sanitize_text(str(e), max_len=max_len)
 
 
 def _parse_msg_timestamp(ts: Any) -> Optional["datetime"]:

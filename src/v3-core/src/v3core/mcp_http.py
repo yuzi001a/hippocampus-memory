@@ -831,7 +831,13 @@ def run_mcp_http(
         core = V3Core(profile=profile)
         core.initialize()
     except Exception as exc:
-        logger.error("V3Core initialization failed: %s\n%s", _safe_err(exc), traceback.format_exc())
+        from .reliability.redaction import sanitize_text
+
+        logger.error(
+            "V3Core initialization failed: %s\n%s",
+            _safe_err(exc),
+            sanitize_text(traceback.format_exc(), max_len=2000),
+        )
         sys.exit(1)
 
     try:
