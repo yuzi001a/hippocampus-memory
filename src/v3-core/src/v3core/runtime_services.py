@@ -26,6 +26,20 @@ from typing import Any, Callable
 from .daemon import build_default_lock_provider
 from .scheduler import E1Scheduler
 
+try:
+    from . import _safe_err
+except (ImportError, AttributeError):
+    try:
+        from .. import _safe_err
+    except (ImportError, AttributeError):
+        def _safe_err(e, max_len=80):
+            try:
+                from . import _safe_err as _impl
+            except ImportError:
+                from .. import _safe_err as _impl
+            globals()["_safe_err"] = _impl
+            return _impl(e, max_len)
+
 
 def _pool_in_use(pool: Any) -> int | None:
     stats = getattr(pool, "stats", None)
@@ -570,11 +584,13 @@ class ObserverService:
         wait_timeout: float = 60.0,
         **request: Any,
     ) -> dict[str, Any]:
+        displaced: dict[str, Any] | None = None
         with self._state_lock:
             if not self.accepting_work:
                 return _rejected()
             if self._worker_thread is None or not self._worker_thread.is_alive():
                 self.start()
+            displaced = self._pending
             done = threading.Event() if work_callback is not None else None
             result_box: dict[str, Any] | None = {} if done is not None else None
             self._pending = {
@@ -588,6 +604,12 @@ class ObserverService:
                 **request,
             }
             self._wake.set()
+        if displaced is not None:
+            displaced_done = displaced.get("_done")
+            displaced_box = displaced.get("_result_box")
+            if displaced_done is not None and displaced_box is not None:
+                displaced_box["result"] = _rejected("superseded")
+                displaced_done.set()
         if done is not None and result_box is not None:
             if not done.wait(timeout=max(0.0, float(wait_timeout))):
                 return {
@@ -611,7 +633,14 @@ class ObserverService:
             with self._state_lock:
                 request = self._pending
                 self._pending = None
-            if request is None or not self.accepting_work:
+            if request is None:
+                continue
+            if not self.accepting_work:
+                done = request.get("_done")
+                result_box = request.get("_result_box")
+                if done is not None and result_box is not None:
+                    result_box["result"] = _rejected()
+                    done.set()
                 continue
             try:
                 work_callback = request.get("_work_callback")

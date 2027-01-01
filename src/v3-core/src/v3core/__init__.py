@@ -5144,6 +5144,18 @@ class V3Core:
                                 break
                             retry_attempt += 1
                             continue
+                        if res.get("skipped_reason") == "pg_advisory_lock_busy":
+                            logger.debug(
+                                "_topic_v2_worker consolidation skipped (pg_advisory_lock_busy); attempt=%d",
+                                retry_attempt,
+                            )
+                            if in_ongoing_recovery or retry_attempt >= 2:
+                                exhausted_failure = True
+                                break
+                            if stop_ev.wait(timeout=retry_base * (2 ** retry_attempt)):
+                                break
+                            retry_attempt += 1
+                            continue
                         retry_attempt = 0
                         cooldown_step = 0
                         recovery_cycles = 0
