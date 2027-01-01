@@ -3382,106 +3382,108 @@ class V3Core:
                     "count": 0,
                 }
         try:
-            import time as _t
-            from .recall_pool import AsyncQueryEmbed, recall_pool
-            from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
-            _t_total0 = _t.perf_counter()
-            _stage_timings: dict[str, float] = {}
-            embed_cfg = safe_embed_cfg(self.config)
-            q_emb = None
-            _q_emb_future = None
-            # 2026-08-09: 首轮也算向量 — 原设计"query 在缓存才算"导致首轮查询
-            # (用户问一次的问题) 永远只有关键词, QA 向量语义匹配(speech vs event)失效。
-            # embedding 一次 ~100ms, 相对召回收益可接受。缓存仍生效(同 query 复用)。
-            if embed_cfg is not None:
-                if deadline is None:
-                    _q_emb_future = AsyncQueryEmbed(
-                        lambda: call_query_embedding(query, embed_cfg, cache=True)
-                    )
-                else:
-                    deadline.check(context="query embedding")
-                    _emb_timeout = max(0.001, min(3.0, deadline.remaining()))
-                    _q_emb_future = AsyncQueryEmbed(
-                        lambda: call_query_embedding(
-                            query,
-                            embed_cfg,
-                            cache=True,
-                            timeout=_emb_timeout,
-                            retries=0,
+            with (
+                contextlib.closing(outer_token)
+                if outer_token is not None
+                else contextlib.nullcontext()
+            ):
+                import time as _t
+                from .recall_pool import AsyncQueryEmbed, recall_pool
+                from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
+                _t_total0 = _t.perf_counter()
+                _stage_timings: dict[str, float] = {}
+                embed_cfg = safe_embed_cfg(self.config)
+                q_emb = None
+                _q_emb_future = None
+                # 2026-08-09: 首轮也算向量 — 原设计"query 在缓存才算"导致首轮查询
+                # (用户问一次的问题) 永远只有关键词, QA 向量语义匹配(speech vs event)失效。
+                # embedding 一次 ~100ms, 相对召回收益可接受。缓存仍生效(同 query 复用)。
+                if embed_cfg is not None:
+                    if deadline is None:
+                        _q_emb_future = AsyncQueryEmbed(
+                            lambda: call_query_embedding(query, embed_cfg, cache=True)
                         )
-                    )
-
-            # 2026-09-02 P1.3.1: forward rerank cfg/top_n so this public path
-            # also exercises the rerank caller (same contract as
-            # prefetch_to_context_block).
-            _rerank_cfg = _extract_rerank_cfg(self.config)
-            _rerank_endpoint = _rerank_cfg.get("endpoint") if isinstance(_rerank_cfg, dict) else ""
-            # P1.3 + A2 admission: own outer-reader token already admitted
-            # above → tell recall_pool so the prefill worker reservation
-            # does not double-count it; release the token in a LOCAL
-            # try/finally around ONLY this recall_pool call (the rest of
-            # the try-block below — _hit_dict / cards / fmt branching —
-            # is left untouched so dedupe/PDE/legacy semantics remain
-            # byte-for-byte identical).
-            _timed_out = False
-            try:
-                ret, _ = recall_pool(
-                    query,
-                    config=self.config,
-                    pg=self.pg,  # 2026-08-09: 传 pg — 否则 keyword 段走 SQLite, QA 原文维不执行
-                    q_emb=q_emb,
-                    q_emb_future=_q_emb_future,
-                    include_keyword=True,
-                    # 2026-08-09: 补 include_card_vector=True — 原调用没传, recall_pool 默认 False
-                    # → 向量分支 (TopicRecall + QA 原文向量检索) 整个没跑, 召回只有关键词
-                    # → QA 原文 cos=0 只靠 ILIKE, RRF 被 topic 状态摘要压 (LGBTQ 查询 QA 排 17+ 名)
-                    include_card_vector=True,
-                    # 2026-08-06: 旧表(v3_cards/v3_messages/v3_effective)不再参与召回 —
-                    # 用 recall_pool 默认 False (topics 是唯一检索索引)
-                    limit=limit,
-                    pg_was_connected=self._pg_was_connected,
-                    core=self,
-                    deadline=deadline,
-                    rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
-                    rerank_cfg=_rerank_cfg,
-                    # P1.3 + A2 follow-up: own outer-reader token already
-                    # admitted above → tell recall_pool so the prefill
-                    # worker reservation does not double-count it.
-                    outer_admitted=outer_token is not None,
-                    fast_lane=fast_lane,
-                    stage_timings=_stage_timings,
-                    telemetry_source="",
-                    **({"trace": trace} if trace is not None else {}),
-                    **scope_args,
-                )
-            except PrefetchDeadlineExceeded:
-                _timed_out = True
-                raise
-            finally:
-                # P1.3 + A2: outer token released at the seam.  Idempotent.
-                if outer_token is not None:
-                    outer_token.close()
-                if record_telemetry:
-                    try:
-                        get_recall_telemetry().record(
-                            RecallTimingRecord(
-                                total_ms=round((_t.perf_counter() - _t_total0) * 1000.0, 2),
-                                embed_ms=float(_stage_timings.get("embed_ms", 0.0)),
-                                keyword_ms=float(_stage_timings.get("keyword_ms", 0.0)),
-                                vector_ms=float(_stage_timings.get("vector_ms", 0.0)),
-                                topic_ms=float(_stage_timings.get("topic_ms", 0.0)),
-                                yin_notes_ms=float(_stage_timings.get("yin_notes_ms", 0.0)),
-                                fusion_ms=float(_stage_timings.get("fusion_ms", 0.0)),
-                                rerank_ms=float(_stage_timings.get("rerank_ms", 0.0)),
-                                fast_lane=bool(fast_lane),
-                                hit_count=len(ret) if not _timed_out and "ret" in locals() else 0,
-                                timed_out=_timed_out,
-                                rerank_skipped=bool(fast_lane or not _rerank_endpoint),
-                                source="crl" if fast_lane else "prefetch",
+                    else:
+                        deadline.check(context="query embedding")
+                        _emb_timeout = max(0.001, min(3.0, deadline.remaining()))
+                        _q_emb_future = AsyncQueryEmbed(
+                            lambda: call_query_embedding(
+                                query,
+                                embed_cfg,
+                                cache=True,
+                                timeout=_emb_timeout,
+                                retries=0,
                             )
                         )
-                    except Exception:
-                        pass
+
+                # 2026-09-02 P1.3.1: forward rerank cfg/top_n so this public path
+                # also exercises the rerank caller (same contract as
+                # prefetch_to_context_block).
+                _rerank_cfg = _extract_rerank_cfg(self.config)
+                _rerank_endpoint = _rerank_cfg.get("endpoint") if isinstance(_rerank_cfg, dict) else ""
+                # P1.3 + A2 admission: own outer-reader token already admitted
+                # above → tell recall_pool so the prefill worker reservation
+                # does not double-count it; outer_token is released by
+                # contextlib.closing as soon as setup/recall_pool finishes or
+                # raises (the rest of the try-block below — _hit_dict / cards /
+                # fmt branching — is left untouched so dedupe/PDE/legacy
+                # semantics remain byte-for-byte identical).
+                _timed_out = False
+                try:
+                    ret, _ = recall_pool(
+                        query,
+                        config=self.config,
+                        pg=self.pg,  # 2026-08-09: 传 pg — 否则 keyword 段走 SQLite, QA 原文维不执行
+                        q_emb=q_emb,
+                        q_emb_future=_q_emb_future,
+                        include_keyword=True,
+                        # 2026-08-09: 补 include_card_vector=True — 原调用没传, recall_pool 默认 False
+                        # → 向量分支 (TopicRecall + QA 原文向量检索) 整个没跑, 召回只有关键词
+                        # → QA 原文 cos=0 只靠 ILIKE, RRF 被 topic 状态摘要压 (LGBTQ 查询 QA 排 17+ 名)
+                        include_card_vector=True,
+                        # 2026-08-06: 旧表(v3_cards/v3_messages/v3_effective)不再参与召回 —
+                        # 用 recall_pool 默认 False (topics 是唯一检索索引)
+                        limit=limit,
+                        pg_was_connected=self._pg_was_connected,
+                        core=self,
+                        deadline=deadline,
+                        rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
+                        rerank_cfg=_rerank_cfg,
+                        # P1.3 + A2 follow-up: own outer-reader token already
+                        # admitted above → tell recall_pool so the prefill
+                        # worker reservation does not double-count it.
+                        outer_admitted=outer_token is not None,
+                        fast_lane=fast_lane,
+                        stage_timings=_stage_timings,
+                        telemetry_source="",
+                        **({"trace": trace} if trace is not None else {}),
+                        **scope_args,
+                    )
+                except PrefetchDeadlineExceeded:
+                    _timed_out = True
+                    raise
+                finally:
+                    if record_telemetry:
+                        try:
+                            get_recall_telemetry().record(
+                                RecallTimingRecord(
+                                    total_ms=round((_t.perf_counter() - _t_total0) * 1000.0, 2),
+                                    embed_ms=float(_stage_timings.get("embed_ms", 0.0)),
+                                    keyword_ms=float(_stage_timings.get("keyword_ms", 0.0)),
+                                    vector_ms=float(_stage_timings.get("vector_ms", 0.0)),
+                                    topic_ms=float(_stage_timings.get("topic_ms", 0.0)),
+                                    yin_notes_ms=float(_stage_timings.get("yin_notes_ms", 0.0)),
+                                    fusion_ms=float(_stage_timings.get("fusion_ms", 0.0)),
+                                    rerank_ms=float(_stage_timings.get("rerank_ms", 0.0)),
+                                    fast_lane=bool(fast_lane),
+                                    hit_count=len(ret) if not _timed_out and "ret" in locals() else 0,
+                                    timed_out=_timed_out,
+                                    rerank_skipped=bool(fast_lane or not _rerank_endpoint),
+                                    source="crl" if fast_lane else "prefetch",
+                                )
+                            )
+                        except Exception:
+                            pass
 
             def _hit_dict(h):
                 d = {
@@ -3680,40 +3682,45 @@ class V3Core:
                         )
                         return ""
                 try:
-                    from .recall_pool import AsyncQueryEmbed, recall_pool
-                    q_emb = None
-                    _ctx_q_emb_future = None
-                    if embed_cfg is not None:
-                        if deadline is None:
-                            _ctx_q_emb_future = AsyncQueryEmbed(
-                                lambda: call_query_embedding(query, embed_cfg, cache=True, timeout=3, retries=0)
-                            )
-                        else:
-                            deadline.check(context="context query embedding")
-                            _ctx_emb_timeout = max(0.001, min(3.0, deadline.remaining()))
-                            _ctx_q_emb_future = AsyncQueryEmbed(
-                                lambda: call_query_embedding(
-                                    query,
-                                    embed_cfg,
-                                    cache=True,
-                                    timeout=_ctx_emb_timeout,
-                                    retries=0,
+                    with (
+                        contextlib.closing(outer_token)
+                        if outer_token is not None
+                        else contextlib.nullcontext()
+                    ):
+                        from .recall_pool import AsyncQueryEmbed, recall_pool
+                        q_emb = None
+                        _ctx_q_emb_future = None
+                        if embed_cfg is not None:
+                            if deadline is None:
+                                _ctx_q_emb_future = AsyncQueryEmbed(
+                                    lambda: call_query_embedding(query, embed_cfg, cache=True, timeout=3, retries=0)
                                 )
-                            )
-                    # 2026-09-02 P1.3.1: forward rerank cfg/top_n so the real PG
-                    # keyword path actually exercises the rerank caller. When the
-                    # endpoint is unset we pass rerank_top_n=None so recall_pool
-                    # skips rerank — never silently disabling an explicit endpoint.
-                    _rerank_cfg = _extract_rerank_cfg(self.config)
-                    # Keep the retrieval depth fixed. A larger limit also expands
-                    # keyword and vector searches before the rerank cut.
-                    injection_limit = 8
-                    injection_passages = []
-                    # P1.3 + A2: outer token released in finally around
-                    # ONLY this recall_pool call.  The wider block is left
-                    # untouched so existing dedupe/PDE/legacy semantics
-                    # remain byte-for-byte identical.
-                    try:
+                            else:
+                                deadline.check(context="context query embedding")
+                                _ctx_emb_timeout = max(0.001, min(3.0, deadline.remaining()))
+                                _ctx_q_emb_future = AsyncQueryEmbed(
+                                    lambda: call_query_embedding(
+                                        query,
+                                        embed_cfg,
+                                        cache=True,
+                                        timeout=_ctx_emb_timeout,
+                                        retries=0,
+                                    )
+                                )
+                        # 2026-09-02 P1.3.1: forward rerank cfg/top_n so the real PG
+                        # keyword path actually exercises the rerank caller. When the
+                        # endpoint is unset we pass rerank_top_n=None so recall_pool
+                        # skips rerank — never silently disabling an explicit endpoint.
+                        _rerank_cfg = _extract_rerank_cfg(self.config)
+                        # Keep the retrieval depth fixed. A larger limit also expands
+                        # keyword and vector searches before the rerank cut.
+                        injection_limit = 8
+                        injection_passages = []
+                        # P1.3 + A2: outer token is guarded immediately across
+                        # setup and recall_pool, and released as soon as
+                        # recall_pool finishes. The wider block is left
+                        # untouched so existing dedupe/PDE/legacy semantics
+                        # remain byte-for-byte identical.
                         hits, _ = recall_pool(
                             query, config=self.config, pg=self.pg, q_emb=q_emb,
                             q_emb_future=_ctx_q_emb_future,
@@ -3731,9 +3738,6 @@ class V3Core:
                             # double-count it.
                             outer_admitted=outer_token is not None,
                         )
-                    finally:
-                        if outer_token is not None:
-                            outer_token.close()
                     if _ctx_q_emb_future is not None:
                         q_emb, _ = _ctx_q_emb_future.resolve(deadline=deadline)
                     if hits:
@@ -5621,11 +5625,13 @@ class V3Core:
             if not _skey:
                 continue
             _scontent = str(_smsg.get("content", ""))
+            _srow_host = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             _skind = classify_host_event(
                 role=_srole,
                 content=_scontent,
                 display_kind=_smsg.get("display_kind"),
                 session_source=_smsg.get("session_source") or _smsg.get("source"),
+                host=_srow_host,
             )
             if _skind == HOST_EVENT_REAL_USER:
                 if _scontent.strip():
@@ -5679,13 +5685,14 @@ class V3Core:
             # "is this an injection → skip" test threw the structure away
             # together with the body.
             _content = str(msg.get("content", ""))
+            _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             _kind = classify_host_event(
                 role=role,
                 content=_content,
                 display_kind=msg.get("display_kind"),
                 session_source=msg.get("session_source") or msg.get("source"),
+                host=_row_host,
             )
-            _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             if _kind == HOST_EVENT_REAL_USER:
                 # Anchor = the owning real user turn for structural continuation
                 # recovery (§4) and the boundary autonomous output must not cross.
@@ -6667,6 +6674,20 @@ class V3Core:
             return f"qa_sync/{session_id}/{q_turn}/{q_msg_id[:16]}"
         return f"qa_sync/{session_id}/{q_turn}"
 
+    @staticmethod
+    def _qa_canonical_identity(session_id: str, q_msg_id: str, host: str = "") -> tuple[str | None, str | None]:
+        """Return (source_host, source_event_id) for canonical non-legacy turns, else (None, None)."""
+        try:
+            from .bridge_contract import LEGACY_HOST
+        except Exception:  # pragma: no cover
+            LEGACY_HOST = "legacy"
+        host_key = str(host or "").strip()
+        sess_key = str(session_id or "").strip()
+        ev_key = str(q_msg_id or "").strip()
+        if host_key and host_key.lower() != LEGACY_HOST and sess_key and ev_key:
+            return host_key, ev_key
+        return None, None
+
     def _resolve_late_assistant_derivation(self, *, session_id: str, host: str,
                                            msg_id: str, content: str,
                                            event_turn, timestamp=None,
@@ -6770,11 +6791,22 @@ class V3Core:
                             return None
                         qa_source_id = self._qa_source_id(
                             session_id, str(u1[2]), u1[1], host=host_key)
-                        cur.execute(
-                            "SELECT id, answer, merged_event_ids, question "
-                            "FROM qa_pairs WHERE source_id=%s LIMIT 1",
-                            (qa_source_id,),
-                        )
+                        c_host, c_event_id = self._qa_canonical_identity(
+                            session_id, u1[1], host=host_key)
+                        if c_host is not None and c_event_id is not None:
+                            cur.execute(
+                                "SELECT id, answer, merged_event_ids, question "
+                                "FROM qa_pairs WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) "
+                                "LIMIT 1",
+                                (qa_source_id, c_host, session_id, c_event_id),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT id, answer, merged_event_ids, question "
+                                "FROM qa_pairs WHERE source_id=%s LIMIT 1",
+                                (qa_source_id,),
+                            )
                         qa_row = cur.fetchone()
             except Exception as e:
                 logger.warning(
@@ -7109,6 +7141,9 @@ class V3Core:
                 session_id=session_id,
             ).validate()
         source_id = self._qa_source_id(session_id, q_turn, q_msg_id, host=_pending_host)
+        source_host, source_event_id = self._qa_canonical_identity(
+            session_id, q_msg_id, host=_pending_host
+        )
 
         parsed_q_ts = _parse_msg_timestamp(pending.get("q_ts"))
         if not isinstance(parsed_q_ts, datetime):
@@ -7344,11 +7379,19 @@ class V3Core:
                         should_ack = False
                         return
                     if has_scope:
-                        cur.execute(
-                            "SELECT id, (embedding IS NOT NULL), COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
-                            "FROM qa_pairs WHERE source_id=%s LIMIT 1",
-                            (source_id,),
-                        )
+                        if source_host is not None and source_event_id is not None:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL), COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
+                                "FROM qa_pairs WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) LIMIT 1",
+                                (source_id, source_host, session_id, source_event_id),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL), COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
+                                "FROM qa_pairs WHERE source_id=%s LIMIT 1",
+                                (source_id,),
+                            )
                         existing = cur.fetchone()
                         if existing is not None:
                             ex_attr = (
@@ -7364,11 +7407,19 @@ class V3Core:
                                 should_ack = False
                                 return
                     else:
-                        cur.execute(
-                            "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
-                            "WHERE source_id=%s LIMIT 1",
-                            (source_id,),
-                        )
+                        if source_host is not None and source_event_id is not None:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
+                                "WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) LIMIT 1",
+                                (source_id, source_host, session_id, source_event_id),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
+                                "WHERE source_id=%s LIMIT 1",
+                                (source_id,),
+                            )
                         existing = cur.fetchone()
                     if existing is None and not has_scope:
                         cur.execute(
@@ -7430,11 +7481,11 @@ class V3Core:
                             INSERT INTO qa_pairs
                                 (source_id, session_id, turn_id, question, answer,
                                  tool_calls, tool_results, timestamp, source, embedding, embed_model,
-                                 merged_event_ids{_scope_cols}, created_at)
+                                 merged_event_ids, source_host, source_event_id{_scope_cols}, created_at)
                             VALUES (%s, %s, %s, %s, %s,
                                     %s::jsonb, %s::jsonb, %s, %s, %s::vector, %s,
-                                    %s::jsonb{_scope_vals}, NOW())
-                            ON CONFLICT (source_id) DO NOTHING
+                                    %s::jsonb, %s, %s{_scope_vals}, NOW())
+                            ON CONFLICT DO NOTHING
                             """,
                             (
                                 source_id, session_id, q_turn, q, a,
@@ -7443,6 +7494,7 @@ class V3Core:
                                 timestamp, "live_sync",
                                 emb_str, fp,
                                 json.dumps(pending.get("a_event_ids") or [], ensure_ascii=False),
+                                source_host, source_event_id,
                                 *_scope_params,
                             ),
                         )
@@ -7452,11 +7504,11 @@ class V3Core:
                             INSERT INTO qa_pairs
                                 (source_id, session_id, turn_id, question, answer,
                                  tool_calls, tool_results, timestamp, source,
-                                 merged_event_ids{_scope_cols}, created_at)
+                                 merged_event_ids, source_host, source_event_id{_scope_cols}, created_at)
                             VALUES (%s, %s, %s, %s, %s,
                                     %s::jsonb, %s::jsonb, %s, %s,
-                                    %s::jsonb{_scope_vals}, NOW())
-                            ON CONFLICT (source_id) DO NOTHING
+                                    %s::jsonb, %s, %s{_scope_vals}, NOW())
+                            ON CONFLICT DO NOTHING
                             """,
                             (
                                 source_id, session_id, q_turn, q, a,
@@ -7464,11 +7516,35 @@ class V3Core:
                                 json.dumps(pending.get("tool_results") or [], ensure_ascii=False),
                                 timestamp, "live_sync",
                                 json.dumps(pending.get("a_event_ids") or [], ensure_ascii=False),
+                                source_host, source_event_id,
                                 *_scope_params,
                             ),
                         )
+                    insert_rc = getattr(cur, "rowcount", None)
+                    if (
+                        insert_rc is not None
+                        and int(insert_rc) == 0
+                        and emb_str
+                        and source_host is not None
+                        and source_event_id is not None
+                    ):
+                        # A concurrent import may have won the canonical insert race
+                        # with embedding=NULL; repair it in-place without duplicating.
+                        cur.execute(
+                            "UPDATE qa_pairs SET embedding=%s::vector, embed_model=%s "
+                            "WHERE source_host=%s AND session_id=%s AND source_event_id=%s "
+                            "AND embedding IS NULL",
+                            (emb_str, fp, source_host, session_id, source_event_id),
+                        )
                     if pending_long_chunks:
-                        cur.execute("SELECT id FROM qa_pairs WHERE source_id=%s LIMIT 1", (source_id,))
+                        if source_host is not None and source_event_id is not None:
+                            cur.execute(
+                                "SELECT id FROM qa_pairs WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) LIMIT 1",
+                                (source_id, source_host, session_id, source_event_id),
+                            )
+                        else:
+                            cur.execute("SELECT id FROM qa_pairs WHERE source_id=%s LIMIT 1", (source_id,))
                         parent_row = cur.fetchone()
                         if not parent_row:
                             raise RuntimeError("qa_pairs parent row missing after INSERT")

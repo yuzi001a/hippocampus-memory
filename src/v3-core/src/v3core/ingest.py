@@ -1404,7 +1404,8 @@ class LiveBuffer:
                         msg_id = it[1] if len(it) > 1 else "?"
                         content = it[2] if len(it) > 2 else ""
                         role = it[3] if len(it) > 3 else ""
-                        if not content:
+                        from .assistant_delivery import BOUNDARY_KINDS, kind_from_role
+                        if not content and kind_from_role(role) not in BOUNDARY_KINDS:
                             continue
                         # 与旧 turns.md 一致的 raw 格式: role + content, msg_id 写在 header 上
                         f.write(f"\n## {role or 'unknown'} ({msg_id}) {ts}\n")
@@ -1453,7 +1454,8 @@ class LiveBuffer:
             ts_value = item[5] if len(item) > 5 else None
             tool_calls = item[6] if len(item) > 6 else None
             tool_results = item[7] if len(item) > 7 else None
-            if not content:
+            from .assistant_delivery import BOUNDARY_KINDS, kind_from_role
+            if not content and kind_from_role(role) not in BOUNDARY_KINDS:
                 # content empty -> ack to avoid leak (nothing to insert)
                 try:
                     self._ack_live_item(item)

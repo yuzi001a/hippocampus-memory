@@ -331,18 +331,16 @@ class _Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _event_status_from_receipt(receipt, event_id: str) -> str:
-        """Per-event status from a sync_turn receipt (legacy cores → accepted)."""
+        """Per-event status from a sync_turn receipt (fail closed on missing event)."""
         if not isinstance(receipt, dict):
-            return "accepted"
+            return "failed"
         events = receipt.get("events")
         if isinstance(events, dict) and event_id in events:
             value = events[event_id]
             if isinstance(value, str):
                 # sync_turn 用 rejected 表示"持久化没接受" → ACK 里说 retryable
                 return "retryable" if value == "rejected" else value
-        if receipt.get("ok") is False:
-            return "failed"
-        return "accepted"
+        return "failed"
 
     @staticmethod
     def _source_id_from_receipt(receipt, event_id: str):

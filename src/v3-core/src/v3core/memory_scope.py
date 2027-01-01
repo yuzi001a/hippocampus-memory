@@ -526,18 +526,44 @@ def filter_items_by_scope(
     items: Sequence[dict[str, Any]],
     reader: ReadContext | None,
 ) -> list[dict[str, Any]]:
-    """Filter recalled items according to ``reader`` scope boundaries."""
+    """Filter recalled items according to ``reader`` scope boundaries.
+
+    When ``reader`` is ``None``, keep only ``global`` and legacy unscoped
+    (missing/empty scope) items, filtering out ``project``, ``agent``, and
+    ``session`` items. When ``reader`` is scoped, require an explicit valid
+    scope on each item and reject legacy unscoped items instead of defaulting
+    to ``"global"``.
+    """
     if reader is None:
+        kept: list[dict[str, Any]] = []
+        for item in items or ():
+            if not isinstance(item, dict):
+                kept.append(item)
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+            merged: dict[str, Any] = dict(meta)
+            merged.update(item)
+            rec_scope = MemoryScope.from_mapping(merged, default_scope="")
+            if rec_scope.scope in ("", "global"):
+                kept.append(dict(item))
+        return kept
+    if reader.unrestricted and reader.include_scopes is None:
         return [dict(it) if isinstance(it, dict) else it for it in (items or ())]
-    kept: list[dict[str, Any]] = []
+    kept = []
     for item in items or ():
         if not isinstance(item, dict):
             kept.append(item)
             continue
         meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
-        merged: dict[str, Any] = dict(meta)
+        merged = dict(meta)
         merged.update(item)
-        rec_scope = MemoryScope.from_mapping(merged, default_scope=DEFAULT_SCOPE)
+        rec_scope = MemoryScope.from_mapping(merged, default_scope="")
+        if not rec_scope.scope:
+            continue
+        try:
+            rec_scope.validate()
+        except ValueError:
+            continue
         if is_visible(rec_scope, reader):
             kept.append(item)
     return kept
