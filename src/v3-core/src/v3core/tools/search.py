@@ -87,7 +87,30 @@ def handle_v3_search(args: dict, **kw) -> str:
             if embed_cfg is None:
                 raise RuntimeError("embedding 未配置，跳过主题向量路径")
             recall = TopicRecall(embed_cfg, pool=pool)
-            topic_matches = recall.match(query, top_k=limit)
+            fetch_k = max(limit * 3, limit + 10)
+            topic_matches = recall.match(query, top_k=fetch_k)
+
+            if topic_matches:
+                sup_handle = pool if pool is not None else getattr(recall, "pool", None)
+                if sup_handle is not None:
+                    try:
+                        from ..derived_suppression import (
+                            DERIVED_KIND_TOPIC,
+                            log_degraded,
+                            read_suppression,
+                        )
+
+                        sup = read_suppression(sup_handle, DERIVED_KIND_TOPIC)
+                        log_degraded(sup, "handle_v3_search topic lane", logger)
+                        if sup.ids:
+                            topic_matches = [
+                                (sim, topic)
+                                for sim, topic in topic_matches
+                                if str(topic.get("id") or "") not in sup.ids
+                            ]
+                    except Exception:
+                        pass  # fail-open consistent with recall_pool
+                topic_matches = topic_matches[:limit]
 
             if topic_matches:
                 results = []

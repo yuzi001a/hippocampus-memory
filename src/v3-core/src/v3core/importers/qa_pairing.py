@@ -291,24 +291,33 @@ def _clean_nul(text: str) -> tuple[str, int]:
     return text.replace("\x00", ""), 1
 
 
-def emit_qa_pairs(*, pool, pairs: list[QAPair], stats, source_tag: str = "import") -> None:
-    """Write QA pairs with ``qa_pairs.source_id`` idempotency.
+def _sync_source_id(pair: QAPair) -> str:
+    """Return the live-sync equivalent ``qa_sync/<host>/<session_id>/<event_id>``."""
+    prefix = f"{QA_SOURCE_PREFIX}/"
+    if pair.source_id.startswith(prefix):
+        return "qa_sync/" + pair.source_id[len(prefix):]
+    return f"qa_sync/{pair.host}/{pair.session_id}/{pair.q_event_id}"
 
-    ``WHERE NOT EXISTS (source_id)`` — a re-run inserts 0 new rows. Rows
-    carry question/answer verbatim; embedding stays NULL (base import never
-    calls embedding — §10 durability before derivation).
-    """
-    import json as _json
 
-    sql = """
+_QA_INSERT_SQL = """
         INSERT INTO public.qa_pairs
             (source_id, session_id, turn_id, question, answer, chars, timestamp,
              source, tool_calls, tool_results)
         SELECT %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), %s,
                '[]'::jsonb, '[]'::jsonb
         WHERE NOT EXISTS (
-            SELECT 1 FROM public.qa_pairs WHERE source_id = %s
+            SELECT 1 FROM public.qa_pairs WHERE source_id IN (%s, %s)
         )
+    """
+
+
+def emit_qa_pairs(*, pool, pairs: list[QAPair], stats, source_tag: str = "import") -> None:
+    """Write QA pairs with ``qa_pairs.source_id`` idempotency.
+
+    ``WHERE NOT EXISTS (source_id IN (qa_import/..., qa_sync/...))`` — a re-run
+    or history import over already-synced live turns inserts 0 new rows. Rows
+    carry question/answer verbatim; embedding stays NULL (base import never
+    calls embedding — §10 durability before derivation).
     """
     for pair in pairs:
         lease = pool.lease(timeout=5.0)
@@ -319,7 +328,7 @@ def emit_qa_pairs(*, pool, pairs: list[QAPair], stats, source_tag: str = "import
             if qn or an:
                 stats.nul_sanitized += 1
             cur.execute(
-                sql,
+                _QA_INSERT_SQL,
                 (
                     pair.source_id,
                     pair.session_id,
@@ -330,6 +339,7 @@ def emit_qa_pairs(*, pool, pairs: list[QAPair], stats, source_tag: str = "import
                     _iso_or_none(pair.occurred_at),
                     source_tag,
                     pair.source_id,
+                    _sync_source_id(pair),
                 ),
             )
             inserted = bool(getattr(cur, "rowcount", 0))
@@ -356,18 +366,6 @@ def _iso_or_none(value: str | None):
     if not value:
         return None
     return value
-
-
-_QA_INSERT_SQL = """
-        INSERT INTO public.qa_pairs
-            (source_id, session_id, turn_id, question, answer, chars, timestamp,
-             source, tool_calls, tool_results)
-        SELECT %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), %s,
-               '[]'::jsonb, '[]'::jsonb
-        WHERE NOT EXISTS (
-            SELECT 1 FROM public.qa_pairs WHERE source_id = %s
-        )
-    """
 
 
 def emit_qa_pairs_bulk(*, pool, pairs: list[QAPair], stats, source_tag: str = "import",
@@ -403,6 +401,7 @@ def emit_qa_pairs_bulk(*, pool, pairs: list[QAPair], stats, source_tag: str = "i
                         _iso_or_none(pair.occurred_at),
                         source_tag,
                         pair.source_id,
+                        _sync_source_id(pair),
                     ),
                 )
                 inserted += 1 if getattr(cur, "rowcount", 0) else 0

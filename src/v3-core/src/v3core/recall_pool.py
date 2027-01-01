@@ -5557,6 +5557,39 @@ def _recall_pool_impl(
     for _m03_sid in _m03_suppress_topic_hits(hits, _m03_sup):
         _probe(trace, 'drop', _m03_sid, 'M03_INVALIDATED', stage='suppression')
 
+    if pg is not None:
+        _qa_hit_ids: dict[int, str] = {}
+        for _sid in list(hits.keys()):
+            if isinstance(_sid, str) and _sid.startswith("qa_"):
+                _num = _sid[3:]
+                if _num.isdigit():
+                    _qa_hit_ids[int(_num)] = _sid
+        if _qa_hit_ids:
+            try:
+                with _lease_pg_connection(pg) as _qa_inv_conn:
+                    if _qa_inv_conn is not None:
+                        with _qa_inv_conn.cursor() as _qa_inv_cur:
+                            _qa_inv_cur.execute(
+                                "SELECT to_regclass('public.derived_memory_invalidations')"
+                            )
+                            _inv_reg = _qa_inv_cur.fetchone()
+                            if _inv_reg and _inv_reg[0]:
+                                _qa_inv_cur.execute(
+                                    "SELECT DISTINCT canonical_qa_id "
+                                    "FROM public.derived_memory_invalidations "
+                                    "WHERE canonical_qa_id = ANY(%s)",
+                                    (list(_qa_hit_ids.keys()),),
+                                )
+                                for (_inv_qa_id,) in _qa_inv_cur.fetchall():
+                                    _drop_sid = _qa_hit_ids.get(int(_inv_qa_id))
+                                    if _drop_sid and _drop_sid in hits:
+                                        hits.pop(_drop_sid, None)
+                                        _probe(trace, 'drop', _drop_sid, 'M03_INVALIDATED', stage='suppression')
+            except PrefetchDeadlineExceeded:
+                raise
+            except Exception:
+                pass  # fail-open consistent with M03 suppression contract
+
     # P0-B4-A: expose each physical RRF path and its exact additive term.
     # This distinguishes candidate admission from fusion without collapsing
     # multiple votes that share a canonical lane (e.g. topic/QA subpaths).
