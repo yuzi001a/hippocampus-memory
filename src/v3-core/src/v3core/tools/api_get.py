@@ -442,8 +442,8 @@ def _handle_handoff(args: dict, **kw) -> str:
     configured = ReadContext.from_config(cfg, session_id=sid)
     req_proj = str(args.get("project_id") or "").strip()
     req_agent = str(args.get("agent_id") or "").strip()
-    if (configured.project_id and req_proj and req_proj != configured.project_id) or (
-        configured.agent_id and req_agent and req_agent != configured.agent_id
+    if (req_proj and req_proj != configured.project_id) or (
+        req_agent and req_agent != configured.agent_id
     ):
         return json.dumps(
             {
@@ -455,8 +455,8 @@ def _handle_handoff(args: dict, **kw) -> str:
         )
 
     eff_reader = ReadContext(
-        agent_id=configured.agent_id or req_agent,
-        project_id=configured.project_id or req_proj,
+        agent_id=configured.agent_id,
+        project_id=configured.project_id,
         session_id=sid,
         host=configured.host,
     )
@@ -471,14 +471,36 @@ def _handle_handoff(args: dict, **kw) -> str:
                 read_context=eff_reader,
             )
         except TypeError:
-            res = core.get_task_handoff(
-                task_id=task_id,
-                session_id=sid,
-                parent_session_id=parent_sid,
+            return json.dumps(
+                {
+                    "success": False,
+                    "error_code": "SCOPE_UNAVAILABLE",
+                    "error": "get_task_handoff must accept read_context for scoped handoff",
+                },
+                ensure_ascii=False,
             )
         return json.dumps(res, ensure_ascii=False)
 
     pool, pg, resolved_cfg = resolve_scope(kw)
+    if cfg is None and resolved_cfg is not None:
+        configured = ReadContext.from_config(resolved_cfg, session_id=sid)
+        if (req_proj and req_proj != configured.project_id) or (
+            req_agent and req_agent != configured.agent_id
+        ):
+            return json.dumps(
+                {
+                    "success": False,
+                    "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                    "error": "scope conflicts with the active profile",
+                },
+                ensure_ascii=False,
+            )
+        eff_reader = ReadContext(
+            agent_id=configured.agent_id,
+            project_id=configured.project_id,
+            session_id=sid,
+            host=configured.host,
+        )
     pg_target = pool if pool is not None else pg
     state_dir = _resolve_data_dir(resolved_cfg) if resolved_cfg is not None else None
     packet = build_task_handoff_from_store(

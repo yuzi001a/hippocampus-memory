@@ -341,7 +341,8 @@ jobs:
               tests/test_fallback_promotion_durability.py \
               tests/test_v425_scoped_rollout_and_hardening.py \
               tests/test_v426_mcp_gateway.py \
-              tests/test_v4261_mcp_http.py
+              tests/test_v4261_mcp_http.py \
+              tests/test_fail_closed_scope_guards.py
 
       - name: focused-tests-g5b-evaluator
         working-directory: src/v3-core

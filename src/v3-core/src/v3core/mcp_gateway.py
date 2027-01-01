@@ -693,6 +693,8 @@ class MCPGateway:
         """Validate tool name + anti-spoofing invariants, then dispatch."""
         if name not in MCP_TOOL_SCHEMAS:
             return _json_err(ERR_INVALID_REQUEST, f"unknown MCP tool: {name!r}")
+        if args is not None and not isinstance(args, Mapping):
+            return _json_err(ERR_INVALID_REQUEST, "arguments must be an object")
         raw_args = dict(args or {})
         spoofed = sorted(k for k in raw_args if k in _SPOOFABLE_IDENTITY_KEYS)
         if spoofed:
@@ -701,7 +703,10 @@ class MCPGateway:
                 f"identity fields are server-pinned and cannot be supplied by caller: {spoofed}",
             )
         fn = getattr(self, name)
-        return fn(**raw_args)
+        try:
+            return fn(**raw_args)
+        except TypeError as exc:
+            return _json_err(ERR_INVALID_REQUEST, f"invalid arguments for {name}: {_safe_err(exc)}")
 
     # ── Tool 1: memory_recall ────────────────────────────────────────────────
 
@@ -1306,11 +1311,12 @@ class MCPGateway:
                     read_context=read_ctx,
                 )
             except TypeError:
-                res = getter(
-                    task_id=eff_task,
-                    session_id=eff_sid,
-                    parent_session_id=eff_parent,
+                return _json_err(
+                    ERR_SCOPE_UNAVAILABLE,
+                    "memory_handoff requires get_task_handoff to accept read_context",
                 )
+            except Exception as exc:
+                return _json_err(ERR_INTERNAL, f"memory_handoff failed: {_safe_err(exc)}")
             handoff_dict = res.get("handoff") if isinstance(res, Mapping) else {}
             block = str((res.get("block") if isinstance(res, Mapping) else "") or "")[:budget]
         else:

@@ -433,8 +433,12 @@ class MCPStreamableHTTPDispatcher:
             ):
                 call_args["session_id"] = header_session
 
-            gw = MCPGateway(self.core, entry.identity)
-            raw_text = gw.call_tool(tool_name, call_args)
+            try:
+                gw = MCPGateway(self.core, entry.identity)
+                raw_text = gw.call_tool(tool_name, call_args)
+            except Exception as exc:
+                logger.warning("MCP HTTP tools/call failed for tool=%s: %s", tool_name, _safe_err(exc))
+                return 200, _jsonrpc_error(req_id, -32603, "Internal error executing tool")
             is_error = False
             try:
                 parsed = json.loads(raw_text)

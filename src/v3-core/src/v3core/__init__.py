@@ -1806,6 +1806,7 @@ class V3Core:
         project_id: str = "",
         agent_id: str = "",
     ) -> dict[str, Any] | None:
+        from .memory_scope import enforce_read_scope
         from .session_checkpoint import load_latest_checkpoint
 
         sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
@@ -1813,17 +1814,20 @@ class V3Core:
             return None
         ctx = self.get_session_context(sid, create=False)
         eff_parent = str(parent_session_id or (getattr(ctx, "parent_session_id", "") if ctx else "") or "").strip()
-        configured = ReadContext.from_config(getattr(self, "_config", None), session_id=sid)
-        eff_proj = str(project_id or configured.project_id or "").strip()
-        eff_agent = str(agent_id or configured.agent_id or "").strip()
+        resolved = enforce_read_scope(
+            getattr(self, "_config", None),
+            session_id=sid,
+            project_id=project_id,
+            agent_id=agent_id,
+        )
         cp = load_latest_checkpoint(
             sid,
             pg=self._checkpoint_pg_target(),
             state_dir=self._checkpoint_state_dir(),
             parent_session_id=eff_parent,
             include_parent=include_parent,
-            project_id=eff_proj,
-            agent_id=eff_agent,
+            project_id=resolved.project_id,
+            agent_id=resolved.agent_id,
         )
         return cp.to_dict() if cp is not None else None
 
