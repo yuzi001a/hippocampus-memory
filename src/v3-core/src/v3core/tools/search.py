@@ -80,13 +80,13 @@ def handle_v3_search(args: dict, **kw) -> str:
 
         # v2 路径: 搜主题
         try:
-            from ..topic_recall import TopicRecall
+            from ..topic_recall import resolve_topic_recall
             from ..embedding import safe_embed_cfg
 
             embed_cfg = safe_embed_cfg(cfg)
             if embed_cfg is None:
                 raise RuntimeError("embedding 未配置，跳过主题向量路径")
-            recall = TopicRecall(embed_cfg, pool=pool)
+            recall = resolve_topic_recall(kw.get("core"), embed_cfg, pool=pool)
             topic_matches = recall.match(query, top_k=limit)
 
             if topic_matches:

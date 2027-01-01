@@ -1387,6 +1387,7 @@ def invalidated_ids(pg: Any, derived_kind: str) -> set:
     """
     if derived_kind not in DERIVED_KINDS:
         return set()
+    from ._deadline import PrefetchDeadlineExceeded
     try:
         with _lease(pg) as conn:
             cur = conn.cursor()
@@ -1396,6 +1397,8 @@ def invalidated_ids(pg: Any, derived_kind: str) -> set:
                 (derived_kind,),
             )
             rows = cur.fetchall()
+    except PrefetchDeadlineExceeded:
+        raise
     except Exception as exc:
         logger.warning("invalidated_ids(%s) 读取失败: %r", derived_kind, exc)
         return set()
