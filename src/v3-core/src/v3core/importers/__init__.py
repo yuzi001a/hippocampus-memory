@@ -347,7 +347,7 @@ _RAW_DEDUPE_SQL_F2 = """
     )
       -- 同一个库在多个快照里给同一条消息两个身份（原生自增 id vs uid/内容指纹），
       -- 只按 event_id 判重会把同一条消息再插一遍。实测这样堆出 62,951 行重复
-      -- （占 28%）。语义判据兜底：同 host+会话+角色+时间+内容 = 同一条消息。
+      -- （占 28%%）。语义判据兜底：同 host+会话+角色+时间+内容 = 同一条消息。
       AND NOT EXISTS (
         SELECT 1 FROM public.conversation_stream
          WHERE host = %s

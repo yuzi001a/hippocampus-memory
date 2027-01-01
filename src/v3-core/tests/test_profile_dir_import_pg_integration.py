@@ -30,10 +30,16 @@ from _pg_dsn import require_pg_test_dsn
 def _real_pg_connect(**kwargs):
     """Bypass conftest.py's psycopg2.connect block for verified disposable PG16."""
     try:
-        from psycopg2._psycopg import connect as real_connect
+        from psycopg2._psycopg import connect as real_connect  # type: ignore
+        return real_connect(**kwargs)
     except ImportError:
-        from psycopg2._psycopg import _connect as real_connect
-    return real_connect(**kwargs)
+        from psycopg2._psycopg import _connect as real_connect  # type: ignore
+        from psycopg2.extensions import make_dsn
+
+        dsn_kwargs = dict(kwargs)
+        if "database" in dsn_kwargs and "dbname" not in dsn_kwargs:
+            dsn_kwargs["dbname"] = dsn_kwargs.pop("database")
+        return real_connect(make_dsn(**dsn_kwargs))
 
 
 def _bootstrap_sql() -> str:
