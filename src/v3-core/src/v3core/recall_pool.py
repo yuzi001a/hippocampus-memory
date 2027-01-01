@@ -926,6 +926,241 @@ def _qa_scope_where_clause(
     return "", ()
 
 
+def _prep_qa_snapshot_rows(
+    raw_rows: list,
+    *,
+    bound: Optional[PrefetchDeadline] = None,
+    check_every: int = 128,
+    context: str = "qa_snapshot_load prep",
+) -> tuple[list, list, dict]:
+    """Precompute lowercase fields and scan rows for QA snapshot entries."""
+    prepped = []
+    scan_rows = []
+    by_id = {}
+    for _i, row in enumerate(raw_rows):
+        if bound is not None and check_every and (_i % check_every == 0):
+            bound.check(context=context)
+        rid = row[0]
+        q = row[2] if row[2] is not None else ""
+        a_raw = row[3]  # preserve None vs "" distinction for answer IS NOT NULL
+        a_text = a_raw if a_raw is not None else ""
+        s = row[4] if row[4] is not None else ""
+        q_low = q.lower()
+        a_low = a_text.lower()
+        entry = (rid, row[1], q, a_raw, s, q_low, a_low)
+        prepped.append(entry)
+        is_elig = a_raw is not None and s is not None and (".trajectory" not in s)
+        qa_low = f"{q_low}\x00{a_low}" if q_low and a_low else (q_low or a_low)
+        scan_rows.append((rid, is_elig, qa_low))
+        by_id[rid] = entry
+    return prepped, scan_rows, by_id
+
+
+def _qa_snapshot_fetch_raw(
+    pool,
+    cursor,
+    version,
+    *,
+    deadline=None,
+    read_context: ReadContext | None = None,
+):
+    """Fetch only missing/stale QA snapshot rows while holding a DB cursor.
+
+    Returns ``("hit", cache, None)`` without issuing SQL when the versioned
+    snapshot is already warm; otherwise fetches delta or full raw rows and
+    returns them for lock-protected, connection-free Python preparation.
+    """
+    scope_key = read_context_cache_key(read_context)
+    cache = _qa_snapshot_cache_for_pool(
+        pool, version, preserve_on_mismatch=True, scope_key=scope_key
+    )
+    if cache is None:
+        return None
+    cached_ver = cache.get("version")
+    cached_scope = cache.get("scope_key")
+    cached_rows = cache.get("rows")
+    if cached_ver == version and cached_scope == scope_key and cached_rows is not None:
+        return ("hit", cache, None)
+
+    bound = coerce_deadline(deadline)
+    has_scope = has_table_scope_columns(cursor, "qa_pairs")
+    scope_sql, scope_params = (
+        qa_scope_sql_filter(read_context) if has_scope else ("", ())
+    )
+    scope_and = f" AND {scope_sql}" if scope_sql else ""
+    scope_where = f" WHERE {scope_sql}" if scope_sql else ""
+
+    if (
+        cached_scope == scope_key
+        and isinstance(cached_rows, list)
+        and isinstance(cached_ver, tuple)
+        and len(cached_ver) == 2
+        and isinstance(version, tuple)
+        and len(version) == 2
+    ):
+        old_count, old_max_id = cached_ver
+        new_count, new_max_id = version
+        if new_count > old_count and new_max_id > old_max_id:
+            try:
+                if bound is not None:
+                    bound.check(context="qa_snapshot_load delta SELECT")
+                cursor.execute(
+                    "SELECT id, timestamp, question, answer, session_id "
+                    f"FROM qa_pairs WHERE id > %s{scope_and} ORDER BY id",
+                    (old_max_id, *scope_params),
+                )
+                delta_raw = list(cursor.fetchall())
+            except PrefetchDeadlineExceeded:
+                raise
+            except Exception as delta_exc:
+                logger.debug(
+                    "qa_snapshot: incremental load failed (%s); falling back to full reload",
+                    _safe_err(delta_exc)[:120],
+                )
+                delta_raw = None
+                try:
+                    conn = getattr(cursor, "connection", None)
+                    if conn is not None:
+                        conn.rollback()
+                except Exception:
+                    pass
+            if delta_raw is not None and len(delta_raw) == (new_count - old_count):
+                return (
+                    "delta",
+                    cache,
+                    (cached_rows, cache.get("scan_rows"), cache.get("by_id"), delta_raw),
+                )
+
+    try:
+        if bound is not None:
+            bound.check(context="qa_snapshot_load SELECT")
+        cursor.execute(
+            f"SELECT id, timestamp, question, answer, session_id FROM qa_pairs{scope_where}",
+            scope_params,
+        )
+        raw_rows = list(cursor.fetchall())
+    except PrefetchDeadlineExceeded:
+        raise
+    except Exception as e:
+        logger.debug("qa_snapshot: load failed (%s); falling back", _safe_err(e)[:120])
+        try:
+            conn = getattr(cursor, "connection", None)
+            if conn is not None:
+                conn.rollback()
+        except Exception:
+            pass
+        return ("error", cache, None)
+    return ("full", cache, raw_rows)
+
+
+def _qa_snapshot_build_from_raw(
+    version,
+    fetch_result,
+    *,
+    deadline=None,
+    read_context: ReadContext | None = None,
+) -> dict | None:
+    """Populate the QA snapshot cache from prefetched raw rows without holding a DB lease."""
+    if fetch_result is None:
+        return None
+    mode, cache, payload = fetch_result
+    if mode == "hit":
+        return cache
+
+    scope_key = read_context_cache_key(read_context)
+    bound = coerce_deadline(deadline)
+    lock = cache.get("lock")
+    if lock is None:
+        lock = threading.RLock()
+        cache["lock"] = lock
+    if bound is not None:
+        bound.check(context="qa_snapshot_load lock")
+        remaining = bound.remaining()
+        if remaining <= 0.0:
+            bound.check(context="qa_snapshot_load lock")
+        if not lock.acquire(timeout=remaining):
+            bound.check(context="qa_snapshot_load lock")
+            raise PrefetchDeadlineExceeded(
+                f"prefetch internal deadline exceeded waiting for qa_snapshot lock "
+                f"(remaining={bound.remaining():.3f}s, budget={bound.budget_s!r}, "
+                f"context=qa_snapshot_load lock)",
+                deadline=bound,
+                context="qa_snapshot_load lock",
+            )
+    else:
+        lock.acquire()
+    try:
+        if (
+            cache.get("version") == version
+            and cache.get("scope_key") == scope_key
+            and cache.get("rows") is not None
+        ):
+            return cache
+        if mode == "error":
+            cache["version"] = version
+            cache["rows"] = None
+            return None
+
+        _check_every = _QA_SNAPSHOT_PREP_CHECK_EVERY
+        if mode == "delta":
+            base_rows, base_scan, base_by_id, delta_raw = payload
+            delta_prepped, delta_scan, delta_by_id = _prep_qa_snapshot_rows(
+                delta_raw,
+                bound=bound,
+                check_every=_check_every,
+                context="qa_snapshot_load delta prep",
+            )
+            cache["rows"] = list(base_rows) + delta_prepped
+            if isinstance(base_scan, list) and len(base_scan) == len(base_rows):
+                cache["scan_rows"] = list(base_scan) + delta_scan
+            else:
+                cache["scan_rows"] = [
+                    (
+                        r[0],
+                        (r[3] is not None and r[4] is not None and (".trajectory" not in r[4])),
+                        (f"{r[5]}\x00{r[6]}" if r[5] and r[6] else (r[5] or r[6])),
+                    )
+                    for r in cache["rows"]
+                ]
+            if isinstance(base_by_id, dict) and len(base_by_id) == len(base_rows):
+                new_by_id = dict(base_by_id)
+                new_by_id.update(delta_by_id)
+                cache["by_id"] = new_by_id
+            else:
+                cache["by_id"] = {r[0]: r for r in cache["rows"]}
+            if not isinstance(cache.get("term_cache"), dict):
+                cache["term_cache"] = {}
+            if cache.get("term_cache_lock") is None:
+                cache["term_cache_lock"] = threading.Lock()
+            cache["ids_sorted"] = True
+            cache["scope_key"] = scope_key
+            cache["version"] = version
+            return cache
+
+        prepped, scan_rows, by_id = _prep_qa_snapshot_rows(
+            payload,
+            bound=bound,
+            check_every=_check_every,
+            context="qa_snapshot_load prep",
+        )
+        if len(prepped) > 1 and any(prepped[i][0] > prepped[i + 1][0] for i in range(len(prepped) - 1)):
+            order = sorted(range(len(prepped)), key=lambda i: prepped[i][0])
+            prepped = [prepped[i] for i in order]
+            scan_rows = [scan_rows[i] for i in order]
+        cache["rows"] = prepped
+        cache["scan_rows"] = scan_rows
+        cache["by_id"] = by_id
+        cache["term_cache"] = {}
+        if cache.get("term_cache_lock") is None:
+            cache["term_cache_lock"] = threading.Lock()
+        cache["ids_sorted"] = True
+        cache["scope_key"] = scope_key
+        cache["version"] = version
+        return cache
+    finally:
+        lock.release()
+
+
 def _qa_snapshot_load(
     pg,
     pool,
@@ -1143,6 +1378,9 @@ def _qa_snapshot_load(
         lock.release()
 
 
+_DEFAULT_QA_SNAPSHOT_LOAD = _qa_snapshot_load
+
+
 def warm_qa_snapshot(
     pg,
     config,
@@ -1169,6 +1407,9 @@ def warm_qa_snapshot(
     if bound is not None:
         bound.check(context="warm_qa_snapshot")
     try:
+        version = None
+        raw_fetch = None
+        use_split = _qa_snapshot_load is _DEFAULT_QA_SNAPSHOT_LOAD
         with _lease_pg_connection(pg, deadline=bound) as conn:
             if not conn:
                 return False
@@ -1183,16 +1424,32 @@ def warm_qa_snapshot(
                 total = int(row[0] or 0)
                 max_id = int(row[1] or 0) if len(row) > 1 else 0
                 version = (total, max_id)
-                snap = _qa_snapshot_load(
-                    pg,
-                    pool,
-                    cur,
-                    version,
-                    config,
-                    deadline=bound,
-                    read_context=read_context,
-                )
-                return bool(snap is not None and snap.get("rows") is not None)
+                if use_split:
+                    raw_fetch = _qa_snapshot_fetch_raw(
+                        pool,
+                        cur,
+                        version,
+                        deadline=bound,
+                        read_context=read_context,
+                    )
+                else:
+                    snap = _qa_snapshot_load(
+                        pg,
+                        pool,
+                        cur,
+                        version,
+                        config,
+                        deadline=bound,
+                        read_context=read_context,
+                    )
+                    return bool(snap is not None and snap.get("rows") is not None)
+        snap = _qa_snapshot_build_from_raw(
+            version,
+            raw_fetch,
+            deadline=bound,
+            read_context=read_context,
+        )
+        return bool(snap is not None and snap.get("rows") is not None)
     except PrefetchDeadlineExceeded:
         raise
     except Exception as exc:
@@ -1213,6 +1470,9 @@ def warm_topic_snapshot(pg, config, *, deadline=None) -> bool:
     if bound is not None:
         bound.check(context="warm_topic_snapshot")
     try:
+        version = None
+        raw_fetch = None
+        use_split = _topic_snapshot_load is _DEFAULT_TOPIC_SNAPSHOT_LOAD
         with _lease_pg_connection(pg, deadline=bound) as conn:
             if not conn:
                 return False
@@ -1229,8 +1489,13 @@ def warm_topic_snapshot(pg, config, *, deadline=None) -> bool:
                     str(row[1] or ""),
                     str(row[2] or "epoch"),
                 )
-                snap = _topic_snapshot_load(pg, pool, cur, version, config)
-                return bool(snap is not None and snap.get("rows") is not None)
+                if use_split:
+                    raw_fetch = _topic_snapshot_fetch_raw(pool, cur, version)
+                else:
+                    snap = _topic_snapshot_load(pg, pool, cur, version, config)
+                    return bool(snap is not None and snap.get("rows") is not None)
+        snap = _topic_snapshot_build_from_raw(version, raw_fetch)
+        return bool(snap is not None and snap.get("rows") is not None)
     except PrefetchDeadlineExceeded:
         raise
     except Exception as exc:
@@ -1952,6 +2217,91 @@ def _topic_snapshot_cache_for_pool(pool, version):
         return None
 
 
+def _topic_snapshot_fetch_raw(pool, cursor, version):
+    """Fetch only missing/stale active-topic rows while holding a DB cursor.
+
+    Returns ``("hit", cache, None)`` without issuing SQL when the versioned
+    snapshot is already warm; otherwise fetches raw active topic rows and
+    returns them for connection-free Python lowercasing.
+    """
+    cache = _topic_snapshot_cache_for_pool(pool, version)
+    if cache is None:
+        return None
+    if cache.get("version") == version and cache.get("rows") is not None:
+        return ("hit", cache, None)
+    try:
+        cur = cursor
+        cur.execute(
+            "SELECT topic_id, title, summary, body, keywords FROM topics "
+            "WHERE status='active'"
+        )
+        raw_rows = list(cur.fetchall())
+        from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+
+        if raw_rows and _has_pg_claims_tables(cur):
+            pending_candidate_repair = legacy_candidate_topic_ids(cur)
+            raw_rows = [r for r in raw_rows if str(r[0]) not in pending_candidate_repair]
+    except PrefetchDeadlineExceeded:
+        raise
+    except Exception as e:
+        logger.debug(
+            "topic_snapshot: load failed (%s); falling back",
+            _safe_err(e)[:120],
+        )
+        try:
+            conn = getattr(cursor, "connection", None)
+            if conn is not None:
+                conn.rollback()
+        except Exception:
+            pass
+        return ("error", cache, None)
+    return ("full", cache, raw_rows)
+
+
+def _topic_snapshot_build_from_raw(version, fetch_result):
+    """Populate the topic snapshot cache from prefetched raw rows without holding a DB lease."""
+    if fetch_result is None:
+        return None
+    mode, cache, payload = fetch_result
+    if mode == "hit":
+        return cache
+    lock = cache.get("lock") or threading.RLock()
+    cache["lock"] = lock
+    with lock:
+        if cache.get("version") == version and cache.get("rows") is not None:
+            return cache
+        if mode == "error":
+            cache["version"] = version
+            cache["rows"] = None
+            return None
+        prepped = []
+        for row in payload:
+            tid = row[0]
+            title = row[1] if row[1] is not None else ""
+            summary = row[2] if row[2] is not None else ""
+            body = row[3] if row[3] is not None else ""
+            raw_kw = row[4]
+            if raw_kw is None:
+                kw_list: list[str] = []
+            elif isinstance(raw_kw, (list, tuple)):
+                kw_list = [str(k) for k in raw_kw if k is not None]
+            else:
+                kw_list = [str(raw_kw)]
+            prepped.append((
+                tid,
+                title,
+                summary,
+                body,
+                title.lower(),
+                summary.lower(),
+                body.lower(),
+                [k.lower() for k in kw_list],
+            ))
+        cache["rows"] = prepped
+        cache["version"] = version
+        return cache
+
+
 def _topic_snapshot_load(pg, pool, cursor, version, config=None):
     """Build a pool-owner-scoped, versioned active-topics snapshot.
 
@@ -1964,69 +2314,11 @@ def _topic_snapshot_load(pg, pool, cursor, version, config=None):
     caller observes either a fully-populated cache or ``None`` (which
     triggers the existing SQL fallback).
     """
-    cache = _topic_snapshot_cache_for_pool(pool, version)
-    if cache is None:
-        return None
-    lock = cache.get("lock") or threading.RLock()
-    cache["lock"] = lock
-    with lock:
-        if cache.get("version") == version and cache.get("rows") is not None:
-            return cache
-        try:
-            cur = cursor
-            # SELECT only the columns needed for exact keyword semantics;
-            # matches the existing ILIKE OR with EXISTS/unnest(keywords) path
-            # field-for-field so Python matching is byte-equivalent.
-            cur.execute(
-                "SELECT topic_id, title, summary, body, keywords FROM topics "
-                "WHERE status='active'"
-            )
-            raw_rows = list(cur.fetchall())
-            from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+    raw_fetch = _topic_snapshot_fetch_raw(pool, cursor, version)
+    return _topic_snapshot_build_from_raw(version, raw_fetch)
 
-            if raw_rows and _has_pg_claims_tables(cur):
-                pending_candidate_repair = legacy_candidate_topic_ids(cur)
-                raw_rows = [r for r in raw_rows if str(r[0]) not in pending_candidate_repair]
-        except PrefetchDeadlineExceeded:
-            raise
-        except Exception as e:
-            logger.debug(
-                "topic_snapshot: load failed (%s); falling back",
-                _safe_err(e)[:120],
-            )
-            cache["version"] = version
-            cache["rows"] = None
-            return None
-        prepped = []
-        for row in raw_rows:
-            tid = row[0]
-            title = row[1] if row[1] is not None else ""
-            summary = row[2] if row[2] is not None else ""
-            body = row[3] if row[3] is not None else ""
-            # keywords may be None (older rows) or a Python list/array
-            # depending on the driver adapter; normalize to list[str].
-            raw_kw = row[4]
-            if raw_kw is None:
-                kw_list: list[str] = []
-            elif isinstance(raw_kw, (list, tuple)):
-                kw_list = [str(k) for k in raw_kw if k is not None]
-            else:
-                # psycopg2 typically returns a list; fall back to single string.
-                kw_list = [str(raw_kw)]
-            prepped.append((
-                tid,
-                title,
-                summary,
-                body,
-                title.lower(),
-                summary.lower(),
-                body.lower(),
-                [k.lower() for k in kw_list],
-            ))
-        # Atomic visibility: assign rows first, then version last.
-        cache["rows"] = prepped
-        cache["version"] = version
-        return cache
+
+_DEFAULT_TOPIC_SNAPSHOT_LOAD = _topic_snapshot_load
 
 
 def _topic_snapshot_lookup(snapshot, terms, *, limit):
@@ -3659,28 +3951,202 @@ def _recall_pool_impl(
                 )
 
             if _pg_connected:
-                # PG ILIKE 搜索
+                # PG ILIKE 搜索 — split-lease execution:
+                # 1) Short-lived lease fetches version metadata, any missing
+                #    snapshot raw rows, and assistant delivery candidates.
+                # 2) Lease is released BEFORE CPU-bound snapshot lowercasing,
+                #    substring matching, candidate dedup, and scoring.
+                # 3) If snapshot lookup fails or is ineligible, a short-lived
+                #    lease runs only the SQL fallback queries and releases
+                #    immediately after fetching rows.
                 try:
+                    _term_freq = {_t.lower(): 0 for _t in _terms}
+                    _term_freq_ok = True
+                    _qa_matched_terms_by_id: dict = {}
+                    _total_qa = 0
+                    _total_qa_version = None
+                    _total_qa_ok = False
+                    _qa_per_term_limit = max(rerank_top_n or 0, limit * 2) // max(len(_terms), 1)
+                    _qa_per_term_min = int((config.get("recall") or {}).get("qa_per_term_min", 10))
+                    _qa_per_term_limit = max(_qa_per_term_limit, _qa_per_term_min)
+                    _qa_rare_limit = max(rerank_top_n or 0, limit * 3)
+                    _qa_freq_limit = max(rerank_top_n or 0, limit * 8)
+                    if isinstance(config, dict):
+                        _qa_freq_limit = int((config.get("recall") or {}).get("qa_freq_limit", _qa_freq_limit) or _qa_freq_limit)
+                    _qa_tail_quota = _resolve_qa_tail_quota(config)
+                    _combined_qa_rows = None
+                    _qa_cache_params = (
+                        int(_qa_rare_limit),
+                        int(_qa_per_term_limit),
+                        int(_qa_freq_limit),
+                        int(_qa_tail_quota),
+                        read_context_cache_key(read_context),
+                    )
+                    _unscoped_qa_clause = ""
+                    _unscoped_qa_params: tuple[Any, ...] = ()
+                    _qa_cache = None
+                    _topic_snapshot_cache = None
+                    _topic_snapshot_main: list = []
+                    _topic_snapshot_rare: list[list] = [[] for _ in _terms]
+                    _topic_version = None
+                    _qa_snapshot_raw = None
+                    _topic_snapshot_raw = None
+                    _got_pg_conn = False
+                    _cursor_is_real_pg = False
+                    _qa_rows_per_term: list[list] = []
+                    _qa_is_rare_per_term: list[bool] = []
+                    _qa_terms_in_order: list[str] = []
+                    _qa_term_limits: list[int] = []
+                    _legacy_qa_fetched = False
+
+                    def _run_keyword_sql_fallback(_fb_conn, _fb_cur, *, need_qa: bool, need_topic: bool) -> None:
+                        nonlocal _term_freq, _term_freq_ok, _combined_qa_rows, _legacy_qa_fetched
+                        if need_qa:
+                            if _use_combined_qa and _total_qa_ok and _combined_qa_rows is None and not _unscoped_qa_clause:
+                                try:
+                                    if _qa_cache is not None:
+                                        _term_freq, _combined_qa_rows = _qa_keyword_cache_lookup(
+                                            _fb_cur,
+                                            _terms,
+                                            _qa_cache,
+                                            pg=pg,
+                                            parallel=False,
+                                            rare_limit=_qa_rare_limit,
+                                            per_term_limit=_qa_per_term_limit,
+                                            freq_limit=_qa_freq_limit,
+                                            tail_quota=_qa_tail_quota,
+                                        )
+                                except PrefetchDeadlineExceeded:
+                                    raise
+                                except Exception:
+                                    try:
+                                        _fb_conn.rollback()
+                                    except Exception:
+                                        pass
+                            if _use_combined_qa and _total_qa_ok and _combined_qa_rows is None:
+                                try:
+                                    _term_freq, _combined_qa_rows = _combined_qa_keyword_lookup(
+                                        _fb_cur,
+                                        _terms,
+                                        rare_limit=_qa_rare_limit,
+                                        per_term_limit=_qa_per_term_limit,
+                                        freq_limit=_qa_freq_limit,
+                                        tail_quota=_qa_tail_quota,
+                                        scope_clause=_unscoped_qa_clause,
+                                        scope_params=_unscoped_qa_params,
+                                    )
+                                except PrefetchDeadlineExceeded:
+                                    raise
+                                except Exception:
+                                    try:
+                                        _fb_conn.rollback()
+                                    except Exception:
+                                        pass
+                            if _combined_qa_rows is None and _total_qa_ok:
+                                try:
+                                    _patterns = [f'%{_t}%' for _t in _terms]
+                                    _fb_cur.execute(
+                                        "SELECT p, COUNT(*) FROM qa_pairs, unnest(%s::text[]) AS p "
+                                        "WHERE question ILIKE p OR answer ILIKE p GROUP BY p",
+                                        (_patterns,),
+                                    )
+                                    for _pat, _cnt in _fb_cur.fetchall():
+                                        _term_freq[_pat.strip("%")] = int(_cnt or 0)
+                                except PrefetchDeadlineExceeded:
+                                    raise
+                                except Exception:
+                                    _term_freq_ok = False
+                                    logger.debug("词频统计失败, 稀有加权禁用: %s", _safe_err(Exception)[:80])
+                        if need_topic:
+                            _wheres = []
+                            _params = []
+                            for _t in _terms:
+                                _wheres.append("(title ILIKE %s OR body ILIKE %s OR summary ILIKE %s OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE %s))")
+                                _params.extend([f'%{_t}%', f'%{_t}%', f'%{_t}%', f'%{_t}%'])
+                            _params.append(max(rerank_top_n or 0, limit * 3))
+                            _fb_cur.execute(
+                                f"SELECT topic_id, title, summary, body FROM topics "
+                                f"WHERE status='active' AND ({' OR '.join(_wheres)}) LIMIT %s",
+                                _params
+                            )
+                            for _r in _fb_cur.fetchall():
+                                _kw_topics.append(_r)
+
+                            try:
+                                _topic_rare_terms = [t for t in _terms if len(t) > 3]
+                                _topic_rare_batch = None
+                                if _use_combined_qa and _is_real_pg_cursor(_fb_cur):
+                                    try:
+                                        _topic_rare_batch = _combined_topic_rare_keyword_lookup(
+                                            _fb_cur,
+                                            _topic_rare_terms,
+                                            max(rerank_top_n or 0, limit * 3),
+                                        )
+                                    except PrefetchDeadlineExceeded:
+                                        raise
+                                    except Exception:
+                                        try:
+                                            _fb_conn.rollback()
+                                        except Exception:
+                                            pass
+                                if _topic_rare_batch is not None:
+                                    _existing_t = {r[0] for r in _kw_topics}
+                                    for _et in _topic_rare_batch:
+                                        if _et[0] not in _existing_t:
+                                            _existing_t.add(_et[0])
+                                            _kw_topics.append(_et)
+                                for _rt in ([] if _topic_rare_batch is not None else _topic_rare_terms):
+                                    _fb_cur.execute(
+                                        "SELECT topic_id, title, summary, body FROM topics "
+                                        "WHERE status='active' AND (title ILIKE %s OR body ILIKE %s OR summary ILIKE %s OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE %s)) LIMIT %s",
+                                        [f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', max(rerank_top_n or 0, limit * 3)]
+                                    )
+                                    _extra_t = _fb_cur.fetchall()
+                                    _existing_t = {r[0] for r in _kw_topics}
+                                    for _et in _extra_t:
+                                        if _et[0] not in _existing_t:
+                                            _kw_topics.append(_et)
+                            except PrefetchDeadlineExceeded:
+                                raise
+                            except Exception:
+                                pass
+                        if need_qa and _combined_qa_rows is None:
+                            for _t in _terms:
+                                if deadline is not None and _total_qa_ok:
+                                    deadline.check(context="qa candidate collection")
+                                _tl = _t.lower()
+                                _is_rare = _term_freq_ok and _term_freq.get(_tl, 99) <= 3
+                                if _is_rare:
+                                    _lim = _qa_rare_limit
+                                else:
+                                    _freq = _term_freq.get(_tl, 0) if _term_freq_ok else 0
+                                    _lim = max(_qa_per_term_limit, min(_freq, _qa_freq_limit) if _freq else _qa_per_term_limit)
+                                _qa_terms_in_order.append(_t)
+                                _qa_term_limits.append(_lim)
+                                try:
+                                    _legacy_rows = _qa_legacy_keyword_lookup(
+                                        _fb_cur, _t,
+                                        limit=_lim,
+                                        tail_quota=_qa_tail_quota,
+                                        scope_clause=_unscoped_qa_clause,
+                                        scope_params=_unscoped_qa_params,
+                                    )
+                                except PrefetchDeadlineExceeded:
+                                    raise
+                                except Exception:
+                                    _legacy_rows = []
+                                _qa_rows_per_term.append(_legacy_rows)
+                                _qa_is_rare_per_term.append(_is_rare)
+                            _legacy_qa_fetched = True
+
+                    # Lease 1: fetch version metadata, missing snapshot rows,
+                    # and assistant delivery candidates (plus SQL fallback
+                    # directly when snapshot is ineligible).
                     with _lease_pg_connection(pg) as _pg_conn:
                         if _pg_conn:
+                            _got_pg_conn = True
                             with _pg_conn.cursor() as _pg_cur:
-                                # 2026-08-09: 计算 query 词在 qa_pairs 的词频 (稀有词加权用)
-                                # 2026-08-17: 先为所有 term 建零频默认值；聚合 SQL 对零命中 term 不返回行，
-                                # 但旧逐词 count(*) 会明确得到 0，缺失项也必须继续按 rare 处理。
-                                _term_freq = {_t.lower(): 0 for _t in _terms}
-                                _term_freq_ok = True  # 2026-08-09 (W-4 修复): 词频统计失败标记 — 失败时不启用稀有加权, 防"全 0 → 全稀有 → 全部 +2.0"假实现
-                                # 2026-09-04 P1.3.1 deadline-closure: per-call cache mapping
-                                # ``qa_id`` → ``[term_idx, ...]`` for the QA scoring block to
-                                # reuse.  Initialised to an empty dict here so the
-                                # scoring block can safely test ``if _qa_matched_terms_by_id``
-                                # regardless of which path produced ``_qa_hits_raw``.
-                                # Only the snapshot path populates it; SQL / non-snapshot
-                                # paths leave it empty and the scoring block falls back
-                                # to the original substring scan (fail-safe).
-                                _qa_matched_terms_by_id: dict = {}
-                                _total_qa = 0
-                                _total_qa_version = None
-                                _total_qa_ok = False
+                                _cursor_is_real_pg = _is_real_pg_cursor(_pg_cur)
                                 try:
                                     _qa_ver_where, _qa_ver_params = _qa_scope_where_clause(_pg_cur, read_context)
                                     _qa_ver_sql = f"SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs{_qa_ver_where}"
@@ -3698,33 +4164,6 @@ def _recall_pool_impl(
                                 except Exception:
                                     _term_freq_ok = False
                                     logger.debug("词频统计失败, 稀有加权禁用: %s", _safe_err(Exception)[:80])
-                                # Real pool-backed reads use one SQL statement for the
-                                # exact frequencies and the per-term QA rows.  The
-                                # legacy/fake path below remains unchanged as a
-                                # fail-safe fallback.
-                                _qa_per_term_limit = max(rerank_top_n or 0, limit * 2) // max(len(_terms), 1)
-                                _qa_per_term_min = int((config.get("recall") or {}).get("qa_per_term_min", 10))
-                                _qa_per_term_limit = max(_qa_per_term_limit, _qa_per_term_min)
-                                _qa_rare_limit = max(rerank_top_n or 0, limit * 3)
-                                _qa_freq_limit = max(rerank_top_n or 0, limit * 8)
-                                if isinstance(config, dict):
-                                    _qa_freq_limit = int((config.get("recall") or {}).get("qa_freq_limit", _qa_freq_limit) or _qa_freq_limit)
-                                # 2026-10-08 P0-B3: additive per-term tail quota.
-                                # Resolved once and threaded into the snapshot /
-                                # cache / combined lookups; it is the 4th element
-                                # of the cache identity so a T change invalidates
-                                # cached head-only rows.
-                                _qa_tail_quota = _resolve_qa_tail_quota(config)
-                                _combined_qa_rows = None
-                                _qa_cache_params = (
-                                    int(_qa_rare_limit),
-                                    int(_qa_per_term_limit),
-                                    int(_qa_freq_limit),
-                                    int(_qa_tail_quota),
-                                    read_context_cache_key(read_context),
-                                )
-                                _unscoped_qa_clause = ""
-                                _unscoped_qa_params: tuple[Any, ...] = ()
                                 if has_table_scope_columns(_pg_cur, "qa_pairs"):
                                     _unscoped_qa_clause, _unscoped_qa_params = qa_scope_sql_filter(None)
                                 _qa_cache = (
@@ -3736,380 +4175,72 @@ def _recall_pool_impl(
                                     if _use_combined_qa and _total_qa_ok
                                     else None
                                 )
-                                # 2026-09-02 P1.3.1: long-query QA snapshot path.
-                                # When len(_terms) >= qa_snapshot_min_terms and the snapshot
-                                # version matches, load all qa_pairs once via the existing
-                                # real-cursor lease, precompute lowercase, and serve the
-                                # combined lookup in Python. The result feeds the SAME
-                                # _combined_qa_rows / _term_freq variables as the SQL path,
-                                # preserving phase-1/phase-2/RRF semantics.
-                                # Failures silently fall through to the existing path.
-                                # 2026-09-04 P1.3.1 deadline-closure: pass the current
-                                # ``deadline`` into the snapshot load/lookup so they
-                                # propagate the bound to the per-row prep/scan loops and
-                                # raise ``PrefetchDeadlineExceeded`` instead of silently
-                                # overrunning the budget.  Also build a per-call
-                                # ``_qa_matched_terms_by_id`` dict and hand it to the
-                                # lookup as ``matched_terms_out``; the QA scoring block
-                                # (line ~2065) reuses the populated dict to skip the
-                                # second per-candidate ``term in q+a`` substring scan.
-                                if _snapshot_eligible and _total_qa_ok:
+                                if (
+                                    _snapshot_eligible
+                                    and _total_qa_ok
+                                    and _qa_snapshot_load is _DEFAULT_QA_SNAPSHOT_LOAD
+                                ):
                                     try:
-                                        _snapshot = _qa_snapshot_load(
-                                            pg, _pg_pool, _pg_cur,
-                                            _total_qa_version, config,
+                                        _qa_snapshot_raw = _qa_snapshot_fetch_raw(
+                                            _pg_pool,
+                                            _pg_cur,
+                                            _total_qa_version,
                                             deadline=deadline,
                                             read_context=read_context,
                                         )
-                                        if _snapshot is not None:
-                                            # 2026-09-04 P1.3.1: the per-call dict was
-                                            # hoisted to the outer ``with _pg_cur:``
-                                            # scope above so the QA scoring block can
-                                            # reuse it.  The snapshot lookup populates
-                                            # it in place; only the snapshot path
-                                            # populates it; SQL / non-snapshot paths
-                                            # leave it empty and the scoring block
-                                            # falls back to its original substring
-                                            # check (fail-safe).
-                                            _term_freq, _combined_qa_rows = _qa_snapshot_lookup(
-                                                _snapshot, _terms,
-                                                rare_limit=_qa_rare_limit,
-                                                per_term_limit=_qa_per_term_limit,
-                                                freq_limit=_qa_freq_limit,
-                                                tail_quota=_qa_tail_quota,
-                                                matched_terms_out=_qa_matched_terms_by_id,
-                                                deadline=deadline,
-                                            )
-                                            _term_freq_ok = True
                                     except PrefetchDeadlineExceeded:
                                         raise
                                     except Exception:
+                                        _qa_snapshot_raw = None
                                         try:
                                             _pg_conn.rollback()
                                         except Exception:
                                             pass
-                                if _use_combined_qa and _total_qa_ok and _combined_qa_rows is None and not _unscoped_qa_clause:
+                                if (
+                                    include_topic
+                                    and _snapshot_eligible
+                                    and _use_combined_qa
+                                    and _cursor_is_real_pg
+                                ):
                                     try:
-                                        if _qa_cache is not None:
-                                            _term_freq, _combined_qa_rows = _qa_keyword_cache_lookup(
-                                                _pg_cur,
-                                                _terms,
-                                                _qa_cache,
-                                                pg=pg,
-                                                # Prefill already ran (and closed its worker
-                                                # reservation) before _lease_pg_connection.
-                                                # Serve prefilled terms from cache here and
-                                                # fall back serially on _pg_cur on any miss so
-                                                # we never acquire extra leases while holding
-                                                # _pg_conn.
-                                                parallel=False,
-                                                rare_limit=_qa_rare_limit,
-                                                per_term_limit=_qa_per_term_limit,
-                                                freq_limit=_qa_freq_limit,
-                                                tail_quota=_qa_tail_quota,
-                                            )
-                                    except PrefetchDeadlineExceeded:
-                                        raise
-                                    except Exception:
-                                        try:
-                                            _pg_conn.rollback()
-                                        except Exception:
-                                            pass
-                                if _use_combined_qa and _total_qa_ok and _combined_qa_rows is None:
-                                    try:
-                                        _term_freq, _combined_qa_rows = _combined_qa_keyword_lookup(
-                                            _pg_cur,
-                                            _terms,
-                                            rare_limit=_qa_rare_limit,
-                                            per_term_limit=_qa_per_term_limit,
-                                            freq_limit=_qa_freq_limit,
-                                            tail_quota=_qa_tail_quota,
-                                            scope_clause=_unscoped_qa_clause,
-                                            scope_params=_unscoped_qa_params,
-                                        )
-                                    except PrefetchDeadlineExceeded:
-                                        raise
-                                    except Exception:
-                                        # psycopg2 marks the transaction aborted
-                                        # after a failed statement; rollback before
-                                        # the old fallback issues another SQL.
-                                        try:
-                                            _pg_conn.rollback()
-                                        except Exception:
-                                            pass
-                                if _combined_qa_rows is None and _total_qa_ok:
-                                    try:
-                                        _patterns = [f'%{_t}%' for _t in _terms]
                                         _pg_cur.execute(
-                                            "SELECT p, COUNT(*) FROM qa_pairs, unnest(%s::text[]) AS p "
-                                            "WHERE question ILIKE p OR answer ILIKE p GROUP BY p",
-                                            (_patterns,),
+                                            "SELECT COUNT(*), "
+                                            "       COALESCE(MAX(topic_id), ''), "
+                                            "       COALESCE(MAX(updated_at), 'epoch') "
+                                            "FROM topics WHERE status='active'"
                                         )
-                                        for _pat, _cnt in _pg_cur.fetchall():
-                                            _term_freq[_pat.strip("%")] = int(_cnt or 0)
+                                        _tv_row = _pg_cur.fetchone() or (0, "", "epoch")
+                                        _topic_version = (
+                                            int(_tv_row[0] or 0),
+                                            str(_tv_row[1] or ""),
+                                            str(_tv_row[2] or "epoch"),
+                                        )
                                     except PrefetchDeadlineExceeded:
                                         raise
                                     except Exception:
-                                        _term_freq_ok = False
-                                        logger.debug("词频统计失败, 稀有加权禁用: %s", _safe_err(Exception)[:80])
-                                # 2026-09-02 P1.3.1: topic-keyword snapshot path.
-                                # Active topics change slower than qa_pairs, so the
-                                # version (COUNT, MAX(topic_id), MAX(updated_at))
-                                # is read once here (same real cursor / lease) and
-                                # a single SELECT of (topic_id, title, summary,
-                                # body, keywords) for status='active' rows
-                                # replaces both the OR-with-keywords ILIKE main
-                                # query and the rare-batch helper.  On load
-                                # failure the existing SQL paths run unchanged.
-                                _topic_snapshot_cache = None
-                                _topic_snapshot_main: list = []
-                                _topic_snapshot_rare: list[list] = [[] for _ in _terms]
-                                _topic_version = None
-                                if include_topic:
-                                    if _snapshot_eligible and _use_combined_qa and _is_real_pg_cursor(_pg_cur):
+                                        _topic_version = None
                                         try:
-                                            _pg_cur.execute(
-                                                "SELECT COUNT(*), "
-                                                "       COALESCE(MAX(topic_id), ''), "
-                                                "       COALESCE(MAX(updated_at), 'epoch') "
-                                                "FROM topics WHERE status='active'"
-                                            )
-                                            _tv_row = _pg_cur.fetchone() or (0, "", "epoch")
-                                            # topics.topic_id 是文本主键（如 t_1b123592），
-                                            # 不是自增整数：版本三元组的中段必须保持 str，
-                                            # 强转 int 会在第一行就炸掉整条快照路径。
-                                            _topic_version = (
-                                                int(_tv_row[0] or 0),
-                                                str(_tv_row[1] or ""),
-                                                str(_tv_row[2] or "epoch"),
+                                            _pg_conn.rollback()
+                                        except Exception:
+                                            pass
+                                    if (
+                                        _topic_version is not None
+                                        and _topic_snapshot_load is _DEFAULT_TOPIC_SNAPSHOT_LOAD
+                                    ):
+                                        try:
+                                            _topic_snapshot_raw = _topic_snapshot_fetch_raw(
+                                                _pg_pool,
+                                                _pg_cur,
+                                                _topic_version,
                                             )
                                         except PrefetchDeadlineExceeded:
                                             raise
                                         except Exception:
-                                            _topic_version = None
+                                            _topic_snapshot_raw = None
                                             try:
                                                 _pg_conn.rollback()
                                             except Exception:
                                                 pass
-                                        if _topic_version is not None:
-                                            try:
-                                                _topic_snapshot_cache = _topic_snapshot_load(
-                                                    pg, _pg_pool, _pg_cur,
-                                                    _topic_version, config,
-                                                )
-                                            except PrefetchDeadlineExceeded:
-                                                raise
-                                            except Exception:
-                                                _topic_snapshot_cache = None
-                                                try:
-                                                    _pg_conn.rollback()
-                                                except Exception:
-                                                    pass
-                                            if _topic_snapshot_cache is not None:
-                                                try:
-                                                    (
-                                                        _topic_snapshot_main,
-                                                        _topic_snapshot_rare,
-                                                    ) = _topic_snapshot_lookup(
-                                                        _topic_snapshot_cache,
-                                                        _terms,
-                                                        limit=max(rerank_top_n or 0, limit * 3),
-                                                    )
-                                                except Exception:
-                                                    _topic_snapshot_cache = None
-
-                                    if _topic_snapshot_cache is not None:
-                                        # Snapshot served the keyword path. Append in
-                                        # the same order the SQL path would have used:
-                                        # main OR rows first, then rare-batch rows in
-                                        # original term order, de-duplicated by topic_id.
-                                        for _r in _topic_snapshot_main:
-                                            _kw_topics.append(_r)
-                                        for _et_list in _topic_snapshot_rare:
-                                            _existing_t = {r[0] for r in _kw_topics}
-                                            for _et in _et_list:
-                                                if _et[0] not in _existing_t:
-                                                    _existing_t.add(_et[0])
-                                                    _kw_topics.append(_et)
-                                    else:
-                                        _wheres = []
-                                        _params = []
-                                        for _t in _terms:
-                                            # 2026-08-09: keywords 列加入匹配 — 提炼时生成的原词/同义词/实体
-                                            # (t_eaca3584 keywords 含'瑞典', query 'sweden' 可命中; 原文改写丢词由 keywords 补回)
-                                            _wheres.append("(title ILIKE %s OR body ILIKE %s OR summary ILIKE %s OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE %s))")
-                                            _params.extend([f'%{_t}%', f'%{_t}%', f'%{_t}%', f'%{_t}%'])
-                                        _params.append(max(rerank_top_n or 0, limit * 3))
-                                        _pg_cur.execute(
-                                            f"SELECT topic_id, title, summary, body FROM topics "
-                                            f"WHERE status='active' AND ({' OR '.join(_wheres)}) LIMIT %s",
-                                            _params
-                                        )
-                                        for _r in _pg_cur.fetchall():
-                                            _kw_topics.append(_r)
-
-                                        # 2026-08-09: 主题卡稀有词补充查询 — OR+LIKE+LIMIT 让泛词(research)
-                                        # 命中一堆卡, 精确实体(adoption)卡排 30 名外被截断 (idx 3 案例)
-                                        # 主题卡库 ≤3 张含该词 = 稀有 → 单独查保证进候选
-                                        try:
-                                            _topic_rare_terms = [t for t in _terms if len(t) > 3]
-                                            _topic_rare_batch = None
-                                            if _use_combined_qa and _is_real_pg_cursor(_pg_cur):
-                                                try:
-                                                    _topic_rare_batch = _combined_topic_rare_keyword_lookup(
-                                                        _pg_cur,
-                                                        _topic_rare_terms,
-                                                        max(rerank_top_n or 0, limit * 3),
-                                                    )
-                                                except PrefetchDeadlineExceeded:
-                                                    raise
-                                                except Exception:
-                                                    try:
-                                                        _pg_conn.rollback()
-                                                    except Exception:
-                                                        pass
-                                            if _topic_rare_batch is not None:
-                                                _existing_t = {r[0] for r in _kw_topics}
-                                                for _et in _topic_rare_batch:
-                                                    if _et[0] not in _existing_t:
-                                                        _existing_t.add(_et[0])
-                                                        _kw_topics.append(_et)
-                                            for _rt in ([] if _topic_rare_batch is not None else _topic_rare_terms):
-                                                _pg_cur.execute(
-                                                    "SELECT topic_id, title, summary, body FROM topics "
-                                                    "WHERE status='active' AND (title ILIKE %s OR body ILIKE %s OR summary ILIKE %s OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE %s)) LIMIT %s",
-                                                    [f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', max(rerank_top_n or 0, limit * 3)]
-                                                )
-                                                _extra_t = _pg_cur.fetchall()
-                                                _existing_t = {r[0] for r in _kw_topics}
-                                                for _et in _extra_t:
-                                                    if _et[0] not in _existing_t:
-                                                        _kw_topics.append(_et)
-                                        except PrefetchDeadlineExceeded:
-                                            raise
-                                        except Exception:
-                                            pass
-
-                                # 2026-08-09: QA 原文维 (用户: 原文精确匹配就该兜住) —
-                                # qa_pairs 问题+答案 ILIKE, 命中返回原文 (含时间戳)
-                                # 2026-08-09: 不按 id DESC 截断 — 那会只取最新 QA, 早期精确命中
-                                # (如 5 月的 charity race) 被 10 月高频 QA 挤掉; 全量命中交给 RRF 评分排序
-                                # 2026-08-11: 结构性修复 — OR 全词 + id ASC + LIMIT 会让泛词 (melanie 56 条
-                                # /when/class 72 条) 占满候选位, id 靠后的精确实体命中 (pottery 14 条全在
-                                # id 474+) 被截断永远进不来 (实测 0/14)。改为每词独立查询配额:
-                                # 每个 query 词单独 ILIKE (各 LIMIT 小量), 合并去重 — 保证每个词都有
-                                # 候选配额, 实体词不被泛词挤出。评分排序保持稀有度分级不变 (不稀释 ≤3 提权)。
-                                _qa_hits_raw = []
-                                _seen_qa = set()
-                                _qa_per_term_limit = max(rerank_top_n or 0, limit * 2) // max(len(_terms), 1)
-                                _qa_per_term_min = int((config.get("recall") or {}).get("qa_per_term_min", 10))
-                                _qa_per_term_limit = max(_qa_per_term_limit, _qa_per_term_min)
-                                # 2026-08-17 P95 优化: 每词仍只 1 次 SQL; rare term 第一次就用大 LIMIT 拿到足够 rows,
-                                # 把 rows 缓存到 _qa_rows_per_term[i], 给 Phase 1 (rows[:_qa_per_term_limit]) 和
-                                # Phase 2 (rare term 的剩余 rows) 共享 — 删除旧的双轮 repeated-query, 同时
-                                # 复现旧代码 Phase 1 (per-term order) + Phase 2 (rare-term trailing extras)
-                                # 的两阶段插入顺序 — 防止 rare extras 错位插入 _terms 中间、撑乱 _qa_boost_sig
-                                # 的 dict 顺序、把生产 top-30 集合/排名搞乱。
-                                _qa_rare_limit = max(rerank_top_n or 0, limit * 3)
-                                # 2026-08-20: 中度词配额按词频缩放 — 固定 per-term LIMIT(=10) 按 id ASC
-                                # 截断会让 id 靠后的精确命中永远进不了候选 (running 54 条命中里
-                                # 目标 QA id=1563 排第 11+ 位, 全库 2871 重排后 Melanie 会话 id 集中
-                                # 后段; 旧库 id=65 就能进)。词频越高配额越大, 封顶 _qa_freq_limit。
-                                # 稀有词 (≤3) 语义不变 (仍走 _qa_rare_limit 大配额 + 0.08 bonus)。
-                                _qa_freq_limit = max(rerank_top_n or 0, limit * 8)  # 默认 limit=5 -> 40
-                                if isinstance(config, dict):
-                                    _qa_freq_limit = int((config.get("recall") or {}).get("qa_freq_limit", _qa_freq_limit) or _qa_freq_limit)
-                                # 2026-10-08 P0-B3: same additive tail quota as the
-                                # combined/snapshot path; recomputed here so this
-                                # legacy fallback block is self-contained.
-                                _qa_tail_quota = _resolve_qa_tail_quota(config)
-                                _qa_rows_per_term: list[list] = []
-                                _qa_is_rare_per_term: list[bool] = []
-                                _qa_terms_in_order: list[str] = []
-                                _qa_term_limits: list[int] = []
-                                def _read_qa_rows_for_term(_term, _limit):
-                                    if _combined_qa_rows is not None:
-                                        return _combined_qa_rows[len(_qa_rows_per_term)]
-                                    try:
-                                        # 2026-10-08 P0-B3: extracted module-level
-                                        # helper — head cap ``_limit`` (C) plus the
-                                        # additive tail quota, id ASC.
-                                        return _qa_legacy_keyword_lookup(
-                                            _pg_cur, _term,
-                                            limit=_limit,
-                                            tail_quota=_qa_tail_quota,
-                                            scope_clause=_unscoped_qa_clause,
-                                            scope_params=_unscoped_qa_params,
-                                        )
-                                    except PrefetchDeadlineExceeded:
-                                        raise
-                                    except Exception:
-                                        return []
-
-                                for _t in _terms:
-                                    # 2026-09-04 P1.3.1 deadline-closure: probe the
-                                    # bound once per term inside the per-term read
-                                    # loop so a long combined row set cannot overrun
-                                    # the SLO.  PrefetchDeadlineExceeded is propagated
-                                    # by the surrounding try/except.
-                                    if deadline is not None and _total_qa_ok:
-                                        deadline.check(context="qa candidate collection")
-                                    _tl = _t.lower()
-                                    _is_rare = _term_freq_ok and _term_freq.get(_tl, 99) <= 3
-                                    if _is_rare:
-                                        _lim = _qa_rare_limit
-                                    else:
-                                        # 按词频缩放: 词频 4~封顶之间给足配额; 词频>封顶仍取封顶 (防泛词爆炸)
-                                        _freq = _term_freq.get(_tl, 0) if _term_freq_ok else 0
-                                        _lim = max(_qa_per_term_limit, min(_freq, _qa_freq_limit) if _freq else _qa_per_term_limit)
-                                    _qa_terms_in_order.append(_t)
-                                    _qa_term_limits.append(_lim)
-                                    _qa_rows_per_term.append(_read_qa_rows_for_term(_t, _lim))
-                                    _qa_is_rare_per_term.append(_is_rare)
-                                # Phase 1: 按 _terms 顺序, 每词只取 rows[:_lim + T] (lim=该词动态配额 C,
-                                # 非稀有词按词频缩放后能覆盖 id 靠后的精确命中; T=prefetch.qa_tail_quota
-                                # 是 P0-B3 附加尾部配额 — 必须一起消费, 否则 rows[:C] 会把 tail 丢掉),
-                                # dedup append。
-                                # 2026-09-04 P1.3.1 deadline-closure: probe every 64
-                                # candidate appends so a long raw-hit list cannot
-                                # overrun the SLO.  PrefetchDeadlineExceeded propagates
-                                # through the surrounding try/except.
-                                _phase1_seen = 0
-                                for _t, _rows, _lim in zip(_qa_terms_in_order, _qa_rows_per_term, _qa_term_limits):
-                                    for _r in _rows[:_lim + _qa_tail_quota]:
-                                        if deadline is not None and (_phase1_seen & 0x3F) == 0:
-                                            deadline.check(context="qa phase1 dedup")
-                                        _phase1_seen += 1
-                                        if _r[0] not in _seen_qa:
-                                            _seen_qa.add(_r[0])
-                                            _qa_hits_raw.append(_r)
-                                # Phase 2: 严格复现旧语义 — 仅在 _term_freq_ok=True 时启用,
-                                # 按 _terms 原顺序的 _rare_terms 子集遍历, 每词遍历 rows[_qa_per_term_limit:]
-                                # (extra) dedup append 到 _qa_hits_raw; 同时给该 rare term 的全部 rows
-                                # 一次性设置 _rare_bonus=0.08 (旧代码 rare query 给所有 row 设 bonus,
-                                # 含 phase-1 已收录的 rows[:_qa_per_term_limit] 部分)。
-                                # 2026-09-04 P1.3.1 deadline-closure: same low-frequency
-                                # probe inside the rare-extras dedup pass.
-                                if _term_freq_ok:
-                                    _rare_terms_ordered = [
-                                        _t for _t, _is_rare in zip(_qa_terms_in_order, _qa_is_rare_per_term)
-                                        if _is_rare
-                                    ]
-                                    _phase2_seen = 0
-                                    for _t in _rare_terms_ordered:
-                                        _idx = _qa_terms_in_order.index(_t)
-                                        _rows = _qa_rows_per_term[_idx]
-                                        # bonus 给该 rare term 全部 rows (含 phase-1 已写入的 rows[:_qa_per_term_limit])
-                                        for _r in _rows:
-                                            _rare_bonus[f"qa_{_r[0]}"] = 0.08
-                                        # extra rows (rows[_qa_per_term_limit:]) dedup append
-                                        for _r in _rows[_qa_per_term_limit:]:
-                                            if deadline is not None and (_phase2_seen & 0x3F) == 0:
-                                                deadline.check(context="qa phase2 dedup")
-                                            _phase2_seen += 1
-                                            if _r[0] not in _seen_qa:
-                                                _seen_qa.add(_r[0])
-                                                _qa_hits_raw.append(_r)
                                 # P0-C2: assistant deliveries join the existing
                                 # lexical QA retrieval path, but only their real
                                 # assistant content is searched (never a fake Q).
@@ -4130,6 +4261,159 @@ def _recall_pool_impl(
                                         "assistant-delivery keyword lookup failed: %s",
                                         _safe_err(_delivery_lookup_error)[:100],
                                     )
+                                # When snapshot is ineligible, run the SQL fallback
+                                # queries inside this same short-lived lease and
+                                # release immediately before Python dedup/scoring.
+                                if not _snapshot_eligible:
+                                    _run_keyword_sql_fallback(
+                                        _pg_conn,
+                                        _pg_cur,
+                                        need_qa=True,
+                                        need_topic=include_topic,
+                                    )
+
+                    # Lease 1 is now released — perform snapshot lowercasing and
+                    # Python substring matching without holding a DB connection.
+                    if _got_pg_conn:
+                        if _snapshot_eligible and _total_qa_ok:
+                            try:
+                                if _qa_snapshot_load is _DEFAULT_QA_SNAPSHOT_LOAD:
+                                    _snapshot = _qa_snapshot_build_from_raw(
+                                        _total_qa_version,
+                                        _qa_snapshot_raw,
+                                        deadline=deadline,
+                                        read_context=read_context,
+                                    )
+                                else:
+                                    _snapshot = _qa_snapshot_load(
+                                        pg, _pg_pool, None,
+                                        _total_qa_version, config,
+                                        deadline=deadline,
+                                        read_context=read_context,
+                                    )
+                                if _snapshot is not None:
+                                    _term_freq, _combined_qa_rows = _qa_snapshot_lookup(
+                                        _snapshot, _terms,
+                                        rare_limit=_qa_rare_limit,
+                                        per_term_limit=_qa_per_term_limit,
+                                        freq_limit=_qa_freq_limit,
+                                        tail_quota=_qa_tail_quota,
+                                        matched_terms_out=_qa_matched_terms_by_id,
+                                        deadline=deadline,
+                                    )
+                                    _term_freq_ok = True
+                            except PrefetchDeadlineExceeded:
+                                raise
+                            except Exception:
+                                pass
+
+                        if (
+                            include_topic
+                            and _snapshot_eligible
+                            and _use_combined_qa
+                            and _topic_version is not None
+                        ):
+                            try:
+                                if _topic_snapshot_load is _DEFAULT_TOPIC_SNAPSHOT_LOAD:
+                                    _topic_snapshot_cache = _topic_snapshot_build_from_raw(
+                                        _topic_version,
+                                        _topic_snapshot_raw,
+                                    )
+                                else:
+                                    _topic_snapshot_cache = _topic_snapshot_load(
+                                        pg, _pg_pool, None,
+                                        _topic_version, config,
+                                    )
+                            except PrefetchDeadlineExceeded:
+                                raise
+                            except Exception:
+                                _topic_snapshot_cache = None
+                            if _topic_snapshot_cache is not None:
+                                try:
+                                    (
+                                        _topic_snapshot_main,
+                                        _topic_snapshot_rare,
+                                    ) = _topic_snapshot_lookup(
+                                        _topic_snapshot_cache,
+                                        _terms,
+                                        limit=max(rerank_top_n or 0, limit * 3),
+                                    )
+                                except Exception:
+                                    _topic_snapshot_cache = None
+
+                        # Lease 2 (short-lived): only if snapshot was eligible
+                        # but QA or topic snapshot lookup failed/returned None.
+                        if _snapshot_eligible:
+                            _need_qa_sql = _combined_qa_rows is None
+                            _need_topic_sql = include_topic and _topic_snapshot_cache is None
+                            if _need_qa_sql or _need_topic_sql:
+                                with _lease_pg_connection(pg) as _fb_conn:
+                                    if _fb_conn:
+                                        with _fb_conn.cursor() as _fb_cur:
+                                            _run_keyword_sql_fallback(
+                                                _fb_conn,
+                                                _fb_cur,
+                                                need_qa=_need_qa_sql,
+                                                need_topic=_need_topic_sql,
+                                            )
+
+                        # Connection-free merge, Phase 1/2 QA dedup, and rare bonus.
+                        if include_topic and _topic_snapshot_cache is not None:
+                            for _r in _topic_snapshot_main:
+                                _kw_topics.append(_r)
+                            for _et_list in _topic_snapshot_rare:
+                                _existing_t = {r[0] for r in _kw_topics}
+                                for _et in _et_list:
+                                    if _et[0] not in _existing_t:
+                                        _existing_t.add(_et[0])
+                                        _kw_topics.append(_et)
+
+                        _qa_hits_raw = []
+                        _seen_qa = set()
+                        if not _legacy_qa_fetched and _combined_qa_rows is not None:
+                            for _t in _terms:
+                                if deadline is not None and _total_qa_ok:
+                                    deadline.check(context="qa candidate collection")
+                                _tl = _t.lower()
+                                _is_rare = _term_freq_ok and _term_freq.get(_tl, 99) <= 3
+                                if _is_rare:
+                                    _lim = _qa_rare_limit
+                                else:
+                                    _freq = _term_freq.get(_tl, 0) if _term_freq_ok else 0
+                                    _lim = max(_qa_per_term_limit, min(_freq, _qa_freq_limit) if _freq else _qa_per_term_limit)
+                                _qa_terms_in_order.append(_t)
+                                _qa_term_limits.append(_lim)
+                                _qa_rows_per_term.append(_combined_qa_rows[len(_qa_rows_per_term)])
+                                _qa_is_rare_per_term.append(_is_rare)
+
+                        _phase1_seen = 0
+                        for _t, _rows, _lim in zip(_qa_terms_in_order, _qa_rows_per_term, _qa_term_limits):
+                            for _r in _rows[:_lim + _qa_tail_quota]:
+                                if deadline is not None and (_phase1_seen & 0x3F) == 0:
+                                    deadline.check(context="qa phase1 dedup")
+                                _phase1_seen += 1
+                                if _r[0] not in _seen_qa:
+                                    _seen_qa.add(_r[0])
+                                    _qa_hits_raw.append(_r)
+
+                        if _term_freq_ok:
+                            _rare_terms_ordered = [
+                                _t for _t, _is_rare in zip(_qa_terms_in_order, _qa_is_rare_per_term)
+                                if _is_rare
+                            ]
+                            _phase2_seen = 0
+                            for _t in _rare_terms_ordered:
+                                _idx = _qa_terms_in_order.index(_t)
+                                _rows = _qa_rows_per_term[_idx]
+                                for _r in _rows:
+                                    _rare_bonus[f"qa_{_r[0]}"] = 0.08
+                                for _r in _rows[_qa_per_term_limit:]:
+                                    if deadline is not None and (_phase2_seen & 0x3F) == 0:
+                                        deadline.check(context="qa phase2 dedup")
+                                    _phase2_seen += 1
+                                    if _r[0] not in _seen_qa:
+                                        _seen_qa.add(_r[0])
+                                        _qa_hits_raw.append(_r)
                 except PrefetchDeadlineExceeded:
                     # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
                     try:
