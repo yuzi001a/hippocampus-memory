@@ -523,3 +523,208 @@ def test_mcp_http_pg16_multi_client_shared_core_zero_leak(tmp_path: Path):
                 server.server_close()
         finally:
             _cleanup(conn)
+
+
+def test_mcp_gateway_pg16_timeline_scope_isolation_and_intervals(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    from v3core.active_memory_store import ERR_EFFECTIVE_TIME_INDETERMINATE
+
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _ensure_ddl(conn)
+        _cleanup(conn)
+        try:
+            proj_alpha = _PREFIX + "tl_alpha"
+            proj_beta = _PREFIX + "tl_beta"
+
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=None)
+            now = datetime.now(timezone.utc)
+            t_before = (now - timedelta(hours=2)).isoformat()
+            t_eff = (now + timedelta(minutes=1)).isoformat()
+            t_after = (now + timedelta(hours=2)).isoformat()
+
+            # 1) Owned proj_alpha chain with declared effective_at
+            r_a1 = writer.create(
+                category="decisions",
+                title="AlphaTimelineV1",
+                content="alpha timeline v1",
+                memory_id=_PREFIX + "tl_a1",
+                provenance={"scope": "project", "project_id": proj_alpha, "agent_id": "codex@m1"},
+            )
+            assert r_a1.success is True
+            c_a2 = writer.correct(
+                _PREFIX + "tl_a1",
+                authority="user_explicit",
+                replacement_content="alpha timeline v2",
+                correction_reason="declared transition",
+                effective_at=t_eff,
+            )
+            assert c_a2["success"] is True
+            a2_id = c_a2["new_memory_id"]
+
+            # 2) Foreign proj_beta chain WITHOUT effective_at -> EFFECTIVE_TIME_INDETERMINATE
+            r_b1 = writer.create(
+                category="decisions",
+                title="BetaIndetSecretTitle",
+                content="beta indeterminate confidential payload",
+                memory_id=_PREFIX + "tl_b1",
+                provenance={"scope": "project", "project_id": proj_beta, "agent_id": "cursor@m3"},
+            )
+            assert r_b1.success is True
+            c_b2 = writer.correct(
+                _PREFIX + "tl_b1",
+                authority="user_explicit",
+                replacement_content="beta indeterminate v2 secret",
+                correction_reason="no effective_at",
+            )
+            assert c_b2["success"] is True
+
+            # 3) Legacy default unscoped chain WITHOUT effective_at -> EFFECTIVE_TIME_INDETERMINATE
+            r_d1 = writer.create(
+                category="facts",
+                title="LegacyIndetSecretTitle",
+                content="legacy default indeterminate confidential payload",
+                memory_id=_PREFIX + "tl_def1",
+                provenance={"source": "legacy_default"},
+            )
+            assert r_d1.success is True
+            c_d2 = writer.correct(
+                _PREFIX + "tl_def1",
+                authority="user_explicit",
+                replacement_content="legacy default v2 secret",
+                correction_reason="no effective_at",
+            )
+            assert c_d2["success"] is True
+
+            # 4) Mixed chain: proj_alpha head whose successor has proj_beta provenance
+            r_m1 = writer.create(
+                category="decisions",
+                title="MixAlphaHead",
+                content="mix alpha head",
+                memory_id=_PREFIX + "tl_mix1",
+                provenance={"scope": "project", "project_id": proj_alpha, "agent_id": "codex@m1"},
+            )
+            assert r_m1.success is True
+            c_m2 = writer.correct(
+                _PREFIX + "tl_mix1",
+                authority="user_explicit",
+                replacement_content="mix leaked successor",
+                correction_reason="cross scope edge",
+                effective_at=t_eff,
+            )
+            assert c_m2["success"] is True
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE public.explicit_memories SET provenance = %s::jsonb WHERE memory_id = %s",
+                    (json.dumps({"scope": "project", "project_id": proj_beta}), c_m2["new_memory_id"]),
+                )
+            conn.commit()
+
+            cfg_alpha = _make_pg_cfg(tmp_path / "tl_alpha", project_id=proj_alpha)
+            core_alpha = V3Core(effective_config=cfg_alpha, pg_pool=pool)
+            alpha_ident = resolve_caller_identity(
+                cfg_alpha, harness="codex", machine_id="m1", permission_tier="scoped_write",
+            )
+            alpha_gw = MCPGateway(core_alpha, alpha_ident)
+
+            cfg_unscoped = _make_pg_cfg(tmp_path / "tl_unscoped")
+            core_unscoped = V3Core(effective_config=cfg_unscoped, pg_pool=pool)
+            unscoped_ident = resolve_caller_identity(
+                cfg_unscoped, harness="hermes", machine_id="m1", permission_tier="full", allow_unscoped=True,
+            )
+            unscoped_gw = MCPGateway(core_unscoped, unscoped_ident)
+
+            # A) Scoped proj_alpha caller querying foreign & legacy indeterminate memories -> SCOPE_OWNERSHIP_CONFLICT, 0 leaks
+            for forbidden_id, secret_marker in (
+                (_PREFIX + "tl_b1", "BetaIndetSecretTitle"),
+                (_PREFIX + "tl_def1", "LegacyIndetSecretTitle"),
+            ):
+                for args in (
+                    {
+                        "target": "memory",
+                        "memory_id": forbidden_id,
+                        "as_of": t_after,
+                        "basis": "effective",
+                    },
+                    {
+                        "target": "memory",
+                        "memory_id": forbidden_id,
+                        "from_ts": t_before,
+                        "to_ts": t_after,
+                        "basis": "effective",
+                    },
+                ):
+                    raw = alpha_gw.call_tool("memory_timeline", args)
+                    parsed = json.loads(raw)
+                    assert parsed["success"] is False
+                    assert parsed["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+                    assert "requested" not in parsed
+                    assert "segments" not in parsed
+                    assert "timeline" not in parsed
+                    assert secret_marker not in raw
+
+            # B) Scoped proj_alpha caller succeeds on owned chain across current, history, as_of, and interval
+            cur_res = json.loads(alpha_gw.call_tool("memory_timeline", {
+                "target": "memory", "memory_id": _PREFIX + "tl_a1", "mode": "current",
+            }))
+            assert cur_res["success"] is True
+            assert cur_res["resolved_memory_id"] == a2_id
+
+            hist_res = json.loads(alpha_gw.call_tool("memory_timeline", {
+                "target": "memory", "memory_id": _PREFIX + "tl_a1", "mode": "history",
+            }))
+            assert hist_res["success"] is True
+            assert len(hist_res["history"]["versions"]) == 2
+
+            as_of_res = json.loads(alpha_gw.call_tool("memory_timeline", {
+                "target": "memory",
+                "memory_id": _PREFIX + "tl_a1",
+                "as_of": t_after,
+                "basis": "effective",
+            }))
+            assert as_of_res["success"] is True
+            assert as_of_res["resolved_memory_id"] == a2_id
+
+            iv_res = json.loads(alpha_gw.call_tool("memory_timeline", {
+                "target": "memory",
+                "memory_id": _PREFIX + "tl_a1",
+                "from_ts": t_before,
+                "to_ts": t_after,
+                "basis": "effective",
+            }))
+            assert iv_res["success"] is True
+            assert iv_res["segments"][0]["memory"] is None  # leading gap before creation
+            assert any(
+                s.get("memory") and s["memory"]["memory_id"] == a2_id
+                for s in iv_res["segments"]
+            )
+
+            # C) Scoped proj_alpha caller querying mixed chain -> SCOPE_OWNERSHIP_CONFLICT
+            mix_res = json.loads(alpha_gw.call_tool("memory_timeline", {
+                "target": "memory", "memory_id": _PREFIX + "tl_mix1", "mode": "current",
+            }))
+            assert mix_res["success"] is False
+            assert mix_res["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+            # D) Missing memory -> NOT_FOUND
+            miss_res = json.loads(alpha_gw.call_tool("memory_timeline", {
+                "target": "memory", "memory_id": _PREFIX + "tl_missing_404",
+            }))
+            assert miss_res["success"] is False
+            assert miss_res["error_code"] == "NOT_FOUND"
+
+            # E) Unscoped full-tier caller receives unchanged EFFECTIVE_TIME_INDETERMINATE diagnostics
+            for target_id in (_PREFIX + "tl_b1", _PREFIX + "tl_def1"):
+                u_res = json.loads(unscoped_gw.call_tool("memory_timeline", {
+                    "target": "memory",
+                    "memory_id": target_id,
+                    "as_of": t_after,
+                    "basis": "effective",
+                }))
+                assert u_res["success"] is False
+                assert u_res["error_code"] == ERR_EFFECTIVE_TIME_INDETERMINATE
+                assert u_res["requested"]["memory_id"] == target_id
+                assert u_res["indeterminate_edge"] is not None
+        finally:
+            _cleanup(conn)
+
