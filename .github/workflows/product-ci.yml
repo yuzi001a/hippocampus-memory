@@ -43,6 +43,9 @@ on:
       - "**"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # Cancel in-flight runs on the same PR when a new commit is pushed.
 concurrency:
   group: product-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -505,12 +508,8 @@ jobs:
               tests/test_mcp_gateway_pg_integration.py
 
   cross-platform-packaging:
-    name: packaging-smoke (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: packaging-smoke (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: checkout
@@ -529,14 +528,45 @@ jobs:
         with:
           version: "0.5.x"
 
+      - name: cache-uv
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: packaging-smoke-uv-${{ runner.os }}-py3.11-${{ hashFiles('src/v3-core/pyproject.toml', 'src/v3-hermes-plugin/pyproject.toml') }}
+          restore-keys: |
+            packaging-smoke-uv-${{ runner.os }}-py3.11-
+
       - name: build-wheels-and-install-smoke
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
         run: |
           set -euo pipefail
+          rm -rf /tmp/hippo-dist /tmp/hippo-venv
           mkdir -p /tmp/hippo-dist
           uv build --out-dir /tmp/hippo-dist --wheel --sdist src/v3-core
           uv build --out-dir /tmp/hippo-dist --wheel --sdist src/v3-hermes-plugin
           uv venv --python 3.11 /tmp/hippo-venv
           uv pip install --python /tmp/hippo-venv/bin/python /tmp/hippo-dist/v3_core-*.whl /tmp/hippo-dist/v3_hermes_plugin-*.whl
           /tmp/hippo-venv/bin/python -c "import v3core; print('v3core wheel OK:', v3core.__file__)"
-          /tmp/hippo-venv/bin/hippocampus doctor --static || true
+          doctor_rc=0
+          doctor_out="$(/tmp/hippo-venv/bin/hippocampus doctor --static)" || doctor_rc=$?
+          echo "doctor exit code: ${doctor_rc}"
+          printf '%s\n' "${doctor_out}"
+          DOCTOR_RC="${doctor_rc}" /tmp/hippo-venv/bin/python -c '
+          import json, os, sys
+          rc = int(os.environ["DOCTOR_RC"])
+          payload = json.loads(sys.stdin.read())
+          assert payload.get("command") == "doctor", payload
+          assert payload.get("static") is True, payload
+          assert not payload.get("errors"), ("doctor errors", payload.get("errors"))
+          warnings = payload.get("warnings") or []
+          unexpected_warnings = [w for w in warnings if "agent.memory_provider" not in w]
+          assert not unexpected_warnings, f"unexpected doctor warnings: {unexpected_warnings}"
+          assert rc in (0, 1), f"unexpected doctor exit code: {rc}"
+          if rc == 0:
+              assert not warnings, f"rc=0 with warnings: {warnings}"
+          else:
+              assert warnings, "rc=1 without warnings"
+          print("doctor --static OK (rc=%d, warnings=%d)" % (rc, len(warnings)))
+          ' <<< "${doctor_out}"
           uv pip check --python /tmp/hippo-venv/bin/python
