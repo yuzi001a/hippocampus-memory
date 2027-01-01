@@ -211,6 +211,16 @@ class _MissingInvalidationTable(RuntimeError):
 # ── public identity ───────────────────────────────────────────────────────
 
 
+def archive_correction_id(memory_id: str) -> str:
+    """``'arc_' + sha256('archive|{memory_id}')``.
+
+    Deterministic synthetic ``correction_id`` for an explicit memory soft
+    archive. Replaying archive propagation yields the same ``correction_id``
+    and therefore the same ``invalidation_id`` per derived artifact.
+    """
+    return "arc_" + hashlib.sha256(f"archive|{memory_id}".encode("utf-8")).hexdigest()
+
+
 def invalidation_id(correction_id: str, derived_kind: str, derived_id: str) -> str:
     """``'inv_' + sha256('{correction_id}|{derived_kind}|{derived_id}')``.
 
@@ -477,12 +487,23 @@ def _replacement_chain_tail(cur: Any, heads: Any, correction_id: Any = None) -> 
     return tails
 
 
-def _discover(pg: Any, qa_ids: Any, correction_id: Any = None) -> tuple[dict, set]:
+def _discover(
+    pg: Any,
+    qa_ids: Any,
+    correction_id: Any = None,
+    source_memory_id: Optional[str] = None,
+) -> tuple[dict, set]:
     """``(affected, covered_qa_ids)`` — structural discovery only.
 
     ``covered_qa_ids`` is the subset of resolved qa ids for which at least one
     derived artifact was found; it is what makes the ``unmapped`` count a
     runtime value rather than an estimate.
+
+    When ``source_memory_id`` is provided, discovery also traverses rebuild
+    lineage recorded in ``public.derived_memory_invalidations``
+    (``replacement_memory_id = source_memory_id AND replacement_derived_id IS
+    NOT NULL``) and resolves each discovered topic through
+    :func:`_replacement_chain_tail`.
     """
     affected: dict[str, list[str]] = {kind: [] for kind in DERIVED_KINDS}
     covered: set[int] = set()
@@ -493,46 +514,70 @@ def _discover(pg: Any, qa_ids: Any, correction_id: Any = None) -> tuple[dict, se
         except (TypeError, ValueError):
             continue
     ids = sorted(set(ids))
-    if not ids:
+    src_mem = (
+        source_memory_id.strip()
+        if isinstance(source_memory_id, str) and source_memory_id.strip()
+        else None
+    )
+    if not ids and not src_mem:
         return affected, covered
 
     with _lease(pg) as conn:
         cur = conn.cursor()
-        cur.execute(
-            f"SELECT DISTINCT topic_id FROM {_TOPIC_ENTRIES_TABLE} "
-            f"WHERE source_qa_id = ANY(%s)",
-            (ids,),
-        )
-        topic_ids_raw = {str(r[0]) for r in cur.fetchall() if r and r[0] is not None}
-        cur.execute(
-            f"SELECT DISTINCT source_qa_id FROM {_TOPIC_ENTRIES_TABLE} "
-            f"WHERE source_qa_id = ANY(%s)",
-            (ids,),
-        )
-        covered |= {int(r[0]) for r in cur.fetchall() if r and r[0] is not None}
-
-        try:
+        topic_ids_raw: set[str] = set()
+        if ids:
             cur.execute(
-                f"SELECT DISTINCT topic_id, qa_id FROM {_TOPIC_CLAIM_EVIDENCE_TABLE} "
-                f"WHERE qa_id = ANY(%s::bigint[]) AND relation = %s",
-                (ids, "supports"),
+                f"SELECT DISTINCT topic_id FROM {_TOPIC_ENTRIES_TABLE} "
+                f"WHERE source_qa_id = ANY(%s)",
+                (ids,),
             )
+            topic_ids_raw = {str(r[0]) for r in cur.fetchall() if r and r[0] is not None}
+            cur.execute(
+                f"SELECT DISTINCT source_qa_id FROM {_TOPIC_ENTRIES_TABLE} "
+                f"WHERE source_qa_id = ANY(%s)",
+                (ids,),
+            )
+            covered |= {int(r[0]) for r in cur.fetchall() if r and r[0] is not None}
+
+            try:
+                cur.execute(
+                    f"SELECT DISTINCT topic_id, qa_id FROM {_TOPIC_CLAIM_EVIDENCE_TABLE} "
+                    f"WHERE qa_id = ANY(%s::bigint[]) AND relation = %s",
+                    (ids, "supports"),
+                )
+                for row in cur.fetchall():
+                    if not row:
+                        continue
+                    if row[0] is not None:
+                        topic_ids_raw.add(str(row[0]))
+                    if len(row) > 1 and row[1] is not None:
+                        covered.add(int(row[1]))
+            except Exception as exc:
+                if _is_missing_table(exc) or getattr(exc, "pgcode", None) == "42P01":
+                    if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                else:
+                    raise
+
+        if src_mem is not None:
+            sql = (
+                f"SELECT DISTINCT replacement_derived_id "
+                f"FROM {_INVALIDATION_TABLE} "
+                f"WHERE derived_kind = %s "
+                f"AND replacement_memory_id = %s "
+                f"AND replacement_derived_id IS NOT NULL"
+            )
+            params: list = [DERIVED_KIND_TOPIC, src_mem]
+            if correction_id is not None:
+                sql += " AND correction_id <> %s"
+                params.append(correction_id)
+            cur.execute(sql, tuple(params))
             for row in cur.fetchall():
-                if not row:
-                    continue
-                if row[0] is not None:
+                if row and row[0] is not None:
                     topic_ids_raw.add(str(row[0]))
-                if len(row) > 1 and row[1] is not None:
-                    covered.add(int(row[1]))
-        except Exception as exc:
-            if _is_missing_table(exc) or getattr(exc, "pgcode", None) == "42P01":
-                if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        pass
-            else:
-                raise
 
         affected[DERIVED_KIND_TOPIC] = sorted(
             _replacement_chain_tail(
@@ -810,16 +855,7 @@ def propagate_correction(
             error=f"解析 source reference 失败: {exc!r}",
         )
 
-    if resolution == NO_SOURCE:
-        return _receipt(
-            status=PROPAGATION_NO_LINEAGE, success=True, correction_id=cid,
-            relation_id=relation_id, source_memory_id=source_memory_id,
-            input_source_kind=input_kind, input_source_id=input_id,
-            resolution_status=resolution,
-            derived_propagation=DERIVED_PROPAGATION_NONE, dry_run=dry_run,
-            error=None,
-        )
-    if resolution != RESOLVE_OK:
+    if resolution not in (RESOLVE_OK, NO_SOURCE):
         return _receipt(
             status=resolution, success=False, correction_id=cid,
             relation_id=relation_id, source_memory_id=source_memory_id,
@@ -831,9 +867,11 @@ def propagate_correction(
 
     canonical_qa_id = qa_ids[0] if len(qa_ids) == 1 else None
 
-    # 4) structural discovery
+    # 4) structural discovery (including rebuild lineage when resolution is NO_SOURCE)
     try:
-        affected, covered = _discover(pg, qa_ids, correction_id)
+        affected, covered = _discover(
+            pg, qa_ids, cid, source_memory_id=source_memory_id,
+        )
     except Exception as exc:
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
@@ -843,6 +881,16 @@ def propagate_correction(
             resolution_status=resolution,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
             error=f"发现受影响派生失败: {exc!r}",
+        )
+
+    if resolution == NO_SOURCE and not any(affected.values()):
+        return _receipt(
+            status=PROPAGATION_NO_LINEAGE, success=True, correction_id=cid,
+            relation_id=relation_id, source_memory_id=source_memory_id,
+            input_source_kind=input_kind, input_source_id=input_id,
+            resolution_status=resolution,
+            derived_propagation=DERIVED_PROPAGATION_NONE, dry_run=dry_run,
+            error=None,
         )
 
     # 5) the CURRENT successor, resolved through the canonical chain walk
@@ -964,6 +1012,185 @@ def propagate_correction(
         success=True, correction_id=cid, relation_id=relation_id,
         source_memory_id=source_memory_id,
         replacement_memory_id=replacement_memory_id,
+        resolved_qa_ids=qa_ids, canonical_qa_id=canonical_qa_id,
+        input_source_kind=input_kind, input_source_id=input_id,
+        resolution_status=resolution, counts=counts, derived=affected,
+        derived_propagation=(
+            DERIVED_PROPAGATION_APPLIED if applied
+            else DERIVED_PROPAGATION_DEDUPLICATED
+        ),
+        dry_run=False, error=None,
+    )
+
+
+def propagate_archive(
+    pg: Any,
+    *,
+    memory_id: str,
+    provenance: Any = None,
+    dry_run: bool = False,
+) -> dict:
+    """Deterministically mark derived artifacts of a soft-archived memory ``stale``.
+
+    Uses a deterministic archive-prefixed ``correction_id``
+    (:func:`archive_correction_id`), ``relation_id = None``,
+    ``replacement_memory_id = None``, and ``state = 'stale'``. Discovers linked
+    topics (via ``topic_entries``, ``topic_claim_evidence``, and
+    ``derived_memory_invalidations`` rebuild lineage) and observer notes
+    (via ``observation_notes.source_qa_range``). Idempotent on replay.
+    """
+    mid = memory_id.strip() if isinstance(memory_id, str) else ""
+    if not mid:
+        return _receipt(
+            status=PROPAGATION_FAILED, success=False, correction_id="",
+            derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+            error="memory_id 必须为非空字符串",
+        )
+
+    cid = archive_correction_id(mid)
+
+    if provenance is None:
+        try:
+            reader = _canonical.ActiveMemoryReader(*_canonical._lease_slots(pg))
+            record = reader.get_by_memory_id(mid)
+        except Exception as exc:
+            return _receipt(
+                status=_classify_db_error(exc), success=False, correction_id=cid,
+                source_memory_id=mid,
+                derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+                error=f"读取 {mid} 的 provenance 失败: {exc!r}",
+            )
+        if record is None:
+            return _receipt(
+                status=PROPAGATION_FAILED, success=False, correction_id=cid,
+                source_memory_id=mid,
+                derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+                error=f"源记忆 {mid} 不存在",
+            )
+        prov = record.get("provenance") or {}
+    else:
+        prov = _as_provenance_dict(provenance)
+
+    input_kind, input_id = source_input_identity(prov)
+
+    try:
+        qa_ids, resolution = resolve_source_qa_ids(pg, prov)
+    except Exception as exc:
+        return _receipt(
+            status=_classify_db_error(exc), success=False, correction_id=cid,
+            source_memory_id=mid,
+            input_source_kind=input_kind, input_source_id=input_id,
+            derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+            error=f"解析 source reference 失败: {exc!r}",
+        )
+
+    if resolution not in (RESOLVE_OK, NO_SOURCE):
+        return _receipt(
+            status=resolution, success=False, correction_id=cid,
+            source_memory_id=mid,
+            input_source_kind=input_kind, input_source_id=input_id,
+            resolution_status=resolution,
+            derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+            error=f"source reference 解析失败: {resolution}",
+        )
+
+    canonical_qa_id = qa_ids[0] if len(qa_ids) == 1 else None
+
+    try:
+        affected, covered = _discover(
+            pg, qa_ids, cid, source_memory_id=mid,
+        )
+    except Exception as exc:
+        return _receipt(
+            status=_classify_db_error(exc), success=False, correction_id=cid,
+            source_memory_id=mid,
+            resolved_qa_ids=qa_ids, canonical_qa_id=canonical_qa_id,
+            input_source_kind=input_kind, input_source_id=input_id,
+            resolution_status=resolution,
+            derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+            error=f"发现受影响派生失败: {exc!r}",
+        )
+
+    rows = _build_invalidation_rows(
+        correction_id=cid,
+        relation_id=None,
+        source_memory_id=mid,
+        replacement_memory_id=None,
+        state=STATE_STALE,
+        reason="archive",
+        canonical_qa_id=canonical_qa_id,
+        input_source_kind=input_kind,
+        input_source_id=input_id,
+        affected=affected,
+    )
+    unmapped = len([q for q in qa_ids if q not in covered])
+
+    if not rows:
+        counts = _empty_counts()
+        counts["unmapped"] = unmapped
+        return _receipt(
+            status=PROPAGATION_NO_LINEAGE, success=True, correction_id=cid,
+            source_memory_id=mid, replacement_memory_id=None,
+            resolved_qa_ids=qa_ids, canonical_qa_id=canonical_qa_id,
+            input_source_kind=input_kind, input_source_id=input_id,
+            resolution_status=resolution, counts=counts, derived=affected,
+            derived_propagation=DERIVED_PROPAGATION_NONE, dry_run=dry_run,
+            error=None,
+        )
+
+    if dry_run:
+        try:
+            existing = _existing_invalidation_ids(
+                pg, [r["invalidation_id"] for r in rows]
+            )
+        except Exception as exc:
+            return _receipt(
+                status=_classify_db_error(exc), success=False, correction_id=cid,
+                source_memory_id=mid, replacement_memory_id=None,
+                resolved_qa_ids=qa_ids, canonical_qa_id=canonical_qa_id,
+                input_source_kind=input_kind, input_source_id=input_id,
+                resolution_status=resolution,
+                derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=True,
+                error=f"dry-run 读取侧车失败: {exc!r}",
+            )
+        would = len(rows) - len(existing)
+        counts = {
+            "mapped": len(rows), "invalidated": 0, "unmapped": unmapped,
+            "pending_rebuild": 0, "rebuilt": 0, "would_invalidate": would,
+        }
+        return _receipt(
+            status=(PROPAGATION_APPLIED if would else PROPAGATION_DEDUPLICATED),
+            success=True, correction_id=cid, source_memory_id=mid,
+            replacement_memory_id=None,
+            resolved_qa_ids=qa_ids, canonical_qa_id=canonical_qa_id,
+            input_source_kind=input_kind, input_source_id=input_id,
+            resolution_status=resolution, counts=counts, derived=affected,
+            derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=True,
+            error=None,
+        )
+
+    try:
+        inserted, pending_written = _write_invalidations(pg, rows)
+    except Exception as exc:
+        return _receipt(
+            status=_classify_db_error(exc), success=False, correction_id=cid,
+            source_memory_id=mid, replacement_memory_id=None,
+            resolved_qa_ids=qa_ids, canonical_qa_id=canonical_qa_id,
+            input_source_kind=input_kind, input_source_id=input_id,
+            resolution_status=resolution,
+            derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=False,
+            error=f"写入 {_INVALIDATION_TABLE} 失败: {exc!r}",
+        )
+
+    counts = {
+        "mapped": len(rows), "invalidated": inserted, "unmapped": unmapped,
+        "pending_rebuild": pending_written, "rebuilt": 0,
+    }
+    applied = inserted > 0
+    return _receipt(
+        status=PROPAGATION_APPLIED if applied else PROPAGATION_DEDUPLICATED,
+        success=True, correction_id=cid, source_memory_id=mid,
+        replacement_memory_id=None,
         resolved_qa_ids=qa_ids, canonical_qa_id=canonical_qa_id,
         input_source_kind=input_kind, input_source_id=input_id,
         resolution_status=resolution, counts=counts, derived=affected,

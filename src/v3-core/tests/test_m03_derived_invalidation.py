@@ -292,6 +292,8 @@ class _FakeCursor:
                 rows = [r for r in rows if r.get("replacement_derived_id") is not None]
                 if "DERIVED_ID = %S" in s:
                     rows = [r for r in rows if r["derived_id"] == p[1]]
+                if "REPLACEMENT_MEMORY_ID = %S" in s:
+                    rows = [r for r in rows if r.get("replacement_memory_id") == p[1]]
                 if "CORRECTION_ID <> %S" in s:
                     rows = [r for r in rows if r["correction_id"] != p[2]]
                 ordered = sorted(
@@ -1387,3 +1389,213 @@ def test_M03_missing_topic_claim_evidence_table_degrades_gracefully():
     assert receipt["success"] is True
     assert receipt["derived"]["topic"] == ["t_legacy"]
     assert receipt["counts"]["invalidated"] == 1
+
+
+# ──────────────────── rebuild-lineage & archive propagation ───────────────
+
+
+def test_M03_chained_correction_without_source_invalidates_rebuilt_topic():
+    """A -> B -> C where B has NO source_qa_id / source_conversation_stream_id.
+
+    Rebuilt topic T2 has no topic_entries rows; it is linked only through
+    derived_memory_invalidations.replacement_memory_id = mem_b and
+    replacement_derived_id = t_d2. Correcting B -> C must still invalidate T2,
+    and replaying cor_bc must be idempotent (zero new rows).
+    """
+    db, seed = _ab_db()
+    seed.topic_entry("t_d1", 42)
+    first = _propagate(db, correction_id="cor_ab")
+    assert first["status"] == "PROPAGATION_APPLIED"
+
+    # Rebuild stage produced t_d2 for mem_b without inserting topic_entries.
+    d1_iid = _mod().invalidation_id("cor_ab", "topic", "t_d1")
+    db.invalidations[d1_iid]["state"] = "rebuilt"
+    db.invalidations[d1_iid]["replacement_derived_id"] = "t_d2"
+
+    # Second correction B -> C where B has NO_SOURCE provenance.
+    db.memories["mem_b"]["status"] = "archived"
+    db.memories["mem_b"]["provenance"] = {
+        "corrected_from": "mem_a",
+        "provenance": "explicit_tool_request",
+    }
+    seed.memory("mem_c", "C content", status="active")
+    seed.edge(
+        "mem_b", "mem_c",
+        correction_id="cor_bc", relation_id="rel_bc", relation_type="supersedes",
+    )
+
+    second = _propagate(db, correction_id="cor_bc")
+    assert second["success"] is True, second
+    assert second["status"] == "PROPAGATION_APPLIED", second
+    assert second["resolution_status"] == "NO_SOURCE"
+    assert second["derived"]["topic"] == ["t_d2"]
+    assert second["counts"]["invalidated"] == 1
+    assert second["replacement_memory_id"] == "mem_c"
+    assert second["derived_propagation"] == "applied"
+    assert "t_d2" in _mod().invalidated_ids(db, "topic")
+
+    bc_rows = _rows(db, correction_id="cor_bc")
+    assert len(bc_rows) == 1
+    assert bc_rows[0]["derived_id"] == "t_d2"
+    assert bc_rows[0]["state"] == "pending_rebuild"
+    assert bc_rows[0]["replacement"] == "mem_c"
+
+    # Replay must be idempotent even after t_d2 is rebuilt to t_d3 under cor_bc.
+    bc_iid = _mod().invalidation_id("cor_bc", "topic", "t_d2")
+    db.invalidations[bc_iid]["state"] = "rebuilt"
+    db.invalidations[bc_iid]["replacement_derived_id"] = "t_d3"
+    replay = _propagate(db, correction_id="cor_bc")
+    assert replay["status"] == "PROPAGATION_DEDUPLICATED", replay
+    assert replay["counts"]["invalidated"] == 0
+    assert len(db.invalidations) == 2
+
+
+def test_M03_withdrawing_replacement_without_source_marks_rebuilt_topic_stale():
+    db, seed = _ab_db()
+    seed.topic_entry("t_d1", 42)
+    _propagate(db, correction_id="cor_ab")
+
+    d1_iid = _mod().invalidation_id("cor_ab", "topic", "t_d1")
+    db.invalidations[d1_iid]["state"] = "rebuilt"
+    db.invalidations[d1_iid]["replacement_derived_id"] = "t_d2"
+
+    db.memories["mem_b"]["status"] = "archived"
+    db.memories["mem_b"]["provenance"] = {"corrected_from": "mem_a"}
+    seed.edge(
+        "mem_b", None,
+        correction_id="cor_b_wd", relation_id="rel_b_wd", relation_type="withdraws",
+    )
+
+    receipt = _propagate(db, correction_id="cor_b_wd")
+    assert receipt["success"] is True, receipt
+    assert receipt["status"] == "PROPAGATION_APPLIED", receipt
+    assert receipt["derived"]["topic"] == ["t_d2"]
+    assert receipt["replacement_memory_id"] is None
+
+    wd_rows = _rows(db, correction_id="cor_b_wd")
+    assert len(wd_rows) == 1
+    assert wd_rows[0]["derived_id"] == "t_d2"
+    assert wd_rows[0]["state"] == "stale"
+    assert wd_rows[0]["replacement"] is None
+    assert "t_d2" in _mod().invalidated_ids(db, "topic")
+
+
+def test_M03_propagate_archive_marks_topics_rebuilt_topics_and_notes_stale_idempotently():
+    mod = _mod()
+    db, seed = _ab_db()
+    seed.topic_entry("t_d1", 42)
+    seed.note(7, 40, 45, "observer note covering qa 42")
+
+    # Also seed a rebuilt topic linked to mem_a via replacement_memory_id.
+    prior_iid = mod.invalidation_id("cor_prior", "topic", "t_old")
+    db.invalidations[prior_iid] = {
+        "invalidation_id": prior_iid,
+        "correction_id": "cor_prior",
+        "relation_id": "rel_prior",
+        "derived_kind": "topic",
+        "derived_id": "t_old",
+        "source_memory_id": "mem_root",
+        "replacement_memory_id": "mem_a",
+        "state": "rebuilt",
+        "reason": "supersedes",
+        "canonical_qa_id": None,
+        "input_source_kind": None,
+        "input_source_id": None,
+        "created_at": _T0,
+        "resolved_at": _T1,
+        "replacement_derived_id": "t_rebuilt_a",
+    }
+
+    first = mod.propagate_archive(db, memory_id="mem_a")
+    assert first["success"] is True, first
+    assert first["status"] == "PROPAGATION_APPLIED", first
+    assert first["correction_id"] == mod.archive_correction_id("mem_a")
+    assert first["correction_id"].startswith("arc_")
+    assert first["replacement_memory_id"] is None
+    assert first["derived"]["topic"] == ["t_d1", "t_rebuilt_a"]
+    assert first["derived"]["observer_note"] == ["7"]
+    assert first["counts"]["invalidated"] == 3
+    assert first["counts"]["pending_rebuild"] == 0
+    assert first["derived_propagation"] == "applied"
+
+    arc_rows = _rows(db, correction_id=first["correction_id"])
+    assert len(arc_rows) == 3
+    for row in arc_rows:
+        assert row["state"] == "stale"
+        assert row["replacement"] is None
+        assert row["relation_id"] is None
+        assert row["reason"] == "archive"
+
+    # Replay must insert zero duplicate rows.
+    replay = mod.propagate_archive(db, memory_id="mem_a")
+    assert replay["success"] is True, replay
+    assert replay["status"] == "PROPAGATION_DEDUPLICATED", replay
+    assert replay["counts"]["invalidated"] == 0
+    assert replay["derived_propagation"] == "deduplicated"
+    assert len(_rows(db, correction_id=first["correction_id"])) == 3
+
+
+def test_M03_archive_sidecar_failure_leaves_memory_archived_and_reports_pending(
+    monkeypatch,
+):
+    from contextlib import contextmanager
+    from v3core.active_memory_store import ActiveMemoryWriter
+
+    mod = _mod()
+    updates: list[tuple] = []
+
+    class _Cur:
+        def __init__(self) -> None:
+            self._one = None
+
+        def execute(self, sql: str, params: Any = ()) -> None:
+            s = " ".join(sql.split()).upper()
+            if s.startswith("SELECT"):
+                self._one = ("mem_arch_1", "active", {"source_qa_id": "42"})
+            elif s.startswith("UPDATE"):
+                updates.append((s, tuple(params)))
+
+        def fetchone(self):
+            return self._one
+
+    class _Conn:
+        def __init__(self) -> None:
+            self.commits = 0
+
+        def cursor(self):
+            return _Cur()
+
+        def commit(self):
+            self.commits += 1
+
+        def rollback(self):
+            pass
+
+    class _Store:
+        def __init__(self, conn) -> None:
+            self._conn = conn
+
+        @contextmanager
+        def lease(self, timeout=None):
+            yield self._conn
+
+    conn = _Conn()
+    writer = ActiveMemoryWriter(pg=_Store(conn))
+
+    def _boom(pg, *, memory_id, provenance=None, dry_run=False):
+        raise RuntimeError("synthetic sidecar failure")
+
+    monkeypatch.setattr(mod, "propagate_archive", _boom)
+
+    result = writer.archive("mem_arch_1")
+    assert result.found is True
+    assert result.archived is True
+    assert result.status == "archived"
+    assert result.error is None
+    assert conn.commits == 1
+    assert len(updates) == 1
+    assert result.derived_propagation == mod.DERIVED_PROPAGATION_PENDING
+    assert result.derived_receipt is not None
+    assert result.derived_receipt["status"] == mod.PROPAGATION_FAILED
+    assert result.derived_receipt["success"] is False
+

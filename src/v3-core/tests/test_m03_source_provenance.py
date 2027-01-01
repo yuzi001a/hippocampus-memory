@@ -270,6 +270,24 @@ class _FakeCursor:
             rows = list(conn.invalidations.values())
             if "CORRECTION_ID = %S" in s:
                 rows = [r for r in rows if r["correction_id"] == p[0]]
+            if "DERIVED_KIND = %S" in s:
+                rows = [r for r in rows if r["derived_kind"] == p[0]]
+            if "REPLACEMENT_DERIVED_ID IS NOT NULL" in s:
+                rows = [r for r in rows if r.get("replacement_derived_id") is not None]
+                if "DERIVED_ID = %S" in s:
+                    rows = [r for r in rows if r["derived_id"] == p[1]]
+                if "REPLACEMENT_MEMORY_ID = %S" in s:
+                    rows = [r for r in rows if r.get("replacement_memory_id") == p[1]]
+                if "CORRECTION_ID <> %S" in s:
+                    rows = [r for r in rows if r["correction_id"] != p[2]]
+                ordered = sorted(
+                    rows,
+                    key=lambda r: (str(r.get("created_at")), str(r["invalidation_id"])),
+                    reverse=True,
+                )
+                self._many = [(r["replacement_derived_id"],) for r in ordered]
+                self._one = self._many[0] if self._many else None
+                return
             if "INVALIDATION_ID = ANY(%S)" in s:
                 wanted = {str(x) for x in (p[0] if p else [])}
                 self._many = [(r["invalidation_id"],) for r in rows
