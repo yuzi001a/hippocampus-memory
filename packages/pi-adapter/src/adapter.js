@@ -90,6 +90,7 @@ export class MemoryAdapter {
     this.handshake = null;
     this._nextRetryAt = 0;
     this._handshakeWarned = false;
+    this._scopesUnsupportedWarned = false;
     this._lastWarnAt = new Map();
     this.seen = new Set();          // `${sessionId}::${entryId}` — native identity only
     this.cursors = new Map();       // sessionId -> { index, lastId } incremental anchor
@@ -168,6 +169,7 @@ export class MemoryAdapter {
       }
       this._nextRetryAt = 0;
       this._handshakeWarned = false;
+      if (this.handshake.capabilities?.scopes) this._scopesUnsupportedWarned = false;
       this.client = client;
       return this.client;
     })();
@@ -204,14 +206,19 @@ export class MemoryAdapter {
     return run;
   }
 
+  #resolveScope() {
+    const projectId = typeof this.config?.projectId === "string" ? this.config.projectId.trim() : "";
+    const agentId = typeof this.config?.agentId === "string" ? this.config.agentId.trim() : "";
+    return { projectId, agentId };
+  }
+
   // Synchronous snapshot, taken BEFORE any await. The SDK sessionManager is a
   // LIVE object: a session switch that lands while this drain waits for
   // readiness would otherwise attribute the old entries to the new session.
   #capture(ctx) {
     const sessionId = this.#sessionId(ctx);
     if (!sessionId) return null;
-    const projectId = this.config?.projectId || "";
-    const agentId = this.config?.agentId || "";
+    const { projectId, agentId } = this.#resolveScope();
     let entries;
     try { entries = ctx?.sessionManager?.getEntries?.(); } catch { return null; }
     if (!Array.isArray(entries)) return null;
@@ -304,14 +311,24 @@ export class MemoryAdapter {
       const client = await this.#ensureClient();
       if (!client) return undefined;
       const caps = this.handshake?.capabilities || {};
+      const { projectId, agentId } = this.#resolveScope();
+      const hasScope = Boolean(projectId || agentId);
+      if (hasScope && !caps.scopes) {
+        if (!this._scopesUnsupportedWarned) {
+          this._scopesUnsupportedWarned = true;
+          this.warn("hippocampus: memory backend does not support scoped recall; skipping memory injection");
+        }
+        this.lastRecallDiagnostics = null;
+        return undefined;
+      }
       const includeDiagnostics = Boolean(caps.prefetch_diagnostics);
-      const sendScope = Boolean(caps.scopes) && Boolean(this.config?.projectId || this.config?.agentId);
+      const sendScope = Boolean(caps.scopes) && hasScope;
       const result = (includeDiagnostics || sendScope)
         ? await client.prefetch(query, sessionId, {
             includeDiagnostics,
             sendScope,
-            projectId: this.config?.projectId,
-            agentId: this.config?.agentId,
+            projectId,
+            agentId,
           })
         : await client.prefetch(query, sessionId);
       this.lastRecallDiagnostics = result.diagnostics || null;
@@ -343,21 +360,23 @@ export class MemoryAdapter {
     if (!this.handshake?.capabilities?.task_handoff) {
       return { ok: false, reason: "unsupported", handoff: null, block: "" };
     }
+    const { projectId, agentId } = this.#resolveScope();
     return client.getHandoff({
       taskId,
       sessionId,
       parentSessionId,
-      projectId: this.config?.projectId || "",
-      agentId: this.config?.agentId || "",
+      projectId,
+      agentId,
     });
   }
 
   async readSource(sourceId) {
     const client = await this.#ensureClient();
     if (!client) return { ok: false, reason: "unavailable", found: false, text: "" };
+    const { projectId, agentId } = this.#resolveScope();
     const toolArgs = { target: "message", source_id: sourceId };
-    if (this.config?.projectId) toolArgs.project_id = this.config.projectId;
-    if (this.config?.agentId) toolArgs.agent_id = this.config.agentId;
+    if (projectId) toolArgs.project_id = projectId;
+    if (agentId) toolArgs.agent_id = agentId;
     const response = await client.tool("v3_get", toolArgs);
     if (!response.ok) return { ok: false, reason: "failed", found: false, text: "" };
     let found = true;

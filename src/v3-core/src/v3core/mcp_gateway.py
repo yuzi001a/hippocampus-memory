@@ -78,12 +78,13 @@ _ANTI_ECHO_END_RE = re.compile(
     r"<!--\s*/hippocampus:recalled_memory\s*-->",
     re.IGNORECASE,
 )
-_ANTI_ECHO_BLOCK_RE = re.compile(
-    r"<!--\s*hippocampus:recalled_memory\b[^>]*-->[\s\S]*?<!--\s*/hippocampus:recalled_memory\s*-->",
+_ANTI_ECHO_MARKER_RE = re.compile(
+    r"(?P<begin><!--\s*hippocampus:recalled_memory\b[^>]*-->)"
+    r"|(?P<end><!--\s*/hippocampus:recalled_memory\s*-->)",
     re.IGNORECASE,
 )
 _ANTI_ECHO_HEADER_RE = re.compile(
-    r"\[Hippocampus Recalled Memory\s*—\s*read-only provenance;[^\]]*\]",
+    r"\[Hippocampus Recalled Memory\s*(?:--|[-\u2013\u2014])\s*read-only provenance;[^\]]*\]",
     re.IGNORECASE,
 )
 
@@ -97,9 +98,25 @@ def _safe_attr_value(raw: str) -> str:
     return re.sub(r"[^A-Za-z0-9._@:/-]+", "_", str(raw or "").strip())
 
 
+def _strip_anti_echo_markers_only(text: str) -> str:
+    cleaned = text
+    while contains_anti_echo_envelope(cleaned):
+        next_cleaned = _ANTI_ECHO_BEGIN_RE.sub("", cleaned)
+        next_cleaned = _ANTI_ECHO_END_RE.sub("", next_cleaned)
+        next_cleaned = _ANTI_ECHO_HEADER_RE.sub("", next_cleaned)
+        if next_cleaned == cleaned:
+            break
+        cleaned = next_cleaned
+    return cleaned
+
+
 def wrap_anti_echo_envelope(text: str, *, identity: "MCPCallerIdentity") -> str:
     """Wrap recalled text in an explicit read-only anti-echo provenance envelope."""
     body = str(text or "").strip()
+    if not body:
+        return ""
+    body = _strip_anti_echo_markers_only(body)
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
     if not body:
         return ""
     begin = (
@@ -131,10 +148,47 @@ def strip_anti_echo_envelopes(text: str) -> tuple[str, bool]:
     had = contains_anti_echo_envelope(raw)
     if not had:
         return raw, False
-    cleaned = _ANTI_ECHO_BLOCK_RE.sub("", raw)
-    cleaned = _ANTI_ECHO_BEGIN_RE.sub("", cleaned)
-    cleaned = _ANTI_ECHO_END_RE.sub("", cleaned)
-    cleaned = _ANTI_ECHO_HEADER_RE.sub("", cleaned)
+
+    removed_spans: list[tuple[int, int]] = []
+    open_begins: list[tuple[int, int]] = []
+    last_closed_idx: int | None = None
+
+    for m in _ANTI_ECHO_MARKER_RE.finditer(raw):
+        start, end = m.span()
+        if m.group("begin") is not None:
+            open_begins.append((start, end))
+            last_closed_idx = None
+        else:
+            if open_begins:
+                b_start, _ = open_begins.pop()
+                while removed_spans and removed_spans[-1][0] >= b_start:
+                    removed_spans.pop()
+                removed_spans.append((b_start, end))
+                last_closed_idx = len(removed_spans) - 1 if not open_begins else None
+            elif last_closed_idx is not None:
+                prev_start, _ = removed_spans[last_closed_idx]
+                removed_spans[last_closed_idx] = (prev_start, end)
+            else:
+                removed_spans.append((start, end))
+
+    for b_start, b_end in open_begins:
+        removed_spans.append((b_start, b_end))
+
+    if removed_spans:
+        parts: list[str] = []
+        cursor = 0
+        for s_start, s_end in sorted(removed_spans):
+            if s_start > cursor:
+                parts.append(raw[cursor:s_start])
+            if s_end > cursor:
+                cursor = s_end
+        if cursor < len(raw):
+            parts.append(raw[cursor:])
+        cleaned = "".join(parts)
+    else:
+        cleaned = raw
+
+    cleaned = _strip_anti_echo_markers_only(cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned, True
 
@@ -823,7 +877,14 @@ class MCPGateway:
             if not isinstance(tags, list) or any(not isinstance(t, str) or not t.strip() for t in tags):
                 return _json_err(ERR_INVALID_REQUEST, "tags must be a list of non-empty strings", durable=False)
 
-        if contains_anti_echo_envelope(ttl) or contains_anti_echo_envelope(body):
+        why_str = str(why or "").strip()
+        if (
+            contains_anti_echo_envelope(cat)
+            or contains_anti_echo_envelope(ttl)
+            or contains_anti_echo_envelope(body)
+            or contains_anti_echo_envelope(why_str)
+            or any(contains_anti_echo_envelope(t) for t in (tags or []))
+        ):
             return _json_err(
                 ERR_ECHO_RECAPTURE_REJECTED,
                 "refusing to store text containing a Hippocampus recalled-memory anti-echo envelope",
@@ -978,6 +1039,8 @@ class MCPGateway:
         if (
             (replacement_content and contains_anti_echo_envelope(replacement_content))
             or (replacement_title and contains_anti_echo_envelope(replacement_title))
+            or (correction_reason and contains_anti_echo_envelope(correction_reason))
+            or any(contains_anti_echo_envelope(t) for t in (replacement_tags or []))
         ):
             return _json_err(
                 ERR_ECHO_RECAPTURE_REJECTED,
@@ -1170,6 +1233,8 @@ class MCPGateway:
             clean_completed = _clean_list(completed_steps)
             clean_open = _clean_list(open_questions)
             clean_next = _clean_list(next_steps)
+            clean_entities = _clean_list(active_entities)
+            clean_evidence = _clean_list(evidence_refs)
 
             remaining_nonempty = bool(
                 clean_goal
@@ -1178,6 +1243,8 @@ class MCPGateway:
                 or clean_completed
                 or clean_open
                 or clean_next
+                or clean_entities
+                or clean_evidence
             )
             if had_any_echo and provided_text_count > 0 and not remaining_nonempty:
                 return _json_err(
@@ -1204,8 +1271,8 @@ class MCPGateway:
                     completed_steps=clean_completed,
                     open_questions=clean_open,
                     next_steps=clean_next,
-                    active_entities=list(active_entities or []),
-                    evidence_refs=list(evidence_refs or []),
+                    active_entities=clean_entities,
+                    evidence_refs=clean_evidence,
                 )
             except Exception as exc:
                 return _json_err(ERR_INTERNAL, f"checkpoint save failed: {_safe_err(exc)}")
