@@ -29,8 +29,6 @@ jobs:
     name: packaging-smoke (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 30
-    env:
-      UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
     steps:
       - name: checkout
         uses: actions/checkout@v4
@@ -57,6 +55,8 @@ jobs:
             packaging-smoke-uv-${{ runner.os }}-py3.11-
 
       - name: build-wheels-and-install-smoke
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
         run: |
           set -euo pipefail
           rm -rf /tmp/hippo-dist /tmp/hippo-venv
