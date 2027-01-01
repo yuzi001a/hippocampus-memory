@@ -11,7 +11,7 @@ const TEXT_ONLY_NOTE = "[hippocampus memory — recalled context, not a new user
 const MAX_SEEN = 10000;
 const MAX_SESSIONS = 256;
 const DEFAULT_HANDSHAKE_RETRY_MS = 5000;
-const PERMANENT_REJECT_STATUSES = new Set([400, 403, 409]);
+const PERMANENT_REJECT_STATUSES = new Set([400, 409]);
 
 // Only these two roles are recordable; custom/system/toolResult entries and
 // compaction/branch summaries are structurally not messages we own.
@@ -261,6 +261,11 @@ export class MemoryAdapter {
         if (!this.seen.has(key)) {
           const ack = await client.sendEvent(event);
           if (!ack.ok) {
+            if (ack.httpStatus === 403) {
+              this.#warnThrottled("scope-conflict", "hippocampus: event rejected due to scope conflict; paused");
+              this.#tripBackoff();
+              return;
+            }
             if (PERMANENT_REJECT_STATUSES.has(ack.httpStatus)) {
               this.#warnThrottled("permanent-reject", "hippocampus: event rejected by memory backend; skipped");
               this.#rememberCursor(sessionId, i + 1, event.event_id);
