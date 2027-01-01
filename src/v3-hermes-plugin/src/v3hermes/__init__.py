@@ -562,42 +562,33 @@ class V3HermesProvider(MemoryProvider):
             return '{"success": false, "error": "V3Core 未初始化"}'
         cur_sid = str(kw.get("session_id") or getattr(self, "_current_session_id", "") or "").strip()
         try:
-            from v3core.memory_scope import ReadContext, resolve_scoped_write_scope
+            from v3core.memory_scope import ScopeEnforcementError, enforce_tool_scope
 
-            configured = ReadContext.from_config(getattr(core, "config", None), session_id=cur_sid)
-            if (configured.project_id or configured.agent_id) and name in (
-                "v3_store", "v3_add", "hm_write", "v3_search", "v3_get", "v3_update", "v3_topic_correct", "v3_delete"
-            ):
-                req_proj = str(args.get("project_id") or "").strip()
-                req_agent = str(args.get("agent_id") or "").strip()
-                req_scope = str(args.get("scope") or "").strip().lower()
-                scope_err = ""
-                eff_scope = ""
-                if name in ("v3_store", "v3_add", "hm_write"):
-                    eff_scope, scope_err = resolve_scoped_write_scope(
-                        getattr(core, "config", None),
-                        configured,
-                        req_scope,
-                        session_id=cur_sid,
-                    )
-                if ((req_proj and req_proj != configured.project_id)
-                        or (req_agent and req_agent != configured.agent_id)
-                        or scope_err):
-                    return json.dumps({
-                        "success": False,
-                        "durable": False,
-                        "status": "DURABLE_FAILED",
-                        "error": "SCOPE_OWNERSHIP_CONFLICT",
-                    })
-                args = dict(args)
-                if configured.project_id and "project_id" not in args:
-                    args["project_id"] = configured.project_id
-                if configured.agent_id and "agent_id" not in args:
-                    args["agent_id"] = configured.agent_id
-                if eff_scope and not req_scope:
-                    args["scope"] = eff_scope
-        except Exception:
-            pass
+            args = enforce_tool_scope(
+                getattr(core, "config", None),
+                name,
+                args,
+                session_id=cur_sid,
+            )
+        except ScopeEnforcementError as exc:
+            return json.dumps(exc.to_tool_payload(), ensure_ascii=False)
+        except Exception as exc:
+            logger.warning(
+                "handle_tool_call scope validation failed (tool=%s): %s",
+                name,
+                _safe_err(exc),
+            )
+            return json.dumps(
+                {
+                    "success": False,
+                    "durable": False,
+                    "status": "DURABLE_FAILED",
+                    "error": "SCOPE_VALIDATION_FAILED",
+                    "error_code": "SCOPE_VALIDATION_FAILED",
+                    "message": "scope validation failed",
+                },
+                ensure_ascii=False,
+            )
         if name in ("v3_store", "v3_add", "hm_write") and str(args.get("scope") or "").strip().lower() == "session":
             # Host identity wins over tool input and potentially stale shared Core state.
             claimed = str(args.get("session_id") or "").strip()
@@ -621,13 +612,13 @@ class V3HermesProvider(MemoryProvider):
                 from v3core.prefetch import host_prefetch
                 return host_prefetch(core, args, session_id=cur_sid)
             except Exception as e:
-                from v3core import _safe_err; return json.dumps({"success": False, "error": _safe_err(e)})
+                return json.dumps({"success": False, "error": _safe_err(e)})
         if name == 'v3_get_message_context':
             try:
                 result = core.get_message_context(args.get('source_id', ''))
                 return result
             except Exception as e:
-                from v3core import _safe_err; return json.dumps({"success": False, "error": _safe_err(e)})
+                return json.dumps({"success": False, "error": _safe_err(e)})
         # 其余工具也必须复用当前 Runtime-backed Core/Pool；不能让
         # handler 内部再无参构造 V3Core 或重新 resolve 生产配置。
         return _handle_tool(

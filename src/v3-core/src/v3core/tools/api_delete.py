@@ -177,7 +177,6 @@ def handle_v3_delete(args: dict, **kw) -> str:
         active_sid = str(
             kw.get("session_id")
             or (getattr(core, "_active_session_id", "") if core is not None else "")
-            or args.get("session_id")
             or ""
         ).strip()
         configured = ReadContext.from_config(cfg, session_id=active_sid)

@@ -295,7 +295,7 @@ def test_can_mutate_fail_closed_matrix():
     assert can_mutate(MemoryScope(scope="agent", agent_id="ag-a"), agent_only) == (True, "")
     assert can_mutate(MemoryScope(scope="agent", agent_id="ag-a"), full_a) == (True, "")
 
-    # Session scope requires exact matching session_id
+    # Session scope requires exact matching session_id (plus matching project_id/agent_id when present)
     assert can_mutate(MemoryScope(scope="session", session_id="s-1"), full_b) == (
         False, ERR_SCOPE_OWNERSHIP_CONFLICT
     )
@@ -303,6 +303,17 @@ def test_can_mutate_fail_closed_matrix():
         False, ERR_SCOPE_OWNERSHIP_CONFLICT
     )
     assert can_mutate(MemoryScope(scope="session", session_id="s-1"), full_a) == (True, "")
+    sess_bound = MemoryScope(scope="session", session_id="s-1", project_id="proj-a", agent_id="ag-a")
+    assert can_mutate(sess_bound, ReadContext(project_id="proj-b", agent_id="ag-a", session_id="s-1")) == (
+        False, ERR_SCOPE_OWNERSHIP_CONFLICT
+    )
+    assert can_mutate(sess_bound, ReadContext(project_id="proj-a", agent_id="ag-b", session_id="s-1")) == (
+        False, ERR_SCOPE_OWNERSHIP_CONFLICT
+    )
+    assert can_mutate(sess_bound, ReadContext(agent_id="ag-a", session_id="s-1")) == (
+        False, ERR_SCOPE_OWNERSHIP_CONFLICT
+    )
+    assert can_mutate(sess_bound, full_a) == (True, "")
 
     # Global, missing, or unknown scope rejected for non-unrestricted scoped actors
     for bad_scope in (
@@ -559,4 +570,37 @@ def test_handle_v3_delete_and_v3_update_correct_propagate_read_context(tmp_path:
     )
     assert ok_legacy["success"] is True and ok_legacy["mode"] == "archived"
     assert unscoped_pool.updates == 1
+
+    # Untrusted args["session_id"] must NEVER spoof session ownership when core has no active session
+    victim_sess_pool = _Pool({"scope": "session", "session_id": "s-victim"})
+    stateless_core = _make_core(victim_sess_pool, scoped_cfg, sid="")
+    spoof_del = json.loads(
+        handle_v3_delete(
+            {"source_id": "mem_target", "yes": True, "session_id": "s-victim"},
+            core=stateless_core,
+            effective_config=scoped_cfg,
+            pool=victim_sess_pool,
+        )
+    )
+    assert spoof_del["success"] is False
+    assert spoof_del["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+    assert victim_sess_pool.updates == 0
+
+    spoof_corr = json.loads(
+        handle_v3_update(
+            {
+                "action": "correct",
+                "memory_id": "mem_target",
+                "replacement_content": "hijacked",
+                "session_id": "s-victim",
+            },
+            core=stateless_core,
+            effective_config=scoped_cfg,
+            pool=victim_sess_pool,
+            runtime_context=True,
+        )
+    )
+    assert spoof_corr["success"] is False
+    assert spoof_corr["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+    assert victim_sess_pool.updates == 0
 

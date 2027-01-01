@@ -210,6 +210,28 @@ def verify_revision_proposal(
             utterances[0],
         )
 
+    # 2b. Source-vs-target scope isolation (fail-closed on mismatch or malformed scope).
+    if proposal.target_scope is not None and matched_utt is not None and matched_utt.scope is not None:
+        try:
+            src_owner = matched_utt.scope.owner_key()
+            dst_owner = proposal.target_scope.owner_key()
+        except ValueError:
+            return RevisionVerdict(
+                allowed=False,
+                outcome="reject",
+                reason_code="SCOPE_OWNERSHIP_CONFLICT",
+                verified_quote=verified_quote,
+                authorized=False,
+            )
+        if src_owner != dst_owner:
+            return RevisionVerdict(
+                allowed=False,
+                outcome="reject",
+                reason_code="SCOPE_OWNERSHIP_CONFLICT",
+                verified_quote=verified_quote,
+                authorized=False,
+            )
+
     # 3. Same-event retry or assistant-only echo -> link experience, no independent vote.
     existing_qa_ids = {
         int(qid)
@@ -250,6 +272,16 @@ def verify_revision_proposal(
             outcome="keep_context_or_candidate",
             reason_code="TENTATIVE_OR_EXCEPTION_PRESERVED",
             verified_quote=verified_quote,
+            authorized=True,
+        )
+
+    # 4b. Fail closed: any mutating or conflict outcome requires a non-empty verified quote.
+    if not verified_quote:
+        return RevisionVerdict(
+            allowed=False,
+            outcome="reject",
+            reason_code="QUOTE_ROLE_UNVERIFIED",
+            verified_quote=False,
             authorized=True,
         )
 
