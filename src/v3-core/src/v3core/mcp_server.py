@@ -124,7 +124,9 @@ def _build_mcp_server(core, *, identity=None, legacy_tools: bool = False):
       memory_recall / memory_remember / memory_correct /
       memory_checkpoint / memory_handoff / memory_timeline / memory_status.
     `legacy_tools=True` 保留旧版 13 工具 union 参数面以兼容既有客户端,
-    但在 `read_only` 权限等级下拒绝启动 (fail-closed).
+    但仅在显式 unscoped full 模式下允许启动 (`identity.is_unscoped == True`,
+    即 `--tier full --allow-unscoped` 且无 pinned `project_id`/`agent_id`),
+    否则 fail-closed 拒绝启动.
 
     返回 (mcp_server, tool_names) 二元组.
     """
@@ -150,8 +152,12 @@ def _build_mcp_server(core, *, identity=None, legacy_tools: bool = False):
             registered.append(name)
         return mcp, registered
 
-    if identity is not None and getattr(identity, "permission_tier", "") == "read_only":
-        raise ValueError("legacy_tools=True is forbidden when permission_tier='read_only'")
+    if identity is None or not bool(getattr(identity, "is_unscoped", False)):
+        raise ValueError(
+            "legacy_tools=True is forbidden outside explicit unscoped full mode: "
+            "--legacy-tools requires --tier full --allow-unscoped on an unscoped profile "
+            "(no pinned project_id or agent_id). Use the default 7 focused scoped MCP tools instead."
+        )
 
     from .serve import _dispatch_tool
 
@@ -226,6 +232,13 @@ def run_mcp(
     # 3. 注册工具
     try:
         mcp, tool_names = _build_mcp_server(core, identity=identity, legacy_tools=legacy_tools)
+    except ValueError as e:
+        logger.error("构建 MCP server 校验失败: %s", _safe_err(e))
+        try:
+            core.shutdown()
+        except Exception:
+            pass
+        sys.exit(2)
     except Exception as e:
         logger.error("构建 MCP server 失败: %s\n%s", _safe_err(e), traceback.format_exc())
         try:
@@ -234,16 +247,29 @@ def run_mcp(
             pass
         sys.exit(1)
 
-    logger.info(
-        "MCP server 已注册 %d 个工具 (%s): body_id=%s tier=%s scope_mode=%s project_id=%s tools=%s",
-        len(tool_names),
-        "legacy" if legacy_tools else "focused",
-        identity.body_id,
-        identity.permission_tier,
-        "unscoped" if identity.is_unscoped else "scoped",
-        identity.project_id or "-",
-        ", ".join(tool_names),
-    )
+    if legacy_tools:
+        logger.info(
+            "MCP server 已注册 %d 个工具 (mode=legacy_unscoped): body_id=%s tier=%s scope_mode=unscoped project_id=- tools=%s",
+            len(tool_names),
+            identity.body_id,
+            identity.permission_tier,
+            ", ".join(tool_names),
+        )
+        logger.warning(
+            "MCP server running in mode=legacy_unscoped: gateway scope isolation, "
+            "permission tier enforcement, and anti-echo guards are INACTIVE for the 13 legacy v3_* tools. "
+            "Remove --legacy-tools to use the 7 focused scoped MCP tools."
+        )
+    else:
+        logger.info(
+            "MCP server 已注册 %d 个工具 (mode=focused): body_id=%s tier=%s scope_mode=%s project_id=%s tools=%s",
+            len(tool_names),
+            identity.body_id,
+            identity.permission_tier,
+            "unscoped" if identity.is_unscoped else "scoped",
+            identity.project_id or "-",
+            ", ".join(tool_names),
+        )
     # B01: stdio 面与 HTTP 面共用同一 capability 真值（get_bridge_capabilities）
     try:
         from .bridge_contract import get_bridge_capabilities

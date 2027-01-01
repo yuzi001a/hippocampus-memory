@@ -56,6 +56,8 @@ DEFAULT_MCP_HTTP_HOST: str = "127.0.0.1"
 DEFAULT_MCP_HTTP_PORT: int = 39091
 MAX_HTTP_BODY_BYTES: int = 4 * 1024 * 1024
 MAX_HTTP_SESSIONS: int = 256
+MAX_HTTP_SESSIONS_PER_TOKEN: int = 32
+MAX_JSONRPC_BATCH_SIZE: int = 32
 SESSION_IDLE_TTL_S: float = 6 * 3600.0
 
 _READ_ONLY_DISABLED_TOOLS: frozenset[str] = frozenset({
@@ -74,23 +76,46 @@ def _hash_secret(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _is_valid_port(port_str: str) -> bool:
+    if not port_str or not port_str.isascii() or not port_str.isdigit():
+        return False
+    port = int(port_str)
+    return 1 <= port <= 65535
+
+
 def _extract_host_name(host_header: str) -> str:
     raw = str(host_header or "").strip().lower()
     if not raw:
         return ""
     if raw.startswith("["):
         end = raw.find("]")
-        return raw[: end + 1] if end != -1 else raw
-    if ":" in raw:
-        return raw.rsplit(":", 1)[0]
-    return raw
+        if end == -1:
+            return ""
+        host = raw[: end + 1]
+        suffix = raw[end + 1 :]
+        if not suffix:
+            return host
+        if suffix.startswith(":") and _is_valid_port(suffix[1:]):
+            return host
+        return ""
+    if "]" in raw:
+        return ""
+    colon_count = raw.count(":")
+    if colon_count == 0:
+        return raw
+    if colon_count == 1:
+        host, port_str = raw.split(":", 1)
+        if host and _is_valid_port(port_str):
+            return host
+        return ""
+    return ""
 
 
 def _is_allowed_host(host_header: str, bind_host: str) -> bool:
     if str(bind_host or "").strip().lower() not in _LOOPBACK_HOSTS:
         return True
     if not str(host_header or "").strip():
-        return True
+        return False
     return _extract_host_name(host_header) in _LOOPBACK_HOSTS
 
 
@@ -102,18 +127,45 @@ def _is_allowed_origin(origin_header: str, allowed_origins: Sequence[str] = ()) 
     return origin in allowset
 
 
+def _get_header_values(headers: Any, name: str) -> list[str]:
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = get_all(name)
+        return [str(v) for v in values if v is not None] if values else []
+    if isinstance(headers, Mapping):
+        target = name.lower()
+        found: list[str] = []
+        for k, v in headers.items():
+            if str(k).lower() == target and v is not None:
+                if isinstance(v, (list, tuple)):
+                    found.extend(str(item) for item in v if item is not None)
+                else:
+                    found.append(str(v))
+        return found
+    get_one = getattr(headers, "get", None)
+    if callable(get_one):
+        val = get_one(name)
+        return [str(val)] if val is not None else []
+    return []
+
+
 def _check_header_identity_conflicts(headers: Any, identity: MCPCallerIdentity) -> str:
     if headers is None:
         return ""
-    hdr_proj = str(headers.get("X-Hippocampus-Project") or "").strip()
-    if hdr_proj and hdr_proj != identity.project_id:
-        return f"X-Hippocampus-Project={hdr_proj!r} conflicts with token project_id"
-    hdr_harness = str(headers.get("X-Hippocampus-Harness") or "").strip().lower()
-    if hdr_harness and hdr_harness != identity.harness:
-        return f"X-Hippocampus-Harness={hdr_harness!r} conflicts with token harness"
-    hdr_agent = str(headers.get("X-Hippocampus-Agent") or "").strip()
-    if hdr_agent and hdr_agent != identity.effective_agent_id:
-        return f"X-Hippocampus-Agent={hdr_agent!r} conflicts with token agent_id"
+    for raw_proj in _get_header_values(headers, "X-Hippocampus-Project"):
+        hdr_proj = raw_proj.strip()
+        if hdr_proj and hdr_proj != identity.project_id:
+            return f"X-Hippocampus-Project={hdr_proj!r} conflicts with token project_id"
+    for raw_harness in _get_header_values(headers, "X-Hippocampus-Harness"):
+        hdr_harness = raw_harness.strip().lower()
+        if hdr_harness and hdr_harness != identity.harness:
+            return f"X-Hippocampus-Harness={hdr_harness!r} conflicts with token harness"
+    for raw_agent in _get_header_values(headers, "X-Hippocampus-Agent"):
+        hdr_agent = raw_agent.strip()
+        if hdr_agent and hdr_agent != identity.effective_agent_id:
+            return f"X-Hippocampus-Agent={hdr_agent!r} conflicts with token agent_id"
     return ""
 
 
@@ -310,9 +362,6 @@ class MCPStreamableHTTPDispatcher:
         ]
         for sid in expired:
             self._sessions.pop(sid, None)
-        while len(self._sessions) >= MAX_HTTP_SESSIONS:
-            oldest = min(self._sessions.items(), key=lambda kv: float(kv[1].get("last_seen", 0.0)))[0]
-            self._sessions.pop(oldest, None)
 
     def list_tools_for(self, identity: MCPCallerIdentity) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = []
@@ -382,6 +431,23 @@ class MCPStreamableHTTPDispatcher:
             now = time.monotonic()
             with self._lock:
                 self._prune_expired_locked(now)
+                per_token_cap = max(1, min(MAX_HTTP_SESSIONS_PER_TOKEN, MAX_HTTP_SESSIONS))
+                token_sessions = [
+                    (sid, meta)
+                    for sid, meta in self._sessions.items()
+                    if meta.get("token_id") == entry.token_id
+                ]
+                while len(token_sessions) >= per_token_cap:
+                    oldest_sid, _ = min(
+                        token_sessions,
+                        key=lambda kv: float(kv[1].get("last_seen", 0.0)),
+                    )
+                    self._sessions.pop(oldest_sid, None)
+                    token_sessions = [
+                        (sid, meta) for sid, meta in token_sessions if sid != oldest_sid
+                    ]
+                if len(self._sessions) >= MAX_HTTP_SESSIONS:
+                    return 503, {"ok": False, "error": "maximum active HTTP sessions reached"}
                 self._sessions[new_sid] = {
                     "token_id": entry.token_id,
                     "protocol_version": neg_ver,
@@ -461,6 +527,27 @@ class MCPStreamableHTTPDispatcher:
         if isinstance(payload, list):
             if not payload:
                 return 400, _jsonrpc_error(None, -32600, "Invalid Request: empty batch"), out_headers
+            if len(payload) > MAX_JSONRPC_BATCH_SIZE:
+                return (
+                    400,
+                    _jsonrpc_error(
+                        None,
+                        -32600,
+                        f"Invalid Request: batch size exceeds limit ({MAX_JSONRPC_BATCH_SIZE})",
+                    ),
+                    out_headers,
+                )
+            for item in payload:
+                if isinstance(item, Mapping) and str(item.get("method") or "").strip() == "initialize":
+                    return (
+                        400,
+                        _jsonrpc_error(
+                            item.get("id"),
+                            -32600,
+                            "Invalid Request: initialize is not allowed in batch",
+                        ),
+                        out_headers,
+                    )
             responses: list[dict[str, Any]] = []
             for item in payload:
                 status, resp = self._handle_one(
@@ -537,7 +624,15 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _authenticate(self) -> MCPTokenEntry | None:
-        auth = str(self.headers.get("Authorization") or "").strip()
+        auth_values = _get_header_values(self.headers, "Authorization")
+        if len(auth_values) > 1:
+            self._send_json(
+                401,
+                {"ok": False, "error": "duplicate Authorization header"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return None
+        auth = str(auth_values[0] if auth_values else "").strip()
         if not auth.lower().startswith("bearer "):
             self._send_json(
                 401,
@@ -557,12 +652,18 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
         return entry
 
     def _check_transport_guards(self) -> bool:
-        if not _is_allowed_host(self.headers.get("Host") or "", self.bind_host):
+        host_values = _get_header_values(self.headers, "Host")
+        if len(host_values) > 1:
+            self._send_json(403, {"ok": False, "error": "duplicate Host header"})
+            return False
+        host_header = host_values[0] if host_values else ""
+        if not _is_allowed_host(host_header, self.bind_host):
             self._send_json(403, {"ok": False, "error": "disallowed Host header"})
             return False
-        if not _is_allowed_origin(self.headers.get("Origin") or "", self.allowed_origins):
-            self._send_json(403, {"ok": False, "error": "disallowed Origin header"})
-            return False
+        for origin in _get_header_values(self.headers, "Origin"):
+            if not _is_allowed_origin(origin, self.allowed_origins):
+                self._send_json(403, {"ok": False, "error": "disallowed Origin header"})
+                return False
         return True
 
     def do_GET(self) -> None:  # noqa: N802
