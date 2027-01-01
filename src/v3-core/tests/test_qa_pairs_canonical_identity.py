@@ -463,30 +463,38 @@ def test_derived_invalidation_sql_matches_canonical_with_legacy_fallback():
 # ── 4. Real PostgreSQL 16 integration tests ────────────────────────────────
 
 
-def _real_pg_connect(dsn: str):
+def _resolve_real_pg_connect():
+    try:
+        from psycopg2._psycopg import connect as _c_connect  # type: ignore
+
+        return _c_connect
+    except ImportError:
+        pass
+    try:
+        from psycopg2._psycopg import _connect as _c_connect  # type: ignore
+
+        return _c_connect
+    except ImportError:
+        pass
     import psycopg2
 
-    conn_fn = psycopg2.connect
-    if getattr(conn_fn, "__name__", "") == "_blocked":
-        try:
-            from psycopg2._psycopg import connect as _c_connect  # type: ignore
-            return _c_connect(dsn)
-        except ImportError:
-            from psycopg2._psycopg import _connect as _c_connect  # type: ignore
-            return _c_connect(dsn)
-    return conn_fn(dsn)
+    return psycopg2.connect
+
+
+_REAL_PG_CONNECT = _resolve_real_pg_connect()
+
+
+def _real_pg_connect(dsn: str):
+    return _REAL_PG_CONNECT(dsn)
 
 
 @pytest.fixture()
-def pg_canonical_env(monkeypatch):
+def pg_canonical_env():
     dsn, _parsed = require_pg_test_dsn(
         "HIPPOCAMPUS_CI_PG_DSN",
         allow_module_level=False,
         skip_context="canonical qa_pairs PostgreSQL 16 integration test",
     )
-    import psycopg2
-
-    monkeypatch.setattr(psycopg2, "connect", lambda *a, **kw: _real_pg_connect(dsn))
     conn = _real_pg_connect(dsn)
     conn.autocommit = False
     tag = f"qacanon_{uuid.uuid4().hex[:10]}"
@@ -834,20 +842,22 @@ def test_pg16_invalidation_and_evidence_resolver_ok_and_legacy_ambiguous(pg_cano
         )
     conn.commit()
 
+    qa_ids_ok, code_ok = di.resolve_source_qa_ids(
+        core._pg, {"source_conversation_stream_id": str(stream_ok_id)}
+    )
+    assert code_ok == di.RESOLVE_OK
+    assert len(qa_ids_ok) == 1
+
+    qa_ids_amb, code_amb = di.resolve_source_qa_ids(
+        core._pg, {"source_conversation_stream_id": str(stream_leg_id)}
+    )
+    assert code_amb == di.SOURCE_AMBIGUOUS
+    assert qa_ids_amb == []
+
     with conn.cursor() as cur:
-        qa_ids_ok, code_ok = di.resolve_source_qa_ids(
-            cur, {"source_conversation_stream_id": str(stream_ok_id)}
+        res_ok, res_amb = er.resolve_batch(
+            cur, [("explicit_memory", mem_ok), ("explicit_memory", mem_amb)]
         )
-        assert code_ok == di.RESOLVE_OK
-        assert len(qa_ids_ok) == 1
-
-        qa_ids_amb, code_amb = di.resolve_source_qa_ids(
-            cur, {"source_conversation_stream_id": str(stream_leg_id)}
-        )
-        assert code_amb == di.SOURCE_AMBIGUOUS
-        assert qa_ids_amb == []
-
-        res_ok, res_amb = er.resolve_batch(cur, [mem_ok, mem_amb])
         assert res_ok.source_status == er.RESOLVE_OK
         assert len(res_ok.sources) == 1
         assert res_ok.sources[0].stream_id == stream_ok_id
