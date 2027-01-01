@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .derived_suppression import DERIVED_KIND_TOPIC, read_suppression
-from .memory_scope import MemoryScope, ReadContext, is_visible, limits_recall
+from .memory_scope import VALID_SCOPES, MemoryScope, ReadContext, is_visible, limits_recall
 from .revision_guard import filter_stale_checkpoint
 from .session_checkpoint import SessionCheckpoint, load_latest_checkpoint
 from .task_events import TaskEventError, TaskEventStore, TaskState
@@ -88,6 +88,20 @@ def _is_item_visible(
     agent_id: str = "",
     session_id: str = "",
 ) -> bool:
+    if reader is None:
+        s = str(scope or "").strip().lower()
+        proj = str(project_id or "").strip()
+        ag = str(agent_id or "").strip()
+        sess = str(session_id or "").strip()
+        if not s and not proj and not ag and not sess:
+            return True
+        ms = _norm_scope_for(
+            scope=scope,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+        )
+        return ms is not None and ms.scope == "global"
     if not limits_recall(reader):
         return True
     ms = _norm_scope_for(
@@ -582,7 +596,59 @@ def assemble_task_handoff(
     )
 
 
-def _load_scoped_explicit_evidence(pg: Any) -> list[HandoffEvidence]:
+def _explicit_evidence_scope_sql(
+    reader: ReadContext | None,
+    *,
+    alias: str = "",
+) -> tuple[str, tuple[Any, ...]]:
+    """Build parameterized SQL scope predicate for ``public.explicit_memories``."""
+    col = f"{alias}.provenance" if alias else "provenance"
+    raw_scope = f"NULLIF(LOWER(BTRIM(COALESCE({col}->>'scope', ''))), '')"
+    proj_col = f"NULLIF(BTRIM(COALESCE({col}->>'project_id', '')), '')"
+    ag_col = f"NULLIF(BTRIM(COALESCE({col}->>'agent_id', '')), '')"
+    sess_col = f"NULLIF(BTRIM(COALESCE({col}->>'session_id', '')), '')"
+    eff_scope = (
+        f"COALESCE({raw_scope}, "
+        f"CASE WHEN {proj_col} IS NOT NULL THEN 'project' "
+        f"WHEN {ag_col} IS NOT NULL THEN 'agent' "
+        f"WHEN {sess_col} IS NOT NULL THEN 'session' "
+        f"ELSE NULL END)"
+    )
+
+    if reader is None:
+        return f"({eff_scope} IS NULL OR {eff_scope} = 'global')", ()
+
+    allowed = set(reader.include_scopes) if reader.include_scopes is not None else set(VALID_SCOPES)
+    if reader.unrestricted:
+        if reader.include_scopes is None:
+            return "TRUE", ()
+        if not allowed:
+            return "FALSE", ()
+        return f"{eff_scope} = ANY(%s::text[])", (sorted(allowed),)
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if "global" in allowed:
+        clauses.append(f"{eff_scope} = 'global'")
+    if "project" in allowed and reader.project_id:
+        clauses.append(f"({eff_scope} = 'project' AND {proj_col} = %s)")
+        params.append(reader.project_id)
+    if "agent" in allowed and reader.agent_id:
+        clauses.append(f"({eff_scope} = 'agent' AND {ag_col} = %s)")
+        params.append(reader.agent_id)
+    if "session" in allowed and reader.session_id:
+        clauses.append(f"({eff_scope} = 'session' AND {sess_col} = %s)")
+        params.append(reader.session_id)
+    if not clauses:
+        return "FALSE", ()
+    return "(" + " OR ".join(clauses) + ")", tuple(params)
+
+
+def _load_scoped_explicit_evidence(
+    pg: Any,
+    *,
+    read_context: ReadContext | None = None,
+) -> list[HandoffEvidence]:
     if pg is None or not callable(getattr(pg, "lease", None)):
         return []
     out: list[HandoffEvidence] = []
@@ -598,24 +664,30 @@ def _load_scoped_explicit_evidence(pg: Any) -> list[HandoffEvidence]:
                     return []
                 has_rel = bool(reg[1])
                 if has_rel:
+                    where_sql, where_params = _explicit_evidence_scope_sql(read_context, alias="m")
                     cur.execute(
-                        """
+                        f"""
                         SELECT m.memory_id, m.title, m.content, m.status, m.updated_at, m.provenance,
                                r.relation_type
                           FROM public.explicit_memories m
                           LEFT JOIN public.memory_relations r ON r.from_memory_id = m.memory_id
+                         WHERE {where_sql}
                          ORDER BY m.updated_at DESC
                          LIMIT 50
-                        """
+                        """,
+                        where_params,
                     )
                 else:
+                    where_sql, where_params = _explicit_evidence_scope_sql(read_context, alias="")
                     cur.execute(
-                        """
+                        f"""
                         SELECT memory_id, title, content, status, updated_at, provenance, NULL::text
                           FROM public.explicit_memories
+                         WHERE {where_sql}
                          ORDER BY updated_at DESC
                          LIMIT 50
-                        """
+                        """,
+                        where_params,
                     )
                 for mid, title, content, status, updated_at, prov_raw, rel_type in cur.fetchall() or ():
                     prov = json.loads(prov_raw) if isinstance(prov_raw, str) else dict(prov_raw or {})
@@ -697,7 +769,12 @@ def build_task_handoff_from_store(
         except Exception:
             pass
 
-    evidence = _load_scoped_explicit_evidence(pg)
+    try:
+        evidence = _load_scoped_explicit_evidence(pg, read_context=read_context)
+    except TypeError:
+        if read_context is not None:
+            raise
+        evidence = _load_scoped_explicit_evidence(pg)
     return assemble_task_handoff(
         task_id=task_id,
         task_state=t_state,

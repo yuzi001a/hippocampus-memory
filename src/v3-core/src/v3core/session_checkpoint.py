@@ -526,6 +526,7 @@ def load_latest_checkpoint(
     if include_parent and parent_session_id and str(parent_session_id).strip() not in candidates:
         candidates.append(str(parent_session_id).strip())
     proj = str(project_id or "").strip()
+    ag = str(agent_id or "").strip()
 
     if pg is not None:
         try:
@@ -534,34 +535,47 @@ def load_latest_checkpoint(
                     with conn.cursor() as cur:
                         if _has_pg_checkpoint_table(cur):
                             has_scope = _has_pg_checkpoint_scope_cols(cur)
-                            cols = (
-                                "checkpoint_id, session_id, parent_session_id, host, trigger, "
-                                "goal, summary, decisions, completed_steps, open_questions, "
-                                "next_steps, active_entities, evidence_refs, "
-                                "turn_count, message_count, created_at"
-                                + (", agent_id, project_id, scope" if has_scope else "")
-                            )
-                            for sid in candidates:
-                                if not sid:
-                                    continue
-                                cur.execute(
-                                    f"SELECT {cols} FROM public.session_checkpoints "
-                                    "WHERE session_id = %s ORDER BY created_at DESC LIMIT 1",
-                                    (sid,),
+                            if not has_scope and (proj or ag):
+                                # Fail closed: legacy table without scope columns cannot satisfy scoped lookup.
+                                pass
+                            else:
+                                cols = (
+                                    "checkpoint_id, session_id, parent_session_id, host, trigger, "
+                                    "goal, summary, decisions, completed_steps, open_questions, "
+                                    "next_steps, active_entities, evidence_refs, "
+                                    "turn_count, message_count, created_at"
+                                    + (", agent_id, project_id, scope" if has_scope else "")
                                 )
-                                row = cur.fetchone()
-                                if row is not None:
-                                    return _row_to_checkpoint(row)
-                            if has_scope and proj:
-                                cur.execute(
-                                    f"SELECT {cols} FROM public.session_checkpoints "
-                                    "WHERE project_id = %s AND scope = 'project' "
-                                    "ORDER BY created_at DESC LIMIT 1",
-                                    (proj,),
-                                )
-                                row = cur.fetchone()
-                                if row is not None:
-                                    return _row_to_checkpoint(row)
+                                for sid in candidates:
+                                    if not sid:
+                                        continue
+                                    where = ["session_id = %s"]
+                                    params: list[Any] = [sid]
+                                    if has_scope:
+                                        if proj:
+                                            where.append("project_id = %s")
+                                            params.append(proj)
+                                        if ag:
+                                            where.append("agent_id = %s")
+                                            params.append(ag)
+                                    cur.execute(
+                                        f"SELECT {cols} FROM public.session_checkpoints "
+                                        f"WHERE {' AND '.join(where)} ORDER BY created_at DESC LIMIT 1",
+                                        tuple(params),
+                                    )
+                                    row = cur.fetchone()
+                                    if row is not None:
+                                        return _row_to_checkpoint(row)
+                                if has_scope and proj:
+                                    cur.execute(
+                                        f"SELECT {cols} FROM public.session_checkpoints "
+                                        "WHERE project_id = %s AND scope = 'project' "
+                                        "ORDER BY created_at DESC LIMIT 1",
+                                        (proj,),
+                                    )
+                                    row = cur.fetchone()
+                                    if row is not None:
+                                        return _row_to_checkpoint(row)
         except Exception as exc:
             logger.warning("session_checkpoint PG load fallback to local: %s", exc)
 
@@ -571,6 +585,12 @@ def load_latest_checkpoint(
                 if not sid:
                     continue
                 items = _read_local_list(_local_path_for(state_dir, sid))
+                if proj or ag:
+                    items = [
+                        item for item in items
+                        if (not proj or str(item.get("project_id") or "") == proj)
+                        and (not ag or str(item.get("agent_id") or "") == ag)
+                    ]
                 if items:
                     return SessionCheckpoint.from_dict(items[-1])
             if proj:
