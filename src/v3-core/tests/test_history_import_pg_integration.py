@@ -89,13 +89,18 @@ def _cleanup_fixture_rows() -> None:
 
 
 def _make_pool(*, read_only: bool = False) -> PgPool:
+    # Pass default_transaction_read_only=on as a libpq startup option so PG16
+    # sets its GUC reset_val to 'on'; PgPool runs DISCARD ALL on lease release,
+    # which would otherwise reset a session-level SET SESSION CHARACTERISTICS.
+    if read_only:
+        from psycopg2.extensions import make_dsn
+
+        dsn = make_dsn(_TEST_DSN, options="-c default_transaction_read_only=on")
+    else:
+        dsn = _TEST_DSN
+
     def _factory():
-        conn = _REAL_CONNECT(_TEST_DSN)
-        if read_only:
-            with conn.cursor() as cur:
-                cur.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
-            conn.commit()
-        return conn
+        return _REAL_CONNECT(dsn)
 
     return PgPool(_factory, max_connections=4, min_connections=0)
 
