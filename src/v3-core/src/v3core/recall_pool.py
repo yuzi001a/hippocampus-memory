@@ -1,5 +1,6 @@
 """recall_pool v2 - keyword + vector RRF + rerank + noise filter + facts fetch"""
 from __future__ import annotations
+from collections import OrderedDict
 import contextlib
 import contextvars
 from concurrent.futures import ThreadPoolExecutor
@@ -913,6 +914,18 @@ def _resolve_qa_tail_quota(config) -> int:
     return value
 
 
+def _qa_scope_where_clause(
+    cursor,
+    read_context: ReadContext | None = None,
+) -> tuple[str, tuple[Any, ...]]:
+    """Return ``(where_clause, params)`` applying ``qa_scope_sql_filter`` when scope columns exist."""
+    if has_table_scope_columns(cursor, "qa_pairs"):
+        scope_sql, scope_params = qa_scope_sql_filter(read_context)
+        if scope_sql:
+            return f" WHERE {scope_sql}", tuple(scope_params)
+    return "", ()
+
+
 def _qa_snapshot_load(
     pg,
     pool,
@@ -933,11 +946,12 @@ def _qa_snapshot_load(
 
     ``deadline`` (2026-09-04 P1.3.1 deadline-closure): optional
     ``PrefetchDeadline`` (or absolute monotonic float) that bounds the
-    per-row prep loop.  The function checks the bound every
-    ``_QA_SNAPSHOT_PREP_CHECK_EVERY`` rows and raises
-    ``PrefetchDeadlineExceeded`` if the budget is exhausted, so a
-    long prep does not silently overrun the 6.5/8s SLO.  ``PrefetchDeadlineExceeded``
-    is propagated unchanged — never swallowed into ``None``.
+    lock wait and per-row prep loop.  The function checks the bound before
+    waiting on the scope lock and every ``_QA_SNAPSHOT_PREP_CHECK_EVERY``
+    rows, raising ``PrefetchDeadlineExceeded`` if the budget is exhausted,
+    so a long wait or prep does not silently overrun the 6.5/8s SLO.
+    ``PrefetchDeadlineExceeded`` is propagated unchanged — never swallowed
+    into ``None``.
     """
     scope_key = read_context_cache_key(read_context)
     cache = _qa_snapshot_cache_for_pool(
@@ -946,9 +960,27 @@ def _qa_snapshot_load(
     if cache is None:
         return None
     bound = coerce_deadline(deadline)
-    lock = cache.get("lock") or threading.RLock()
-    cache["lock"] = lock
-    with lock:
+    lock = cache.get("lock")
+    if lock is None:
+        lock = threading.RLock()
+        cache["lock"] = lock
+    if bound is not None:
+        bound.check(context="qa_snapshot_load lock")
+        remaining = bound.remaining()
+        if remaining <= 0.0:
+            bound.check(context="qa_snapshot_load lock")
+        if not lock.acquire(timeout=remaining):
+            bound.check(context="qa_snapshot_load lock")
+            raise PrefetchDeadlineExceeded(
+                f"prefetch internal deadline exceeded waiting for qa_snapshot lock "
+                f"(remaining={bound.remaining():.3f}s, budget={bound.budget_s!r}, "
+                f"context=qa_snapshot_load lock)",
+                deadline=bound,
+                context="qa_snapshot_load lock",
+            )
+    else:
+        lock.acquire()
+    try:
         cached_ver = cache.get("version")
         cached_scope = cache.get("scope_key")
         cached_rows = cache.get("rows")
@@ -1107,10 +1139,22 @@ def _qa_snapshot_load(
         cache["scope_key"] = scope_key
         cache["version"] = version
         return cache
+    finally:
+        lock.release()
 
 
-def warm_qa_snapshot(pg, config, *, deadline=None) -> bool:
+def warm_qa_snapshot(
+    pg,
+    config,
+    *,
+    deadline=None,
+    read_context: ReadContext | None = None,
+) -> bool:
     """Pre-load the versioned QA snapshot cache for long-query keyword recall.
+
+    When ``read_context`` is supplied, computes the scoped version tuple and
+    populates only the matching scope slot in the per-scope LRU map without
+    evicting warm entries for unrelated scopes.
 
     Fail-open on missing pool/DB errors; propagates ``PrefetchDeadlineExceeded``.
     """
@@ -1129,7 +1173,12 @@ def warm_qa_snapshot(pg, config, *, deadline=None) -> bool:
             if not conn:
                 return False
             with conn.cursor() as cur:
-                cur.execute("SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs")
+                scope_where, scope_params = _qa_scope_where_clause(cur, read_context)
+                ver_sql = f"SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs{scope_where}"
+                if scope_params:
+                    cur.execute(ver_sql, scope_params)
+                else:
+                    cur.execute(ver_sql)
                 row = cur.fetchone() or (0, 0)
                 total = int(row[0] or 0)
                 max_id = int(row[1] or 0) if len(row) > 1 else 0
@@ -1141,6 +1190,7 @@ def warm_qa_snapshot(pg, config, *, deadline=None) -> bool:
                     version,
                     config,
                     deadline=bound,
+                    read_context=read_context,
                 )
                 return bool(snap is not None and snap.get("rows") is not None)
     except PrefetchDeadlineExceeded:
@@ -1223,18 +1273,27 @@ _QA_SNAPSHOT_SCAN_CHECK_EVERY = 64
 _QA_SNAPSHOT_AUTOMATON_MIN_TERMS = 32
 
 
+_QA_SNAPSHOT_MAX_SCOPES = 16
+_QA_SNAPSHOT_MAP_INIT_LOCK = threading.Lock()
+
+
 def _qa_snapshot_cache_for_pool(
     pool,
     version,
     *,
     preserve_on_mismatch: bool = False,
     scope_key: Any = None,
+    max_scopes: int | None = None,
 ):
-    """Return a pool-owner-scoped, versioned snapshot cache slot.
+    """Return a pool-owner-scoped, per-scope LRU versioned snapshot cache slot.
 
-    Mirrors _qa_keyword_cache_for_pool: stores on the underlying pool object
-    (transparently unwrapping DeadlinePoolView) so the cache is shared across
-    long-query recall calls but isolated between different pool owners.
+    Stores a bounded ``OrderedDict`` keyed by normalized ``scope_key`` on the
+    underlying pool object (transparently unwrapping ``DeadlinePoolView``) so
+    concurrent/alternating scopes keep isolated warm snapshots without evicting
+    each other. Each scope entry owns its own lock, version tuple, rows, and
+    term cache. Least-recently-used scope entries are evicted once capacity
+    (``max_scopes``, default ``_QA_SNAPSHOT_MAX_SCOPES``) is exceeded.
+
     Returns None if the pool is missing, unwrappable, or lacks writable
     instance attributes (legacy / fake stores).
     """
@@ -1245,37 +1304,64 @@ def _qa_snapshot_cache_for_pool(
         owner = getattr(owner, "_pool", None)
     if owner is None:
         return None
+    norm_scope_key = read_context_cache_key(None) if scope_key is None else scope_key
+    cap = max(1, int(max_scopes if max_scopes is not None else _QA_SNAPSHOT_MAX_SCOPES))
     try:
-        cache = getattr(owner, "_prefetch_qa_snapshot_cache", None)
-        if not isinstance(cache, dict):
-            cache = {
-                "version": None,
-                "scope_key": scope_key,
-                "rows": None,
-                "lock": threading.RLock(),
-                "term_cache": {},
-                "term_cache_lock": threading.Lock(),
-            }
+        lru = getattr(owner, "_prefetch_qa_snapshot_lru", None)
+        lru_lock = getattr(owner, "_prefetch_qa_snapshot_lru_lock", None)
+        if not isinstance(lru, OrderedDict) or lru_lock is None:
+            with _QA_SNAPSHOT_MAP_INIT_LOCK:
+                lru = getattr(owner, "_prefetch_qa_snapshot_lru", None)
+                lru_lock = getattr(owner, "_prefetch_qa_snapshot_lru_lock", None)
+                if not isinstance(lru, OrderedDict):
+                    lru = OrderedDict()
+                    setattr(owner, "_prefetch_qa_snapshot_lru", lru)
+                if lru_lock is None:
+                    lru_lock = threading.Lock()
+                    setattr(owner, "_prefetch_qa_snapshot_lru_lock", lru_lock)
+
+        with lru_lock:
+            cache = lru.get(norm_scope_key)
+            if isinstance(cache, dict):
+                lru.move_to_end(norm_scope_key)
+            else:
+                cache = {
+                    "version": None,
+                    "scope_key": norm_scope_key,
+                    "rows": None,
+                    "lock": threading.RLock(),
+                    "term_cache": {},
+                    "term_cache_lock": threading.Lock(),
+                }
+                lru[norm_scope_key] = cache
+                while len(lru) > cap:
+                    lru.popitem(last=False)
+            if cache.get("lock") is None:
+                cache["lock"] = threading.RLock()
+            if cache.get("term_cache_lock") is None:
+                cache["term_cache_lock"] = threading.Lock()
+            # Keep the most recently accessed slot visible at the legacy
+            # attribute for compatibility with callers/tests inspecting it.
             setattr(owner, "_prefetch_qa_snapshot_cache", cache)
-        if cache.get("lock") is None:
-            cache["lock"] = threading.RLock()
-        if cache.get("term_cache_lock") is None:
-            cache["term_cache_lock"] = threading.Lock()
+
         if not preserve_on_mismatch and (
-            cache.get("version") != version or cache.get("scope_key") != scope_key
+            cache.get("version") != version or cache.get("scope_key") != norm_scope_key
         ):
-            # Invalidate. Do not pre-write rows; the load function fills atomically.
-            cache["version"] = version
-            cache["scope_key"] = scope_key
-            cache["rows"] = None
-            cache["term_cache"] = {}
+            slot_lock = cache["lock"]
+            with slot_lock:
+                if cache.get("version") != version or cache.get("scope_key") != norm_scope_key:
+                    # Invalidate. Do not pre-write rows; the load function fills atomically.
+                    cache["version"] = version
+                    cache["scope_key"] = norm_scope_key
+                    cache["rows"] = None
+                    cache["term_cache"] = {}
         return cache
     except Exception:
         return None
 
 
-def _qa_snapshot_is_warm(pool) -> bool:
-    """Return True when the pool already owns a populated QA snapshot cache."""
+def _qa_snapshot_is_warm(pool, *, scope_key: Any = None) -> bool:
+    """Return True when the pool owns a populated QA snapshot slot for ``scope_key``."""
     if pool is None:
         return False
     owner = pool
@@ -1283,7 +1369,17 @@ def _qa_snapshot_is_warm(pool) -> bool:
         owner = getattr(owner, "_pool", None)
     if owner is None:
         return False
+    norm_scope_key = read_context_cache_key(None) if scope_key is None else scope_key
     try:
+        lru = getattr(owner, "_prefetch_qa_snapshot_lru", None)
+        if isinstance(lru, OrderedDict):
+            lru_lock = getattr(owner, "_prefetch_qa_snapshot_lru_lock", None)
+            if lru_lock is not None:
+                with lru_lock:
+                    slot = lru.get(norm_scope_key)
+            else:
+                slot = lru.get(norm_scope_key)
+            return bool(isinstance(slot, dict) and isinstance(slot.get("rows"), list))
         cache = getattr(owner, "_prefetch_qa_snapshot_cache", None)
         return bool(isinstance(cache, dict) and isinstance(cache.get("rows"), list))
     except Exception:
@@ -3531,7 +3627,9 @@ def _recall_pool_impl(
             # so do not reserve three QA workers for _qa_prefill_parallel_cache
             # when snapshot eligibility is met (preserves the A2 writer slot).
             _qa_snapshot_min_terms = _resolve_qa_snapshot_min_terms(config)
-            _qa_snap_warm = _qa_snapshot_is_warm(_pg_pool)
+            _qa_snap_warm = _qa_snapshot_is_warm(
+                _pg_pool, scope_key=read_context_cache_key(read_context)
+            )
             _snapshot_eligible = (
                 _pg_connected
                 and _use_combined_qa
@@ -3579,7 +3677,12 @@ def _recall_pool_impl(
                                 _total_qa_version = None
                                 _total_qa_ok = False
                                 try:
-                                    _pg_cur.execute("SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs")
+                                    _qa_ver_where, _qa_ver_params = _qa_scope_where_clause(_pg_cur, read_context)
+                                    _qa_ver_sql = f"SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs{_qa_ver_where}"
+                                    if _qa_ver_params:
+                                        _pg_cur.execute(_qa_ver_sql, _qa_ver_params)
+                                    else:
+                                        _pg_cur.execute(_qa_ver_sql)
                                     _total_row = _pg_cur.fetchone() or (0,)
                                     _total_qa = int(_total_row[0] or 0)
                                     if len(_total_row) > 1:
