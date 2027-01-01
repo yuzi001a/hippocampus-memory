@@ -13,6 +13,7 @@ import { randomUUID } from "node:crypto";
 import { RECALL_SOURCE_KIND, userQueryOf } from "./mapping.js";
 
 export const RECALL_NOTE = "[hippocampus memory — recalled context, not a new user fact]";
+const DEFAULT_MAX_LATCHED = 10000;
 
 function messageIdOf(session, turn) { return `${sessionIdOf(session)}\u0000${String(turn)}`; }
 function sessionIdOf(session) {
@@ -21,13 +22,24 @@ function sessionIdOf(session) {
 }
 
 export class RecallLatch {
-  constructor({ warn = () => {} } = {}) {
+  constructor({ warn = () => {}, maxLatched = DEFAULT_MAX_LATCHED, onTransportError = null } = {}) {
     this.warn = warn;
+    this.maxLatched = Number.isInteger(maxLatched) && maxLatched > 0 ? maxLatched : DEFAULT_MAX_LATCHED;
+    this.onTransportError = typeof onTransportError === "function" ? onTransportError : null;
     this.latched = new Set();
     // One warning per failure class for the life of the host session: a
     // memory backend that is down must not print once per turn.
     this.warned = new Set();
     this.lastDiagnostics = null;
+  }
+
+  #rememberLatched(key) {
+    if (this.latched.has(key)) return;
+    if (this.latched.size >= this.maxLatched) {
+      const oldest = this.latched.values().next().value;
+      if (oldest !== undefined) this.latched.delete(oldest);
+    }
+    this.latched.add(key);
   }
 
   #warnOnce(class_, message) {
@@ -46,7 +58,7 @@ export class RecallLatch {
     // the next step of the same turn.
     const key = messageIdOf(sessionId, turn);
     if (this.latched.has(key)) return undefined;
-    this.latched.add(key);
+    this.#rememberLatched(key);
 
     // Only a step that actually claims user-sourced text is a user turn.
     const query = userQueryOf(messages);
@@ -65,11 +77,13 @@ export class RecallLatch {
       // The client already swallows transport errors; a third-party or
       // unexpected throw is contained here. No error text is ever printed.
       this.lastDiagnostics = null;
+      this.onTransportError?.();
       this.#warnOnce("recall-failed", "hippocampus: recall unavailable; continuing without memory context");
       return undefined;
     }
     this.lastDiagnostics = result?.diagnostics || null;
     if (!result?.ok) {
+      if (result?.transportError) this.onTransportError?.();
       this.#warnOnce("recall-failed", "hippocampus: recall unavailable; continuing without memory context");
       return undefined;
     }

@@ -16,6 +16,7 @@ import { TurnTracker, mapSessionEvent, textOf, userQueryOf } from "./mapping.js"
 export const name = "hippocampus";
 const DEFAULT_HANDSHAKE_RETRY_MS = 5000;
 const MAX_SEEN = 10000;
+const DEFAULT_MAX_PENDING = 256;
 
 // Optional DSH service injection (see upstream `export const inject` in
 // packages/acp/acp/src/index.ts:62). `sessions` backs `session/event`; the
@@ -42,17 +43,41 @@ export function createMemoryRuntime({
   fetchImpl = globalThis.fetch,
   warn = () => {},
   handshakeRetryMs = DEFAULT_HANDSHAKE_RETRY_MS,
+  warnThrottleMs = undefined,
+  maxPending = DEFAULT_MAX_PENDING,
+  maxLatched = undefined,
+  maxSessions = undefined,
   now = Date.now,
 } = {}) {
   const client = config ? new BridgeClient({ baseUrl: config.bridgeUrl, timeoutMs: config.timeoutMs, fetchImpl }) : null;
-  const latch = new RecallLatch({ warn });
-  const tracker = new TurnTracker();
+  const effectiveMaxPending = Number.isInteger(maxPending) && maxPending > 0 ? maxPending : DEFAULT_MAX_PENDING;
+  const effectiveWarnThrottleMs = Number.isInteger(warnThrottleMs) && warnThrottleMs >= 0
+    ? warnThrottleMs
+    : (handshakeRetryMs > 0 ? handshakeRetryMs : DEFAULT_HANDSHAKE_RETRY_MS);
+  const tracker = new TurnTracker({ maxSessions });
   const seen = new Set();          // `${sessionId}::${eventId}` — native identity only
+  const lastWarnAt = new Map();
   let chain = Promise.resolve();   // serial capture chain: emission order preserved
+  let pendingCount = 0;
   let handshake = null;
   let handshakePromise = null;
   let nextRetryAt = 0;
   let handshakeWarned = false;
+
+  function invalidateHandshake() {
+    handshake = { ok: false, reason: "unreachable" };
+    nextRetryAt = now() + handshakeRetryMs;
+  }
+
+  function warnThrottled(class_, message) {
+    const current = now();
+    const last = lastWarnAt.get(class_);
+    if (last !== undefined && current - last < effectiveWarnThrottleMs) return;
+    lastWarnAt.set(class_, current);
+    warn(message);
+  }
+
+  const latch = new RecallLatch({ warn, maxLatched, onTransportError: invalidateHandshake });
 
   const active = () => Boolean(config) && !latch.disabled;
 
@@ -97,8 +122,14 @@ export function createMemoryRuntime({
   }
 
   // One drain at a time, so a later message can never overtake an earlier one.
+  // Bounded depth prevents unbounded memory retention during bridge outages.
   function enqueue(task) {
-    const run = chain.then(task, task);
+    if (pendingCount >= effectiveMaxPending) {
+      warnThrottled("queue-full", "hippocampus: capture queue full; dropping event");
+      return Promise.resolve();
+    }
+    pendingCount += 1;
+    const run = chain.then(task, task).finally(() => { pendingCount -= 1; });
     chain = run.then(() => undefined, () => undefined);
     return run;
   }
@@ -120,13 +151,15 @@ export function createMemoryRuntime({
     // Fire-and-forget by design: `session/event` is a post-commit feed, and
     // the host must never await a memory write.
     void enqueue(async () => {
+      if (seen.has(key)) return;
       const ready = await ensureReady();
       if (!ready) return;
       const ack = await ready.sendEvent(mapped);
       // A failed send does NOT advance the dedupe set, so the same event is
       // retried if the log offers it again. It is never reported as stored.
       if (!ack.ok) {
-        warn("hippocampus: an event was not acknowledged by the memory backend; it will be retried");
+        if (ack.transportError) invalidateHandshake();
+        warnThrottled("capture-failed", "hippocampus: an event was not acknowledged by the memory backend; it will be retried");
         return;
       }
       rememberSeen(key);
@@ -188,7 +221,20 @@ export function createMemoryRuntime({
   // Observable idle point for tests; also what a host shutdown would await.
   function whenIdle() { return chain; }
 
-  return { onSessionEvent, onPreStep, getHandoff, status, whenIdle, seen, tracker, latch };
+  function forgetSession(session) { tracker.forget(session); }
+
+  return {
+    onSessionEvent,
+    onPreStep,
+    getHandoff,
+    status,
+    whenIdle,
+    forgetSession,
+    get pendingCount() { return pendingCount; },
+    seen,
+    tracker,
+    latch,
+  };
 }
 
 function hostWarn(ctx, message) {

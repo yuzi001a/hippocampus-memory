@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { textOf, mapSessionEvent, userQueryOf } from "../src/mapping.js";
+import { textOf, mapSessionEvent, userQueryOf, TurnTracker } from "../src/mapping.js";
 import { HOST_ID } from "../src/bridge.js";
 
 const T_USER = 1_700_000_000_000;
@@ -163,4 +163,31 @@ test("userQueryOf joins user-sourced claimed messages and ignores every other so
   assert.equal(userQueryOf([{ id: "a", content: "   \n  ", source: { kind: "user" } }]), "");
   // Surrounding whitespace is trimmed after the join.
   assert.equal(userQueryOf([{ id: "a", content: "  hi  ", source: { kind: "user" } }]), "hi");
+});
+
+// ── 9. TurnTracker FIFO cap and session teardown forget ──────────────────
+test("TurnTracker enforces FIFO cap on turns and invokes forget on eviction and session teardown", () => {
+  const forgotten = [];
+  const tracker = new TurnTracker({ maxSessions: 3 });
+  const origForget = tracker.forget.bind(tracker);
+  tracker.forget = (s) => {
+    forgotten.push(typeof s === "string" ? s : s?.id);
+    return origForget(s);
+  };
+
+  for (const id of ["s1", "s2", "s3", "s4", "s5"]) {
+    tracker.observe({ id }, { type: "turn/start", data: { turn: 1 } });
+  }
+  assert.equal(tracker.turns.size, 3, "turns map stays bounded by maxSessions");
+  assert.equal(tracker.turnOf({ id: "s1" }), undefined, "oldest aborted session s1 evicted");
+  assert.equal(tracker.turnOf({ id: "s2" }), undefined, "oldest aborted session s2 evicted");
+  assert.equal(tracker.turnOf({ id: "s5" }), 1, "most recent session s5 retained");
+  assert.deepEqual(forgotten, ["s1", "s2"], "forget invoked on FIFO eviction");
+
+  // Session teardown events invoke forget and clean up the session entry.
+  tracker.observe({ id: "s3" }, { type: "session/end" });
+  tracker.observe({ id: "s4" }, { type: "session/close" });
+  tracker.observe({ id: "s5" }, { type: "session/dispose" });
+  assert.equal(tracker.turns.size, 0, "all torn-down sessions removed");
+  assert.deepEqual(forgotten, ["s1", "s2", "s3", "s4", "s5"]);
 });
