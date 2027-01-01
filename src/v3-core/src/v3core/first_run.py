@@ -1336,8 +1336,14 @@ def smoke_write_recall(
     def _connect():
         return psycopg2.connect(**connect_kwargs)
 
-    pool = PgPool(connect=with_recall_configuration(_connect), max_connections=2, min_connections=0,
-                  connect_timeout=5)
+    connect_with_recall = with_recall_configuration(_connect)
+    pool = PgPool(
+        connect=connect_with_recall,
+        after_reset=connect_with_recall.after_reset,
+        max_connections=2,
+        min_connections=0,
+        connect_timeout=5,
+    )
 
     # Embedder — the install smoke must exercise the same real provider path
     # that a first user will use; a no-op vector would make a false PASS.

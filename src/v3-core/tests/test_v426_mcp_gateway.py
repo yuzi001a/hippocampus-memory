@@ -1042,3 +1042,193 @@ def test_mcp_gateway_memory_timeline_post_read_defense_in_depth(monkeypatch):
     assert r5["success"] is False
     assert r5["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
 
+
+# ── 7. Legacy Tools Fail-Closed Validation & Startup Logging ─────────────────
+
+
+def _install_fake_fastmcp(monkeypatch):
+    added = []
+    run_calls = []
+
+    class _FakeFastMCP:
+        def __init__(self, server_name):
+            self.server_name = server_name
+
+        def add_tool(self, fn, name="", description=""):
+            added.append((name, description, fn))
+
+        def run(self, transport="stdio"):
+            run_calls.append(transport)
+
+    fake_mcp_mod = types.ModuleType("mcp")
+    fake_server_mod = types.ModuleType("mcp.server")
+    fake_fastmcp_mod = types.ModuleType("mcp.server.fastmcp")
+    fake_fastmcp_mod.FastMCP = _FakeFastMCP
+    monkeypatch.setitem(sys.modules, "mcp", fake_mcp_mod)
+    monkeypatch.setitem(sys.modules, "mcp.server", fake_server_mod)
+    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", fake_fastmcp_mod)
+    return added, run_calls
+
+
+def test_build_mcp_server_legacy_tools_requires_unscoped_full(monkeypatch):
+    from v3core.mcp_gateway import MCPCallerIdentity
+
+    added, _ = _install_fake_fastmcp(monkeypatch)
+    core = _FakeCore()
+
+    rejected_identities = [
+        None,
+        resolve_caller_identity({}, harness="codex", machine_id="m1", project_id="proj_a", permission_tier="read_only"),
+        resolve_caller_identity({}, harness="codex", machine_id="m1", project_id="proj_a", permission_tier="scoped_write"),
+        resolve_caller_identity({}, harness="codex", machine_id="m1", permission_tier="scoped_write"),
+        resolve_caller_identity({}, harness="codex", machine_id="m1", permission_tier="full", allow_unscoped=False),
+        resolve_caller_identity({}, harness="codex", machine_id="m1", project_id="proj_a", permission_tier="full"),
+        MCPCallerIdentity(
+            harness="codex",
+            machine_id="m1",
+            project_id="proj_a",
+            agent_id="",
+            permission_tier="full",
+            allow_unscoped=True,
+        ),
+        MCPCallerIdentity(
+            harness="codex",
+            machine_id="m1",
+            project_id="",
+            agent_id="codex@m1",
+            permission_tier="full",
+            allow_unscoped=True,
+        ),
+    ]
+
+    for bad_ident in rejected_identities:
+        with pytest.raises(ValueError) as exc_info:
+            mcp_server._build_mcp_server(core, identity=bad_ident, legacy_tools=True)
+        msg = str(exc_info.value)
+        assert "legacy_tools=True is forbidden" in msg
+        assert "--tier full --allow-unscoped" in msg
+        assert "7 focused" in msg
+    assert added == []
+
+    unscoped_full = resolve_caller_identity(
+        {},
+        harness="codex",
+        machine_id="m1",
+        permission_tier="full",
+        allow_unscoped=True,
+    )
+    assert unscoped_full.is_unscoped is True
+    _, tool_names = mcp_server._build_mcp_server(core, identity=unscoped_full, legacy_tools=True)
+    assert len(tool_names) == 13
+    assert set(tool_names) == mcp_server._EXPOSED_TOOLS
+    assert len(added) == 13
+
+
+def test_run_mcp_legacy_tools_fails_closed_before_stdio_bind(monkeypatch):
+    import v3core
+
+    _, run_calls = _install_fake_fastmcp(monkeypatch)
+    shutdown_calls = []
+
+    class _StubV3Core:
+        def __init__(self, profile="default"):
+            self.profile = profile
+            self.config = {"body": {"project_id": "proj_pinned"}} if profile == "scoped_profile" else {}
+
+        def initialize(self):
+            return None
+
+        def shutdown(self):
+            shutdown_calls.append(self.profile)
+
+    monkeypatch.setattr(v3core, "V3Core", _StubV3Core)
+
+    disallowed_cases = [
+        {"profile": "default", "permission_tier": "read_only", "allow_unscoped": False, "legacy_tools": True},
+        {"profile": "default", "permission_tier": "scoped_write", "allow_unscoped": False, "legacy_tools": True},
+        {"profile": "default", "permission_tier": "full", "allow_unscoped": False, "legacy_tools": True},
+        {"profile": "default", "permission_tier": "full", "allow_unscoped": True, "project_id": "proj_a", "legacy_tools": True},
+        {"profile": "default", "permission_tier": "full", "allow_unscoped": True, "agent_id": "codex@m1", "legacy_tools": True},
+        {"profile": "scoped_profile", "permission_tier": "full", "allow_unscoped": True, "legacy_tools": True},
+    ]
+
+    for kwargs in disallowed_cases:
+        with pytest.raises(SystemExit) as exc_info:
+            mcp_server.run_mcp(**kwargs)
+        assert exc_info.value.code != 0
+
+    assert run_calls == []
+    assert len(shutdown_calls) == len(disallowed_cases)
+
+
+def test_run_mcp_startup_logging_legacy_unscoped_vs_focused(monkeypatch, caplog):
+    import logging
+    import v3core
+
+    _, run_calls = _install_fake_fastmcp(monkeypatch)
+
+    class _StubV3Core:
+        def __init__(self, profile="default"):
+            self.profile = profile
+            self.config = {}
+
+        def initialize(self):
+            return None
+
+        def shutdown(self):
+            return None
+
+    monkeypatch.setattr(v3core, "V3Core", _StubV3Core)
+
+    # 1) Legacy unscoped full mode logs mode=legacy_unscoped, scope_mode=unscoped, and warning
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="v3core.mcp_server"):
+        mcp_server.run_mcp(
+            profile="default",
+            harness="codex",
+            machine_id="m1",
+            permission_tier="full",
+            allow_unscoped=True,
+            legacy_tools=True,
+        )
+    assert run_calls == ["stdio"]
+    info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    warn_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    all_msgs = "\n".join(r.getMessage() for r in caplog.records)
+    assert any("mode=legacy_unscoped" in m and "scope_mode=unscoped" in m for m in info_msgs)
+    assert "scope_mode=scoped" not in all_msgs
+    assert any(
+        "mode=legacy_unscoped" in m and "anti-echo" in m and "scope isolation" in m
+        for m in warn_msgs
+    )
+
+    # 2) Focused scoped mode logs mode=focused and scope_mode=scoped without legacy warning
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="v3core.mcp_server"):
+        mcp_server.run_mcp(
+            profile="default",
+            harness="codex",
+            machine_id="m1",
+            project_id="proj_a",
+            permission_tier="scoped_write",
+            allow_unscoped=False,
+            legacy_tools=False,
+        )
+    assert run_calls == ["stdio", "stdio"]
+    info_msgs2 = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    warn_msgs2 = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("mode=focused" in m and "scope_mode=scoped" in m and "project_id=proj_a" in m for m in info_msgs2)
+    assert not any("mode=legacy_unscoped" in m for m in warn_msgs2)
+
+
+def test_cli_mcp_help_documents_legacy_tools_unscoped_full_requirement(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["v3-core", "mcp", "--help"])
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main()
+    assert exc_info.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--legacy-tools" in help_text
+    assert "--tier full --allow-unscoped" in help_text
+    assert "unscoped profile" in help_text
+
+

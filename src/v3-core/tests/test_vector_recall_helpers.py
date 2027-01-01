@@ -193,3 +193,256 @@ def test_connection_factory_wrapper_configures_new_connection(monkeypatch):
 
     assert wrapped() is created
     assert configured == [created]
+
+
+class _PoolFakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+        self.last_statement = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def execute(self, statement, _params=None):
+        sql = str(statement)
+        self.last_statement = sql
+        self.conn.statements.append(sql)
+        if sql == "DISCARD ALL":
+            self.conn.probes = 1
+        elif sql.startswith("SET ivfflat.probes = "):
+            if self.conn.fail_on_set is not None:
+                raise self.conn.fail_on_set
+            self.conn.probes = int(sql.split("=", 1)[1].strip())
+        elif sql.startswith("SELECT tbl.oid"):
+            self.conn.catalog_queries += 1
+
+    def fetchall(self):
+        if self.last_statement.startswith("SELECT tbl.oid"):
+            return list(self.conn.records)
+        return []
+
+
+class _PoolFakeConnection:
+    def __init__(self, records, *, fail_on_set=None):
+        self.records = records
+        self.fail_on_set = fail_on_set
+        self.autocommit = False
+        self.transaction_status = 0
+        self.closed = False
+        self.probes = 1
+        self.catalog_queries = 0
+        self.statements: list[str] = []
+
+    def get_transaction_status(self):
+        return self.transaction_status
+
+    def rollback(self):
+        self.transaction_status = 0
+
+    def cursor(self):
+        return _PoolFakeCursor(self)
+
+    def close(self):
+        self.closed = True
+
+
+def test_pg_pool_after_reset_reapplies_probes_and_caches_catalog_lookup():
+    from v3core.pg_pool import PgPool
+
+    records = [
+        (10, 6, "CREATE INDEX a USING ivfflat (embedding vector_cosine_ops) WITH (lists=100)"),
+    ]
+    created: list[_PoolFakeConnection] = []
+
+    def _raw_connect():
+        conn = _PoolFakeConnection(records)
+        created.append(conn)
+        return conn
+
+    connect_with_recall = vector_recall.with_recall_configuration(_raw_connect, cache_ttl=300.0)
+    pool = PgPool(
+        connect=connect_with_recall,
+        after_reset=connect_with_recall.after_reset,
+        max_connections=2,
+        min_connections=0,
+    )
+    try:
+        with pool.lease() as lease1:
+            conn1 = lease1.connection
+            assert conn1.probes == 100
+            assert conn1.catalog_queries == 1
+
+        # DISCARD ALL ran before after_reset reapplied SET ivfflat.probes = 100
+        assert conn1.probes == 100
+        assert conn1.catalog_queries == 1
+        discard_idx = conn1.statements.index("DISCARD ALL")
+        assert conn1.statements[discard_idx + 1] == "SET ivfflat.probes = 100"
+
+        # Reusing the same pooled connection keeps probes=100 without re-querying pg_index.
+        with pool.lease() as lease2:
+            assert lease2.connection is conn1
+            assert lease2.connection.probes == 100
+
+        assert conn1.probes == 100
+        assert conn1.catalog_queries == 1
+        assert len(created) == 1
+    finally:
+        pool.shutdown()
+
+
+def test_pg_pool_after_reset_refreshes_probe_decision_after_ttl_expiry(monkeypatch):
+    from v3core.pg_pool import PgPool
+
+    now = [1000.0]
+    monkeypatch.setattr(vector_recall.time, "monotonic", lambda: now[0])
+
+    records = [
+        (10, 50, "CREATE INDEX a USING ivfflat (embedding vector_cosine_ops) WITH (lists=100)"),
+    ]
+    conn = _PoolFakeConnection(records)
+    connect_with_recall = vector_recall.with_recall_configuration(
+        lambda: conn,
+        small_rows=20_000,
+        cache_ttl=60.0,
+    )
+    pool = PgPool(
+        connect=connect_with_recall,
+        after_reset=connect_with_recall.after_reset,
+        max_connections=1,
+        min_connections=0,
+    )
+    try:
+        with pool.lease() as lease1:
+            assert lease1.connection.probes == 100
+        assert conn.catalog_queries == 1
+        assert conn.probes == 100
+
+        # Simulate table growth past small_rows and advance clock past TTL.
+        conn.records = [
+            (10, 25_000, "CREATE INDEX a USING ivfflat (embedding vector_cosine_ops) WITH (lists=100)"),
+        ]
+        now[0] += 61.0
+
+        with pool.lease():
+            pass
+        assert conn.catalog_queries == 2
+        assert conn.probes == 1
+
+        # Subsequent release within the new TTL window skips catalog lookup and leaves probes=1.
+        now[0] += 10.0
+        with pool.lease():
+            pass
+        assert conn.catalog_queries == 2
+        assert conn.probes == 1
+    finally:
+        pool.shutdown()
+
+
+def test_pg_pool_after_reset_ignores_non_pgvector_error_and_reuses_connection():
+    from v3core.pg_pool import PgPool
+
+    class ProgrammingError(Exception):
+        pass
+
+    class UndefinedObject(ProgrammingError):
+        pass
+
+    records = [
+        (10, 6, "CREATE INDEX a USING ivfflat (embedding vector_cosine_ops) WITH (lists=100)"),
+    ]
+    conn = _PoolFakeConnection(records)
+    connect_with_recall = vector_recall.with_recall_configuration(lambda: conn, cache_ttl=300.0)
+    pool = PgPool(
+        connect=connect_with_recall,
+        after_reset=connect_with_recall.after_reset,
+        max_connections=1,
+        min_connections=0,
+    )
+    try:
+        with pool.lease() as lease1:
+            assert lease1.connection is conn
+            # Simulate a non-pgvector server rejecting SET ivfflat.probes on release.
+            conn.fail_on_set = UndefinedObject('unrecognized configuration parameter "ivfflat.probes"')
+
+        # Non-pgvector error is ignored and the healthy connection returns to idle.
+        assert pool.stats()["idle"] == 1
+        assert pool.stats()["closed"] == 0
+    finally:
+        pool.shutdown()
+
+
+def test_pg_pool_after_reset_discards_broken_connection_fail_closed():
+    from v3core.pg_pool import PgPool
+
+    class OperationalError(Exception):
+        pass
+
+    records = [
+        (10, 6, "CREATE INDEX a USING ivfflat (embedding vector_cosine_ops) WITH (lists=100)"),
+    ]
+    conn = _PoolFakeConnection(records)
+    connect_with_recall = vector_recall.with_recall_configuration(lambda: conn, cache_ttl=300.0)
+    pool = PgPool(
+        connect=connect_with_recall,
+        after_reset=connect_with_recall.after_reset,
+        max_connections=1,
+        min_connections=0,
+    )
+    try:
+        with pool.lease() as lease1:
+            assert lease1.connection is conn
+            conn.fail_on_set = OperationalError("server closed the connection unexpectedly")
+
+        # Broken connection must be discarded fail-closed instead of returning to idle.
+        assert conn.closed is True
+        assert pool.stats()["idle"] == 0
+        assert pool.stats()["closed"] == 1
+    finally:
+        pool.shutdown()
+
+
+def test_pg_pool_after_reset_discards_connection_closed_during_hook():
+    from v3core.pg_pool import PgPool
+
+    conn = _PoolFakeConnection([])
+
+    def _closing_hook(c):
+        c.closed = True
+
+    pool = PgPool(
+        connect=lambda: conn,
+        after_reset=_closing_hook,
+        max_connections=1,
+        min_connections=0,
+    )
+    try:
+        with pool.lease():
+            pass
+        assert pool.stats()["idle"] == 0
+        assert pool.stats()["closed"] == 1
+    finally:
+        pool.shutdown()
+
+
+def test_pg_pool_rejects_non_callable_after_reset():
+    from v3core.pg_pool import PgPool
+
+    with pytest.raises(TypeError, match="after_reset"):
+        PgPool(connect=lambda: None, max_connections=1, after_reset="invalid")  # type: ignore[arg-type]
+
+
+def test_reapply_connection_recall_restores_autocommit_and_skips_transaction():
+    conn = _CatalogConnection([], autocommit=False, transaction_status=0)
+    assert vector_recall.reapply_connection_recall(conn, 64) is True
+    statements = [statement for cursor in conn.cursors for statement, _ in cursor.statements]
+    assert statements == ["SET ivfflat.probes = 64"]
+    assert conn.autocommit is False
+
+    tx_conn = _CatalogConnection([], autocommit=False, transaction_status=2)
+    assert vector_recall.reapply_connection_recall(tx_conn, 64) is False
+    assert tx_conn.cursors == []
+    assert tx_conn.autocommit is False
+

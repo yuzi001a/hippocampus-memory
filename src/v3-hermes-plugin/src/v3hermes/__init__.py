@@ -53,6 +53,7 @@ from v3core.config import _find_config, resolve_config
 from v3core.pg_pool import PgPool
 from v3core.runtime import RuntimeIdentity, RuntimeRegistry, RuntimeState, StaleRuntimeError
 from v3core.tools import get_tool_schemas as _get_schemas, handle_tool_call as _handle_tool
+from v3core.vector_recall import with_recall_configuration
 
 
 # RuntimeRegistry owns the process-level Runtime and its PgPool.  The provider
@@ -80,8 +81,10 @@ def _build_pg_pool(effective_config) -> PgPool:
     def connect():
         return psycopg2.connect(**connect_kwargs)
 
+    connect_with_recall = with_recall_configuration(connect)
     return PgPool(
-        connect=connect,
+        connect=connect_with_recall,
+        after_reset=connect_with_recall.after_reset,
         max_connections=pg.pool_max_connections,
         min_connections=pg.pool_min_connections,
         connect_timeout=PREFETCH_CONNECT_TIMEOUT_SECONDS,
