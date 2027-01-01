@@ -345,7 +345,8 @@ jobs:
               tests/test_v425_scoped_rollout_and_hardening.py \
               tests/test_v426_mcp_gateway.py \
               tests/test_v4261_mcp_http.py \
-              tests/test_vector_recall_helpers.py
+              tests/test_vector_recall_helpers.py \
+              tests/test_per_scope_snapshot_lru_and_cas_refresh.py
 
       - name: focused-tests-g5b-evaluator
         working-directory: src/v3-core

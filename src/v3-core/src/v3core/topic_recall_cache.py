@@ -108,6 +108,12 @@ class TopicRecallCache:
             if self._closed:
                 return None
             self._topic_recall = recall
+            topics = getattr(recall, "_topics", None)
+            if topics is not None:
+                try:
+                    self._topic_recall_count = len(topics)
+                except TypeError:
+                    pass
             if self._stale:
                 self._stale = False
             return self._topic_recall
@@ -212,21 +218,25 @@ class TopicRecallCache:
                 new_count = self._count_active()
                 if new_count is not None:
                     with self._lock:
-                        if not self._closed:
-                            current = self._topic_recall_count
-                            stale = self._stale
-                            if stale or new_count != current:
-                                recall = self._new_topic_recall()
-                                self._load_snapshot(recall, stale=stale)
-                                if not self._closed:
-                                    self._topic_recall = recall
-                                    self._topic_recall_count = new_count
-                                    if stale:
-                                        self._stale = False
-                                    logger.info(
-                                        "topic_recall 缓存已刷新: %d topics",
-                                        new_count,
-                                    )
+                        if self._closed:
+                            break
+                        expected_version = self._version
+                        current = self._topic_recall_count
+                        stale = self._stale
+                        needs_refresh = stale or new_count != current
+                    if needs_refresh and not self._stop.is_set():
+                        recall = self._new_topic_recall()
+                        self._load_snapshot(recall, stale=stale)
+                        with self._lock:
+                            if not self._closed and self._version == expected_version:
+                                self._topic_recall = recall
+                                self._topic_recall_count = new_count
+                                if stale:
+                                    self._stale = False
+                                logger.info(
+                                    "topic_recall 缓存已刷新: %d topics",
+                                    new_count,
+                                )
             except Exception:
                 pass
             self._stop.wait(60)
