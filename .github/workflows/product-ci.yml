@@ -255,101 +255,22 @@ jobs:
           # step resolve an unset V3CORE_CONFIG and refuse to boot.
           V3CORE_TEST_MODE: ""
           V3CORE_CONFIG: ""
-          # The F2 real-PostgreSQL cases are opt-in and must SKIP here.
+          # Real-PostgreSQL suites are opt-in and excluded by marker here.
           # Empty by construction, so no real PG is ever opened.
+          HIPPOCAMPUS_CI_PG_DSN: ""
+          HIPPOCAMPUS_TOPIC_V2_TEST_DSN: ""
+          HIPPOCAMPUS_G6B_TEST_DSN: ""
+          HP_FIX_PG_DSN: ""
+          HIPPOCAMPUS_RELIABILITY_TEST_DSN: ""
+          SCHEMA_CONTRACT_PG_DSN: ""
           F2_PG_DSN: ""
         run: |
           set -euo pipefail
           PYTHONPATH=src \
-            python -m pytest -v --no-header \
-              -p no:cacheprovider \
-              tests/test_config_control_plane.py \
-              tests/test_a0_explicit_memory_opt_in_contract.py \
-              tests/test_alpha_bootstrap_contract.py \
-              tests/test_config_pg_password_env.py \
-              tests/test_topic_radar.py \
-              tests/test_e1_topic_radar_contract.py \
-              tests/test_production_upgrade_contract.py \
-              tests/test_f2_source_idempotency.py \
-              tests/test_f2_test_mode_isolation.py \
-              tests/test_f2_harness_contract.py \
-              tests/test_m01_memory_correction.py \
-              tests/test_m02_memory_correction_tools.py \
-              tests/test_m04_temporal_read.py \
-              tests/test_b02_mcp_packaging_contract.py \
-              tests/test_llm_gateway.py \
-              tests/test_model_params_contract.py \
-              tests/test_provider_profiles.py \
-              tests/test_opencode_adapter.py \
-              tests/test_llm_opencode.py \
-              tests/test_llm_thinking_and_timeout.py \
-              tests/test_http_status_truthiness.py \
-              tests/test_observer_degeneration_recovery.py \
-              tests/test_observer_thinking_compat.py \
-              tests/test_observer_retry.py \
-              tests/test_observer_sensitive_isolation.py \
-              tests/test_b01_event_contract_behavior.py \
-              tests/test_p0a_late_assistant_derivation.py \
-              tests/test_serve_tool_profile_scoping.py \
-              tests/test_recall_pool_premise_deadline.py \
-              tests/test_topic_v2.py \
-              tests/test_topic_v2_p1_regressions.py \
-              tests/test_topic_correct_authority.py \
-              tests/test_strict_pg_advisory_lock.py \
-              tests/test_topic_ablation_bench.py \
-              tests/test_embedding_policy_guard.py \
-              tests/test_schema_packaged_parity.py \
-              tests/test_schema_contract.py \
-              tests/test_yin_revisions.py \
-              tests/test_m1_evidence_resolver.py \
-              tests/test_m1_write_attribution.py \
-              tests/test_m1_isolation_matrix.py \
-              tests/test_m2_evidence_selection.py \
-              tests/test_m3_revision_and_temporal.py \
-              tests/test_m4_handoff_and_hosts.py \
-              tests/test_m5_scale_and_recovery.py \
-              tests/test_continuity_trajectory.py \
-              tests/test_yin_continuity.py \
-              tests/test_observer_e1_decoupling_and_gateway.py \
-              tests/test_e1_output_budget.py \
-              tests/test_e1_identity_length_retry.py \
-              tests/test_e1_generated_context_contract.py \
-              tests/test_e1_identity_block_boundary.py \
-              tests/test_livebuffer_semantic_dedupe.py \
-              tests/test_health_prefetch_selfcheck.py \
-              tests/test_reliability_models.py \
-              tests/test_reliability_redaction.py \
-              tests/test_redaction_and_log_scrubbing.py \
-              tests/test_reliability_health.py \
-              tests/test_reliability_diagnose.py \
-              tests/test_reliability_perf.py \
-              tests/test_reliability_secret_scan.py \
-              tests/test_m03_derived_invalidation.py \
-              tests/test_m03_recall_suppression.py \
-              tests/test_m03_source_provenance.py \
-              tests/test_m03_sql_arity_and_lease_routing.py \
-              tests/test_review_contract_hardening.py \
-              tests/test_derived_invalidation_propagation.py \
-              tests/test_confirmed_corrections_and_rebuild.py \
-              tests/test_b02_tool_scope_completion.py \
-              tests/test_backfill_canonical_input.py \
-              tests/test_backfill_cli_entrypoint.py \
-              tests/test_v480_recall_latency_and_health.py \
-              tests/test_v490_claim_recall_and_eval.py \
-              tests/test_v491_keyword_snapshot_and_warmup.py \
-              tests/test_v410_vector_keepalive_and_lease_fix.py \
-              tests/test_v411_temporal_intelligence_and_compaction.py \
-              tests/test_m04_temporal_read.py \
-              tests/test_phase3b_crl_and_checkpoints.py \
-              tests/test_phase4_shared_brain_and_dim.py \
-              tests/test_delivery_baseline_and_acceptance.py \
-              tests/test_fallback_promotion_durability.py \
-              tests/test_v425_scoped_rollout_and_hardening.py \
-              tests/test_v426_mcp_gateway.py \
-              tests/test_v4261_mcp_http.py \
-              tests/test_vector_recall_helpers.py \
-              tests/test_per_scope_snapshot_lru_and_cas_refresh.py \
-              tests/test_fail_closed_scope_guards.py
+            python -m pytest tests/ \
+              -m "not pg_integration and not pg_schema_upgrade and not packaging_smoke" \
+              -v --no-header \
+              -p no:cacheprovider
 
       - name: focused-tests-g5b-evaluator
         working-directory: src/v3-core
@@ -477,10 +398,63 @@ jobs:
 
       - name: bootstrap-isolated-pg-idempotent
         run: |
+          set -euo pipefail
           python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
           python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
+          # Apply the formal idempotent upgrade to v3test_isolated so the
+          # public.schema_versions ledger (v0.2/v0.3/v0.4) is populated for
+          # ST03_schema_ledger reliability checks.
+          python - <<'PY'
+          import json
+          import subprocess
+          import sys
 
-      - name: isolated-pg-topic-v2-tests
+          dsn = "postgresql://v3test:v3test_disposable_ci@127.0.0.1:55432/v3test_isolated"
+          plan_proc = subprocess.run(
+              [sys.executable, "-m", "v3core.distribution_cli", "upgrade", "--target", dsn, "--dry-run"],
+              capture_output=True,
+              text=True,
+          )
+          if plan_proc.returncode not in (0, 1):
+              raise SystemExit(
+                  f"upgrade --dry-run failed (rc={plan_proc.returncode}): {plan_proc.stderr or plan_proc.stdout}"
+              )
+          plan = json.loads(plan_proc.stdout)
+          sha = plan["plan_sha256"]
+          subprocess.run(
+              [
+                  sys.executable, "-m", "v3core.distribution_cli", "upgrade",
+                  "--target", dsn, "--apply", "--allow-production-write",
+                  "--confirm-plan-sha", sha,
+              ],
+              check=True,
+          )
+          PY
+          # Provision isolated disposable databases inside the same service container:
+          #   - f2src: dedicated database for F2 idempotency tests (which DELETE from conversation_stream)
+          #   - hpmig_ci: dedicated database for schema old-install upgrade tests (which DROP/RECREATE public)
+          python - <<'PY'
+          import psycopg2
+
+          conn = psycopg2.connect(
+              "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
+          )
+          conn.autocommit = True
+          try:
+              with conn.cursor() as cur:
+                  for dbname in ("f2src", "hpmig_ci"):
+                      cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
+                      if cur.fetchone() is None:
+                          cur.execute(f'CREATE DATABASE "{dbname}" OWNER v3test')
+                          print(f"Created disposable CI database: {dbname}")
+                      else:
+                          print(f"Disposable CI database already exists: {dbname}")
+          finally:
+              conn.close()
+          PY
+          python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=f2src user=v3test password=v3test_disposable_ci"
+
+      - name: isolated-pg-integration-tests
         working-directory: src/v3-core
         env:
           V3CORE_PG_PASSWORD: ""
@@ -495,22 +469,101 @@ jobs:
           V3_LLM_PROVIDER: ""
           V3CORE_TEST_MODE: ""
           V3CORE_CONFIG: ""
-          HIPPOCAMPUS_TOPIC_V2_TEST_DSN: "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
+          HIPPOCAMPUS_CI_PG_DSN: "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
+          F2_PG_DSN: "postgresql://v3test:v3test_disposable_ci@127.0.0.1:55432/f2src"
         run: |
           set -euo pipefail
           PYTHONPATH=src \
-            python -m pytest -v --no-header \
+            python -m pytest tests/ \
+              -m pg_integration \
+              -v --no-header \
               -p no:cacheprovider \
-              tests/test_topic_v2_pg_integration.py \
-              tests/test_observer_e1_pg_integration.py \
-              tests/test_m1_provenance_pg_integration.py \
-              tests/test_m2_pg_integration.py \
-              tests/test_m3_pg_integration.py \
-              tests/test_m4_pg_integration.py \
-              tests/test_m5_pg_integration.py \
-              tests/test_m5_managed_backfill_pg.py \
-              tests/test_fb_dedupe_pg_integration.py \
-              tests/test_mcp_gateway_pg_integration.py
+              --junitxml=/tmp/pg-integration-junit.xml
+
+      - name: isolated-pg-schema-upgrade-tests
+        working-directory: src/v3-core
+        env:
+          V3CORE_PG_PASSWORD: ""
+          OPENAI_API_KEY: ""
+          OPENAI_API_BASE: ""
+          V3_LLM_API_KEY: ""
+          V3_LLM_BASE_URL: ""
+          V3CORE_PG_HOST: ""
+          V3CORE_PG_PORT: ""
+          V3CORE_PG_DB: ""
+          V3CORE_PG_USER: ""
+          V3_LLM_PROVIDER: ""
+          V3CORE_TEST_MODE: ""
+          V3CORE_CONFIG: ""
+          SCHEMA_CONTRACT_PG_DSN: "postgresql://v3test:v3test_disposable_ci@127.0.0.1:55432/hpmig_ci"
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src \
+            python -m pytest tests/ \
+              -m pg_schema_upgrade \
+              -v --no-header \
+              -p no:cacheprovider \
+              --junitxml=/tmp/pg-schema-upgrade-junit.xml
+
+      - name: verify-no-unexpected-pg-module-skips
+        working-directory: src/v3-core
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          tests_dir = Path("tests")
+
+          def tagged_modules(marker: str) -> set[str]:
+              pat = re.compile(rf"\bpytest\.mark\.{re.escape(marker)}\b")
+              return {
+                  p.stem
+                  for p in sorted(tests_dir.glob("test_*.py"))
+                  if pat.search(p.read_text(encoding="utf-8"))
+              }
+
+          def verify_report(xml_path: Path, expected_modules: set[str], label: str) -> None:
+              if not xml_path.is_file():
+                  raise SystemExit(f"[{label}] Missing JUnit XML report: {xml_path}")
+              root = ET.parse(xml_path).getroot()
+              module_skips: list[str] = []
+              executed_modules: set[str] = set()
+              for tc in root.iter("testcase"):
+                  classname = tc.attrib.get("classname", "")
+                  name = tc.attrib.get("name", "")
+                  skipped = tc.find("skipped")
+                  # Extract test module stem (e.g. tests.test_foo.TestBar or tests.test_foo -> test_foo)
+                  source_ref = classname or name
+                  mod = next((part for part in source_ref.split(".") if part.startswith("test_")), "")
+                  is_collection_skip = skipped is not None and (
+                      skipped.attrib.get("message") == "collection skipped"
+                      or not name.startswith("test_")
+                  )
+                  if is_collection_skip:
+                      if mod in expected_modules or not mod:
+                          module_skips.append(f"{source_ref}: {(skipped.text or skipped.attrib.get('message', '')).strip()}")
+                      continue
+                  if skipped is None and mod:
+                      executed_modules.add(mod)
+
+              if module_skips:
+                  raise SystemExit(
+                      f"[{label}] Unexpected module-level skips detected:\n  - "
+                      + "\n  - ".join(module_skips)
+                  )
+              missing = sorted(expected_modules - executed_modules)
+              if missing:
+                  raise SystemExit(
+                      f"[{label}] Tagged PG suites executed 0 tests (likely skipped): {missing}"
+                  )
+              print(f"[{label}] OK: {len(executed_modules)} tagged suites executed with 0 module-level skips.")
+
+          verify_report(Path("/tmp/pg-integration-junit.xml"), tagged_modules("pg_integration"), "pg_integration")
+          verify_report(Path("/tmp/pg-schema-upgrade-junit.xml"), tagged_modules("pg_schema_upgrade"), "pg_schema_upgrade")
+          PY
 
   cross-platform-packaging:
     name: packaging-smoke (ubuntu-latest)

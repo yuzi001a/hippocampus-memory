@@ -32,6 +32,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.packaging_smoke
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]   # .../src  (test file lives at src/v3-core/tests/...)
 V3CORE_ROOT = REPO_ROOT / "v3-core"               # .../src/v3-core

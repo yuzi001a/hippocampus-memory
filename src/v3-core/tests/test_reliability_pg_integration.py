@@ -55,60 +55,30 @@ from typing import Any, Callable
 
 import pytest
 
+from _pg_dsn import (
+    LOOPBACK_HOSTS as _LOOPBACK_HOSTS,
+    parse_pg_dsn as _parse_dsn_safely,
+    require_pg_test_dsn,
+)
+
+pytestmark = pytest.mark.pg_integration
+
 # ─────────────────────────────────────────────────────────────────────
 # Opt-in module gate — must be set BEFORE any side-effectful v3core import
 # so collection-time skips don't crash on partial installs.
 # ─────────────────────────────────────────────────────────────────────
 
-_TEST_DSN = os.environ.get("HIPPOCAMPUS_RELIABILITY_TEST_DSN")
-if not _TEST_DSN:
-    pytest.skip(
-        "HIPPOCAMPUS_RELIABILITY_TEST_DSN not set — opt-in disposable-PG "
-        "integration test is skipped in CI",
-        allow_module_level=True,
-    )
+_TEST_DSN, _DSN_PARSED = require_pg_test_dsn(
+    "HIPPOCAMPUS_RELIABILITY_TEST_DSN",
+    skip_context="opt-in disposable-PG reliability integration test",
+)
+_DSN_PORT = _DSN_PARSED.get("port", "")
+_DSN_HOST = _DSN_PARSED.get("host", "")
+_DSN_DB = _DSN_PARSED.get("dbname", "")
+_IS_LAB_SNAPSHOT = _DSN_DB == "v3embeddings_lab"
 
 _TEST_DSN_LEGACY = os.environ.get("HIPPOCAMPUS_RELIABILITY_TEST_DSN_LEGACY")
 _LEGACY_AVAILABLE = bool(_TEST_DSN_LEGACY)
-
-
-def _parse_dsn_safely(dsn: str) -> dict[str, str]:
-    """Parse a libpq-style DSN into a dict, tolerating parse_dsn quirks."""
-    try:
-        from psycopg2.extensions import parse_dsn as _psycopg_parse_dsn
-        parsed = _psycopg_parse_dsn(dsn)
-        if isinstance(parsed, dict):
-            return {str(k): str(v) for k, v in parsed.items() if v is not None}
-    except Exception:
-        pass
-    out: dict[str, str] = {}
-    for token in dsn.split():
-        if "=" not in token:
-            continue
-        k, _, v = token.partition("=")
-        out[k.strip()] = v.strip()
-    return out
-
-
-_DSN_PARSED = _parse_dsn_safely(_TEST_DSN)
-_DSN_PORT = _DSN_PARSED.get("port", "")
-_DSN_HOST = _DSN_PARSED.get("host", "")
-_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "localhost.localdomain"}
-
-if _DSN_PORT == "5433":
-    pytest.skip(
-        "HIPPOCAMPUS_RELIABILITY_TEST_DSN targets port 5433 (production). "
-        "Refusing to run — this test is disposable-only and never touches "
-        "production. Set the variable to a loopback, non-5433 DSN.",
-        allow_module_level=True,
-    )
-if _DSN_HOST and _DSN_HOST.lower() not in _LOOPBACK_HOSTS:
-    pytest.skip(
-        f"HIPPOCAMPUS_RELIABILITY_TEST_DSN host={_DSN_HOST!r} is not a "
-        f"loopback address. Refusing to run. Allowed hosts: "
-        f"{sorted(_LOOPBACK_HOSTS)}.",
-        allow_module_level=True,
-    )
 
 # If a legacy DSN is provided, run the same safety check on it.
 if _TEST_DSN_LEGACY:
@@ -278,6 +248,27 @@ def _service_for(dsn: str) -> HealthService:
 # delta-based.
 # ─────────────────────────────────────────────────────────────────────
 
+@pytest.fixture(scope="module")
+def baseline_qa_pairs():
+    """Capture the initial qa_pairs row count before this module mutates anything.
+
+    On the Windows lab snapshot (``v3embeddings_lab``), pin the known 13650
+    baseline; on a disposable CI database, measure the actual initial count so
+    every test still proves zero row leakage.
+    """
+    if _IS_LAB_SNAPSHOT:
+        return _BASELINE_QA_PAIRS
+    with _open(_TEST_DSN) as conn:
+        _delete_reltest_rows(conn)
+        conn.commit()
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT count(*) FROM public.qa_pairs")
+            return int(cur.fetchone()[0])
+        finally:
+            cur.close()
+
+
 @pytest.fixture
 def lab_conn():
     """Yield a real psycopg2 connection scoped to a single test on
@@ -346,12 +337,10 @@ def _mw02_total(conn):
 # 1) lab full shape — ST01–ST05 all ok; MW02 >= 105
 # ─────────────────────────────────────────────────────────────────────
 
-def test_lab_full_shape_storage_ok(lab_conn):
+def test_lab_full_shape_storage_ok(lab_conn, baseline_qa_pairs):
     """Lab DB has the v0.2.1 shape — all storage checks green; MW02
-    reports >= 105 historical NULLs (DESIGN §6: 105 historical NULL
-    embeddings coexist with a healthy overall).  MW01 may be warn/fail
-    if the lab DB drifted past the window — we do NOT pin MW01 here;
-    the delta-based tests below exercise that path explicitly."""
+    reports >= 105 historical NULLs on the lab snapshot (or >= 0 on a fresh
+    disposable CI database)."""
     service = _service_for(_TEST_DSN)
     report = service.collect()
 
@@ -381,18 +370,23 @@ def test_lab_full_shape_storage_ok(lab_conn):
     assert st03.evidence["expected_version"] == EXPECTED_SCHEMA_VERSION
     assert st03.evidence["present"] is True
 
-    # MW02 — debt >= 105 (the lab factory ships with 105 historical NULLs).
+    # MW02 — debt >= 105 on the lab snapshot; >= 0 on a fresh disposable CI DB.
     mw02 = _check(report, "MW02_embedding_debt")
-    assert mw02.evidence["embedding_null_total"] >= 105, (
-        f"MW02 expected >= 105 historical NULL rows, got {mw02.evidence}"
-    )
+    if _IS_LAB_SNAPSHOT:
+        assert mw02.evidence["embedding_null_total"] >= 105, (
+            f"MW02 expected >= 105 historical NULL rows, got {mw02.evidence}"
+        )
+    else:
+        assert mw02.evidence["embedding_null_total"] >= 0, (
+            f"MW02 expected non-negative NULL count, got {mw02.evidence}"
+        )
     # MW01 status — record only; do not pin (lab may have drifted).
 
     # qa_pairs baseline preserved — no DB writes from this test.
     cur = lab_conn.cursor()
     try:
         cur.execute("SELECT count(*) FROM public.qa_pairs")
-        assert cur.fetchone()[0] == _BASELINE_QA_PAIRS
+        assert cur.fetchone()[0] == baseline_qa_pairs
     finally:
         cur.close()
 
@@ -453,7 +447,7 @@ def test_legacy_shape_flags_missing_objects():
 #    finally restore the index and re-verify ST05 ok.
 # ─────────────────────────────────────────────────────────────────────
 
-def test_index_missing_then_restored(lab_conn):
+def test_index_missing_then_restored(lab_conn, baseline_qa_pairs):
     """DROP the explicit_memories_tags_gin index, collect → ST05 warns
     and diagnose emits SCHEMA_INDEX_MISSING; finally CREATE the index
     back and re-collect → ST05 ok again."""
@@ -518,7 +512,7 @@ def test_index_missing_then_restored(lab_conn):
     cur = lab_conn.cursor()
     try:
         cur.execute("SELECT count(*) FROM public.qa_pairs")
-        assert cur.fetchone()[0] == _BASELINE_QA_PAIRS
+        assert cur.fetchone()[0] == baseline_qa_pairs
     finally:
         cur.close()
 
@@ -798,7 +792,7 @@ def test_empty_answer_recent_warn(lab_conn):
 # Final module-level guarantee — qa_pairs back to baseline.
 # ─────────────────────────────────────────────────────────────────────
 
-def test_module_final_baseline_restored(lab_conn):
+def test_module_final_baseline_restored(lab_conn, baseline_qa_pairs):
     """Defence in depth: after every other test in this module ran,
     qa_pairs must be back at the lab factory baseline. The per-test
     fixtures already enforce this via finally-block cleanup; this test
@@ -809,8 +803,8 @@ def test_module_final_baseline_restored(lab_conn):
         actual = cur.fetchone()[0]
     finally:
         cur.close()
-    assert actual == _BASELINE_QA_PAIRS, (
-        f"qa_pairs baseline drift: expected {_BASELINE_QA_PAIRS}, got {actual}"
+    assert actual == baseline_qa_pairs, (
+        f"qa_pairs baseline drift: expected {baseline_qa_pairs}, got {actual}"
     )
     cur = lab_conn.cursor()
     try:

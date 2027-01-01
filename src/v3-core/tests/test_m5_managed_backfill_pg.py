@@ -18,8 +18,16 @@ import v3core.embed_failures
 import v3core.embedding
 import v3core.pg_store
 
-_DSN = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "").strip()
-pytestmark = pytest.mark.skipif(not _DSN, reason="explicit disposable PostgreSQL test DSN required")
+from _pg_dsn import resolve_pg_test_dsn
+
+_DSN, _DSN_SOURCE, _DSN_REJECTION, _ = resolve_pg_test_dsn("HIPPOCAMPUS_TOPIC_V2_TEST_DSN")
+pytestmark = [
+    pytest.mark.pg_integration,
+    pytest.mark.skipif(
+        not _DSN or bool(_DSN_REJECTION),
+        reason=_DSN_REJECTION or "explicit disposable PostgreSQL test DSN required",
+    ),
+]
 CFG = {"endpoint": "http://127.0.0.1:1", "model": "fixture", "_fingerprint": "fixture"}
 
 if _DSN:

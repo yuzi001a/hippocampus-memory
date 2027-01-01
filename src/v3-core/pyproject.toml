@@ -113,5 +113,9 @@ packages = {find = {where = ["src"]}}
 ]
 
 [tool.pytest.ini_options]
-# Isolated PG integration tests live outside this default unit collection root.
 testpaths = ["tests"]
+markers = [
+    "pg_integration: real PostgreSQL + pgvector integration tests against a disposable loopback database",
+    "pg_schema_upgrade: real PostgreSQL schema upgrade tests that drop and recreate public in a dedicated hpmig* database",
+    "packaging_smoke: distribution packaging smoke tests executed by distribution-packaging-smoke.yml",
+]

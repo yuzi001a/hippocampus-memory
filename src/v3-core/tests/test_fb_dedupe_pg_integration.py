@@ -8,21 +8,17 @@ import uuid
 import psycopg2
 import pytest
 
+from _pg_dsn import parse_pg_dsn as _parse_dsn, resolve_pg_test_dsn
+
 _REAL_CONNECT = psycopg2.connect
-_TEST_DSN = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "").strip()
-pytestmark = pytest.mark.skipif(
-    not _TEST_DSN,
-    reason="HIPPOCAMPUS_TOPIC_V2_TEST_DSN not set",
-)
-
-
-def _parse_dsn(dsn: str) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for tok in dsn.split():
-        if "=" in tok:
-            k, _, v = tok.partition("=")
-            out[k.strip()] = v.strip().strip("'\"")
-    return out
+_TEST_DSN, _DSN_SOURCE, _DSN_REJECTION, _ = resolve_pg_test_dsn("HIPPOCAMPUS_TOPIC_V2_TEST_DSN")
+pytestmark = [
+    pytest.mark.pg_integration,
+    pytest.mark.skipif(
+        not _TEST_DSN or bool(_DSN_REJECTION),
+        reason=_DSN_REJECTION or "HIPPOCAMPUS_TOPIC_V2_TEST_DSN (or HIPPOCAMPUS_CI_PG_DSN) not set",
+    ),
+]
 
 
 def _pg_cfg() -> dict:
