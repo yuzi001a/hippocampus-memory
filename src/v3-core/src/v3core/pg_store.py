@@ -902,7 +902,7 @@ class PgEmbedStore:
             self._fire_topics_commit(on_topics_commit)
         return removed
 
-    def _get_qa_pair(self, source_id: str) -> dict | None:
+    def _get_qa_pair(self, source_id: str, read_context: Any = None) -> dict | None:
         """按引擎自己打印的 qa 引用形态取 qa_pairs 原文。
 
         接受两种形式:
@@ -913,23 +913,35 @@ class PgEmbedStore:
 
         查不到一律返回 None（不抛异常），由调用方落回旧命名空间分支。
         """
+        from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
+
         _rest = source_id[3:]
+        _scoped = read_context is not None and not getattr(read_context, "unrestricted", False)
         try:
             with self.lease() as conn:
                 if not conn:
                     return None
                 with conn.cursor() as cur:
+                    has_scope = has_table_scope_columns(cur, "qa_pairs")
+                    if _scoped and not has_scope:
+                        return None
+                    if has_scope:
+                        scope_sql, scope_params = qa_scope_sql_filter(read_context)
+                        scope_clause = f" AND {scope_sql}"
+                    else:
+                        scope_clause = ""
+                        scope_params = ()
                     if _rest.isdigit():
                         cur.execute(
                             "SELECT id, source_id, session_id, turn_id, question, answer, "
-                            "timestamp FROM qa_pairs WHERE id = %s LIMIT 1",
-                            (int(_rest),),
+                            f"timestamp FROM qa_pairs WHERE id = %s{scope_clause} LIMIT 1",
+                            (int(_rest), *scope_params),
                         )
                     else:
                         cur.execute(
                             "SELECT id, source_id, session_id, turn_id, question, answer, "
-                            "timestamp FROM qa_pairs WHERE source_id = %s LIMIT 1",
-                            (source_id,),
+                            f"timestamp FROM qa_pairs WHERE source_id = %s{scope_clause} LIMIT 1",
+                            (source_id, *scope_params),
                         )
                     row = cur.fetchone()
                     if not row:
@@ -952,21 +964,33 @@ class PgEmbedStore:
             logger.error("_get_qa_pair(%r) 失败: %s", source_id, e)
             return None
 
-    def get_message_context(self, source_id: str) -> dict | None:
+    def get_message_context(self, source_id: str, read_context: Any = None) -> dict | None:
         """按 source_id/id 从 conversation_stream 获取消息原文。"""
+        from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
+
         # 缺陷修复: 召回引擎打印的引用（qa_<row id> / 规范 qa_*）此前读路径
         # 从不解析，qa_1 落空 -> "source_id 未找到"。这里先解析引擎自己发出的
         # 引用，查不到再原样落回下面未改动的 conversation_stream 逻辑。
         sid = (source_id or "").strip()
         if sid.startswith("qa_"):
-            _qa = self._get_qa_pair(sid)
+            _qa = self._get_qa_pair(sid, read_context=read_context)
             if _qa:
                 return _qa
+        _scoped = read_context is not None and not getattr(read_context, "unrestricted", False)
         try:
             with self.lease() as conn:
                 if not conn:
                     return None
                 with conn.cursor() as cur:
+                    has_scope = has_table_scope_columns(cur, "conversation_stream")
+                    if _scoped and not has_scope:
+                        return None
+                    if has_scope:
+                        scope_sql, scope_params = qa_scope_sql_filter(read_context)
+                        scope_clause = f" AND {scope_sql}"
+                    else:
+                        scope_clause = ""
+                        scope_params = ()
                     # 主路径: conversation_stream（按 id 或 session_id+content 前缀兜底）
                     # source_id 可能是纯数字 id 或 live/session/msg_id 格式
                     _id = None
@@ -975,15 +999,15 @@ class PgEmbedStore:
                     if _id is not None:
                         cur.execute(
                             "SELECT content, role, session_id, turn_id, timestamp, tool_calls "
-                            "FROM conversation_stream WHERE id = %s LIMIT 1",
-                            (_id,),
+                            f"FROM conversation_stream WHERE id = %s{scope_clause} LIMIT 1",
+                            (_id, *scope_params),
                         )
                     else:
                         cur.execute(
                             "SELECT content, role, session_id, turn_id, timestamp, tool_calls "
                             "FROM conversation_stream "
-                            "WHERE session_id = %s ORDER BY id DESC LIMIT 1",
-                            (source_id,),
+                            f"WHERE session_id = %s{scope_clause} ORDER BY id DESC LIMIT 1",
+                            (source_id, *scope_params),
                         )
                     row = cur.fetchone()
                     if row:
@@ -1002,17 +1026,32 @@ class PgEmbedStore:
             logger.error("get_message_context(%r) 失败: %s", source_id, e)
             return None
 
-    def get_card_by_source_id(self, source_id: str) -> dict | None:
+    def get_card_by_source_id(self, source_id: str, read_context: Any = None) -> dict | None:
         """按 source_id 从 v3_cards 取卡片内容"""
+        from .memory_scope import has_table_scope_columns, qa_scope_sql_filter
+
+        _scoped = read_context is not None and not getattr(read_context, "unrestricted", False)
         try:
             with self.lease() as conn:
                 if not conn:
                     return None
                 with conn.cursor() as cur:
+                    has_scope = has_table_scope_columns(cur, "topics")
+                    if _scoped and not has_scope:
+                        return None
+                    if has_scope:
+                        scope_sql, scope_params = qa_scope_sql_filter(read_context)
+                        scope_clause = f" AND {scope_sql}"
+                    else:
+                        scope_clause = ""
+                        scope_params = ()
                     # topic lane 打印的是 f"topic_{tid}"（recall_pool.py），
                     # topics.topic_id 存的是裸 tid，故先剥命名空间前缀
                     _lookup = source_id[6:] if source_id.startswith("topic_") else source_id
-                    cur.execute("SELECT COALESCE(body, summary, '') FROM topics WHERE topic_id = %s", (_lookup,))
+                    cur.execute(
+                        f"SELECT COALESCE(body, summary, '') FROM topics WHERE topic_id = %s{scope_clause}",
+                        (_lookup, *scope_params),
+                    )
                     row = cur.fetchone()
                     if row:
                         return {"content": row[0] if row[0] else ""}

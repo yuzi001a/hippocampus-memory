@@ -148,11 +148,15 @@ def handle_v3_get(args: dict, **kw) -> str:
             return handle_v3_status({}, **kw)
         elif target == "search":
             from .search import handle_v3_search
-            return handle_v3_search({
+            search_args = {
                 "query": args.get("query", ""),
                 "category": args.get("category"),
                 "limit": args.get("limit", 10),
-            }, **kw)
+            }
+            for key in ("project_id", "agent_id", "session_id", "include_scopes"):
+                if key in args:
+                    search_args[key] = args[key]
+            return handle_v3_search(search_args, **kw)
         elif target == "overview":
             from .moc_tools import handle_v3_moc_overview
             return handle_v3_moc_overview({}, **kw)
@@ -172,7 +176,11 @@ def handle_v3_get(args: dict, **kw) -> str:
             }, **kw)
         elif target == "message":
             from . import handle_v3_get_message_context
-            return handle_v3_get_message_context({"source_id": args.get("source_id", "")}, **kw)
+            msg_args = {"source_id": args.get("source_id", "")}
+            for key in ("project_id", "agent_id", "session_id", "include_scopes"):
+                if key in args:
+                    msg_args[key] = args[key]
+            return handle_v3_get_message_context(msg_args, **kw)
         elif target == "handbook":
             key = args.get("key", "")
             if not key:
@@ -553,7 +561,10 @@ def _hm_forward(args: dict, source_id: str) -> dict:
     behaviour instead of silently switching to the canonical reader.
     """
     out: dict = {"source_id": source_id}
-    for key in ("mode", "include_history", "as_of", "basis", "from_ts", "to_ts"):
+    for key in (
+        "mode", "include_history", "as_of", "basis", "from_ts", "to_ts",
+        "project_id", "agent_id", "session_id", "include_scopes",
+    ):
         if key in args:
             out[key] = args[key]
     return out

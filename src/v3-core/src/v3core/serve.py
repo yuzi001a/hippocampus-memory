@@ -43,8 +43,28 @@ def _dispatch_tool(core, name: str, args: dict) -> str:
             return json.dumps({"success": False, "error": _safe_err(e)}, ensure_ascii=False)
     if name == "v3_get_message_context":
         try:
-            result = core.get_message_context(args.get("source_id", ""))
+            from .memory_scope import ScopeEnforcementError, enforce_read_scope
+
+            _cfg = getattr(core, "config", None) or getattr(core, "_config", None)
+            _active_sid = str(getattr(core, "_active_session_id", "") or "").strip()
+            resolved = enforce_read_scope(
+                _cfg,
+                session_id=str(args.get("session_id") or "").strip(),
+                active_session_id=_active_sid,
+                project_id=str(args.get("project_id") or ""),
+                agent_id=str(args.get("agent_id") or ""),
+                include_scopes=args.get("include_scopes"),
+            )
+            if resolved.read_context is not None:
+                result = core.get_message_context(
+                    args.get("source_id", ""),
+                    read_context=resolved.read_context,
+                )
+            else:
+                result = core.get_message_context(args.get("source_id", ""))
             return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        except ScopeEnforcementError as e:
+            return json.dumps(e.to_tool_payload(), ensure_ascii=False)
         except Exception as e:
             return json.dumps({"success": False, "error": _safe_err(e)}, ensure_ascii=False)
     # 其余走 v3core.tools._handle_tool (与 v3hermes 一致)，并把 core 作用域
@@ -174,6 +194,23 @@ class _Handler(BaseHTTPRequestHandler):
                     "core": "initialized" if self.core is not None else "missing",
                 }
                 try:
+                    from .pipeline_progress import collect_live_pending_health
+                    base = (
+                        self.core._get_base_path()
+                        if (self.core is not None and callable(getattr(self.core, "_get_base_path", None)))
+                        else None
+                    )
+                    cfg = getattr(self.core, "config", None) if self.core is not None else None
+                    live_pending = collect_live_pending_health(base, config=cfg)
+                    payload["pending_live_markers"] = live_pending["pending_live_markers"]
+                    payload["oldest_pending_live_age_s"] = live_pending["oldest_pending_live_age_s"]
+                    payload["live_pending_degraded"] = live_pending["degraded"]
+                except Exception as e:
+                    logger.warning("/health live_pending 指标采集失败: %s", _safe_err(e))
+                    payload["pending_live_markers"] = None
+                    payload["oldest_pending_live_age_s"] = None
+                    payload["live_pending_degraded"] = False
+                try:
                     from .bridge_contract import get_bridge_capabilities
                     payload.update(get_bridge_capabilities())
                 except Exception as e:
@@ -294,18 +331,16 @@ class _Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _event_status_from_receipt(receipt, event_id: str) -> str:
-        """Per-event status from a sync_turn receipt (legacy cores → accepted)."""
+        """Per-event status from a sync_turn receipt (fail closed on missing event)."""
         if not isinstance(receipt, dict):
-            return "accepted"
+            return "failed"
         events = receipt.get("events")
         if isinstance(events, dict) and event_id in events:
             value = events[event_id]
             if isinstance(value, str):
                 # sync_turn 用 rejected 表示"持久化没接受" → ACK 里说 retryable
                 return "retryable" if value == "rejected" else value
-        if receipt.get("ok") is False:
-            return "failed"
-        return "accepted"
+        return "failed"
 
     @staticmethod
     def _source_id_from_receipt(receipt, event_id: str):

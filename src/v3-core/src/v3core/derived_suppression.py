@@ -147,6 +147,7 @@ def _read_ids(cur: Any, kind: str) -> tuple:
     ``error`` is ``None`` on success; a non-empty string means the read failed
     and the caller must treat the result as unknown, not empty.
     """
+    from ._deadline import PrefetchDeadlineExceeded
     try:
         cur.execute(
             f"SELECT derived_id FROM {_INVALIDATION_TABLE} "
@@ -154,6 +155,8 @@ def _read_ids(cur: Any, kind: str) -> tuple:
             (kind,),
         )
         rows = cur.fetchall()
+    except PrefetchDeadlineExceeded:
+        raise
     except Exception as exc:
         return None, f"{type(exc).__name__}: {exc}"[:200]
     return frozenset(
@@ -193,8 +196,11 @@ def read_suppression(pg: Any, kind: str) -> DerivedSuppression:
     if pg is None:
         return _empty(kind)
 
+    from ._deadline import PrefetchDeadlineExceeded
     try:
         ids = invalidated_ids(pg, kind)
+    except PrefetchDeadlineExceeded:
+        raise
     except Exception as exc:  # pragma: no cover - invalidated_ids swallows internally
         return DerivedSuppression(kind, frozenset(), True, f"invalidated_ids: {exc}"[:200])
     if ids:
@@ -204,6 +210,8 @@ def read_suppression(pg: Any, kind: str) -> DerivedSuppression:
     try:
         with _lease(pg) as conn:
             probe = read_suppression_cursor(conn.cursor(), kind)
+    except PrefetchDeadlineExceeded:
+        raise
     except Exception as exc:
         return DerivedSuppression(kind, frozenset(), True, f"{type(exc).__name__}: {exc}"[:200])
     if probe.degraded:

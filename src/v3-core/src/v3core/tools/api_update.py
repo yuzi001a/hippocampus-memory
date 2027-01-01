@@ -230,10 +230,13 @@ def handle_v3_update(args: dict, **kw) -> str:
             return handle_correct_action(args, **kw)
         elif action == "propagate":
             from .derived_propagation_tool import handle_v3_propagate
-            return handle_v3_propagate({
+            prop_args = {
                 "correction_id": args.get("correction_id", ""),
                 "dry_run": args.get("propagate_dry_run", False),
-            }, **kw)
+            }
+            if args.get("memory_id") is not None:
+                prop_args["memory_id"] = args.get("memory_id")
+            return handle_v3_propagate(prop_args, **kw)
         elif action == "rebuild":
             from .derived_rebuild_tool import handle_v3_rebuild
             return handle_v3_rebuild({

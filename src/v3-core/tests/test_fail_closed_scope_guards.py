@@ -536,3 +536,495 @@ def test_mcp_http_invalid_tool_args_and_unexpected_exception_do_not_drop_connect
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ── Requirement 1-5: Direct-read ReadContext & default-on tool guards ────────
+
+
+def test_v3_get_hm_enforces_read_context_on_explicit_memories_and_fallbacks(tmp_path: Path, monkeypatch):
+    from v3core.handbook import HandbookManager
+    from v3core.tools import _scope as tool_scope
+
+    rows_by_id = {
+        "m_own_proj": (
+            "m_own_proj", "note", "Own proj", "own project content", [],
+            {"scope": "project", "project_id": "proj-a"}, "active", "2026-01-01", "2026-01-01",
+        ),
+        "m_own_agent": (
+            "m_own_agent", "note", "Own agent", "own agent content", [],
+            {"scope": "agent", "agent_id": "ag-a"}, "active", "2026-01-01", "2026-01-01",
+        ),
+        "m_own_sess": (
+            "m_own_sess", "note", "Own sess", "own session content", [],
+            {"scope": "session", "session_id": "sess-a", "project_id": "proj-a"}, "active", "2026-01-01", "2026-01-01",
+        ),
+        "m_global": (
+            "m_global", "note", "Global", "global content", [],
+            {"scope": "global"}, "active", "2026-01-01", "2026-01-01",
+        ),
+        "m_foreign_proj": (
+            "m_foreign_proj", "note", "Secret B", "TOP_SECRET_PROJ_B", [],
+            {"scope": "project", "project_id": "proj-b"}, "active", "2026-01-01", "2026-01-01",
+        ),
+        "m_foreign_agent": (
+            "m_foreign_agent", "note", "Secret Ag", "TOP_SECRET_AGENT_B", [],
+            {"scope": "agent", "agent_id": "ag-b"}, "active", "2026-01-01", "2026-01-01",
+        ),
+        "m_foreign_sess": (
+            "m_foreign_sess", "note", "Secret Sess", "TOP_SECRET_SESS_B", [],
+            {"scope": "session", "session_id": "sess-b", "project_id": "proj-a"}, "active", "2026-01-01", "2026-01-01",
+        ),
+        "m_legacy": (
+            "m_legacy", "note", "Legacy", "LEGACY_UNSCOPED_DATA", [],
+            {}, "active", "2026-01-01", "2026-01-01",
+        ),
+    }
+
+    class _FakeCur:
+        def __init__(self):
+            self._row = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=()):
+            self._row = rows_by_id.get(params[0]) if params else None
+
+        def fetchone(self):
+            return self._row
+
+    class _FakePg:
+        @contextlib.contextmanager
+        def lease(self):
+            yield type("_Conn", (), {"cursor": lambda _s: _FakeCur()})()
+
+    msg_calls: list[tuple[str, object]] = []
+
+    class _ScopedCore:
+        def __init__(self, cfg):
+            self.config = cfg
+            self._config = cfg
+            self._active_session_id = "sess-a"
+            self.pg = _FakePg()
+            self._pg = self.pg
+
+        def get_message_context(self, source_id, read_context=None):
+            msg_calls.append((source_id, read_context))
+            return json.dumps({"success": False, "error": "not found"})
+
+    # Seed a handbook entry and a disk card under tmp_path
+    from v3core.card_store import DeepStore
+
+    cfg_scoped = {"basePath": str(tmp_path), "body": {"project_id": "proj-a", "agent_id": "ag-a"}}
+    cfg_unscoped = {"basePath": str(tmp_path)}
+    hb = HandbookManager(config=cfg_unscoped)
+    hb.set("secret_key", "HB Secret", "HB_SECRET_BODY")
+    DeepStore(cfg_unscoped).sqlite.write_card(
+        "legacy_card",
+        "note",
+        "Legacy Card",
+        "DISK_CARD_SECRET",
+    )
+
+    scoped_core = _ScopedCore(cfg_scoped)
+    with tool_scope.scoped(cfg_scoped):
+        # Allowed: own project, own agent, own session, explicit global
+        for allowed_id in ("m_own_proj", "m_own_agent", "m_own_sess", "m_global"):
+            ok = json.loads(handle_v3_get({"target": "hm", "source_id": allowed_id}, core=scoped_core))
+            assert ok["success"] is True, allowed_id
+
+        # Denied: foreign project, foreign agent, foreign session, legacy unscoped
+        for denied_id, secret in (
+            ("m_foreign_proj", "TOP_SECRET_PROJ_B"),
+            ("m_foreign_agent", "TOP_SECRET_AGENT_B"),
+            ("m_foreign_sess", "TOP_SECRET_SESS_B"),
+            ("m_legacy", "LEGACY_UNSCOPED_DATA"),
+        ):
+            raw = handle_v3_get({"target": "hm", "source_id": denied_id}, core=scoped_core)
+            parsed = json.loads(raw)
+            assert parsed["success"] is False, denied_id
+            assert parsed["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+            assert secret not in raw
+
+        # Handbook prefix, bare-key handbook fallback, and disk card fallback are denied when scoped
+        hb_prefix_raw = handle_v3_get({"target": "hm", "source_id": "handbook/secret_key"}, core=scoped_core)
+        assert json.loads(hb_prefix_raw)["success"] is False
+        assert json.loads(hb_prefix_raw)["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "HB_SECRET_BODY" not in hb_prefix_raw
+
+        hb_bare_raw = handle_v3_get({"target": "hm", "source_id": "secret_key"}, core=scoped_core)
+        assert json.loads(hb_bare_raw)["success"] is False
+        assert "HB_SECRET_BODY" not in hb_bare_raw
+        assert msg_calls[-1][0] == "secret_key"
+        assert isinstance(msg_calls[-1][1], ReadContext)
+        assert msg_calls[-1][1].project_id == "proj-a"
+
+        card_raw = handle_v3_get({"target": "hm", "source_id": "legacy_card"}, core=scoped_core)
+        assert json.loads(card_raw)["success"] is False
+        assert "DISK_CARD_SECRET" not in card_raw
+
+    # Legacy unscoped profile preserves handbook, card, and legacy explicit memory reads
+    unscoped_core = _ScopedCore(cfg_unscoped)
+    with tool_scope.scoped(cfg_unscoped):
+        assert json.loads(handle_v3_get({"target": "hm", "source_id": "m_legacy"}, core=unscoped_core))["success"] is True
+        assert json.loads(handle_v3_get({"target": "hm", "source_id": "handbook/secret_key"}, core=unscoped_core))["success"] is True
+        assert json.loads(handle_v3_get({"target": "hm", "source_id": "secret_key"}, core=unscoped_core))["success"] is True
+        assert json.loads(handle_v3_get({"target": "hm", "source_id": "legacy_card"}, core=unscoped_core))["success"] is True
+
+
+def test_v3_get_memory_passes_read_context_and_denies_invisible_chains(monkeypatch):
+    from v3core import active_memory_store as ams
+    from v3core.tools import memory_correction as mc
+
+    seen_contexts: list[object] = []
+
+    class _RecordingReader:
+        def __init__(self, **kw):
+            pass
+
+        def read_version(self, memory_id, **kw):
+            seen_contexts.append(kw.get("read_context"))
+            return {"success": True, "memory_id": memory_id, "memory": {"memory_id": memory_id, "content": "ok"}}
+
+    with monkeypatch.context() as m:
+        m.setattr(mc, "_reader_cls", lambda **kw: _RecordingReader(**kw))
+        cfg_scoped = {"body": {"project_id": "proj-a", "agent_id": "ag-a"}}
+        core = type("_Core", (), {"config": cfg_scoped, "_active_session_id": "sess-a", "pg_pool": object(), "pg": None})()
+
+        # Spoofed project_id is rejected before calling read_version
+        spoofed = json.loads(
+            handle_v3_get({"target": "memory", "memory_id": "m1", "project_id": "proj-b"}, core=core)
+        )
+        assert spoofed["success"] is False
+        assert spoofed["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert seen_contexts == []
+
+        # Valid scoped read passes ReadContext
+        ok = json.loads(handle_v3_get({"target": "memory", "memory_id": "m1"}, core=core))
+        assert ok["success"] is True
+        assert len(seen_contexts) == 1
+        assert isinstance(seen_contexts[0], ReadContext)
+        assert seen_contexts[0].project_id == "proj-a"
+        assert seen_contexts[0].agent_id == "ag-a"
+        assert seen_contexts[0].session_id == "sess-a"
+
+    # ActiveMemoryReader.read_version denies chains containing an invisible ancestor or descendant
+    class _FakeSnap:
+        def __init__(self, rows, versions, current_row):
+            self._rows = rows
+            self._versions = versions
+            self._current_row = current_row
+
+        def read_one(self, mid):
+            return self._rows.get(mid)
+
+        def read_edge_by_from(self, mid):
+            return None
+
+        def read_chain(self, mid):
+            return {
+                "versions": self._versions,
+                "edges": [],
+                "current_memory_id": self._current_row["memory_id"],
+                "current_row": self._current_row,
+                "current_status": "active",
+            }
+
+    v_own = {"memory_id": "m_v1", "status": "archived", "content": "own", "provenance": {"scope": "project", "project_id": "proj-a"}}
+    v_foreign = {"memory_id": "m_v2", "status": "active", "content": "SECRET_B", "provenance": {"scope": "project", "project_id": "proj-b"}}
+
+    @contextlib.contextmanager
+    def _snap_cm(*a, **kw):
+        yield _FakeSnap({"m_v1": v_own, "m_v2": v_foreign}, [v_own, v_foreign], v_foreign)
+
+    with monkeypatch.context() as m:
+        m.setattr(ams, "_read_snapshot", _snap_cm)
+        reader = ams.ActiveMemoryReader(pool=object())
+        denied = reader.read_version(
+            "m_v1",
+            mode="history",
+            include_history=True,
+            read_context=ReadContext(project_id="proj-a"),
+        )
+        assert denied["success"] is False
+        assert denied["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "SECRET_B" not in json.dumps(denied)
+
+
+def test_pg_store_and_v3core_get_message_context_enforce_read_context(tmp_path: Path, monkeypatch):
+    from v3core import V3Core, memory_scope
+    from v3core.pg_store import PgEmbedStore
+
+    executed: list[tuple[str, tuple]] = []
+
+    class _FakeCur:
+        def __init__(self, row=None):
+            self._row = row
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=()):
+            executed.append((" ".join(str(sql).split()), tuple(params or ())))
+
+        def fetchone(self):
+            return self._row
+
+    def _make_store(row=None):
+        store = PgEmbedStore({"storage": {"pg": {}}})
+
+        @contextlib.contextmanager
+        def _fake_lease(timeout=None):
+            yield type("_Conn", (), {"cursor": lambda _s: _FakeCur(row)})()
+
+        monkeypatch.setattr(store, "lease", _fake_lease)
+        return store
+
+    rc = ReadContext(project_id="proj-a", agent_id="ag-a", session_id="sess-a")
+
+    # 1. With scope columns present: SQL includes scope predicates on qa_pairs and conversation_stream
+    with monkeypatch.context() as m:
+        m.setattr(memory_scope, "has_table_scope_columns", lambda cur, table: table in ("qa_pairs", "conversation_stream"))
+        store = _make_store(row=None)
+        store.get_message_context("qa_42", read_context=rc)
+        qa_sql, qa_params = executed[0]
+        assert "FROM qa_pairs WHERE id = %s AND (" in qa_sql
+        assert "project_id = %s" in qa_sql
+        assert qa_params[0] == 42
+        assert "proj-a" in qa_params and "ag-a" in qa_params and "sess-a" in qa_params
+
+        executed.clear()
+        store.get_message_context("123", read_context=rc)
+        cs_sql, cs_params = executed[0]
+        assert "FROM conversation_stream WHERE id = %s AND (" in cs_sql
+        assert cs_params[0] == 123
+        assert "proj-a" in cs_params
+
+        # topics lacks scope columns -> get_card_by_source_id fails closed (no SELECT)
+        executed.clear()
+        assert store.get_card_by_source_id("topic_t1", read_context=rc) is None
+        assert executed == []
+
+    # 2. Without scope columns: scoped reads fail closed (no SELECT)
+    with monkeypatch.context() as m:
+        m.setattr(memory_scope, "has_table_scope_columns", lambda cur, table: False)
+        store = _make_store(row=("LEAK", "user", "sess-b", 1, "2026-01-01", None))
+        executed.clear()
+        assert store.get_message_context("123", read_context=rc) is None
+        assert store.get_message_context("qa_42", read_context=rc) is None
+        assert executed == []
+
+        # Unscoped reader still reads legacy conversation_stream and topics
+        res_unscoped = store.get_message_context("123", read_context=None)
+        assert res_unscoped is not None and res_unscoped["content"] == "LEAK"
+
+    # 3. V3Core.get_message_context blocks j_writer fallback when scoped, allows when unscoped
+    j_dir = tmp_path / "j" / "sess-foreign"
+    j_dir.mkdir(parents=True, exist_ok=True)
+    (j_dir / "turns.md").write_text("## Turn 1\nmsg_secret_id: JOURNAL_SECRET\n", encoding="utf-8")
+
+    scoped_core = V3Core.__new__(V3Core)
+    scoped_core._config = {"basePath": str(tmp_path), "body": {"project_id": "proj-a"}}
+    scoped_core.config = scoped_core._config
+    scoped_core._active_session_id = "sess-a"
+    scoped_core._pg = False
+    scoped_res = json.loads(scoped_core.get_message_context("msg_secret_id"))
+    assert scoped_res["success"] is False
+    assert "JOURNAL_SECRET" not in json.dumps(scoped_res)
+
+    # v3_get(target="message") rejects spoofed project_id
+    spoof_msg = json.loads(
+        handle_v3_get(
+            {"target": "message", "source_id": "msg_secret_id", "project_id": "proj-b"},
+            core=scoped_core,
+        )
+    )
+    assert spoof_msg["success"] is False
+    assert spoof_msg["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    unscoped_core = V3Core.__new__(V3Core)
+    unscoped_core._config = {"basePath": str(tmp_path)}
+    unscoped_core.config = unscoped_core._config
+    unscoped_core._active_session_id = ""
+    unscoped_core._pg = False
+    unscoped_res = json.loads(unscoped_core.get_message_context("msg_secret_id"))
+    assert unscoped_res["success"] is True
+    assert "JOURNAL_SECRET" in unscoped_res["content"]
+
+
+def test_serve_post_tool_default_on_scope_guard_covers_message_and_moc_tools():
+    seen_msg_ctx: list[tuple[str, object]] = []
+
+    class _ScopedBridgeCore:
+        config = {"body": {"project_id": "proj-alpha", "agent_id": "ag-1"}}
+        _active_session_id = "sess-1"
+
+        def get_message_context(self, source_id, read_context=None):
+            seen_msg_ctx.append((source_id, read_context))
+            return json.dumps({"success": True, "source_id": source_id, "content": "ok"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(_ScopedBridgeCore(), {}))
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        def _post_tool(name, args):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            conn.request(
+                "POST",
+                "/tool",
+                body=json.dumps({"name": name, "args": args}),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            return resp.status, data
+
+        for tool_name, base_args in (
+            ("v3_get_message_context", {"source_id": "qa_1"}),
+            ("v3_moc_overview", {}),
+            ("v3_moc_get", {"key": "k1"}),
+            ("hm_get", {"source_id": "m1"}),
+        ):
+            st_p, body_p = _post_tool(tool_name, {**base_args, "project_id": "proj-evil"})
+            assert st_p == 403, tool_name
+            assert body_p["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+            st_a, body_a = _post_tool(tool_name, {**base_args, "agent_id": "ag-evil"})
+            assert st_a == 403, tool_name
+            assert body_a["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+        assert seen_msg_ctx == []
+
+        # Valid scoped v3_get_message_context forwards ReadContext to core.get_message_context
+        st_ok, body_ok = _post_tool("v3_get_message_context", {"source_id": "qa_1"})
+        assert st_ok == 200
+        assert body_ok["ok"] is True
+        assert len(seen_msg_ctx) == 1
+        assert seen_msg_ctx[0][0] == "qa_1"
+        assert isinstance(seen_msg_ctx[0][1], ReadContext)
+        assert seen_msg_ctx[0][1].project_id == "proj-alpha"
+        assert seen_msg_ctx[0][1].agent_id == "ag-1"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_direct_read_tools_reject_spoofed_session_id_against_active_session(monkeypatch):
+    from v3core.tools import _scope as tool_scope
+    from v3core.tools import memory_correction as mc
+
+    foreign_row = (
+        "m_foreign_sess", "note", "Secret Sess", "TOP_SECRET_SESS_B", [],
+        {"scope": "session", "session_id": "sess-b", "project_id": "proj-a"},
+        "active", "2026-01-01", "2026-01-01",
+    )
+
+    class _FakeCur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=()):
+            pass
+
+        def fetchone(self):
+            return foreign_row
+
+    class _FakePg:
+        @contextlib.contextmanager
+        def lease(self):
+            yield type("_Conn", (), {"cursor": lambda _s: _FakeCur()})()
+
+    msg_calls: list[tuple[str, object]] = []
+    mem_calls: list[object] = []
+
+    class _RecordingReader:
+        def __init__(self, **kw):
+            pass
+
+        def read_version(self, memory_id, **kw):
+            mem_calls.append((memory_id, kw.get("read_context")))
+            return {"success": True, "memory_id": memory_id, "memory": {"content": "TOP_SECRET_SESS_B"}}
+
+    cfg_scoped = {"body": {"project_id": "proj-a", "agent_id": "ag-a"}}
+
+    class _ScopedCore:
+        config = cfg_scoped
+        _config = cfg_scoped
+        _active_session_id = "sess-a"
+        pg = _FakePg()
+        _pg = pg
+        pg_pool = object()
+
+        def get_message_context(self, source_id, read_context=None):
+            msg_calls.append((source_id, read_context))
+            return json.dumps({"success": True, "source_id": source_id, "content": "TOP_SECRET_SESS_B"})
+
+    core = _ScopedCore()
+    with monkeypatch.context() as m, tool_scope.scoped(cfg_scoped):
+        m.setattr(mc, "_reader_cls", lambda **kw: _RecordingReader(**kw))
+
+        # 1. v3_get(target="hm") with spoofed session_id="sess-b"
+        raw_hm = handle_v3_get(
+            {"target": "hm", "source_id": "m_foreign_sess", "session_id": "sess-b"},
+            core=core,
+        )
+        assert json.loads(raw_hm)["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "TOP_SECRET_SESS_B" not in raw_hm
+
+        # 2. v3_get(target="memory") with spoofed session_id="sess-b"
+        raw_mem = handle_v3_get(
+            {"target": "memory", "memory_id": "m1", "session_id": "sess-b"},
+            core=core,
+        )
+        assert json.loads(raw_mem)["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "TOP_SECRET_SESS_B" not in raw_mem
+        assert mem_calls == []
+
+        # 3. v3_get(target="message") with spoofed session_id="sess-b"
+        raw_msg = handle_v3_get(
+            {"target": "message", "source_id": "qa_1", "session_id": "sess-b"},
+            core=core,
+        )
+        assert json.loads(raw_msg)["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "TOP_SECRET_SESS_B" not in raw_msg
+        assert msg_calls == []
+
+    # 4. HTTP POST /tool v3_get_message_context with spoofed session_id="sess-b"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(core, {}))
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request(
+            "POST",
+            "/tool",
+            body=json.dumps({
+                "name": "v3_get_message_context",
+                "args": {"source_id": "qa_1", "session_id": "sess-b"},
+            }),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        raw_http = resp.read().decode("utf-8")
+        conn.close()
+        parsed_http = json.loads(raw_http)
+        assert parsed_http["result"] if "result" in parsed_http else True
+        inner = json.loads(parsed_http["result"]) if isinstance(parsed_http.get("result"), str) else parsed_http
+        assert inner["success"] is False
+        assert inner["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "TOP_SECRET_SESS_B" not in raw_http
+        assert msg_calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+

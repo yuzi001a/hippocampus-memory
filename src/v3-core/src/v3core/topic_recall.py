@@ -21,7 +21,7 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 import numpy as np
 
@@ -83,6 +83,48 @@ def _get_pg_conn():
     except Exception as e:
         logger.debug("PG connect failed: %s", _safe_err(e)[:100])
     return None
+
+
+class _ConnLeaseAdapter:
+    """Thin lease adapter for a raw DBAPI connection yielded by ``TopicRecall.lease()``."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    @contextlib.contextmanager
+    def lease(self, timeout: float | None = None):
+        yield self._conn
+
+
+def resolve_topic_recall(core: Any, embed_cfg: Optional[dict], *, pool: Any = None) -> Any:
+    """Reuse Runtime ``core.topic_recall_cache``, then legacy ``core._topic_recall``,
+    else construct a local ``TopicRecall(embed_cfg, pool=pool)``.
+
+    Mirrors ``recall_pool._resolve_topic_recall`` so unscoped search and prefetch
+    tools share the warm Runtime cache instead of rebuilding per call.
+    """
+    if core is not None:
+        cache = getattr(core, "topic_recall_cache", None)
+        try:
+            from .topic_recall_cache import TopicRecallCache as _CacheCls
+        except Exception:
+            _CacheCls = tuple()
+        if isinstance(cache, _CacheCls):
+            getter = getattr(cache, "get_topic_recall", None)
+            if callable(getter):
+                tr = getter()
+                if tr is not None:
+                    return tr
+        tr = getattr(core, "_topic_recall", None)
+        if tr is not None:
+            if not getattr(tr, "_topics", None):
+                ensure = getattr(tr, "_ensure_loaded", None)
+                if callable(ensure):
+                    ensure()
+            return tr
+        if pool is None:
+            pool = getattr(core, "pg_pool", None) or getattr(core, "_pg_pool", None)
+    return TopicRecall(embed_cfg, pool=pool)
 
 
 class TopicRecall:
@@ -427,11 +469,40 @@ class TopicRecall:
             self._emb_matrix = None
             self._emb_norms = None
 
+    def _read_suppressed_topic_ids(self, *, deadline=None) -> set[str]:
+        """Read active M03 topic suppressions from ``public.derived_memory_invalidations``.
+
+        Uses ``self._pool`` when injected, otherwise ``self.lease()``.
+        ``pg is None`` (SQLite offline fallback) is treated as empty and
+        non-degraded. Sidecar read failures fail open with a visible
+        ``suppression_degraded=True`` WARNING via ``derived_suppression.log_degraded``.
+        ``PrefetchDeadlineExceeded`` is always propagated.
+        """
+        bound = coerce_deadline(deadline)
+        if bound is not None:
+            bound.check(context="topic_recall.match suppression")
+        from .derived_invalidation import DERIVED_KIND_TOPIC
+        from .derived_suppression import log_degraded, read_suppression
+
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            sup = read_suppression(pool, DERIVED_KIND_TOPIC)
+        else:
+            with self.lease() as pg:
+                if pg is None:
+                    sup = read_suppression(None, DERIVED_KIND_TOPIC)
+                else:
+                    sup = read_suppression(_ConnLeaseAdapter(pg), DERIVED_KIND_TOPIC)
+        log_degraded(sup, "topic_recall.match", logger)
+        return set(sup.ids)
+
     def match(self, query: str, threshold: float = MATCH_THRESHOLD,
               top_k: int = MAX_TOPICS,
               query_embedding: Optional[list] = None,
               *,
-              deadline=None) -> list:
+              deadline=None,
+              suppress_invalidated: bool = True,
+              exclude_ids: Optional[Iterable[str]] = None) -> list:
         """匹配查询 → 返回 (sim, topic) 列表
 
         优化: 矩阵化匹配 — 一次矩阵乘法算所有 cosine，快十倍于 535 次 Python 循环＋np.linalg.norm。
@@ -497,27 +568,45 @@ class TopicRecall:
                 # 2026-08-01: network/provider failure → return empty without old file scan.
                 logger.warning("topic_recall: query embedding 失败 (%s), 返回空", str(_e)[:60])
                 return []
+        if top_k <= 0:
+            return []
         emb_arr = np.asarray(emb, dtype=np.float32)
         emb_norm = float(np.linalg.norm(emb_arr))
+
+        excluded: set[str] = set()
+        if exclude_ids is not None:
+            for item in exclude_ids:
+                if item is not None:
+                    excluded.add(str(item))
+        if suppress_invalidated:
+            excluded.update(self._read_suppressed_topic_ids(deadline=deadline))
 
         # 矩阵化计算 cosine
         if self._emb_matrix is not None and self._emb_norms is not None and len(self._emb_matrix) == len(self._topics):
             sims = self._emb_matrix @ emb_arr / (emb_norm * self._emb_norms + 1e-10)
-            # numpy 返回 float32, argsort 取 top_k 上部分
-            order = np.argsort(-sims)[:top_k]
+            # numpy 返回 float32, argsort 全量排序并在排除 suppressed 之后再截断 top_k，保证有效低排名回填
+            order = np.argsort(-sims)
             results = []
             for i in order:
                 sim = float(sims[i])
-                if sim >= threshold:
-                    results.append((sim, self._topics[int(i)]))
-                else:
+                if sim < threshold:
                     # 已排序，后面必 < threshold，提前 break
+                    break
+                topic = self._topics[int(i)]
+                tid = topic.get("id")
+                if excluded and tid is not None and str(tid) in excluded:
+                    continue
+                results.append((sim, topic))
+                if len(results) >= top_k:
                     break
             return results
 
-        # 兑浑路径\uff08矩阵未构建 / dim 不匹配\uff09\uff1a原 Python 循环
+        # 兑浑路径（矩阵未构建 / dim 不匹配）：原 Python 循环
         results = []
         for t in self._topics:
+            tid = t.get("id")
+            if excluded and tid is not None and str(tid) in excluded:
+                continue
             sim = float(np.dot(emb_arr, t['emb']) / (
                 emb_norm * np.linalg.norm(t['emb']) + 1e-10))
             if sim >= threshold:

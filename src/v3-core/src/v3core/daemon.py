@@ -37,6 +37,20 @@ from typing import Any, Callable, Protocol, runtime_checkable
 
 logger = logging.getLogger("v3core.daemon")
 
+try:
+    from . import _safe_err
+except (ImportError, AttributeError):
+    try:
+        from .. import _safe_err
+    except (ImportError, AttributeError):
+        def _safe_err(e, max_len=80):
+            try:
+                from . import _safe_err as _impl
+            except ImportError:
+                from .. import _safe_err as _impl
+            globals()["_safe_err"] = _impl
+            return _impl(e, max_len)
+
 # 默认锁名：E1 单实例边界（observer 接入后可加独立锁名）。
 DEFAULT_LOCK_NAME = "e1_singleton"
 
@@ -333,10 +347,31 @@ class PgAdvisoryLock:
             return
         key = advisory_lock_key(self.name)
         try:
-            self._run(conn, "SELECT pg_advisory_unlock(hashtext(%s))", (key,))
+            is_closed = False
+            try:
+                is_closed = bool(getattr(conn, "_closed", False)) or bool(
+                    getattr(conn, "closed", False)
+                )
+            except Exception:
+                is_closed = False
+            if not is_closed:
+                autocommit = False
+                try:
+                    autocommit = bool(getattr(conn, "autocommit", False))
+                except Exception:
+                    autocommit = False
+                if not autocommit:
+                    rollback = getattr(conn, "rollback", None)
+                    if callable(rollback):
+                        try:
+                            rollback()
+                        except Exception:
+                            pass
+                self._run(conn, "SELECT pg_advisory_unlock(hashtext(%s))", (key,))
         except Exception as e:
             logger.warning(
-                "singleton lock release 失败（连接回收时会自动释放）: %s", str(e)[:120]
+                "singleton lock release 失败（连接回收时会自动释放）: %s",
+                _safe_err(e, max_len=120),
             )
         finally:
             if self._release_on_close:

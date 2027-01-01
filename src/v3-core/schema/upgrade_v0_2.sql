@@ -157,6 +157,33 @@ ALTER TABLE public.qa_pairs
 -- empty ledger.
 ALTER TABLE public.qa_pairs
     ADD COLUMN IF NOT EXISTS merged_event_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+-- Canonical QA identity (additive only): same DDL as alpha_bootstrap.sql so
+-- existing installs converge with fresh bootstrap. Nullable source_host and
+-- source_event_id plus a partial unique index over complete identity tuples;
+-- historic NULL rows are untouched and unconstrained; no backfill, no rewrite.
+--
+-- Optional read-only detection check for pre-upgrade legacy duplicate QA rows
+-- (both qa_sync/<host>/<session_id>/<event_id> and
+-- qa_import/<host>/<session_id>/<event_id> present for one canonical turn):
+--   SELECT s.host, s.session_id, s.event_id, array_agg(q.id ORDER BY q.id) AS qa_ids
+--     FROM public.conversation_stream s
+--     JOIN public.qa_pairs q
+--       ON (q.source_host = s.host AND q.session_id = s.session_id AND q.source_event_id = s.event_id)
+--       OR ((q.source_host IS NULL OR q.source_event_id IS NULL)
+--           AND q.source_id IN (
+--               'qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+--               'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id
+--           ))
+--    WHERE s.role = 'user' AND s.host IS NOT NULL AND s.session_id IS NOT NULL AND s.event_id IS NOT NULL
+--    GROUP BY s.host, s.session_id, s.event_id
+--   HAVING COUNT(DISTINCT q.id) > 1;
+ALTER TABLE public.qa_pairs
+    ADD COLUMN IF NOT EXISTS source_host TEXT;
+ALTER TABLE public.qa_pairs
+    ADD COLUMN IF NOT EXISTS source_event_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS qa_pairs_canonical_source_uniq
+    ON public.qa_pairs (source_host, session_id, source_event_id)
+    WHERE source_host IS NOT NULL AND session_id IS NOT NULL AND source_event_id IS NOT NULL;
 
 ALTER TABLE public.topics
     ADD COLUMN IF NOT EXISTS note_ref         TEXT;
@@ -285,6 +312,12 @@ CREATE TABLE IF NOT EXISTS public.yin_history (
 );
 CREATE INDEX IF NOT EXISTS yin_history_version_idx ON public.yin_history (version);
 CREATE INDEX IF NOT EXISTS yin_history_is_current_idx ON public.yin_history (id DESC) WHERE is_current = TRUE;
+
+ALTER TABLE public.derived_memory_invalidations
+    ADD COLUMN IF NOT EXISTS rebuilt_from_memory_id TEXT;
+CREATE INDEX IF NOT EXISTS derived_memory_invalidations_rebuilt_from_memory_id_idx
+    ON public.derived_memory_invalidations (rebuilt_from_memory_id)
+    WHERE rebuilt_from_memory_id IS NOT NULL;
 
 COMMIT;
 
