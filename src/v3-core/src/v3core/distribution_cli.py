@@ -3217,18 +3217,18 @@ def _doctor_runtime(args) -> int:
                           "detail": f"runtime_integrity module unavailable: {exc}"},
                          ensure_ascii=False))
         return 2
+    scope = "full" if getattr(args, "runtime_deep", False) else "critical"
     approved = None
     wheel = getattr(args, "wheel", None)
     if wheel:
         try:
-            approved = approved_from_wheel(wheel, tag=getattr(args, "tag", None))
+            approved = approved_from_wheel(wheel, tag=getattr(args, "tag", None), scope=scope)
         except Exception as exc:
             print(json.dumps({"command": "doctor", "runtime": True, "status": "error",
                               "detail": f"approved wheel unreadable: {exc}"},
                              ensure_ascii=False))
             return 2
     hermes_home = _default_hermes_home()
-    scope = "full" if getattr(args, "runtime_deep", False) else "critical"
     report = build_report(hermes_home=hermes_home, approved=approved, scope=scope)
     payload = {"command": "doctor", "runtime": True, **report.to_dict()}
     if getattr(args, "runtime_json", False):
