@@ -9,9 +9,10 @@ from pathlib import Path
 import pytest
 
 import v3core.e1 as e1_mod
+from _pg_dsn import require_pg_test_dsn, resolve_pg_test_dsn
 
 
-HP_FIX_PG_DSN = os.environ.get("HP_FIX_PG_DSN", "").strip()
+HP_FIX_PG_DSN, _HP_FIX_DSN_SOURCE, _HP_FIX_DSN_REJECTION, _ = resolve_pg_test_dsn("HP_FIX_PG_DSN")
 _FAKE_KEY = "test-key-not-a-real-credential"
 _TEST_YIN = (
     "## 关键决策\n这是一段足够长的合成印内容，用于验证新版本写入与检索。\n"
@@ -35,17 +36,11 @@ def _real_pg_connect():
 
 
 def _require_safe_test_dsn() -> None:
-    if not HP_FIX_PG_DSN:
-        pytest.skip("HP_FIX_PG_DSN not set — real-PG test is opt-in")
-    from psycopg2.extensions import parse_dsn
-
-    parsed = parse_dsn(HP_FIX_PG_DSN)
-    host = (parsed.get("host") or "localhost").lower()
-    port = parsed.get("port", "")
-    if host not in {"127.0.0.1", "::1", "localhost", "localhost.localdomain"}:
-        pytest.skip(f"HP_FIX_PG_DSN host {host!r} is not loopback; refusing external DB")
-    if port == "5433":
-        pytest.skip("HP_FIX_PG_DSN targets production port 5433; refusing to run")
+    require_pg_test_dsn(
+        "HP_FIX_PG_DSN",
+        allow_module_level=False,
+        skip_context="fresh-DB yin real-PG test",
+    )
 
 
 def _bootstrap_sql() -> str:
@@ -54,6 +49,7 @@ def _bootstrap_sql() -> str:
     return _expand_alpha_include(_package_sql("alpha_bootstrap.sql"))
 
 
+@pytest.mark.pg_integration
 def test_yin_schema_bootstraps_on_real_fresh_pg_and_topic_recall_reads_it():
     """Bootstrap creates both tables; E1's current row is readable by recall."""
     _require_safe_test_dsn()

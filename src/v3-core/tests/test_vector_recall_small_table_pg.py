@@ -17,15 +17,14 @@ from urllib.parse import urlparse
 
 import pytest
 
-_TEST_DSN = os.environ.get("HP_FIX_PG_DSN")
-if not _TEST_DSN:
-    pytest.skip("HP_FIX_PG_DSN not set", allow_module_level=True)
+from _pg_dsn import require_pg_test_dsn
 
-_parsed_dsn = urlparse(_TEST_DSN)
-if (_parsed_dsn.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
-    pytest.skip("HP_FIX_PG_DSN must target loopback PostgreSQL", allow_module_level=True)
-if _parsed_dsn.port == 5433:
-    pytest.skip("refusing to run this regression test against production port 5433", allow_module_level=True)
+pytestmark = pytest.mark.pg_integration
+
+_TEST_DSN, _parsed_dsn = require_pg_test_dsn(
+    "HP_FIX_PG_DSN",
+    skip_context="small-table ivfflat real-PG regression test",
+)
 
 REPO_SRC = Path(__file__).resolve().parents[1] / "src"
 if str(REPO_SRC) not in sys.path:

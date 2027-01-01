@@ -130,6 +130,7 @@ def _no_ambient_config_env(monkeypatch):
 
 @pytest.fixture()
 def mcp_child(tmp_path):
+    pytest.importorskip("mcp")
     hh = tmp_path / "hermes-home"
     cfg = _write_profile(hh, tmp_path / "data")
     assert cfg.exists()

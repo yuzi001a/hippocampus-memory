@@ -37,71 +37,22 @@ from typing import Any, Callable
 
 import pytest
 
+from _pg_dsn import require_pg_test_dsn
+
+pytestmark = pytest.mark.pg_integration
+
 # ---------------------------------------------------------------------------
 # Opt-in module gate — must be set BEFORE any test in this module imports
 # v3core.* modules that may run side effects at import time.  pytest evaluates
 # this at collection time.
 # ---------------------------------------------------------------------------
 
-_TEST_DSN = os.environ.get("HIPPOCAMPUS_G6B_TEST_DSN")
-if not _TEST_DSN:
-    pytest.skip(
-        "HIPPOCAMPUS_G6B_TEST_DSN not set — opt-in disposable-PG integration "
-        "test is skipped in CI",
-        allow_module_level=True,
-    )
-
-# ---------------------------------------------------------------------------
-# Safety refusal — refuse to run if the DSN does not target the disposable,
-# loopback-only, non-production PG.  The conftest's P0-A guard blocks the
-# public ``psycopg2.connect`` attribute, so this DSN MUST NOT point at the
-# production database (port 5433, host != loopback).
-# ---------------------------------------------------------------------------
-
-def _parse_dsn_safely(dsn: str) -> dict[str, str]:
-    """Parse a libpq-style DSN into a dict.
-
-    Tries ``psycopg2.extensions.parse_dsn`` first; falls back to a tiny
-    hand-rolled whitespace+key=value parser that handles the forms we
-    actually accept (``host=... port=... dbname=... user=... password=...``).
-    """
-    try:
-        from psycopg2.extensions import parse_dsn as _psycopg_parse_dsn
-        parsed = _psycopg_parse_dsn(dsn)
-        if isinstance(parsed, dict):
-            return {str(k): str(v) for k, v in parsed.items() if v is not None}
-    except Exception:
-        pass
-    out: dict[str, str] = {}
-    for token in dsn.split():
-        if "=" not in token:
-            continue
-        k, _, v = token.partition("=")
-        out[k.strip()] = v.strip()
-    return out
-
-
-_DSN_PARSED = _parse_dsn_safely(_TEST_DSN)
+_TEST_DSN, _DSN_PARSED = require_pg_test_dsn(
+    "HIPPOCAMPUS_G6B_TEST_DSN",
+    skip_context="opt-in disposable-PG integration test",
+)
 _DSN_PORT = _DSN_PARSED.get("port", "")
 _DSN_HOST = _DSN_PARSED.get("host", "")
-_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "localhost.localdomain"}
-
-if _DSN_PORT == "5433":
-    pytest.skip(
-        "HIPPOCAMPUS_G6B_TEST_DSN targets port 5433 (production). "
-        "Refusing to run — this test is disposable-only and never "
-        "touches production. Set HIPPOCAMPUS_G6B_TEST_DSN to a "
-        "loopback, non-5433 disposable DSN.",
-        allow_module_level=True,
-    )
-if _DSN_HOST and _DSN_HOST.lower() not in _LOOPBACK_HOSTS:
-    pytest.skip(
-        f"HIPPOCAMPUS_G6B_TEST_DSN host={_DSN_HOST!r} is not a loopback "
-        f"address. Refusing to run — this test is disposable-only and "
-        f"never touches a remote database. Allowed hosts: "
-        f"{sorted(_LOOPBACK_HOSTS)}.",
-        allow_module_level=True,
-    )
 
 # Make the in-tree ``src`` importable regardless of how pytest was launched.
 REPO_SRC = Path(__file__).resolve().parents[1] / "src"

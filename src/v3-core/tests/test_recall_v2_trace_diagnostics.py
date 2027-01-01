@@ -750,6 +750,7 @@ def test_recall_pool_does_not_report_a_provider_score_on_rerank_fallback(
         deadline: Any = None,
         on_input: Any = None,
         on_result: Any = None,
+        on_window: Any = None,
     ) -> list:
         for pos, hit in enumerate(hits[:top_n], start=1):
             if on_input is not None:

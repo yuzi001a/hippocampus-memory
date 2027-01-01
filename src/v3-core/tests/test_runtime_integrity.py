@@ -243,7 +243,9 @@ def test_no_approved_yields_unverified_not_error(tmp_path):
 def test_malformed_pythonpath_does_not_crash(tmp_path):
     sp = tmp_path / "sp"
     _write_package(sp, "X")
-    pp = f";;{sp};;C:\\definitely-not-here;;"
+    sep = os.pathsep
+    missing = tmp_path / "definitely-not-here"
+    pp = f"{sep}{sep}{sp}{sep}{sep}{missing}{sep}{sep}"
     report = build_report(extra_roots=[sp], processes=[_fake_process(pythonpath=pp)])
     assert report.live_processes
     res = report.live_processes[0].resolution
