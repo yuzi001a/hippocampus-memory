@@ -37,6 +37,67 @@ logger = logging.getLogger("v3core.importers.pi_sessions")
 # B03 contract: pi-adapter marks its injections with this customType.
 _MEMORY_CUSTOM_TYPE = "hippocampus-memory"
 _SUPPORTED_VERSIONS = (1, 2, 3)
+_EXCLUDED_STOP_REASONS = frozenset({"aborted", "error"})
+
+
+def _clean_str(value) -> str | None:
+    if isinstance(value, str):
+        s = value.strip()
+        return s or None
+    return None
+
+
+def _resolve_active_branch(entries: list[dict], path: Path) -> tuple[list[dict], bool]:
+    """Return ``(active_entries, used_tree)`` in root-to-leaf causal order.
+
+    Indexes every entry by ``id`` before any non-message filtering so chains
+    across ``custom`` / ``compaction`` / ``branch_summary`` nodes stay intact.
+    Falls back cleanly to file order when entries lack ``id`` or ``parentId``
+    links, or when a cycle or broken parent reference would drop entries.
+    """
+    by_id: dict[str, dict] = {}
+    leaf_id: str | None = None
+    has_parent_link = False
+
+    for entry in entries:
+        eid = _clean_str(entry.get("id"))
+        if eid:
+            by_id[eid] = entry
+            leaf_id = eid
+        if _clean_str(entry.get("parentId")):
+            has_parent_link = True
+
+    if not leaf_id or not has_parent_link:
+        return entries, False
+
+    chain: list[dict] = []
+    visited: set[str] = set()
+    cur_id: str | None = leaf_id
+
+    while cur_id is not None:
+        if cur_id in visited:
+            logger.warning(
+                "pi importer: parentId cycle detected at %s in %s; falling back to file order",
+                cur_id,
+                path.name,
+            )
+            return entries, False
+        node = by_id.get(cur_id)
+        if node is None:
+            if len(chain) == len(entries):
+                break
+            logger.warning(
+                "pi importer: dangling parentId %s in %s; falling back to file order",
+                cur_id,
+                path.name,
+            )
+            return entries, False
+        visited.add(cur_id)
+        chain.append(node)
+        cur_id = _clean_str(node.get("parentId"))
+
+    chain.reverse()
+    return chain, True
 
 
 class PiSessionImporter(Importer):
@@ -74,6 +135,7 @@ class PiSessionImporter(Importer):
         path = Path(path)
         header: dict | None = None
         session_id: str | None = None
+        entries: list[dict] = []
 
         with open(path, "r", encoding="utf-8") as fh:
             for lineno, raw in enumerate(fh, start=1):
@@ -105,19 +167,44 @@ class PiSessionImporter(Importer):
                 if session_id is None:
                     continue  # cannot attribute before the header
 
-                if obj.get("type") != "message":
-                    # non-message entries: custom, compaction, branch_summary,
-                    # model/thinking changes, usage, session_info …
-                    self._track_excluded("skipped_entries")
-                    continue
+                entries.append(obj)
 
-                yield from self._item_from_message(
-                    obj,
-                    path,
-                    session_id=session_id,
-                    parent_session=(header or {}).get("parentSession"),
-                    cwd=(header or {}).get("cwd"),
-                )
+        if session_id is None or not entries:
+            return
+
+        active_entries, used_tree = _resolve_active_branch(entries, path)
+        if used_tree:
+            active_obj_ids = {id(e) for e in active_entries}
+            for obj in entries:
+                if id(obj) in active_obj_ids:
+                    continue
+                if obj.get("type") == "message":
+                    msg = obj.get("message")
+                    if isinstance(msg, dict) and msg.get("role") in ("user", "assistant"):
+                        self._track_excluded("skipped_abandoned_branch")
+
+        parent_session = (header or {}).get("parentSession")
+        cwd = (header or {}).get("cwd")
+        last_emitted_id: str | None = None
+
+        for obj in active_entries:
+            if obj.get("type") != "message":
+                # non-message entries: custom, compaction, branch_summary,
+                # model/thinking changes, usage, session_info …
+                self._track_excluded("skipped_entries")
+                continue
+
+            for item in self._item_from_message(
+                obj,
+                path,
+                session_id=session_id,
+                parent_session=parent_session,
+                cwd=cwd,
+                effective_parent_id=last_emitted_id,
+            ):
+                if item.event_id:
+                    last_emitted_id = item.event_id
+                yield item
 
     # ── message mapping ────────────────────────────────────────────────
 
@@ -129,6 +216,7 @@ class PiSessionImporter(Importer):
         session_id: str,
         parent_session=None,
         cwd=None,
+        effective_parent_id: str | None = None,
     ) -> Iterator[ImportItem]:
         message = entry.get("message")
         if not isinstance(message, dict):
@@ -144,6 +232,22 @@ class PiSessionImporter(Importer):
             self._track_excluded("skipped_roles")
             return
 
+        stop_reason_str: str | None = None
+        if role == "assistant":
+            stop_reason_str = _clean_str(message.get("stopReason"))
+            error_msg = message.get("errorMessage")
+            has_error_msg = (
+                bool(error_msg.strip())
+                if isinstance(error_msg, str)
+                else bool(error_msg)
+            )
+            if (
+                stop_reason_str is not None
+                and stop_reason_str.lower() in _EXCLUDED_STOP_REASONS
+            ) or has_error_msg:
+                self._track_excluded("skipped_aborted")
+                return
+
         text = _text_of_content(message.get("content"))
         if not text:
             self._track_excluded("skipped_empty")
@@ -154,11 +258,14 @@ class PiSessionImporter(Importer):
             "session_id": session_id,
             "native_id": entry_id,
             "parent_id": entry.get("parentId"),
+            "effective_parent_id": effective_parent_id,
             "artifact": path.name,
             "cwd": cwd,
         }
         if isinstance(parent_session, str) and parent_session.strip():
             provenance["parent_session"] = parent_session.strip()
+        if role == "assistant" and stop_reason_str is not None:
+            provenance["stop_reason"] = stop_reason_str
 
         yield ImportItem(
             kind=KIND_RAW,
