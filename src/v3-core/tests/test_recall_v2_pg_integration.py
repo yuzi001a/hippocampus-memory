@@ -1205,17 +1205,21 @@ class TestPgIntegration:
         # and V2 must agree.
         deadline = PrefetchDeadline(budget_s=0.5)
 
+        shared_include_kwargs: dict[str, Any] = dict(
+            include_keyword=True, include_card_vector=False,
+            include_message_vector=False, include_effective=False,
+            include_topic=False, include_yin=False, include_notes=False,
+        )
+
         def _try_recall(pool):
             try:
                 hits, pg_fail = recall_pool.recall_pool(
                     "g6b_test_token_rare_alpha",
                     card_index={}, pg=pool, q_emb=None,
-                    include_keyword=True, include_card_vector=False,
-                    include_message_vector=False, include_effective=False,
-                    include_topic=False, include_yin=False, include_notes=False,
                     rerank_top_n=None, rerank_cfg=None, limit=5,
                     pg_was_connected=True, config=_production_config(), sqlite_store=None,
                     core=None, deadline=deadline,
+                    **shared_include_kwargs,
                 )
                 return ("ok", hits, pg_fail)
             except PrefetchDeadlineExceeded as e:
@@ -1232,6 +1236,7 @@ class TestPgIntegration:
                 config=_production_config(), card_index={}, pg=pg_store, q_emb=None,
                 pg_was_connected=True, core=None, sqlite_store=None,
                 deadline=deadline, rerank_top_n=None, rerank_cfg=None,
+                **shared_include_kwargs,
             )
             v2_outcome = ("ok", v2_result.hits, v2_result.pg_fail)
         except PrefetchDeadlineExceeded:

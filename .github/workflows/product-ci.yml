@@ -401,6 +401,35 @@ jobs:
           set -euo pipefail
           python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
           python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
+          # Apply the formal idempotent upgrade to v3test_isolated so the
+          # public.schema_versions ledger (v0.2/v0.3/v0.4) is populated for
+          # ST03_schema_ledger reliability checks.
+          python - <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          dsn = "postgresql://v3test:v3test_disposable_ci@127.0.0.1:55432/v3test_isolated"
+          plan_proc = subprocess.run(
+              [sys.executable, "-m", "v3core.distribution_cli", "upgrade", "--target", dsn, "--dry-run"],
+              capture_output=True,
+              text=True,
+          )
+          if plan_proc.returncode not in (0, 1):
+              raise SystemExit(
+                  f"upgrade --dry-run failed (rc={plan_proc.returncode}): {plan_proc.stderr or plan_proc.stdout}"
+              )
+          plan = json.loads(plan_proc.stdout)
+          sha = plan["plan_sha256"]
+          subprocess.run(
+              [
+                  sys.executable, "-m", "v3core.distribution_cli", "upgrade",
+                  "--target", dsn, "--apply", "--allow-production-write",
+                  "--confirm-plan-sha", sha,
+              ],
+              check=True,
+          )
+          PY
           # Provision isolated disposable databases inside the same service container:
           #   - f2src: dedicated database for F2 idempotency tests (which DELETE from conversation_stream)
           #   - hpmig_ci: dedicated database for schema old-install upgrade tests (which DROP/RECREATE public)

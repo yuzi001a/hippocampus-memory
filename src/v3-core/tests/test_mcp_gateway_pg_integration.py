@@ -62,13 +62,13 @@ def _cleanup(conn) -> None:
     with conn.cursor() as cur:
         cur.execute(
             "DELETE FROM public.memory_relations "
-            "WHERE from_memory_id IN (SELECT memory_id FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s) "
-            "   OR to_memory_id IN (SELECT memory_id FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s)",
-            (_PREFIX + "%", _PREFIX + "%", _PREFIX + "%", _PREFIX + "%"),
+            "WHERE from_memory_id IN (SELECT memory_id FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s OR provenance->>'corrected_from' LIKE %s) "
+            "   OR to_memory_id IN (SELECT memory_id FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s OR provenance->>'corrected_from' LIKE %s)",
+            (_PREFIX + "%", _PREFIX + "%", _PREFIX + "%", _PREFIX + "%", _PREFIX + "%", _PREFIX + "%"),
         )
         cur.execute(
-            "DELETE FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s",
-            (_PREFIX + "%", _PREFIX + "%"),
+            "DELETE FROM public.explicit_memories WHERE memory_id LIKE %s OR provenance->>'project_id' LIKE %s OR provenance->>'corrected_from' LIKE %s",
+            (_PREFIX + "%", _PREFIX + "%", _PREFIX + "%"),
         )
         cur.execute("DELETE FROM public.session_checkpoints WHERE session_id LIKE %s OR project_id LIKE %s", (_PREFIX + "%", _PREFIX + "%"))
         cur.execute("DELETE FROM public.qa_pairs WHERE session_id LIKE %s", (_PREFIX + "%",))
