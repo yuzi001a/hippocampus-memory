@@ -429,6 +429,34 @@ def invalidate_recall_caches(pg_or_pool: Any) -> dict[str, bool]:
         ("_prefetch_qa_keyword_cache", "qa_keyword"),
     )
     for owner in owners:
+        lru = getattr(owner, "_prefetch_qa_snapshot_lru", None)
+        if isinstance(lru, dict):
+            lru_lock = getattr(owner, "_prefetch_qa_snapshot_lru_lock", None)
+            if lru_lock is not None:
+                with lru_lock:
+                    slots = list(lru.values())
+                    lru.clear()
+            else:
+                slots = list(lru.values())
+                lru.clear()
+            for slot in slots:
+                if not isinstance(slot, dict):
+                    continue
+                slot_lock = slot.get("lock")
+                if slot_lock is not None:
+                    with slot_lock:
+                        slot["version"] = None
+                        slot["rows"] = None
+                        if "term_cache" in slot:
+                            slot["term_cache"] = {}
+                        if "scope_key" in slot:
+                            slot["scope_key"] = None
+                else:
+                    slot["version"] = None
+                    slot["rows"] = None
+                    if "term_cache" in slot:
+                        slot["term_cache"] = {}
+            cleared["qa_snapshot"] = True
         for attr, key in attr_map:
             cache = getattr(owner, attr, None)
             if not isinstance(cache, dict):
