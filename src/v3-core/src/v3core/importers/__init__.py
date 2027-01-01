@@ -333,6 +333,11 @@ _RAW_DEDUPE_SQL = """
 # I01: F2 identity dedupe — (host, session_id, event_id). Used whenever the
 # item carries a host + event_id (native or import-derived). Falls back to
 # the legacy (session_id, role, timestamp) predicate for items without one.
+# 同一个库在多个快照里给同一条消息两个身份（原生自增 id vs uid/内容指纹），
+# 只按 event_id 判重会把同一条消息再插一遍。实测这样堆出 62,951 行重复
+# （占 28%）。语义判据兜底：同 host+会话+角色+时间+内容 = 同一条消息。
+# NOTE: Keep percent signs out of the SQL literal itself; psycopg2 parses
+# positional `%` tokens before PostgreSQL strips SQL comments.
 _RAW_DEDUPE_SQL_F2 = """
     INSERT INTO public.conversation_stream
         (session_id, role, content, trigger, turn_id, timestamp, source,
@@ -345,9 +350,6 @@ _RAW_DEDUPE_SQL_F2 = """
            AND session_id = %s
            AND event_id = %s
     )
-      -- 同一个库在多个快照里给同一条消息两个身份（原生自增 id vs uid/内容指纹），
-      -- 只按 event_id 判重会把同一条消息再插一遍。实测这样堆出 62,951 行重复
-      -- （占 28%%）。语义判据兜底：同 host+会话+角色+时间+内容 = 同一条消息。
       AND NOT EXISTS (
         SELECT 1 FROM public.conversation_stream
          WHERE host = %s

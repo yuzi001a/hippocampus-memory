@@ -3117,7 +3117,7 @@ def _import_auto(args, importers) -> int:
     if getattr(args, "json", False):
         print(json.dumps({"command": "import.auto", **report},
                          ensure_ascii=False, indent=2, default=str))
-    return 0 if report["status"] in ("ok", "partial") else 1
+    return 0 if report["status"] == "ok" else 1
 
 
 def _import(args) -> int:
@@ -3194,9 +3194,20 @@ def _import(args) -> int:
                     pool.close()
             except Exception:  # noqa: BLE001
                 pass
-    print(json.dumps({"command": "import", "status": "ok", "dry_run": stats.dry_run, "stats": stats.as_dict()},
+    if stats.errors:
+        any_writes = (
+            stats.raw_messages > 0
+            or stats.user_curated > 0
+            or stats.legacy_derived > 0
+            or stats.qa_pairs_derived > 0
+            or stats.deduped > 0
+        )
+        status = "partial" if any_writes else "failed"
+    else:
+        status = "ok"
+    print(json.dumps({"command": "import", "status": status, "dry_run": stats.dry_run, "stats": stats.as_dict()},
                      ensure_ascii=False, indent=2))
-    return 0
+    return 0 if status == "ok" else 1
 
 
 def _rebuild(args) -> int:
