@@ -71,7 +71,9 @@ from .redaction import (
     PROD_PORT,
     is_production_target,
     path_label,
+    query_fingerprint,
     sanitize_text,
+    sanitize_url,
 )
 from .repair import (
     REPAIR_APPLY_NOT_IMPLEMENTED,
@@ -131,6 +133,8 @@ __all__ = [
     "STATUS_UNRESOLVED",
     # redaction helpers
     "path_label",
+    "query_fingerprint",
     "sanitize_text",
+    "sanitize_url",
     "is_production_target",
 ]
