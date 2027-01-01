@@ -143,7 +143,7 @@ def persist_accepted_tombstone(
         if attr_dict:
             payload["attribution"] = attr_dict
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
             f.flush()
@@ -153,7 +153,7 @@ def persist_accepted_tombstone(
                 pass
         os.replace(str(tmp), str(path))
         try:
-            fd = os.open(str(dirp), os.O_DIRECTORY)
+            fd = os.open(str(path.parent), os.O_DIRECTORY)
             try:
                 os.fsync(fd)
             finally:
@@ -428,7 +428,7 @@ class LiveBuffer:
                     payload["promoted_event_id"] = canonical_event_id
                     if timestamp is not None:
                         payload["promoted_timestamp"] = str(timestamp)
-                    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
                     data = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
                     with open(tmp, "w", encoding="utf-8") as f:
                         f.write(data + "\n")
