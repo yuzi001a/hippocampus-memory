@@ -505,15 +505,25 @@ class _Handler(BaseHTTPRequestHandler):
             )
 
             caller_scoped = any(k in body for k in ("agent_id", "project_id", "include_scopes"))
-            resolved = enforce_read_scope(
-                getattr(self.core, "config", None),
-                session_id=session_id,
-                project_id=str(body.get("project_id") or ""),
-                agent_id=str(body.get("agent_id") or ""),
-                include_scopes=body.get("include_scopes"),
-                caller_scoped=caller_scoped,
-                strict_unscoped_caller=True,
-            )
+            try:
+                resolved = enforce_read_scope(
+                    getattr(self.core, "config", None),
+                    session_id=session_id,
+                    project_id=str(body.get("project_id") or ""),
+                    agent_id=str(body.get("agent_id") or ""),
+                    include_scopes=body.get("include_scopes"),
+                    caller_scoped=caller_scoped,
+                    strict_unscoped_caller=True,
+                )
+            except ScopeEnforcementError:
+                raise
+            except Exception as exc:
+                logger.warning("prefetch scope validation failed: %s", _safe_err(exc))
+                raise ScopeEnforcementError(
+                    "scope validation failed",
+                    error_code=ERR_SCOPE_VALIDATION_FAILED,
+                    http_status=500,
+                ) from exc
             configured = resolved.configured
             profile_scoped = resolved.profile_scoped
             read_ctx = resolved.read_context
@@ -533,9 +543,17 @@ class _Handler(BaseHTTPRequestHandler):
                         error_code=ERR_SCOPE_VALIDATION_FAILED,
                         http_status=500,
                     )
-                hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx, **opts) or []
-                from .prefetch import format_scoped_recall
-                block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
+                try:
+                    hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx, **opts) or []
+                    from .prefetch import format_scoped_recall
+                    block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
+                except TypeError as exc:
+                    logger.warning("prefetch scoped invocation failed: %s", _safe_err(exc))
+                    raise ScopeEnforcementError(
+                        _safe_err(exc),
+                        error_code=ERR_SCOPE_VALIDATION_FAILED,
+                        http_status=500,
+                    ) from exc
             else:
                 block = self.core.prefetch_to_context_block(query, session_id, **opts)
 
@@ -571,7 +589,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(e.http_status, e.to_http_payload())
         except Exception as e:
             logger.warning("prefetch 失败: %s", _safe_err(e))
-            self._send_json(500, {"ok": False, "error": _safe_err(e), "error_code": "SCOPE_VALIDATION_FAILED"})
+            self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
     def _handle_tool(self, body: dict) -> None:
         name = body.get("name")

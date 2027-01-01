@@ -30,6 +30,7 @@ SCOPED_TOOL_NAMES: tuple[str, ...] = (
     "v3_search",
     "v3_get",
     "v3_update",
+    "v3_delete",
     "v3_topic_correct",
     "v3_prefetch",
 )

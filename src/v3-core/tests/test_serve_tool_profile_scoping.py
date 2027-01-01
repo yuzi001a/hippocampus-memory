@@ -406,3 +406,52 @@ def test_post_tool_fails_closed_on_scope_validation_exception(monkeypatch):
     assert payload["ok"] is False
     assert dispatched == []
 
+
+def test_post_tool_v3_delete_rejects_spoofed_scope(monkeypatch):
+    dispatched: list[tuple] = []
+    monkeypatch.setattr(
+        serve,
+        "_dispatch_tool",
+        lambda core, name, args: dispatched.append((name, dict(args))) or json.dumps({"success": True}),
+    )
+    core = FakeCore(config={"body": {"project_id": "proj-alpha", "agent_id": "ag-1"}})
+    code_p, err_p = _invoke_handler(
+        core,
+        "POST",
+        "/tool",
+        {"name": "v3_delete", "args": {"source_id": "mem_1", "yes": True, "project_id": "proj-beta"}},
+    )
+    assert code_p == 403
+    assert err_p["ok"] is False
+    assert err_p["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+    code_a, err_a = _invoke_handler(
+        core,
+        "POST",
+        "/tool",
+        {"name": "v3_delete", "args": {"source_id": "mem_1", "yes": True, "agent_id": "ag-2"}},
+    )
+    assert code_a == 403
+    assert err_a["ok"] is False
+    assert err_a["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+    assert dispatched == []
+
+
+def test_post_prefetch_unscoped_runtime_error_not_mislabeled_as_scope_validation():
+    class _FailingUnscopedCore:
+        config = {}
+
+        def prefetch_to_context_block(self, query, session_id="", **opts):
+            raise RuntimeError("pg backend timeout")
+
+    code, payload = _invoke_handler(
+        _FailingUnscopedCore(),
+        "POST",
+        "/prefetch",
+        {"query": "hello", "session_id": "s-unscoped"},
+    )
+    assert code == 500
+    assert payload["ok"] is False
+    assert payload.get("error_code") != "SCOPE_VALIDATION_FAILED"
+
+
