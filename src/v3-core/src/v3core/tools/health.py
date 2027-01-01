@@ -4,6 +4,8 @@ import contextlib, json, logging, re, time
 from pathlib import Path
 from typing import Any
 
+from ..reliability.redaction import path_label, sanitize_text, sanitize_url
+
 try:
     from . import _safe_err
 except (ImportError, AttributeError):
@@ -104,7 +106,7 @@ def _classify_failed_segments(segments, cursor) -> dict:
                 # 兼容旧 error 字段
                 reason = seg0.get("error")
             if reason is not None:
-                reason = str(reason)[:80]
+                reason = sanitize_text(str(reason), max_len=80)
             first = {
                 "segment_id": segment_id,
                 "end": end0,
@@ -118,7 +120,7 @@ def _classify_failed_segments(segments, cursor) -> dict:
                 "segment_id": None,
                 "end": None,
                 "error_class": None,
-                "reason": str(seg0)[:80] if seg0 is not None else None,
+                "reason": sanitize_text(str(seg0), max_len=80) if seg0 is not None else None,
                 "malformed": True,
             }
     return {"total": total, "active": active, "malformed": malformed, "first": first, "container_malformed": container_malformed}
@@ -283,7 +285,7 @@ def _prefetch_self_check(pg: Any, pool: Any, *, pg_connected: bool) -> dict:
     out: dict = {
         "working": True,
         "hit_count": len(hits),
-        "probe_query": probe_query,
+        "probe_query": "<redacted>" if probe_source != "fallback" else probe_query,
         "probe_source": probe_source,
     }
     if view is not None:
@@ -313,11 +315,15 @@ def _read_observer_state(cfg: dict) -> dict:
             if alt.exists():
                 p = alt
         if not p.exists():
-            return {"_error": f"observer_state.json not found under {base}"}
+            label = path_label(base, "observer_base")
+            return {
+                "_error": f"observer_state.json not found ({label['kind']}:{label['leaf']}#{label['hash12']})",
+                "_path_label": label,
+            }
         import json as _json
         return _json.loads(p.read_text(encoding="utf-8"))
     except Exception as e:
-        return {"_error": repr(e)[:120]}
+        return {"_error": _safe_err(e, max_len=120)}
 
 
 def _observer_check(state: dict, qa_head=None, *, qa_count=None, qa_head_id=None, backlog=None, cursor=None) -> dict:
@@ -345,7 +351,12 @@ def _observer_check(state: dict, qa_head=None, *, qa_count=None, qa_head_id=None
         # 尝试保留 cursor 以便观测（若注入）
         cur_tmp = cursor if cursor is not None else (state.get("last_qa_id") if isinstance(state, dict) else None)
         out["cursor"] = cur_tmp
-        out["error"] = str(state.get("_error", "unreadable")) if isinstance(state, dict) else repr(state)
+        if isinstance(state, dict):
+            out["error"] = sanitize_text(str(state.get("_error", "unreadable")), max_len=120)
+            if isinstance(state.get("_path_label"), dict):
+                out["path_label"] = state["_path_label"]
+        else:
+            out["error"] = f"unreadable observer state ({type(state).__name__})"
         out["failed_segments"] = out["failed_segments_total"]
         return out
     # 2. cursor 判定（注入优先，否则读 state）
@@ -574,7 +585,8 @@ def handle_v3_health(args: dict, **kw) -> str:
         ec = safe_embed_cfg(cfg)
         ep = ec.get("endpoint", "") if ec is not None else ""
         ak = (ec.get("apiKey", "") or ec.get("api_key", "")) if ec is not None else ""
-        result["checks"]["embed"] = {"configured": ec is not None, "endpoint": ep[:60] if ep else "(未配置)", "has_key": bool(ak)}
+        safe_ep = sanitize_url(ep) if ep else ""
+        result["checks"]["embed"] = {"configured": ec is not None, "endpoint": safe_ep if safe_ep else "(未配置)", "has_key": bool(ak)}
         if ec is not None:
             t0 = time.time()
             # A diagnostic probe must declare its own budget instead of inheriting the

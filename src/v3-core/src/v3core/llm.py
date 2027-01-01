@@ -545,9 +545,12 @@ class LLMClient:
             time.sleep(sleeper_wait)
             raise RuntimeError(f"LLM failed after {_MAX_RETRIES} attempts: HTTP 429")
         if res.raw_response is not None and res.status_code is not None and res.status_code >= 400:
+            from .reliability.redaction import sanitize_text
+
             status_class = classify_status(res.status_code)
-            body_text = (getattr(res.raw_response, "text", "") or "")[:300]
-            logger.error("LLM HTTP failed: status=%d class=%s body=%s", res.status_code, status_class, body_text[:2000])
+            raw_body = (getattr(res.raw_response, "text", "") or "").replace("\n", " ")
+            body_text = sanitize_text(raw_body, max_len=240)
+            logger.error("LLM HTTP failed: status=%d class=%s body=%s", res.status_code, status_class, body_text)
             res.raw_response.raise_for_status()
         if res.exception is not None:
             raise res.exception
