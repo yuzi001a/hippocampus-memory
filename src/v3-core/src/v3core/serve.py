@@ -315,28 +315,15 @@ class _Handler(BaseHTTPRequestHandler):
     @staticmethod
     def _event_status_from_receipt(receipt, event_id: str) -> str:
         """Per-event status from a sync_turn receipt (legacy cores → accepted)."""
-        if not isinstance(receipt, dict):
-            return "accepted"
-        events = receipt.get("events")
-        if isinstance(events, dict) and event_id in events:
-            value = events[event_id]
-            if isinstance(value, str):
-                # sync_turn 用 rejected 表示"持久化没接受" → ACK 里说 retryable
-                return "retryable" if value == "rejected" else value
-        if receipt.get("ok") is False:
-            return "failed"
-        return "accepted"
+        from . import _persistence_ack
+
+        return _persistence_ack.event_status_from_receipt(receipt, event_id)
 
     @staticmethod
     def _source_id_from_receipt(receipt, event_id: str):
-        if not isinstance(receipt, dict):
-            return None
-        source_ids = receipt.get("source_ids")
-        if isinstance(source_ids, dict):
-            value = source_ids.get(event_id)
-            if isinstance(value, str) and value:
-                return value
-        return None
+        from . import _persistence_ack
+
+        return _persistence_ack.source_id_from_receipt(receipt, event_id)
 
     def _resolve_trusted_event_binding(
         self,

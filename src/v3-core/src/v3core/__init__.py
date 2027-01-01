@@ -55,6 +55,7 @@ from .scheduler import E1Scheduler
 from .injector import MemoryInjector
 from .session_context import V3SessionContext
 from .offload import ToolLogOffloader
+from . import _persistence_ack, _qa_spool
 
 
 @contextlib.contextmanager
@@ -914,387 +915,48 @@ class V3Core:
         t.start()
 
     # --- QA durable owner (RC3) ---
+    _STRUCTURAL_ERROR_TYPES = _qa_spool.STRUCTURAL_ERROR_TYPES
+
     def _qa_pending_dir(self) -> Path | None:
-        try:
-            base = self._get_base_path()
-            if not base:
-                return None
-            # ensure Path
-            if isinstance(base, str):
-                base = Path(base)
-            # guard against mock objects in tests that return MagicMock for base path
-            if type(base).__module__.startswith("unittest.mock"):
-                return None
-            if not isinstance(base, Path):
-                return None
-            return base / "j" / "pending_qa"
-        except Exception:
-            return None
+        return _qa_spool.qa_pending_dir(self)
 
     def _qa_job_id(self, session_id: str, pending: dict) -> str:
-        try:
-            payload = {
-                "session_id": session_id,
-                "q": pending.get("q", ""),
-                "a": pending.get("a", ""),
-                "q_msg_id": pending.get("q_msg_id", ""),
-                "q_turn": pending.get("q_turn", ""),
-                "q_ts": str(pending.get("q_ts", "")) if pending.get("q_ts") is not None else "",
-                "tool_calls": pending.get("tool_calls", []),
-                "tool_results": pending.get("tool_results", []),
-            }
-            data = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
-            return hashlib.sha256(data).hexdigest()
-        except Exception:
-            return hashlib.sha256(f"{session_id}:{pending.get('q_msg_id','')}:{id(pending)}".encode()).hexdigest()
+        return _qa_spool.qa_job_id(session_id, pending)
 
     def _persist_qa_pending(self, session_id: str, pending: dict) -> Path | None:
-        try:
-            dirp = self._qa_pending_dir()
-            if dirp is None:
-                return None
-            job_id = self._qa_job_id(session_id, pending)
-            path = dirp / f"{job_id}.json"
-            if path.exists():
-                return path
-            payload = {
-                "version": 1,
-                "job_id": job_id,
-                "session_id": session_id,
-                "pending": pending,
-            }
-            # need to handle datetime in pending: default=str handles
-            with self._qa_durability_lock:
-                dirp.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-                data = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
-                with open(tmp, "w", encoding="utf-8") as f:
-                    f.write(data + "\n")
-                    f.flush()
-                    try:
-                        os.fsync(f.fileno())
-                    except Exception:
-                        pass
-                os.replace(str(tmp), str(path))
-                try:
-                    fd = os.open(str(dirp), os.O_DIRECTORY)
-                    try:
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                except Exception:
-                    pass
-            return path
-        except Exception as e:
-            logger.warning("QA _persist_qa_pending failed: %s", _safe_err(e)[:120])
-            return None
+        return _qa_spool.persist_qa_pending(self, session_id, pending)
 
     def _ack_qa_pending(self, session_id: str, pending: dict):
-        try:
-            dirp = self._qa_pending_dir()
-            if dirp is None:
-                return
-            job_id = self._qa_job_id(session_id, pending)
-            path = dirp / f"{job_id}.json"
-            try:
-                path.unlink(missing_ok=True)
-            except Exception:
-                pass
-        except Exception:
-            pass
+        return _qa_spool.ack_qa_pending(self, session_id, pending)
 
     @staticmethod
     def _qa_failure_details(error: BaseException, phase: str) -> dict[str, Any]:
         """Classify a QA failure without persisting secrets or raw payloads."""
-        text = _safe_err(error, 240)
-        lower = text.lower()
-        response = getattr(error, "response", None)
-        provider_status = getattr(response, "status_code", None)
-        if provider_status is None:
-            provider_status = getattr(error, "status_code", None)
-        try:
-            provider_status = int(provider_status) if provider_status is not None else None
-        except (TypeError, ValueError):
-            provider_status = None
-        name = type(error).__name__.lower()
-        if phase == "tokenizer" or "tokenizer" in name or "tokenizer" in lower:
-            error_class, retryable = "tokenizer_unavailable", True
-        elif phase == "db_write":
-            error_class, retryable = "db_write_failure", True
-        elif phase == "db_unavailable":
-            error_class, retryable = "db_unavailable", True
-        elif provider_status == 401:
-            error_class, retryable = "provider_401", False
-        elif provider_status == 402:
-            error_class, retryable = "provider_402", False
-        elif provider_status == 429:
-            error_class, retryable = "provider_429", True
-        elif provider_status in {413} or any(
-            token in lower for token in ("context length", "too long", "max input", "input length", "over-limit")
-        ):
-            error_class, retryable = "provider_input_over_limit", False
-        elif provider_status is not None and provider_status >= 500:
-            error_class, retryable = "provider_5xx", True
-        elif provider_status is not None and provider_status >= 400:
-            error_class, retryable = "provider_4xx", False
-        elif "timeout" in name or "timed out" in lower:
-            error_class, retryable = "timeout", True
-        elif any(token in name or token in lower for token in ("connection", "connecterror", "network")):
-            error_class, retryable = "connection_error", True
-        elif phase == "chunk_embedding":
-            error_class, retryable = "chunk_embedding_failure", True
-        else:
-            error_class, retryable = "unknown", True
-        fingerprint = hashlib.sha256(
-            f"{error_class}:{type(error).__name__}:{text}".encode("utf-8", errors="replace")
-        ).hexdigest()
-        return {
-            "error_class": error_class,
-            "error_phase": phase,
-            "error_fingerprint": fingerprint,
-            "provider_status": provider_status,
-            "retryable": retryable,
-            "error_type": type(error).__name__,
-        }
+        return _qa_spool.qa_failure_details(error, phase)
 
     def _update_qa_marker(self, session_id: str, pending: dict, **updates: Any) -> None:
-        path = self._persist_qa_pending(session_id, pending)
-        if path is None:
-            logger.warning("QA state has no durable marker (session=%s)", session_id)
-            return
-        try:
-            with self._qa_durability_lock:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                now = datetime.now(timezone.utc).isoformat()
-                if updates.pop("increment_attempt", False):
-                    data["embedding_attempts"] = int(data.get("embedding_attempts", 0) or 0) + 1
-                if updates.get("error_class"):
-                    data.setdefault("first_failure_at", now)
-                    data["last_failure_at"] = now
-                    data["failure_count"] = int(data.get("failure_count", 0) or 0) + 1
-                data.update(updates)
-                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-                with open(tmp, "w", encoding="utf-8") as f:
-                    f.write(json.dumps(data, ensure_ascii=False, sort_keys=True, default=str) + "\n")
-                    f.flush()
-                    try:
-                        os.fsync(f.fileno())
-                    except Exception:
-                        pass
-                os.replace(str(tmp), str(path))
-        except Exception as e:
-            logger.warning("QA durable state update failed: %s", _safe_err(e, 120))
+        _qa_spool.update_qa_marker(self, session_id, pending, **updates)
 
     def _mark_qa_embedding_started(self, session_id: str, pending: dict) -> None:
-        self._update_qa_marker(
-            session_id,
-            pending,
-            embedding_status="in_flight",
-            embedding_attempt_started_at=datetime.now(timezone.utc).isoformat(),
-            increment_attempt=True,
-        )
+        _qa_spool.mark_qa_embedding_started(self, session_id, pending)
 
     def _mark_qa_embedding_success_pending_db(self, session_id: str, pending: dict) -> None:
-        self._update_qa_marker(
-            session_id,
-            pending,
-            embedding_status="embedding_succeeded_pending_db",
-            embedding_attempt_started_at=None,
-        )
+        _qa_spool.mark_qa_embedding_success_pending_db(self, session_id, pending)
 
     def _mark_qa_embedding_failure(
         self, session_id: str, pending: dict, error: BaseException, *, phase: str = "embedding"
     ) -> None:
         """Keep a durable marker with class, retryability, attempts and timestamps."""
-        details = self._qa_failure_details(error, phase)
-        path = self._persist_qa_pending(session_id, pending)
-        if path is None:
-            logger.warning("QA %s failure has no durable marker (session=%s)", phase, session_id)
-            return
-        try:
-            with self._qa_durability_lock:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                attempts = int(data.get("embedding_attempts", 0) or 0)
-                # Direct callers from legacy paths may not mark in_flight first.
-                if data.get("embedding_status") != "in_flight":
-                    attempts += 1
-                max_attempts = 3
-                retryable = bool(details.get("retryable"))
-                poisoned = attempts >= max_attempts or not retryable
-                delay_s = min(3600.0, 60.0 * (2 ** min(max(attempts - 1, 0), 5)))
-                now = datetime.now(timezone.utc).isoformat()
-                data.update(
-                    {
-                        **details,
-                        "embedding_status": "poisoned" if poisoned else "failed",
-                        "embedding_attempts": attempts,
-                        "embedding_next_retry_at": (time.time() + delay_s) if retryable else None,
-                        "first_failure_at": data.get("first_failure_at") or now,
-                        "last_failure_at": now,
-                        "failure_count": int(data.get("failure_count", 0) or 0) + 1,
-                    }
-                )
-                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-                with open(tmp, "w", encoding="utf-8") as f:
-                    f.write(json.dumps(data, ensure_ascii=False, sort_keys=True, default=str) + "\n")
-                    f.flush()
-                    try:
-                        os.fsync(f.fileno())
-                    except Exception:
-                        pass
-                os.replace(str(tmp), str(path))
-        except Exception as e:
-            logger.warning("QA embedding failure state update failed: %s", _safe_err(e, 120))
-
-    # Structural failures are OUR fault: the database did not have the shape
-    # the writer needs. Quarantine exists to stop a poison loop, not to throw
-    # away the user's words once the schema is repaired.
-    _STRUCTURAL_ERROR_TYPES = frozenset(
-        {
-            "UndefinedColumn",
-            "UndefinedTable",
-            "UndefinedObject",
-            "UndefinedFunction",
-            "InvalidSchemaName",
-            "WrongObjectType",
-        }
-    )
+        _qa_spool.mark_qa_embedding_failure(self, session_id, pending, error, phase=phase)
 
     def _revive_structural_marker(self, path: Path, data: dict) -> bool:
-        """Clear a quarantine caused by missing schema structure, once.
-
-        Only when the contract now probes clean: a marker that failed on
-        ``UndefinedColumn``/``UndefinedTable`` is replayable as soon as the
-        additive upgrade has been applied. Every other poison (data problems,
-        provider errors marked non-retryable) stays quarantined.
-        """
-        if str(data.get("error_type") or "") not in self._STRUCTURAL_ERROR_TYPES:
-            return False
-        try:
-            status = self.schema_status(refresh=True)
-        except Exception:  # noqa: BLE001
-            return False
-        if status is None or getattr(status, "write_blocked", True):
-            return False
-        try:
-            with self._qa_durability_lock:
-                data["embedding_status"] = "failed"
-                data["embedding_attempts"] = 0
-                data["embedding_next_retry_at"] = None
-                data["revived_at"] = datetime.now(timezone.utc).isoformat()
-                data["revived_from_error_type"] = data.get("error_type")
-                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-                with open(tmp, "w", encoding="utf-8") as f:
-                    f.write(json.dumps(data, ensure_ascii=False, sort_keys=True, default=str) + "\n")
-                    f.flush()
-                    try:
-                        os.fsync(f.fileno())
-                    except Exception:
-                        pass
-                os.replace(str(tmp), str(path))
-        except Exception as e:  # noqa: BLE001
-            logger.warning("QA marker revive failed %s: %s", path.name, _safe_err(e)[:80])
-            return False
-        logger.info(
-            "QA marker revived after schema repair: %s previous=%s",
-            path.name,
-            data.get("revived_from_error_type"),
-        )
-        return True
+        return _qa_spool.revive_structural_marker(self, path, data)
 
     def _recover_pending_qa(self):
-        try:
-            dirp = self._qa_pending_dir()
-            if dirp is None or not dirp.exists():
-                return
-            files = sorted(dirp.glob("*.json"))
-            seen: set[str] = set()
-            for p in files:
-                try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    session_id = str(data.get("session_id", ""))
-                    pending = data.get("pending")
-                    if not isinstance(pending, dict) or not pending.get("q"):
-                        continue
-                    # P0-A: pre-fix durable markers have no a_event_ids; keep
-                    # them loadable (flush also reads it via .get()).
-                    pending.setdefault("a_event_ids", [])
-                    job_id = str(data.get("job_id") or self._qa_job_id(session_id, pending))
-                    attempts = int(data.get("embedding_attempts", 0) or 0)
-                    if attempts >= 3 or data.get("retryable") is False or data.get("embedding_status") == "poisoned":
-                        if not self._revive_structural_marker(p, data):
-                            logger.warning("QA embedding marker quarantined: %s class=%s", p.name, data.get("error_class"))
-                            continue
-                    retry_at = data.get("embedding_next_retry_at")
-                    if retry_at is not None and float(retry_at) > time.time():
-                        continue
-                    if job_id in seen:
-                        continue
-                    seen.add(job_id)
-                    # use internal submit without re-persist duplication check
-                    # directly put into queue if accepting
-                    if getattr(self, '_core_fenced', False) or not getattr(self, '_core_accepting', True):
-                        continue
-                    # ensure worker exists
-                    q = getattr(self, '_flush_queue', None)
-                    if q is None:
-                        q = queue.Queue()
-                        self._flush_queue = q
-                    # persist already exists, just enqueue
-                    try:
-                        q.put((session_id, pending))
-                    except Exception:
-                        pass
-                    # also ensure worker running
-                    with self._core_lock:
-                        if not getattr(self, '_core_fenced', False) and getattr(self, '_core_accepting', True):
-                            wk = getattr(self, '_flush_worker', None)
-                            if wk is None or not wk.is_alive():
-                                self._flush_worker = threading.Thread(target=self._flush_worker_loop, name="v3-qa-flush", daemon=True)
-                                self._flush_worker.start()
-                except Exception as e:
-                    logger.warning("QA recover skip %s: %s", p.name, _safe_err(e)[:80])
-        except Exception:
-            pass
+        return _qa_spool.recover_pending_qa(self)
 
     def _spill_all_pending_qa_to_durable(self):
-        items: list = []
-        try:
-            contexts = getattr(self, "_session_contexts", None)
-            if isinstance(contexts, dict):
-                with self._qa_lock:
-                    for sid, ctx in list(contexts.items()):
-                        for _slot, pend in self._iter_context_pendings(ctx):
-                            if pend and pend.get("q"):
-                                items.append((sid, ctx, pend))
-            else:
-                pending_dict = getattr(self, "_pending_qa", {})
-                items = [(sid, None, pending) for sid, pending in list(pending_dict.items()) if pending and pending.get("q")]
-        except Exception:
-            return items
-        try:
-            for sid, ctx, pending in items:
-                try:
-                    self._persist_qa_pending(sid, pending)
-                except Exception:
-                    pass
-            # also spill any already-queued items that may not have durable yet (ensure each queued pending has file)
-            q = getattr(self, "_flush_queue", None)
-            if q is not None:
-                try:
-                    # queue.queue is deque under lock; iterate snapshot
-                    with q.mutex:
-                        queued = list(q.queue)
-                    for sess, pend in queued:
-                        try:
-                            self._persist_qa_pending(sess, pend)
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        return items
+        return _qa_spool.spill_all_pending_qa_to_durable(self)
 
     def _is_core_fenced(self) -> bool:
         return bool(getattr(self, '_core_fenced', False) or getattr(self, '_core_closed', False))
@@ -5275,42 +4937,9 @@ class V3Core:
         attr: tuple[str, str, str],
     ) -> str | None:
         """Check durable PG truth for cross-process scoped attribution conflicts."""
-        if not any(attr):
-            return None
-        pg = getattr(self, "_pg", None)
-        if pg is None:
-            return None
-        host_key = str(host or "").strip() or "legacy"
-        try:
-            with _lease_pg_store(pg) as conn:
-                if not conn:
-                    return None
-                with conn.cursor() as cur:
-                    try:
-                        cur.execute("SELECT to_regclass('public.conversation_stream')")
-                        trow = cur.fetchone()
-                        if not trow or not trow[0]:
-                            return None
-                    except Exception:
-                        return None
-                    if not has_table_scope_columns(cur, "conversation_stream"):
-                        return "schema_required"
-                    cur.execute(
-                        "SELECT COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
-                        "FROM conversation_stream WHERE host = %s AND session_id = %s AND event_id = %s LIMIT 1",
-                        (host_key, session_id, event_id),
-                    )
-                    row = cur.fetchone()
-                    if row is None:
-                        return None
-                    existing = (
-                        str(row[0] or "").strip().lower(),
-                        str(row[1] or "").strip(),
-                        str(row[2] or "").strip(),
-                    )
-                    return "durable" if existing == attr else "conflict"
-        except Exception:
-            return None
+        return _persistence_ack.check_pg_event_attribution_conflict(
+            self, host, session_id, event_id, attr
+        )
 
     def _enqueue_live_message_status(self, session_id: str, msg_id: str,
                                      content: str, role: str, turn_id: str,
@@ -5321,112 +4950,19 @@ class V3Core:
 
         Returns ``duplicate`` / ``accepted`` / ``conflict`` / ``rejected``.
         """
-        live = self.live_buffer
-        _host_turn = ""
-        _session_source = ""
-        _attribution = None
-        try:
-            if item is not None and len(item) > 9:
-                _host_turn = str(item[9] or "")
-            if item is not None and len(item) > 10:
-                _session_source = str(item[10] or "")
-            if item is not None and len(item) > 11:
-                _attribution = item[11]
-        except Exception:
-            _host_turn = ""
-            _session_source = ""
-            _attribution = None
-        probe = getattr(live, "event_status", None)
-        if callable(probe):
-            _state = None
-            try:
-                if item is not None:
-                    _state = probe(
-                        session_id, msg_id, host=host, item=item,
-                        attribution=_attribution,
-                    )
-                else:
-                    _state = probe(
-                        session_id, msg_id, host=host,
-                        attribution=_attribution,
-                    )
-            except TypeError:
-                try:
-                    if item is not None:
-                        _state = probe(session_id, msg_id, host=host, item=item)
-                    else:
-                        _state = probe(session_id, msg_id, host=host)
-                except Exception:
-                    _state = None
-            except Exception:
-                _state = None
-            if _state == "conflict":
-                return "conflict"
-            if _state in ("durable", "pending"):
-                return "duplicate"
-        if isinstance(_attribution, (tuple, list)) and any(_attribution):
-            _pg_state = self._check_pg_event_attribution_conflict(
-                host, session_id, msg_id, tuple(_attribution)
-            )
-            if _pg_state == "conflict":
-                return "conflict"
-            if _pg_state == "schema_required":
-                return "rejected"
-            if _pg_state == "durable":
-                return "duplicate"
-        checker = getattr(live, "has_durable_marker", None)
-        if callable(checker):
-            try:
-                _marker = checker(session_id, msg_id, content, role, turn_id,
-                                  timestamp, tool_calls or [], tool_results or [],
-                                  host=host)
-            except TypeError:
-                try:
-                    _marker = checker(session_id, msg_id, content, role, turn_id,
-                                      timestamp, tool_calls or [], tool_results or [])
-                except Exception:
-                    _marker = None
-            except Exception:
-                _marker = None
-            if _marker is True:
-                return "duplicate"
-        try:
-            _ok = live.enqueue(
-                session_id, msg_id, content, role, turn_id,
-                timestamp=timestamp,
-                tool_calls=tool_calls or [],
-                tool_results=tool_results or [],
-                host=host or "",
-                host_turn=_host_turn,
-                session_source=_session_source,
-                attribution=_attribution,
-            )
-        except TypeError:
-            try:
-                _ok = live.enqueue(
-                    session_id, msg_id, content, role, turn_id,
-                    timestamp=timestamp,
-                    tool_calls=tool_calls or [],
-                    tool_results=tool_results or [],
-                    host=host or "",
-                    host_turn=_host_turn,
-                )
-            except TypeError:
-                _ok = live.enqueue(
-                    session_id, msg_id, content, role, turn_id,
-                    timestamp=timestamp,
-                    tool_calls=tool_calls or [],
-                    tool_results=tool_results or [],
-                )
-        if _ok is False:
-            if callable(probe):
-                try:
-                    if probe(session_id, msg_id, host=host, item=item, attribution=_attribution) == "conflict":
-                        return "conflict"
-                except Exception:
-                    pass
-            return "rejected"
-        return "accepted"
+        return _persistence_ack.enqueue_live_message_status(
+            self,
+            session_id,
+            msg_id,
+            content,
+            role,
+            turn_id,
+            timestamp=timestamp,
+            tool_calls=tool_calls,
+            tool_results=tool_results,
+            host=host,
+            item=item,
+        )
 
     def _enqueue_live_message(self, session_id: str, msg_id: str,
                               content: str, role: str, turn_id: str,
@@ -5437,12 +4973,18 @@ class V3Core:
         Thin backward-compatible wrapper over
         ``_enqueue_live_message_status`` (True / False as before).
         """
-        _status = self._enqueue_live_message_status(
-            session_id, msg_id, content, role, turn_id,
-            timestamp=timestamp, tool_calls=tool_calls,
-            tool_results=tool_results, host=host,
+        return _persistence_ack.enqueue_live_message(
+            self,
+            session_id,
+            msg_id,
+            content,
+            role,
+            turn_id,
+            timestamp=timestamp,
+            tool_calls=tool_calls,
+            tool_results=tool_results,
+            host=host,
         )
-        return _status != "rejected"
 
     def sync_turn(self, session_id: str, messages: list[dict] | None = None,
                    host: str | None = None) -> dict | None:
@@ -5486,18 +5028,7 @@ class V3Core:
         from . import assistant_delivery as _assistant_delivery
 
         _call_host = str(host or "").strip()
-        _receipt: dict = {
-            "ok": True,
-            "host": _call_host or _BC_LEGACY_HOST,
-            "accepted": [],
-            "duplicate": [],
-            "conflict": [],
-            "rejected": [],
-            "incomplete": [],
-            "held": [],
-            "events": {},
-            "source_ids": {},
-        }
+        _receipt: dict = _persistence_ack.new_sync_receipt(_call_host)
         if not session_id or not messages:
             if not session_id:
                 logger.warning("sync_turn 收到空 session_id, 跳过")
@@ -5516,7 +5047,8 @@ class V3Core:
         self._active_session_id = session_id
         context = self.get_session_context(session_id)
         if context is None:
-            return
+            _receipt["ok"] = False
+            return _receipt
         with self._qa_lock:
             context.turn += 1
             session_turn = str(context.turn)
@@ -5756,8 +5288,7 @@ class V3Core:
                                 _delivery_groups.append(_open_delivery)
                             _open_delivery = None
                             _u_attr = self._resolve_msg_trusted_attribution(msg)
-                            _receipt["duplicate"].append(key)
-                            _receipt["events"][key] = "duplicate"
+                            _persistence_ack.record_receipt_status(_receipt, key, "duplicate")
                             processed_this_call.add(cursor_key)
                             processed_attributions[cursor_key] = _u_attr
                             continue
@@ -5814,8 +5345,7 @@ class V3Core:
                             _fb_suppressed = False
                 if _fb_suppressed:
                     _fb_attr = self._resolve_msg_trusted_attribution(msg)
-                    _receipt["duplicate"].append(key)
-                    _receipt["events"][key] = "duplicate"
+                    _persistence_ack.record_receipt_status(_receipt, key, "duplicate")
                     processed_this_call.add(cursor_key)
                     processed_attributions[cursor_key] = _fb_attr
                     continue
@@ -5850,9 +5380,7 @@ class V3Core:
                 )
                 if _msg_attr != prev_attr:
                     source_ingest_failed = True
-                    _receipt["ok"] = False
-                    _receipt["conflict"].append(key)
-                    _receipt["events"][key] = "conflict"
+                    _persistence_ack.record_receipt_status(_receipt, key, "conflict")
                     continue
                 # Already accepted in a prior sync or earlier in this snapshot — historical replay
                 # within the same session must NOT re-enqueue (I3, I6).
@@ -5860,8 +5388,7 @@ class V3Core:
                 # exact snapshot in the same call (rare) stays idempotent.
                 # B01: 这条事件的身份此前已被接受 → 对调用方就是 duplicate，
                 # 传输层据此说真话（而不是再报一次 accepted）。
-                _receipt["duplicate"].append(key)
-                _receipt["events"][key] = "duplicate"
+                _persistence_ack.record_receipt_status(_receipt, key, "duplicate")
                 processed_this_call.add(cursor_key)
                 processed_attributions[cursor_key] = _msg_attr
                 continue
@@ -5928,8 +5455,7 @@ class V3Core:
                         _open_delivery.event_ids[_d_idx] = key
                         if _d_idx < len(_open_delivery.segments) and _open_delivery.segments[_d_idx][0] == _matched_fb:
                             _open_delivery.segments[_d_idx] = (key, _open_delivery.segments[_d_idx][1])
-                    _receipt["duplicate"].append(key)
-                    _receipt["events"][key] = "duplicate"
+                    _persistence_ack.record_receipt_status(_receipt, key, "duplicate")
                     processed_this_call.add(cursor_key)
                     processed_attributions[cursor_key] = _msg_attr
                     _snapshot_reliable_fps.add(_rel_fp_key)
@@ -6020,34 +5546,25 @@ class V3Core:
                            _b_ts, [], [], _row_host,
                            str(msg.get("turn_id") or ""),
                            _msg_session_source, _msg_attr)
-                try:
-                    _b_status = self._enqueue_live_message_status(
-                        session_id, key, _content, _b_role, session_turn,
-                        timestamp=_b_ts, tool_calls=[], tool_results=[],
-                        host=_row_host, item=_b_item,
-                    )
-                except Exception as _e_b_src:
-                    logger.warning(
-                        "sync_turn boundary source enqueue 失败 (不阻塞): %s",
-                        _safe_err(_e_b_src)[:120],
-                    )
-                    _b_status = "rejected"
-                _receipt["events"][key] = _b_status
-                if _b_status == "conflict":
+                _b_status, _b_ok = _persistence_ack.enqueue_and_record_event(
+                    self,
+                    _receipt,
+                    session_id=session_id,
+                    msg_id=key,
+                    content=_content,
+                    role=_b_role,
+                    turn_id=session_turn,
+                    timestamp=_b_ts,
+                    tool_calls=[],
+                    tool_results=[],
+                    host=_row_host,
+                    item=_b_item,
+                    catch_error_label="sync_turn boundary source enqueue 失败",
+                )
+                if not _b_ok:
                     source_ingest_failed = True
-                    _receipt["ok"] = False
-                    _receipt["conflict"].append(key)
-                    continue
-                if _b_status == "rejected":
-                    source_ingest_failed = True
-                    _receipt["ok"] = False
-                    _receipt["rejected"].append(key)
                     # Not durable → do not advance the cursor; retry next sync.
                     continue
-                if _b_status == "duplicate":
-                    _receipt["duplicate"].append(key)
-                else:
-                    _receipt["accepted"].append(key)
                 processed_this_call.add(cursor_key)
                 processed_attributions[cursor_key] = _msg_attr
                 continue
@@ -6073,31 +5590,29 @@ class V3Core:
                 # source keeps the full wrapper (trace preserved); the derived QA
                 # question uses the extracted payload, never the wrapper prefix.
                 _q_text = extract_oob_payload(content) or content
-                _status = self._enqueue_live_message_status(
-                    session_id, msg_id, content, role, session_turn,
-                    timestamp=_msg_ts, tool_calls=_msg_tools,
-                    tool_results=_msg_tool_results, host=_msg_host,
+                _status, _ok = _persistence_ack.enqueue_and_record_event(
+                    self,
+                    _receipt,
+                    session_id=session_id,
+                    msg_id=msg_id,
+                    content=content,
+                    role=role,
+                    turn_id=session_turn,
+                    timestamp=_msg_ts,
+                    tool_calls=_msg_tools,
+                    tool_results=_msg_tool_results,
+                    host=_msg_host,
                     item=_msg_item,
                 )
-                _receipt["events"][msg_id] = _status
-                if _status == "conflict":
+                if not _ok:
                     source_ingest_failed = True
-                    _receipt["ok"] = False
-                    _receipt["conflict"].append(msg_id)
-                    continue
-                if _status == "rejected":
-                    source_ingest_failed = True
-                    _receipt["ok"] = False
-                    _receipt["rejected"].append(msg_id)
                     # Do not flush or replace pending QA until source ingest accepts.
                     continue
                 if _status == "duplicate":
                     # 源层已 durable: 不重复派生 QA —— 重启后重复的根治点.
-                    _receipt["duplicate"].append(msg_id)
                     processed_this_call.add(cursor_key)
                     processed_attributions[cursor_key] = _msg_attr
                     continue
-                _receipt["accepted"].append(msg_id)
                 # 新 user 来了 → 上一回合结束, flush 该 host 的 pending (若有)
                 _p_host = _msg_host or _call_host
                 with self._qa_lock:
@@ -6162,22 +5677,22 @@ class V3Core:
                 processed_attributions[cursor_key] = _msg_attr
                 continue
             elif role == "assistant":
-                _status = self._enqueue_live_message_status(
-                    session_id, msg_id, content, role, session_turn,
-                    timestamp=_msg_ts, tool_calls=_msg_tools,
-                    tool_results=_msg_tool_results, host=_msg_host,
+                _status, _ok = _persistence_ack.enqueue_and_record_event(
+                    self,
+                    _receipt,
+                    session_id=session_id,
+                    msg_id=msg_id,
+                    content=content,
+                    role=role,
+                    turn_id=session_turn,
+                    timestamp=_msg_ts,
+                    tool_calls=_msg_tools,
+                    tool_results=_msg_tool_results,
+                    host=_msg_host,
                     item=_msg_item,
                 )
-                _receipt["events"][msg_id] = _status
-                if _status == "conflict":
+                if not _ok:
                     source_ingest_failed = True
-                    _receipt["ok"] = False
-                    _receipt["conflict"].append(msg_id)
-                    continue
-                if _status == "rejected":
-                    source_ingest_failed = True
-                    _receipt["ok"] = False
-                    _receipt["rejected"].append(msg_id)
                     # Do not mutate pending QA until source ingest accepts.
                     continue
                 if not _reliable and _content.strip():
@@ -6194,10 +5709,8 @@ class V3Core:
                 _late_recovery_host = bool(_msg_host) and _msg_host != _BC_LEGACY_HOST
                 if not _late_recovery_host:
                     if _is_dup:
-                        _receipt["duplicate"].append(msg_id)
                         processed_this_call.add(cursor_key)
                         continue
-                    _receipt["accepted"].append(msg_id)
                     _p_host = _msg_host or _call_host
                     _hold_orphan = False
                     _no_pending = False
@@ -6247,10 +5760,6 @@ class V3Core:
                 # accepted/duplicate both continue into pairing; duplicate no
                 # longer early-exits, because "source accepted" does not mean
                 # "QA derived".
-                if _is_dup:
-                    _receipt["duplicate"].append(msg_id)
-                else:
-                    _receipt["accepted"].append(msg_id)
                 _p_host = _msg_host or _call_host
                 _handled_append = False
                 _append_status = "applied"
@@ -6359,29 +5868,25 @@ class V3Core:
                 processed_this_call.add(cursor_key)
                 continue
             # 写 live_buffer (融合后: LiveBuffer 是唯一消息河写入路径 — conversation_stream)
-            _status = self._enqueue_live_message_status(
-                session_id, msg_id, content, role, session_turn,
-                timestamp=_msg_ts, tool_calls=_msg_tools,
-                tool_results=_msg_tool_results, host=_msg_host,
+            _status, _ok = _persistence_ack.enqueue_and_record_event(
+                self,
+                _receipt,
+                session_id=session_id,
+                msg_id=msg_id,
+                content=content,
+                role=role,
+                turn_id=session_turn,
+                timestamp=_msg_ts,
+                tool_calls=_msg_tools,
+                tool_results=_msg_tool_results,
+                host=_msg_host,
                 item=_msg_item,
             )
-            _receipt["events"][msg_id] = _status
             # truthful contract: explicit rejected/conflict => NOT accepted,
             # do NOT mark processed.  duplicate => already durable.
-            if _status == "conflict":
+            if not _ok:
                 source_ingest_failed = True
-                _receipt["ok"] = False
-                _receipt["conflict"].append(msg_id)
                 continue
-            if _status == "rejected":
-                source_ingest_failed = True
-                _receipt["ok"] = False
-                _receipt["rejected"].append(msg_id)
-                continue
-            if _status == "duplicate":
-                _receipt["duplicate"].append(msg_id)
-            else:
-                _receipt["accepted"].append(msg_id)
             if not _reliable and _content.strip():
                 _snapshot_fallback_fps[
                     (_row_host, _segment_anchor, role, _assistant_content_digest(_content))
