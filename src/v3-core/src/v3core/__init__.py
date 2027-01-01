@@ -5471,19 +5471,18 @@ class V3Core:
         """
         from .bridge_contract import LEGACY_HOST as _BC_LEGACY_HOST
         from .bridge_contract import qa_pairing_decision as _qa_pairing_decision
+        from . import _host_event_pipeline
+        from . import assistant_delivery as _assistant_delivery
+        from . import host_events as _host_events
         from .host_events import (
             HOST_EVENT_ASYNC_BOUNDARY,
             HOST_EVENT_CONTINUATION,
             HOST_EVENT_CONTROL,
             HOST_EVENT_NEW_ROOT,
             HOST_EVENT_NORMAL_ASSISTANT,
-            HOST_EVENT_NORMAL_TOOL,
             HOST_EVENT_REAL_USER,
             HOST_EVENT_TERMINAL,
-            classify_host_event,
-            extract_oob_payload,
         )
-        from . import assistant_delivery as _assistant_delivery
 
         _call_host = str(host or "").strip()
         _receipt: dict = {
@@ -5558,8 +5557,10 @@ class V3Core:
         # replay/restart re-derives the same groups and the idempotent write
         # collapses them to exactly one delivery row.  Structure only here;
         # the durable write happens after the loop.
-        _delivery_groups: list = []
-        _open_delivery = None
+        _delivery_acc = _assistant_delivery.DeliveryAccumulator(
+            session_id=session_id,
+            default_host=_call_host or _BC_LEGACY_HOST,
+        )
         _session_rel_fps_map = getattr(self, "_reliable_assistant_fps", None)
         if not isinstance(_session_rel_fps_map, dict):
             _session_rel_fps_map = {}
@@ -5603,53 +5604,23 @@ class V3Core:
             _known_fallback_fps: dict[tuple[str, str, str, str], str] = dict(
                 _session_fb_fps_map.get(session_id) or {}
             )
-        _snapshot_reliable_fps: set[tuple[str, str, str, str]] = set()
-        _snapshot_reliable_user_fps: set[tuple[str, str, str, str]] = set()
-        _snapshot_reliable_session_fps: set[tuple[str, str, str]] = set()
-        _snapshot_provider_user_ts_epochs: dict[tuple[str, str], list[float]] = {}
-        _snapshot_provider_user_digests: set[tuple[str, str]] = set()
+        _snapshot = _host_event_pipeline.classify_snapshot(
+            messages,
+            call_host=_call_host,
+            legacy_host=_BC_LEGACY_HOST,
+            stable_message_key=_stable_message_key,
+            content_digest=_assistant_content_digest,
+            is_provider_event_key=_is_provider_event_key,
+            parse_timestamp=_parse_msg_timestamp,
+        )
+        _snapshot_reliable_fps = _snapshot.reliable_fps
+        _snapshot_reliable_user_fps = _snapshot.reliable_user_fps
+        _snapshot_reliable_session_fps = _snapshot.reliable_session_fps
+        _snapshot_provider_user_ts_epochs = _snapshot.provider_user_ts_epochs
+        _snapshot_provider_user_digests = _snapshot.provider_user_digests
+        _last_real_user_idx = _snapshot.last_real_user_idx
         _snapshot_fallback_fps: dict[tuple[str, str, str, str], str] = {}
         _promoted_fallback_fps: set[tuple[str, str, str, str]] = set()
-        _scan_anchor = ""
-        _scan_user_digest = ""
-        _last_real_user_idx = -1
-        for _sidx, _smsg in enumerate(messages):
-            if not isinstance(_smsg, dict):
-                continue
-            _srole = str(_smsg.get("role", ""))
-            _skey, _srel = _stable_message_key(_smsg)
-            if not _skey:
-                continue
-            _scontent = str(_smsg.get("content", ""))
-            _skind = classify_host_event(
-                role=_srole,
-                content=_scontent,
-                display_kind=_smsg.get("display_kind"),
-                session_source=_smsg.get("session_source") or _smsg.get("source"),
-            )
-            if _skind == HOST_EVENT_REAL_USER:
-                if _scontent.strip():
-                    _scan_anchor = f"u:{_skey}"
-                    _scan_user_digest = _assistant_content_digest(_scontent)
-                    _last_real_user_idx = _sidx
-                    if _is_provider_event_key(_skey, _srel):
-                        _su_host = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
-                        _snapshot_provider_user_digests.add((_su_host, _scan_user_digest))
-                        _su_dt = _parse_msg_timestamp(_smsg.get("timestamp"))
-                        if _su_dt is not None:
-                            _snapshot_provider_user_ts_epochs.setdefault(
-                                (_su_host, _scan_user_digest), []
-                            ).append(_su_dt.timestamp())
-            elif _skind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
-                _scan_anchor = f"b:{_skey}"
-                _scan_user_digest = ""
-            if _srel and _srole == "assistant" and _scontent.strip():
-                _shost = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
-                _sdigest = _assistant_content_digest(_scontent)
-                _snapshot_reliable_fps.add((_shost, _scan_anchor, _srole, _sdigest))
-                if _scan_user_digest:
-                    _snapshot_reliable_user_fps.add((_shost, _scan_user_digest, _srole, _sdigest))
-                _snapshot_reliable_session_fps.add((_shost, _srole, _sdigest))
         _reliable_segment_fps = _known_reliable_fps | _snapshot_reliable_fps
         _reliable_user_fps = _known_reliable_user_fps | _snapshot_reliable_user_fps
         _reliable_session_fps = _known_reliable_session_fps | _snapshot_reliable_session_fps
@@ -5658,34 +5629,16 @@ class V3Core:
         _segment_user_digest = ""
         _segment_user_content = ""
         _segment_is_new_user = False
-        for _msg_idx, msg in enumerate(messages):
-            role = str(msg.get("role", ""))
-            key, _reliable = _stable_message_key(msg)
-            # B01 (G4): 进程内 delta 游标必须按 host 作用域，否则同一
-            # native session/event 在不同宿主之间会互判重复。来源/QA
-            # 身份仍用裸 key —— host 由各自的身份空间承载。
-            cursor_key = key
-            _cursor_host = str(msg.get("host") or host or "").strip()
-            if cursor_key and _cursor_host and _cursor_host != _BC_LEGACY_HOST:
-                cursor_key = f"{_cursor_host}|{cursor_key}"
-            if not key:
-                # No stable id and no fallback — skip silently to avoid
-                # silent acceptance of unknown deltas (I4).
-                continue
-            # ── P0-C1: Hermes host-event semantics ──
-            # Classification runs for EVERY row of the snapshot, including rows
-            # already accepted in a prior sync: an already-seen CTX / OOB row is
-            # still part of this snapshot's task structure.  The old binary
-            # "is this an injection → skip" test threw the structure away
-            # together with the body.
-            _content = str(msg.get("content", ""))
-            _kind = classify_host_event(
-                role=role,
-                content=_content,
-                display_kind=msg.get("display_kind"),
-                session_source=msg.get("session_source") or msg.get("source"),
-            )
-            _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
+        for _row in _snapshot.rows:
+            _msg_idx = _row.index
+            msg = _row.message
+            role = _row.role
+            key = _row.key
+            _reliable = _row.reliable
+            cursor_key = _row.cursor_key
+            _content = _row.content
+            _kind = _row.kind
+            _row_host = _row.row_host
             if _kind == HOST_EVENT_REAL_USER:
                 # Anchor = the owning real user turn for structural continuation
                 # recovery (§4) and the boundary autonomous output must not cross.
@@ -5752,9 +5705,7 @@ class V3Core:
                             _segment_user_digest = _u_digest
                             _segment_user_content = _content
                             _segment_is_new_user = False
-                            if _open_delivery is not None and _open_delivery.event_ids:
-                                _delivery_groups.append(_open_delivery)
-                            _open_delivery = None
+                            _delivery_acc.close_open()
                             _u_attr = self._resolve_msg_trusted_attribution(msg)
                             _receipt["duplicate"].append(key)
                             _receipt["events"][key] = "duplicate"
@@ -5819,29 +5770,15 @@ class V3Core:
                     processed_this_call.add(cursor_key)
                     processed_attributions[cursor_key] = _fb_attr
                     continue
-            if _kind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
-                if _open_delivery is not None and _open_delivery.event_ids:
-                    _delivery_groups.append(_open_delivery)
-                _open_delivery = _assistant_delivery.DeliveryGroup(
-                    trigger_event_id=key,
-                    trigger_kind=_kind,
-                    host=_row_host,
-                    session_id=session_id,
-                    started_at=_parse_msg_timestamp(msg.get("timestamp")),
-                )
-            elif _kind == HOST_EVENT_REAL_USER:
-                if _open_delivery is not None and _open_delivery.event_ids:
-                    _delivery_groups.append(_open_delivery)
-                _open_delivery = None
-            elif _kind == HOST_EVENT_NORMAL_ASSISTANT and _open_delivery is not None:
-                if _content.strip():
-                    _open_delivery.event_ids.append(key)
-                    _open_delivery.segments.append((key, _content))
-                    _open_delivery.content = (
-                        f"{_open_delivery.content}\n{_content}"
-                        if _open_delivery.content else _content
-                    )
-            _msg_session_source = str(msg.get("session_source") or msg.get("source") or "").strip()
+            _delivery_acc.observe(
+                kind=_kind,
+                event_id=key,
+                content=_content,
+                host=_row_host,
+                session_id=session_id,
+                started_at=_row.timestamp,
+            )
+            _msg_session_source = _row.session_source
             _msg_attr = self._resolve_msg_trusted_attribution(msg)
             if cursor_key in prior_seen or cursor_key in processed_this_call:
                 prev_attr = processed_attributions.get(
@@ -5923,11 +5860,7 @@ class V3Core:
                             _m_ids = _p_cur.get("a_event_ids")
                             if isinstance(_m_ids, list) and _matched_fb in _m_ids:
                                 _m_ids[_m_ids.index(_matched_fb)] = key
-                    if _open_delivery is not None and _matched_fb in _open_delivery.event_ids:
-                        _d_idx = _open_delivery.event_ids.index(_matched_fb)
-                        _open_delivery.event_ids[_d_idx] = key
-                        if _d_idx < len(_open_delivery.segments) and _open_delivery.segments[_d_idx][0] == _matched_fb:
-                            _open_delivery.segments[_d_idx] = (key, _open_delivery.segments[_d_idx][1])
+                    _delivery_acc.promote_event_id(_matched_fb, key)
                     _receipt["duplicate"].append(key)
                     _receipt["events"][key] = "duplicate"
                     processed_this_call.add(cursor_key)
@@ -5946,11 +5879,11 @@ class V3Core:
             # not a direct durable turn; the durable contract is the
             # [CONTEXT COMPACTION] prefix branch below.  Acknowledge it
             # as processed so it does not re-enter on every replay.
-            if msg.get("_todo_snapshot_synthetic") is True:
+            if _row.todo_snapshot_synthetic:
                 processed_this_call.add(cursor_key)
                 continue
             # 跳过 tool 消息，只写 user/assistant
-            if _kind == HOST_EVENT_NORMAL_TOOL or role in ("tool", "tool_call", "tool_result", "function"):
+            if _row.is_tool:
                 # 收集 tool 上下文到 pending (下个 user 配对时一起入 qa_pairs)
                 _t_host = str(msg.get("host") or _call_host or "").strip()
                 with self._qa_lock:
@@ -6072,7 +6005,7 @@ class V3Core:
                 # P0-C1 §5: an OUT-OF-BAND row is a REAL user message.  The raw
                 # source keeps the full wrapper (trace preserved); the derived QA
                 # question uses the extracted payload, never the wrapper prefix.
-                _q_text = extract_oob_payload(content) or content
+                _q_text = _host_events.extract_oob_payload(content) or content
                 _status = self._enqueue_live_message_status(
                     session_id, msg_id, content, role, session_turn,
                     timestamp=_msg_ts, tool_calls=_msg_tools,
@@ -6440,8 +6373,7 @@ class V3Core:
         # was already durable.  Otherwise retry the whole snapshot later; a
         # sidecar must never claim source events that were rejected.
         try:
-            if _open_delivery is not None and _open_delivery.event_ids:
-                _delivery_groups.append(_open_delivery)
+            _delivery_groups = _delivery_acc.finalize()
             if _delivery_groups and not source_ingest_failed:
                 _delivery_pg = self._pg or self.pg
                 _delivery_embed_cfg = safe_embed_cfg(self._config) if self._config else None

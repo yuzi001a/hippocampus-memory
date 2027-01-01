@@ -121,6 +121,115 @@ class DeliveryGroup:
         return delivery_source_id(self.host, self.session_id, self.trigger_event_id)
 
 
+class DeliveryAccumulator:
+    """Stateful accumulator for derived autonomous assistant deliveries.
+
+    Tracks boundary open/close, contiguous assistant segment appends,
+    fallback-ID promotion inside an open delivery group, and finalization
+    into ``DeliveryGroup`` instances.
+    """
+
+    def __init__(self, *, session_id: str = "", default_host: str = "") -> None:
+        self._session_id = str(session_id or "")
+        self._default_host = str(default_host or "")
+        self._groups: list[DeliveryGroup] = []
+        self._open_group: DeliveryGroup | None = None
+
+    @property
+    def open_group(self) -> DeliveryGroup | None:
+        """Return the currently open delivery group, if any."""
+        return self._open_group
+
+    def close_open(self) -> None:
+        """Close the currently open delivery group, discarding empty ones."""
+        if self._open_group is not None and self._open_group.event_ids:
+            self._groups.append(self._open_group)
+        self._open_group = None
+
+    def open_boundary(
+        self,
+        *,
+        trigger_event_id: str,
+        trigger_kind: str,
+        host: str = "",
+        session_id: str = "",
+        started_at: Any = None,
+    ) -> DeliveryGroup:
+        """Close any open group and open a new delivery group for a boundary row."""
+        self.close_open()
+        self._open_group = DeliveryGroup(
+            trigger_event_id=trigger_event_id,
+            trigger_kind=trigger_kind,
+            host=host or self._default_host,
+            session_id=session_id or self._session_id,
+            event_ids=[],
+            content="",
+            started_at=started_at,
+        )
+        return self._open_group
+
+    def append_assistant(self, *, event_id: str, content: str) -> bool:
+        """Append a non-empty assistant segment to the open group if one exists."""
+        if self._open_group is None or not (content or "").strip():
+            return False
+        self._open_group.event_ids.append(event_id)
+        self._open_group.segments.append((event_id, content))
+        self._open_group.content = (
+            f"{self._open_group.content}\n{content}"
+            if self._open_group.content else content
+        )
+        return True
+
+    def observe(
+        self,
+        *,
+        kind: str,
+        event_id: str,
+        content: str = "",
+        host: str = "",
+        session_id: str = "",
+        started_at: Any = None,
+    ) -> None:
+        """Advance delivery state for one classified host-event row."""
+        if kind in BOUNDARY_KINDS:
+            self.open_boundary(
+                trigger_event_id=event_id,
+                trigger_kind=kind,
+                host=host,
+                session_id=session_id,
+                started_at=started_at,
+            )
+            return
+        if kind == HOST_EVENT_REAL_USER:
+            self.close_open()
+            return
+        if kind == HOST_EVENT_NORMAL_ASSISTANT:
+            self.append_assistant(event_id=event_id, content=content)
+            return
+        # Transparent rows: CONTROL / CONTINUATION / TERMINAL / NORMAL_TOOL /
+        # empty assistant — do not end the group, do not add content.
+
+    def promote_event_id(self, old_event_id: str, new_event_id: str) -> bool:
+        """Promote a fallback assistant event ID to a reliable ID in the open group."""
+        if (
+            self._open_group is None
+            or not old_event_id
+            or not new_event_id
+            or old_event_id not in self._open_group.event_ids
+        ):
+            return False
+        idx = self._open_group.event_ids.index(old_event_id)
+        self._open_group.event_ids[idx] = new_event_id
+        if idx < len(self._open_group.segments) and self._open_group.segments[idx][0] == old_event_id:
+            self._open_group.segments[idx] = (new_event_id, self._open_group.segments[idx][1])
+        return True
+
+    def finalize(self) -> list[DeliveryGroup]:
+        """Close any open group and return all non-empty derived delivery groups."""
+        self.close_open()
+        return list(self._groups)
+
+
 def group_deliveries(
     rows: Sequence[SourceRow],
     *,
@@ -139,45 +248,17 @@ def group_deliveries(
       * a ``REAL_USER`` row or the next boundary closes the group;
       * a group with no assistant members is discarded.
     """
-    groups: list[DeliveryGroup] = []
-    open_group: DeliveryGroup | None = None
-
-    def _close() -> None:
-        nonlocal open_group
-        if open_group is not None and open_group.event_ids:
-            groups.append(open_group)
-        open_group = None
-
+    acc = DeliveryAccumulator(session_id=session_id, default_host=host)
     for row in rows:
-        kind = row.kind
-        if kind in BOUNDARY_KINDS:
-            _close()
-            open_group = DeliveryGroup(
-                trigger_event_id=row.event_id,
-                trigger_kind=kind,
-                host=host or getattr(row, "host", "") or "",
-                session_id=session_id or getattr(row, "session_id", "") or "",
-                event_ids=[],
-                content="",
-                started_at=row.timestamp,
-            )
-            continue
-        if kind == HOST_EVENT_REAL_USER:
-            _close()
-            continue
-        if kind == HOST_EVENT_NORMAL_ASSISTANT and open_group is not None:
-            if (row.content or "").strip():
-                open_group.event_ids.append(row.event_id)
-                open_group.segments.append((row.event_id, row.content))
-                open_group.content = (
-                    f"{open_group.content}\n{row.content}"
-                    if open_group.content else row.content
-                )
-            continue
-        # Transparent rows: CONTROL / CONTINUATION / TERMINAL / NORMAL_TOOL /
-        # empty assistant — do not end the group, do not add content.
-    _close()
-    return groups
+        acc.observe(
+            kind=row.kind,
+            event_id=row.event_id,
+            content=row.content,
+            host=host or getattr(row, "host", "") or "",
+            session_id=session_id or getattr(row, "session_id", "") or "",
+            started_at=row.timestamp,
+        )
+    return acc.finalize()
 
 
 # ---------------------------------------------------------------------------
@@ -850,6 +931,7 @@ __all__ = [
     "classify_source_row",
     "SourceRow",
     "DeliveryGroup",
+    "DeliveryAccumulator",
     "group_deliveries",
     "write_delivery",
     "write_deliveries",
