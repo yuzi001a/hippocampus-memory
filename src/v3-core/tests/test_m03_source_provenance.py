@@ -276,10 +276,19 @@ class _FakeCursor:
                 rows = [r for r in rows if r.get("replacement_derived_id") is not None]
                 if "DERIVED_ID = %S" in s:
                     rows = [r for r in rows if r["derived_id"] == p[1]]
-                if "REPLACEMENT_MEMORY_ID = %S" in s:
-                    rows = [r for r in rows if r.get("replacement_memory_id") == p[1]]
-                if "CORRECTION_ID <> %S" in s:
-                    rows = [r for r in rows if r["correction_id"] != p[2]]
+                if "REPLACEMENT_MEMORY_ID = %S OR REBUILT_FROM_MEMORY_ID = %S" in s:
+                    rows = [
+                        r for r in rows
+                        if r.get("replacement_memory_id") == p[1]
+                        or r.get("rebuilt_from_memory_id") == p[2]
+                    ]
+                    if "CORRECTION_ID <> %S" in s:
+                        rows = [r for r in rows if r["correction_id"] != p[3]]
+                else:
+                    if "REPLACEMENT_MEMORY_ID = %S" in s:
+                        rows = [r for r in rows if r.get("replacement_memory_id") == p[1]]
+                    if "CORRECTION_ID <> %S" in s:
+                        rows = [r for r in rows if r["correction_id"] != p[2]]
                 ordered = sorted(
                     rows,
                     key=lambda r: (str(r.get("created_at")), str(r["invalidation_id"])),
