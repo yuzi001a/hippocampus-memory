@@ -29,6 +29,14 @@ SCOPED_TOOL_NAMES: tuple[str, ...] = (
     "hm_write",
     "v3_search",
     "v3_get",
+    "v3_get_message_context",
+    "v3_moc_overview",
+    "v3_moc_get",
+    "hm_get",
+    "hm_handbook_get",
+    "hm_handbook_list",
+    "hm_handbook_set",
+    "hm_handbook_del",
     "v3_update",
     "v3_delete",
     "v3_topic_correct",
@@ -280,6 +288,7 @@ def enforce_read_scope(
     cfg: Any,
     *,
     session_id: str = "",
+    active_session_id: str = "",
     project_id: str = "",
     agent_id: str = "",
     include_scopes: Any = None,
@@ -294,7 +303,10 @@ def enforce_read_scope(
     trusted profile. Unscoped profiles keep working normally when no boundary
     is configured.
     """
-    configured = ReadContext.from_config(cfg, session_id=session_id)
+    req_sid = str(session_id or "").strip()
+    trusted_sid = str(active_session_id or "").strip()
+    eff_sid = trusted_sid or req_sid
+    configured = ReadContext.from_config(cfg, session_id=eff_sid)
     profile_scoped = bool(configured.project_id or configured.agent_id)
     req_project = str(project_id or "").strip()
     req_agent = str(agent_id or "").strip()
@@ -313,8 +325,10 @@ def enforce_read_scope(
         normalized_inc = tuple(include_scopes)
 
     if profile_scoped:
-        if (req_project and req_project != configured.project_id) or (
-            req_agent and req_agent != configured.agent_id
+        if (
+            (req_project and req_project != configured.project_id)
+            or (req_agent and req_agent != configured.agent_id)
+            or (trusted_sid and req_sid and req_sid != trusted_sid)
         ):
             raise ScopeEnforcementError(
                 "scope conflicts with the bridge profile",
@@ -396,8 +410,6 @@ def enforce_tool_scope(
     eff_sid = str(session_id or patched.get("session_id") or "").strip()
     configured = ReadContext.from_config(cfg, session_id=eff_sid)
     if not (configured.project_id or configured.agent_id):
-        return patched
-    if tool_name not in SCOPED_TOOL_NAMES:
         return patched
 
     req_project = str(patched.get("project_id") or "").strip()

@@ -823,6 +823,33 @@ test("concurrent readSource and drain in owned mode spawn only one child process
   await adapter.shutdown();
 });
 
+test("readSource forwards configured project_id and agent_id to v3_get and omits them when unconfigured", async () => {
+  const routes = {
+    "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL } },
+    "/tool": { payload: { ok: true, result: JSON.stringify({ success: true, content: "ok" }) } },
+  };
+  const scoped = makeAdapter(routes, {
+    config: { ...config, projectId: "proj-alpha", agentId: "pi-1" },
+  });
+  const resScoped = await scoped.adapter.readSource("qa_42");
+  assert.equal(resScoped.ok, true);
+  assert.equal(resScoped.found, true);
+  const scopedToolCall = scoped.fetchImpl.calls.find((c) => c.path === "/tool");
+  assert.deepEqual(scopedToolCall.body, {
+    name: "v3_get",
+    args: { target: "message", source_id: "qa_42", project_id: "proj-alpha", agent_id: "pi-1" },
+  });
+
+  const unscoped = makeAdapter(routes);
+  const resUnscoped = await unscoped.adapter.readSource("qa_42");
+  assert.equal(resUnscoped.ok, true);
+  const unscopedToolCall = unscoped.fetchImpl.calls.find((c) => c.path === "/tool");
+  assert.deepEqual(unscopedToolCall.body, {
+    name: "v3_get",
+    args: { target: "message", source_id: "qa_42" },
+  });
+});
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 10. HARDENING REGRESSIONS: backoff, child exit recovery, 4xx, SIGKILL
 // ═══════════════════════════════════════════════════════════════════════════
