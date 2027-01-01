@@ -148,12 +148,15 @@ def handle_v3_get(args: dict, **kw) -> str:
             return handle_v3_status({}, **kw)
         elif target == "search":
             from .search import handle_v3_search
-            return handle_v3_search({
+            search_args = {
                 "query": args.get("query", ""),
                 "category": args.get("category"),
                 "limit": args.get("limit", 10),
-                "session_id": args.get("session_id", ""),
-            }, **kw)
+            }
+            for key in ("project_id", "agent_id", "session_id", "include_scopes"):
+                if key in args:
+                    search_args[key] = args[key]
+            return handle_v3_search(search_args, **kw)
         elif target == "overview":
             from .moc_tools import handle_v3_moc_overview
             return handle_v3_moc_overview({}, **kw)
