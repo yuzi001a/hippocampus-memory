@@ -3382,106 +3382,108 @@ class V3Core:
                     "count": 0,
                 }
         try:
-            import time as _t
-            from .recall_pool import AsyncQueryEmbed, recall_pool
-            from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
-            _t_total0 = _t.perf_counter()
-            _stage_timings: dict[str, float] = {}
-            embed_cfg = safe_embed_cfg(self.config)
-            q_emb = None
-            _q_emb_future = None
-            # 2026-08-09: 首轮也算向量 — 原设计"query 在缓存才算"导致首轮查询
-            # (用户问一次的问题) 永远只有关键词, QA 向量语义匹配(speech vs event)失效。
-            # embedding 一次 ~100ms, 相对召回收益可接受。缓存仍生效(同 query 复用)。
-            if embed_cfg is not None:
-                if deadline is None:
-                    _q_emb_future = AsyncQueryEmbed(
-                        lambda: call_query_embedding(query, embed_cfg, cache=True)
-                    )
-                else:
-                    deadline.check(context="query embedding")
-                    _emb_timeout = max(0.001, min(3.0, deadline.remaining()))
-                    _q_emb_future = AsyncQueryEmbed(
-                        lambda: call_query_embedding(
-                            query,
-                            embed_cfg,
-                            cache=True,
-                            timeout=_emb_timeout,
-                            retries=0,
+            with (
+                contextlib.closing(outer_token)
+                if outer_token is not None
+                else contextlib.nullcontext()
+            ):
+                import time as _t
+                from .recall_pool import AsyncQueryEmbed, recall_pool
+                from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
+                _t_total0 = _t.perf_counter()
+                _stage_timings: dict[str, float] = {}
+                embed_cfg = safe_embed_cfg(self.config)
+                q_emb = None
+                _q_emb_future = None
+                # 2026-08-09: 首轮也算向量 — 原设计"query 在缓存才算"导致首轮查询
+                # (用户问一次的问题) 永远只有关键词, QA 向量语义匹配(speech vs event)失效。
+                # embedding 一次 ~100ms, 相对召回收益可接受。缓存仍生效(同 query 复用)。
+                if embed_cfg is not None:
+                    if deadline is None:
+                        _q_emb_future = AsyncQueryEmbed(
+                            lambda: call_query_embedding(query, embed_cfg, cache=True)
                         )
-                    )
-
-            # 2026-09-02 P1.3.1: forward rerank cfg/top_n so this public path
-            # also exercises the rerank caller (same contract as
-            # prefetch_to_context_block).
-            _rerank_cfg = _extract_rerank_cfg(self.config)
-            _rerank_endpoint = _rerank_cfg.get("endpoint") if isinstance(_rerank_cfg, dict) else ""
-            # P1.3 + A2 admission: own outer-reader token already admitted
-            # above → tell recall_pool so the prefill worker reservation
-            # does not double-count it; release the token in a LOCAL
-            # try/finally around ONLY this recall_pool call (the rest of
-            # the try-block below — _hit_dict / cards / fmt branching —
-            # is left untouched so dedupe/PDE/legacy semantics remain
-            # byte-for-byte identical).
-            _timed_out = False
-            try:
-                ret, _ = recall_pool(
-                    query,
-                    config=self.config,
-                    pg=self.pg,  # 2026-08-09: 传 pg — 否则 keyword 段走 SQLite, QA 原文维不执行
-                    q_emb=q_emb,
-                    q_emb_future=_q_emb_future,
-                    include_keyword=True,
-                    # 2026-08-09: 补 include_card_vector=True — 原调用没传, recall_pool 默认 False
-                    # → 向量分支 (TopicRecall + QA 原文向量检索) 整个没跑, 召回只有关键词
-                    # → QA 原文 cos=0 只靠 ILIKE, RRF 被 topic 状态摘要压 (LGBTQ 查询 QA 排 17+ 名)
-                    include_card_vector=True,
-                    # 2026-08-06: 旧表(v3_cards/v3_messages/v3_effective)不再参与召回 —
-                    # 用 recall_pool 默认 False (topics 是唯一检索索引)
-                    limit=limit,
-                    pg_was_connected=self._pg_was_connected,
-                    core=self,
-                    deadline=deadline,
-                    rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
-                    rerank_cfg=_rerank_cfg,
-                    # P1.3 + A2 follow-up: own outer-reader token already
-                    # admitted above → tell recall_pool so the prefill
-                    # worker reservation does not double-count it.
-                    outer_admitted=outer_token is not None,
-                    fast_lane=fast_lane,
-                    stage_timings=_stage_timings,
-                    telemetry_source="",
-                    **({"trace": trace} if trace is not None else {}),
-                    **scope_args,
-                )
-            except PrefetchDeadlineExceeded:
-                _timed_out = True
-                raise
-            finally:
-                # P1.3 + A2: outer token released at the seam.  Idempotent.
-                if outer_token is not None:
-                    outer_token.close()
-                if record_telemetry:
-                    try:
-                        get_recall_telemetry().record(
-                            RecallTimingRecord(
-                                total_ms=round((_t.perf_counter() - _t_total0) * 1000.0, 2),
-                                embed_ms=float(_stage_timings.get("embed_ms", 0.0)),
-                                keyword_ms=float(_stage_timings.get("keyword_ms", 0.0)),
-                                vector_ms=float(_stage_timings.get("vector_ms", 0.0)),
-                                topic_ms=float(_stage_timings.get("topic_ms", 0.0)),
-                                yin_notes_ms=float(_stage_timings.get("yin_notes_ms", 0.0)),
-                                fusion_ms=float(_stage_timings.get("fusion_ms", 0.0)),
-                                rerank_ms=float(_stage_timings.get("rerank_ms", 0.0)),
-                                fast_lane=bool(fast_lane),
-                                hit_count=len(ret) if not _timed_out and "ret" in locals() else 0,
-                                timed_out=_timed_out,
-                                rerank_skipped=bool(fast_lane or not _rerank_endpoint),
-                                source="crl" if fast_lane else "prefetch",
+                    else:
+                        deadline.check(context="query embedding")
+                        _emb_timeout = max(0.001, min(3.0, deadline.remaining()))
+                        _q_emb_future = AsyncQueryEmbed(
+                            lambda: call_query_embedding(
+                                query,
+                                embed_cfg,
+                                cache=True,
+                                timeout=_emb_timeout,
+                                retries=0,
                             )
                         )
-                    except Exception:
-                        pass
+
+                # 2026-09-02 P1.3.1: forward rerank cfg/top_n so this public path
+                # also exercises the rerank caller (same contract as
+                # prefetch_to_context_block).
+                _rerank_cfg = _extract_rerank_cfg(self.config)
+                _rerank_endpoint = _rerank_cfg.get("endpoint") if isinstance(_rerank_cfg, dict) else ""
+                # P1.3 + A2 admission: own outer-reader token already admitted
+                # above → tell recall_pool so the prefill worker reservation
+                # does not double-count it; outer_token is released by
+                # contextlib.closing as soon as setup/recall_pool finishes or
+                # raises (the rest of the try-block below — _hit_dict / cards /
+                # fmt branching — is left untouched so dedupe/PDE/legacy
+                # semantics remain byte-for-byte identical).
+                _timed_out = False
+                try:
+                    ret, _ = recall_pool(
+                        query,
+                        config=self.config,
+                        pg=self.pg,  # 2026-08-09: 传 pg — 否则 keyword 段走 SQLite, QA 原文维不执行
+                        q_emb=q_emb,
+                        q_emb_future=_q_emb_future,
+                        include_keyword=True,
+                        # 2026-08-09: 补 include_card_vector=True — 原调用没传, recall_pool 默认 False
+                        # → 向量分支 (TopicRecall + QA 原文向量检索) 整个没跑, 召回只有关键词
+                        # → QA 原文 cos=0 只靠 ILIKE, RRF 被 topic 状态摘要压 (LGBTQ 查询 QA 排 17+ 名)
+                        include_card_vector=True,
+                        # 2026-08-06: 旧表(v3_cards/v3_messages/v3_effective)不再参与召回 —
+                        # 用 recall_pool 默认 False (topics 是唯一检索索引)
+                        limit=limit,
+                        pg_was_connected=self._pg_was_connected,
+                        core=self,
+                        deadline=deadline,
+                        rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
+                        rerank_cfg=_rerank_cfg,
+                        # P1.3 + A2 follow-up: own outer-reader token already
+                        # admitted above → tell recall_pool so the prefill
+                        # worker reservation does not double-count it.
+                        outer_admitted=outer_token is not None,
+                        fast_lane=fast_lane,
+                        stage_timings=_stage_timings,
+                        telemetry_source="",
+                        **({"trace": trace} if trace is not None else {}),
+                        **scope_args,
+                    )
+                except PrefetchDeadlineExceeded:
+                    _timed_out = True
+                    raise
+                finally:
+                    if record_telemetry:
+                        try:
+                            get_recall_telemetry().record(
+                                RecallTimingRecord(
+                                    total_ms=round((_t.perf_counter() - _t_total0) * 1000.0, 2),
+                                    embed_ms=float(_stage_timings.get("embed_ms", 0.0)),
+                                    keyword_ms=float(_stage_timings.get("keyword_ms", 0.0)),
+                                    vector_ms=float(_stage_timings.get("vector_ms", 0.0)),
+                                    topic_ms=float(_stage_timings.get("topic_ms", 0.0)),
+                                    yin_notes_ms=float(_stage_timings.get("yin_notes_ms", 0.0)),
+                                    fusion_ms=float(_stage_timings.get("fusion_ms", 0.0)),
+                                    rerank_ms=float(_stage_timings.get("rerank_ms", 0.0)),
+                                    fast_lane=bool(fast_lane),
+                                    hit_count=len(ret) if not _timed_out and "ret" in locals() else 0,
+                                    timed_out=_timed_out,
+                                    rerank_skipped=bool(fast_lane or not _rerank_endpoint),
+                                    source="crl" if fast_lane else "prefetch",
+                                )
+                            )
+                        except Exception:
+                            pass
 
             def _hit_dict(h):
                 d = {
@@ -3680,40 +3682,45 @@ class V3Core:
                         )
                         return ""
                 try:
-                    from .recall_pool import AsyncQueryEmbed, recall_pool
-                    q_emb = None
-                    _ctx_q_emb_future = None
-                    if embed_cfg is not None:
-                        if deadline is None:
-                            _ctx_q_emb_future = AsyncQueryEmbed(
-                                lambda: call_query_embedding(query, embed_cfg, cache=True, timeout=3, retries=0)
-                            )
-                        else:
-                            deadline.check(context="context query embedding")
-                            _ctx_emb_timeout = max(0.001, min(3.0, deadline.remaining()))
-                            _ctx_q_emb_future = AsyncQueryEmbed(
-                                lambda: call_query_embedding(
-                                    query,
-                                    embed_cfg,
-                                    cache=True,
-                                    timeout=_ctx_emb_timeout,
-                                    retries=0,
+                    with (
+                        contextlib.closing(outer_token)
+                        if outer_token is not None
+                        else contextlib.nullcontext()
+                    ):
+                        from .recall_pool import AsyncQueryEmbed, recall_pool
+                        q_emb = None
+                        _ctx_q_emb_future = None
+                        if embed_cfg is not None:
+                            if deadline is None:
+                                _ctx_q_emb_future = AsyncQueryEmbed(
+                                    lambda: call_query_embedding(query, embed_cfg, cache=True, timeout=3, retries=0)
                                 )
-                            )
-                    # 2026-09-02 P1.3.1: forward rerank cfg/top_n so the real PG
-                    # keyword path actually exercises the rerank caller. When the
-                    # endpoint is unset we pass rerank_top_n=None so recall_pool
-                    # skips rerank — never silently disabling an explicit endpoint.
-                    _rerank_cfg = _extract_rerank_cfg(self.config)
-                    # Keep the retrieval depth fixed. A larger limit also expands
-                    # keyword and vector searches before the rerank cut.
-                    injection_limit = 8
-                    injection_passages = []
-                    # P1.3 + A2: outer token released in finally around
-                    # ONLY this recall_pool call.  The wider block is left
-                    # untouched so existing dedupe/PDE/legacy semantics
-                    # remain byte-for-byte identical.
-                    try:
+                            else:
+                                deadline.check(context="context query embedding")
+                                _ctx_emb_timeout = max(0.001, min(3.0, deadline.remaining()))
+                                _ctx_q_emb_future = AsyncQueryEmbed(
+                                    lambda: call_query_embedding(
+                                        query,
+                                        embed_cfg,
+                                        cache=True,
+                                        timeout=_ctx_emb_timeout,
+                                        retries=0,
+                                    )
+                                )
+                        # 2026-09-02 P1.3.1: forward rerank cfg/top_n so the real PG
+                        # keyword path actually exercises the rerank caller. When the
+                        # endpoint is unset we pass rerank_top_n=None so recall_pool
+                        # skips rerank — never silently disabling an explicit endpoint.
+                        _rerank_cfg = _extract_rerank_cfg(self.config)
+                        # Keep the retrieval depth fixed. A larger limit also expands
+                        # keyword and vector searches before the rerank cut.
+                        injection_limit = 8
+                        injection_passages = []
+                        # P1.3 + A2: outer token is guarded immediately across
+                        # setup and recall_pool, and released as soon as
+                        # recall_pool finishes. The wider block is left
+                        # untouched so existing dedupe/PDE/legacy semantics
+                        # remain byte-for-byte identical.
                         hits, _ = recall_pool(
                             query, config=self.config, pg=self.pg, q_emb=q_emb,
                             q_emb_future=_ctx_q_emb_future,
@@ -3731,9 +3738,6 @@ class V3Core:
                             # double-count it.
                             outer_admitted=outer_token is not None,
                         )
-                    finally:
-                        if outer_token is not None:
-                            outer_token.close()
                     if _ctx_q_emb_future is not None:
                         q_emb, _ = _ctx_q_emb_future.resolve(deadline=deadline)
                     if hits:
@@ -5621,11 +5625,13 @@ class V3Core:
             if not _skey:
                 continue
             _scontent = str(_smsg.get("content", ""))
+            _srow_host = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             _skind = classify_host_event(
                 role=_srole,
                 content=_scontent,
                 display_kind=_smsg.get("display_kind"),
                 session_source=_smsg.get("session_source") or _smsg.get("source"),
+                host=_srow_host,
             )
             if _skind == HOST_EVENT_REAL_USER:
                 if _scontent.strip():
@@ -5679,13 +5685,14 @@ class V3Core:
             # "is this an injection → skip" test threw the structure away
             # together with the body.
             _content = str(msg.get("content", ""))
+            _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             _kind = classify_host_event(
                 role=role,
                 content=_content,
                 display_kind=msg.get("display_kind"),
                 session_source=msg.get("session_source") or msg.get("source"),
+                host=_row_host,
             )
-            _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             if _kind == HOST_EVENT_REAL_USER:
                 # Anchor = the owning real user turn for structural continuation
                 # recovery (§4) and the boundary autonomous output must not cross.

@@ -35,6 +35,7 @@ from v3core.active_memory_store import (  # noqa: E402
 )
 from v3core.pg_pool import PgPool  # noqa: E402
 from v3core.tools.api_delete import handle_v3_delete  # noqa: E402
+from v3core.tools.api_update import handle_v3_update  # noqa: E402
 
 _REAL_CONNECT = psycopg2.connect
 _PREFIX = "m03la_"
@@ -675,6 +676,178 @@ def test_pg16_concurrent_bc_correction_or_archive_during_provider_aborts_rebuild
             with conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM public.topics WHERE topic_id = %s", (stale_t2_2,))
                 assert cur.fetchone() is None
+        finally:
+            _cleanup(conn)
+            pool.shutdown()
+
+
+def test_pg16_failed_archive_invalidation_replays_via_archive_delete_and_propagate(
+    monkeypatch, tmp_path: Path
+):
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _cleanup(conn)
+        try:
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=None)
+            real_propagate_archive = di.propagate_archive
+
+            # ── Flow 1: archive() fails sidecar -> archive() retry applies -> v3_delete deduplicates ──
+            t_x1 = _PREFIX + "topic_replay_1"
+            qa1 = _seed_qa_and_topic(conn, suffix="replay1", topic_id=t_x1)
+            mem1 = _PREFIX + "mem_replay_1"
+            assert writer.create(
+                category="facts",
+                title=_PREFIX + "replay_fact_1",
+                content="Fact for archive replay 1",
+                memory_id=mem1,
+                provenance={"source_qa_id": str(qa1), "test_prefix": _PREFIX},
+            ).success is True
+
+            def _boom(pg, *, memory_id, provenance=None, dry_run=False):
+                raise RuntimeError("simulated sidecar outage")
+
+            monkeypatch.setattr(di, "propagate_archive", _boom)
+            first = writer.archive(mem1)
+            assert first.found is True
+            assert first.archived is True
+            assert first.derived_propagation == di.DERIVED_PROPAGATION_PENDING
+            assert first.derived_receipt is not None
+            assert first.derived_receipt["success"] is False
+            assert t_x1 not in di.invalidated_ids(pool, di.DERIVED_KIND_TOPIC)
+
+            monkeypatch.setattr(di, "propagate_archive", real_propagate_archive)
+
+            retry_arch = writer.archive(mem1)
+            assert retry_arch.found is True
+            assert retry_arch.already_archived is True
+            assert retry_arch.derived_propagation == di.DERIVED_PROPAGATION_APPLIED
+            assert retry_arch.derived_receipt is not None
+            assert retry_arch.derived_receipt["status"] == di.PROPAGATION_APPLIED
+            assert t_x1 in di.invalidated_ids(pool, di.DERIVED_KIND_TOPIC)
+
+            arc_cid_1 = di.archive_correction_id(mem1)
+            assert len(di.list_invalidations(pool, correction_id=arc_cid_1)) == 1
+
+            retry_del = json.loads(
+                handle_v3_delete(
+                    {"source_id": mem1, "yes": True},
+                    pool=pool,
+                    effective_config={"basePath": str(tmp_path)},
+                )
+            )
+            assert retry_del["success"] is True, retry_del
+            assert retry_del["mode"] == "already_archived"
+            assert retry_del["derived_propagation"] == di.DERIVED_PROPAGATION_DEDUPLICATED
+            assert retry_del["derived_receipt"]["status"] == di.PROPAGATION_DEDUPLICATED
+            assert len(di.list_invalidations(pool, correction_id=arc_cid_1)) == 1
+
+            # ── Flow 2: v3_delete fails sidecar -> v3_update(action='propagate') replays arc_ ID ──
+            t_x2 = _PREFIX + "topic_replay_2"
+            qa2 = _seed_qa_and_topic(conn, suffix="replay2", topic_id=t_x2)
+            mem2 = _PREFIX + "mem_replay_2"
+            assert writer.create(
+                category="facts",
+                title=_PREFIX + "replay_fact_2",
+                content="Fact for archive replay 2",
+                memory_id=mem2,
+                provenance={"source_qa_id": str(qa2), "test_prefix": _PREFIX},
+            ).success is True
+
+            monkeypatch.setattr(di, "propagate_archive", _boom)
+            del_fail = json.loads(
+                handle_v3_delete(
+                    {"source_id": mem2, "yes": True},
+                    pool=pool,
+                    effective_config={"basePath": str(tmp_path)},
+                )
+            )
+            assert del_fail["success"] is True, del_fail
+            assert del_fail["mode"] == "archived"
+            assert del_fail["derived_propagation"] == di.DERIVED_PROPAGATION_PENDING
+            assert t_x2 not in di.invalidated_ids(pool, di.DERIVED_KIND_TOPIC)
+
+            monkeypatch.setattr(di, "propagate_archive", real_propagate_archive)
+            arc_cid_2 = di.archive_correction_id(mem2)
+
+            # Dry-run writes nothing.
+            dry_prop = json.loads(
+                handle_v3_update(
+                    {
+                        "action": "propagate",
+                        "correction_id": arc_cid_2,
+                        "propagate_dry_run": True,
+                    },
+                    pool=pool,
+                    effective_config={"basePath": str(tmp_path)},
+                )
+            )
+            assert dry_prop["success"] is True, dry_prop
+            assert dry_prop["dry_run"] is True
+            assert dry_prop["counts"]["would_invalidate"] == 1
+            assert t_x2 not in di.invalidated_ids(pool, di.DERIVED_KIND_TOPIC)
+
+            # Replay without memory_id resolves archived mem2 and invalidates t_x2.
+            prop_apply = json.loads(
+                handle_v3_update(
+                    {"action": "propagate", "correction_id": arc_cid_2},
+                    pool=pool,
+                    effective_config={"basePath": str(tmp_path)},
+                )
+            )
+            assert prop_apply["success"] is True, prop_apply
+            assert prop_apply["status"] == di.PROPAGATION_APPLIED
+            assert prop_apply["derived_propagation"] == di.DERIVED_PROPAGATION_APPLIED
+            assert prop_apply["source_memory_id"] == mem2
+            assert t_x2 in di.invalidated_ids(pool, di.DERIVED_KIND_TOPIC)
+            assert len(di.list_invalidations(pool, correction_id=arc_cid_2)) == 1
+
+            # Replay with explicit memory_id deduplicates with zero duplicate rows.
+            prop_dedup = json.loads(
+                handle_v3_update(
+                    {
+                        "action": "propagate",
+                        "correction_id": arc_cid_2,
+                        "memory_id": mem2,
+                    },
+                    pool=pool,
+                    effective_config={"basePath": str(tmp_path)},
+                )
+            )
+            assert prop_dedup["success"] is True, prop_dedup
+            assert prop_dedup["status"] == di.PROPAGATION_DEDUPLICATED
+            assert prop_dedup["derived_propagation"] == di.DERIVED_PROPAGATION_DEDUPLICATED
+            assert prop_dedup["counts"]["invalidated"] == 0
+            assert len(di.list_invalidations(pool, correction_id=arc_cid_2)) == 1
+
+            # Unresolved or mismatched arc_ ID fails closed (never PROPAGATION_NO_LINEAGE).
+            prop_unknown = json.loads(
+                handle_v3_update(
+                    {
+                        "action": "propagate",
+                        "correction_id": di.archive_correction_id(_PREFIX + "nonexistent"),
+                    },
+                    pool=pool,
+                    effective_config={"basePath": str(tmp_path)},
+                )
+            )
+            assert prop_unknown["success"] is False, prop_unknown
+            assert prop_unknown["status"] == di.PROPAGATION_FAILED
+            assert prop_unknown["derived_propagation"] == di.DERIVED_PROPAGATION_PENDING
+
+            prop_mismatch = json.loads(
+                handle_v3_update(
+                    {
+                        "action": "propagate",
+                        "correction_id": arc_cid_2,
+                        "memory_id": mem1,
+                    },
+                    pool=pool,
+                    effective_config={"basePath": str(tmp_path)},
+                )
+            )
+            assert prop_mismatch["success"] is False, prop_mismatch
+            assert prop_mismatch["status"] == di.PROPAGATION_FAILED
+            assert prop_mismatch["derived_propagation"] == di.DERIVED_PROPAGATION_PENDING
         finally:
             _cleanup(conn)
             pool.shutdown()

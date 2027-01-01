@@ -366,3 +366,74 @@ def test_concurrent_events_across_hosts_are_thread_safe_and_isolated():
             assert snap and all(m.get("host") == host for m in snap)
     finally:
         server.shutdown()
+
+
+# ── Fail-closed missing receipt + non-Hermes prefix turns over HTTP ───────────
+
+@pytest.mark.parametrize("receipt", [
+    {"ok": True, "events": {}},
+    {"ok": True, "events": {"other": "accepted"}},
+    {"ok": True},
+    {"ok": False, "events": {}},
+    None,
+])
+def test_serve_receipt_missing_event_id_fails_closed(receipt):
+    from v3core.serve import build_handler
+
+    cls = build_handler(_FakeCore())
+    assert cls._event_status_from_receipt(receipt, "e1") == "failed"
+
+
+def test_events_missing_receipt_entry_returns_503_not_accepted():
+    """POST /events must fail closed with HTTP 503 when event_id is absent from receipt['events']."""
+    core = _FakeCore(receipt={"ok": True, "events": {}})
+    server, port = _serve(core)
+    try:
+        status, body = _post(port, "/events", {
+            "host": "pi",
+            "session_id": "s-missing",
+            "event_id": "e1",
+            "role": "user",
+            "content": "hello",
+        })
+        assert status == 503, f"expected 503 on missing receipt entry, got {status}: {body}"
+        assert body["ok"] is False
+        assert body["accepted"] is False
+        assert body["duplicate"] is False
+        assert body["status"] == "failed"
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.parametrize("host,content", [
+    ("pi", "[IMPORTANT: note] keep this turn"),
+    ("dsh", "Operation interrupted — continue please"),
+])
+def test_events_non_hermes_hermes_prefix_accepted_over_http(tmp_path, monkeypatch, host, content):
+    """pi/DSH user turns starting with Hermes prefixes persist and return HTTP 200 accepted."""
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    cfg = {"basePath": str(tmp_path)}
+    core = V3Core(effective_config=cfg)
+    buf = LiveBuffer(pg=None, config=cfg)
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+
+    server, port = _serve(core, {})
+    try:
+        status, body = _post(port, "/events", {
+            "host": host,
+            "session_id": f"s-prefix-{host}",
+            "event_id": f"ev-{host}-1",
+            "role": "user",
+            "content": content,
+        })
+        assert status == 200, body
+        assert body["ok"] is True
+        assert body["accepted"] is True
+        assert body["status"] == "accepted"
+        assert body["host"] == host
+    finally:
+        server.shutdown()
+        buf.shutdown(timeout=0.2)
