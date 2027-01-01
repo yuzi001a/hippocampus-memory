@@ -174,9 +174,109 @@ def pair_items(
 
     pairs: list[QAPair] = []
     for (host, sid), group in groups.items():
-        ordered = sorted(group, key=lambda x: (x.occurred_at or ""))
+        ordered = _order_session_items(group)
         pairs.extend(_pair_session(ordered, host=host, session_id=sid))
     return pairs
+
+
+_NON_SUBSTANTIVE_STOP_REASONS = frozenset({"aborted", "error"})
+
+
+def _item_node_id(item: ImportItem) -> str | None:
+    eid = (item.event_id or "").strip()
+    if eid:
+        return eid
+    prov = item.provenance or {}
+    nid = prov.get("native_id")
+    if isinstance(nid, str) and nid.strip():
+        return nid.strip()
+    return None
+
+
+def _item_parent_id(item: ImportItem) -> str | None:
+    prov = item.provenance or {}
+    if "effective_parent_id" in prov:
+        raw = prov.get("effective_parent_id")
+    else:
+        raw = prov.get("parent_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _order_session_items(group: list[ImportItem]) -> list[ImportItem]:
+    """Order a session's items causally when parent links exist, else by timestamp.
+
+    When items carry ``effective_parent_id`` or ``parent_id`` links (e.g. pi
+    entry trees), follows the chain from the latest leaf back to the root with
+    cycle protection. Falls back cleanly to ``occurred_at`` sorting for other
+    hosts or malformed/broken chains.
+    """
+    by_id: dict[str, ImportItem] = {}
+    parent_of: dict[str, str | None] = {}
+    referenced_parents: set[str] = set()
+    has_parent_link = False
+
+    for it in group:
+        nid = _item_node_id(it)
+        pid = _item_parent_id(it)
+        if pid is not None:
+            has_parent_link = True
+            referenced_parents.add(pid)
+        if nid is not None:
+            by_id[nid] = it
+            parent_of[nid] = pid
+
+    if not has_parent_link or not by_id:
+        return sorted(group, key=lambda x: (x.occurred_at or ""))
+
+    leaf_candidates: list[tuple[str, int, str]] = []
+    for idx, it in enumerate(group):
+        nid = _item_node_id(it)
+        if nid is not None and nid not in referenced_parents:
+            leaf_candidates.append((it.occurred_at or "", idx, nid))
+
+    if not leaf_candidates:
+        return sorted(group, key=lambda x: (x.occurred_at or ""))
+
+    _, _, leaf_id = max(leaf_candidates)
+
+    chain: list[ImportItem] = []
+    visited: set[str] = set()
+    cur_id: str | None = leaf_id
+
+    while cur_id is not None:
+        if cur_id in visited:
+            return sorted(group, key=lambda x: (x.occurred_at or ""))
+        node = by_id.get(cur_id)
+        if node is None:
+            if len(chain) == len(group):
+                break
+            return sorted(group, key=lambda x: (x.occurred_at or ""))
+        visited.add(cur_id)
+        chain.append(node)
+        cur_id = parent_of.get(cur_id)
+
+    chain.reverse()
+    return chain
+
+
+def _is_failed_assistant(item: ImportItem) -> bool:
+    """Return True if an assistant item carries an aborted/error stop reason or error message."""
+    prov = item.provenance or {}
+    stop_reason = prov.get("stop_reason")
+    if (
+        isinstance(stop_reason, str)
+        and stop_reason.strip().lower() in _NON_SUBSTANTIVE_STOP_REASONS
+    ):
+        return True
+    error_message = prov.get("error_message")
+    if isinstance(error_message, str):
+        if error_message.strip():
+            return True
+    elif error_message:
+        return True
+    return False
 
 
 # 宿主压缩产物：胶水标记，来源固定，非对话内容
@@ -207,9 +307,13 @@ def _final_answer(assts: list[ImportItem]) -> str:
     texts = [a.text.strip() for a in assts if (a.text or "").strip()]
     if not texts:
         return ""
-    # 机器状态（[SILENT] / Operation interrupted / [ASYNC DELEGATION …]）不是结论。
-    # 必须先剔掉再判断"只有一条"，否则单条 [SILENT] 会被当成答案直接返回。
-    substantive = [a for a in assts if not is_machine_preamble(a.text or "")]
+    # 机器状态（[SILENT] / Operation interrupted / [ASYNC DELEGATION …]）与
+    # 中止/错误回复（stop_reason=aborted|error 或非空 error_message）不是结论。
+    # 必须先剔掉再判断"只有一条"，否则单条会被当成答案直接返回。
+    substantive = [
+        a for a in assts
+        if not is_machine_preamble(a.text or "") and not _is_failed_assistant(a)
+    ]
     if not substantive:
         return ""
     if len(substantive) == 1:
