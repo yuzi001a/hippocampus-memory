@@ -116,6 +116,8 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE TABLE IF NOT EXISTS public.qa_pairs (
     id            BIGSERIAL    PRIMARY KEY,
     source_id     TEXT         NOT NULL,
+    source_host   TEXT,
+    source_event_id TEXT,
     session_id    TEXT,
     turn_id       INTEGER,
     question      TEXT         NOT NULL,
@@ -155,6 +157,18 @@ ALTER TABLE public.qa_pairs
 -- DEFAULT keeps every historic row a valid empty ledger.
 ALTER TABLE public.qa_pairs
     ADD COLUMN IF NOT EXISTS merged_event_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+-- Canonical QA identity (additive only): nullable source_host/source_event_id
+-- plus a partial unique index over complete (source_host, session_id,
+-- source_event_id) tuples so live sync (qa_sync/) and historical import
+-- (qa_import/) converge on at most one qa_pairs row per turn. Historic rows
+-- (NULL) are untouched and unconstrained; no backfill, no rewrite.
+ALTER TABLE public.qa_pairs
+    ADD COLUMN IF NOT EXISTS source_host TEXT;
+ALTER TABLE public.qa_pairs
+    ADD COLUMN IF NOT EXISTS source_event_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS qa_pairs_canonical_source_uniq
+    ON public.qa_pairs (source_host, session_id, source_event_id)
+    WHERE source_host IS NOT NULL AND session_id IS NOT NULL AND source_event_id IS NOT NULL;
 
 -- Canonical idempotency: source_id is the retry-safe identifier.
 -- DO NOTHING (per __init__.py ON CONFLICT (source_id) DO NOTHING) makes a

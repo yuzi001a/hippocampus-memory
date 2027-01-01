@@ -82,7 +82,8 @@ OPTIONAL_TABLES: tuple[str, ...] = (
 #: writer, which also writes ``chars``).
 WRITE_REQUIRED_COLUMNS: Mapping[str, tuple[str, ...]] = {
     "qa_pairs": (
-        "source_id", "session_id", "turn_id", "question", "answer",
+        "source_id", "source_host", "source_event_id",
+        "session_id", "turn_id", "question", "answer",
         "chars", "timestamp", "source", "tool_calls", "tool_results",
         "merged_event_ids", "embedding", "embed_model", "created_at",
     ),

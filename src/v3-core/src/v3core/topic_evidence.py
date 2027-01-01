@@ -42,6 +42,16 @@ def available(cur: Any) -> bool:
     return bool(present and present[0] is True)
 
 
+def _has_qa_canonical_columns(cur: Any) -> bool:
+    cur.execute("""
+        SELECT (SELECT count(*) FROM pg_attribute
+                WHERE attrelid = to_regclass('public.qa_pairs')
+                  AND attname IN ('source_host', 'source_event_id') AND NOT attisdropped) = 2
+    """)
+    present = cur.fetchone()
+    return bool(present and present[0] is True)
+
+
 def _verified(cur: Any, topics: list[str] | None, *, historical: bool) -> list[tuple]:
     """Verify canonical user turns without retrieving answers or raw messages.
 
@@ -51,6 +61,7 @@ def _verified(cur: Any, topics: list[str] | None, *, historical: bool) -> list[t
     """
     if topics == [] or not available(cur):
         return []
+    has_qa_canonical = _has_qa_canonical_columns(cur)
     where = "" if topics is None else " AND c.topic_id = ANY(%s)"
     if historical:
         links = """
@@ -65,11 +76,39 @@ def _verified(cur: Any, topics: list[str] | None, *, historical: bool) -> list[t
               JOIN public.qa_pairs q ON q.id=e.qa_id
                AND (c.kind <> 'legacy_seed' OR (q.timestamp > c.created_at AND e.created_at >= c.created_at))
         """
+    if has_qa_canonical:
+        cand_extra = ", q.source_host, q.source_event_id"
+        match_clause = """
+           AND (
+               (a.source_host = s.host AND a.session_id = s.session_id AND a.source_event_id = s.event_id)
+               OR ((a.source_host IS NULL OR a.source_event_id IS NULL)
+                   AND a.source_id IN ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+                                       'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id))
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM public.qa_pairs other
+                WHERE other.id <> a.qa_id
+                  AND (
+                      (other.source_host = s.host AND other.session_id = s.session_id AND other.source_event_id = s.event_id)
+                      OR ((other.source_host IS NULL OR other.source_event_id IS NULL)
+                          AND other.source_id IN ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+                                                  'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id))
+                  ))"""
+    else:
+        cand_extra = ""
+        match_clause = """
+           AND a.source_id IN ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+                               'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id)
+           AND NOT EXISTS (
+               SELECT 1 FROM public.qa_pairs other
+                WHERE other.id <> a.qa_id AND other.source_id IN
+                    ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+                     'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id))"""
     cur.execute(
         """
         WITH candidates AS MATERIALIZED (
             SELECT DISTINCT c.topic_id, c.claim_id, c.claim_text, c.created_at, c.kind,
-                            q.id AS qa_id, q.session_id, q.source_id, %s AS historical
+                            q.id AS qa_id, q.session_id, q.source_id""" + cand_extra + """, %s AS historical
               FROM public.topic_claims c
               CROSS JOIN LATERAL (VALUES (c.claim_text),
                      (CASE WHEN right(c.claim_text, 1) <> '。' THEN c.claim_text || '。' END)) v(words)
@@ -94,13 +133,7 @@ def _verified(cur: Any, topics: list[str] | None, *, historical: bool) -> list[t
                 CASE WHEN a.historical THEN s.timestamp <= a.created_at
                      ELSE s.timestamp > a.created_at END)
            AND s.content COLLATE "C" = q.question
-           AND a.source_id IN ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
-                               'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id)
-           AND NOT EXISTS (
-               SELECT 1 FROM public.qa_pairs other
-                WHERE other.id <> a.qa_id AND other.source_id IN
-                    ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
-                     'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id))
+        """ + match_clause + """
            AND NOT EXISTS (
                SELECT 1 FROM public.derived_memory_invalidations d
                 WHERE d.canonical_qa_id=a.qa_id OR

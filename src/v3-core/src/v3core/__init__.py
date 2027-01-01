@@ -6674,6 +6674,20 @@ class V3Core:
             return f"qa_sync/{session_id}/{q_turn}/{q_msg_id[:16]}"
         return f"qa_sync/{session_id}/{q_turn}"
 
+    @staticmethod
+    def _qa_canonical_identity(session_id: str, q_msg_id: str, host: str = "") -> tuple[str | None, str | None]:
+        """Return (source_host, source_event_id) for canonical non-legacy turns, else (None, None)."""
+        try:
+            from .bridge_contract import LEGACY_HOST
+        except Exception:  # pragma: no cover
+            LEGACY_HOST = "legacy"
+        host_key = str(host or "").strip()
+        sess_key = str(session_id or "").strip()
+        ev_key = str(q_msg_id or "").strip()
+        if host_key and host_key.lower() != LEGACY_HOST and sess_key and ev_key:
+            return host_key, ev_key
+        return None, None
+
     def _resolve_late_assistant_derivation(self, *, session_id: str, host: str,
                                            msg_id: str, content: str,
                                            event_turn, timestamp=None,
@@ -6777,11 +6791,22 @@ class V3Core:
                             return None
                         qa_source_id = self._qa_source_id(
                             session_id, str(u1[2]), u1[1], host=host_key)
-                        cur.execute(
-                            "SELECT id, answer, merged_event_ids, question "
-                            "FROM qa_pairs WHERE source_id=%s LIMIT 1",
-                            (qa_source_id,),
-                        )
+                        c_host, c_event_id = self._qa_canonical_identity(
+                            session_id, u1[1], host=host_key)
+                        if c_host is not None and c_event_id is not None:
+                            cur.execute(
+                                "SELECT id, answer, merged_event_ids, question "
+                                "FROM qa_pairs WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) "
+                                "LIMIT 1",
+                                (qa_source_id, c_host, session_id, c_event_id),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT id, answer, merged_event_ids, question "
+                                "FROM qa_pairs WHERE source_id=%s LIMIT 1",
+                                (qa_source_id,),
+                            )
                         qa_row = cur.fetchone()
             except Exception as e:
                 logger.warning(
@@ -7116,6 +7141,9 @@ class V3Core:
                 session_id=session_id,
             ).validate()
         source_id = self._qa_source_id(session_id, q_turn, q_msg_id, host=_pending_host)
+        source_host, source_event_id = self._qa_canonical_identity(
+            session_id, q_msg_id, host=_pending_host
+        )
 
         parsed_q_ts = _parse_msg_timestamp(pending.get("q_ts"))
         if not isinstance(parsed_q_ts, datetime):
@@ -7351,11 +7379,19 @@ class V3Core:
                         should_ack = False
                         return
                     if has_scope:
-                        cur.execute(
-                            "SELECT id, (embedding IS NOT NULL), COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
-                            "FROM qa_pairs WHERE source_id=%s LIMIT 1",
-                            (source_id,),
-                        )
+                        if source_host is not None and source_event_id is not None:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL), COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
+                                "FROM qa_pairs WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) LIMIT 1",
+                                (source_id, source_host, session_id, source_event_id),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL), COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
+                                "FROM qa_pairs WHERE source_id=%s LIMIT 1",
+                                (source_id,),
+                            )
                         existing = cur.fetchone()
                         if existing is not None:
                             ex_attr = (
@@ -7371,11 +7407,19 @@ class V3Core:
                                 should_ack = False
                                 return
                     else:
-                        cur.execute(
-                            "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
-                            "WHERE source_id=%s LIMIT 1",
-                            (source_id,),
-                        )
+                        if source_host is not None and source_event_id is not None:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
+                                "WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) LIMIT 1",
+                                (source_id, source_host, session_id, source_event_id),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
+                                "WHERE source_id=%s LIMIT 1",
+                                (source_id,),
+                            )
                         existing = cur.fetchone()
                     if existing is None and not has_scope:
                         cur.execute(
@@ -7437,11 +7481,11 @@ class V3Core:
                             INSERT INTO qa_pairs
                                 (source_id, session_id, turn_id, question, answer,
                                  tool_calls, tool_results, timestamp, source, embedding, embed_model,
-                                 merged_event_ids{_scope_cols}, created_at)
+                                 merged_event_ids, source_host, source_event_id{_scope_cols}, created_at)
                             VALUES (%s, %s, %s, %s, %s,
                                     %s::jsonb, %s::jsonb, %s, %s, %s::vector, %s,
-                                    %s::jsonb{_scope_vals}, NOW())
-                            ON CONFLICT (source_id) DO NOTHING
+                                    %s::jsonb, %s, %s{_scope_vals}, NOW())
+                            ON CONFLICT DO NOTHING
                             """,
                             (
                                 source_id, session_id, q_turn, q, a,
@@ -7450,6 +7494,7 @@ class V3Core:
                                 timestamp, "live_sync",
                                 emb_str, fp,
                                 json.dumps(pending.get("a_event_ids") or [], ensure_ascii=False),
+                                source_host, source_event_id,
                                 *_scope_params,
                             ),
                         )
@@ -7459,11 +7504,11 @@ class V3Core:
                             INSERT INTO qa_pairs
                                 (source_id, session_id, turn_id, question, answer,
                                  tool_calls, tool_results, timestamp, source,
-                                 merged_event_ids{_scope_cols}, created_at)
+                                 merged_event_ids, source_host, source_event_id{_scope_cols}, created_at)
                             VALUES (%s, %s, %s, %s, %s,
                                     %s::jsonb, %s::jsonb, %s, %s,
-                                    %s::jsonb{_scope_vals}, NOW())
-                            ON CONFLICT (source_id) DO NOTHING
+                                    %s::jsonb, %s, %s{_scope_vals}, NOW())
+                            ON CONFLICT DO NOTHING
                             """,
                             (
                                 source_id, session_id, q_turn, q, a,
@@ -7471,11 +7516,35 @@ class V3Core:
                                 json.dumps(pending.get("tool_results") or [], ensure_ascii=False),
                                 timestamp, "live_sync",
                                 json.dumps(pending.get("a_event_ids") or [], ensure_ascii=False),
+                                source_host, source_event_id,
                                 *_scope_params,
                             ),
                         )
+                    insert_rc = getattr(cur, "rowcount", None)
+                    if (
+                        insert_rc is not None
+                        and int(insert_rc) == 0
+                        and emb_str
+                        and source_host is not None
+                        and source_event_id is not None
+                    ):
+                        # A concurrent import may have won the canonical insert race
+                        # with embedding=NULL; repair it in-place without duplicating.
+                        cur.execute(
+                            "UPDATE qa_pairs SET embedding=%s::vector, embed_model=%s "
+                            "WHERE source_host=%s AND session_id=%s AND source_event_id=%s "
+                            "AND embedding IS NULL",
+                            (emb_str, fp, source_host, session_id, source_event_id),
+                        )
                     if pending_long_chunks:
-                        cur.execute("SELECT id FROM qa_pairs WHERE source_id=%s LIMIT 1", (source_id,))
+                        if source_host is not None and source_event_id is not None:
+                            cur.execute(
+                                "SELECT id FROM qa_pairs WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) LIMIT 1",
+                                (source_id, source_host, session_id, source_event_id),
+                            )
+                        else:
+                            cur.execute("SELECT id FROM qa_pairs WHERE source_id=%s LIMIT 1", (source_id,))
                         parent_row = cur.fetchone()
                         if not parent_row:
                             raise RuntimeError("qa_pairs parent row missing after INSERT")

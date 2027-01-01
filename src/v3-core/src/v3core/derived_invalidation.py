@@ -409,10 +409,38 @@ def _resolve_stream_identity(cur: Any, raw_stream: Any) -> tuple[list[int], str]
         # turn is never inferred and a "nearest" QA is never selected.
         return [], SOURCE_NOT_MAPPED
 
-    cur.execute(
-        f"SELECT id FROM {_QA_TABLE} WHERE source_id = ANY(%s)",
-        (candidates,),
-    )
+    h = str(host or "").strip()
+    s = str(session_id or "").strip()
+    e = str(event_id or "").strip()
+    try:
+        cur.execute(
+            f"SELECT id FROM {_QA_TABLE} "
+            f"WHERE ((source_host IS NULL OR source_event_id IS NULL) AND source_id = ANY(%s)) "
+            f"OR (source_host = %s AND session_id = %s AND source_event_id = %s)",
+            (candidates, h, s, e),
+        )
+    except Exception as exc:
+        msg = str(exc).lower()
+        if getattr(exc, "pgcode", None) == "42703" or (
+            ("source_host" in msg or "source_event_id" in msg)
+            and "does not exist" in msg
+        ):
+            conn = getattr(cur, "connection", None)
+            if (
+                conn is not None
+                and getattr(conn, "autocommit", None) is not True
+                and callable(getattr(conn, "rollback", None))
+            ):
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            cur.execute(
+                f"SELECT id FROM {_QA_TABLE} WHERE source_id = ANY(%s)",
+                (candidates,),
+            )
+        else:
+            raise
     hits = sorted({int(r[0]) for r in cur.fetchall() if r and r[0] is not None})
     if not hits:
         # role='user' does NOT guarantee a QA row: I01 merges consecutive user
