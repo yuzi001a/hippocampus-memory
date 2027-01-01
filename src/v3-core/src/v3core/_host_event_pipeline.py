@@ -118,13 +118,14 @@ def classify_snapshot(
         role = str(msg.get("role") or "").strip().lower()
         content = str(msg.get("content", ""))
         session_source = str(msg.get("session_source") or msg.get("source") or "").strip()
+        row_host = str(msg.get("host") or norm_call_host or legacy_host).strip()
         kind = _host_events.classify_host_event(
             role=role,
             content=content,
             display_kind=msg.get("display_kind"),
             session_source=msg.get("session_source") or msg.get("source"),
+            host=row_host,
         )
-        row_host = str(msg.get("host") or norm_call_host or legacy_host).strip()
         cursor_host = str(msg.get("host") or norm_call_host or "").strip()
         cursor_key = (
             f"{cursor_host}|{key}"

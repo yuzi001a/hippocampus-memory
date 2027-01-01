@@ -59,13 +59,14 @@ def test_sync_turn_calls_classify_host_event_once_per_valid_message(
     real_classify = HE.classify_host_event
     calls: list[dict] = []
 
-    def spy_classify(*, role, content, display_kind=None, session_source=None):
+    def spy_classify(*, role, content, display_kind=None, session_source=None, host=None):
         calls.append(
             {
                 "role": role,
                 "content": content,
                 "display_kind": display_kind,
                 "session_source": session_source,
+                "host": host,
             }
         )
         return real_classify(
@@ -73,6 +74,7 @@ def test_sync_turn_calls_classify_host_event_once_per_valid_message(
             content=content,
             display_kind=display_kind,
             session_source=session_source,
+            host=host,
         )
 
     monkeypatch.setattr(HE, "classify_host_event", spy_classify)
@@ -94,6 +96,26 @@ def test_sync_turn_calls_classify_host_event_once_per_valid_message(
     # 7 valid dict messages; the non-dict entry is skipped without classifying.
     assert len(calls) == 7
     assert [c["content"] for c in calls] == [m["content"] for m in messages[:-1]]
+    assert all(c["host"] == "hermes" for c in calls)
+
+
+def test_classify_snapshot_forwards_row_host_to_classify_host_event():
+    """Non-hermes hosts must not trigger Hermes text-prefix classification."""
+    messages = [
+        {"id": "u1", "role": "user", "content": "[ASYNC DELEGATION BATCH COMPLETE — d1]"},
+        {
+            "id": "u2",
+            "role": "user",
+            "content": "[ASYNC DELEGATION BATCH COMPLETE — d2]",
+            "host": "hermes",
+        },
+    ]
+    snap = pipeline.classify_snapshot(messages, call_host="codex")
+    assert len(snap.rows) == 2
+    assert snap.rows[0].row_host == "codex"
+    assert snap.rows[0].kind == HE.HOST_EVENT_REAL_USER
+    assert snap.rows[1].row_host == "hermes"
+    assert snap.rows[1].kind == HE.HOST_EVENT_ASYNC_BOUNDARY
 
 
 # ---------------------------------------------------------------------------

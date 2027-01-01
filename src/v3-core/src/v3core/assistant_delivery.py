@@ -77,7 +77,7 @@ def delivery_source_id(host: str, session_id: str, trigger_event_id: str) -> str
     return "delivery/" + "/".join(quote(str(part), safe="") for part in parts)
 
 
-def classify_source_row(role: str, content: str) -> str:
+def classify_source_row(role: str, content: str, *, host: str | None = None) -> str:
     """Classify one durable ``conversation_stream`` row into a host-event kind.
 
     The durable role wins for host boundary rows: a metadata-only async
@@ -88,7 +88,7 @@ def classify_source_row(role: str, content: str) -> str:
     kind = kind_from_role(role)
     if kind:
         return kind
-    return classify_host_event(role=role, content=content or "")
+    return classify_host_event(role=role, content=content or "", host=host)
 
 
 @dataclass
@@ -535,7 +535,7 @@ def load_source_rows(pg, session_id: str, host: str = "", *,
             raise
         return rows
     for row in rows:
-        row.kind = classify_source_row(row.role, row.content)
+        row.kind = classify_source_row(row.role, row.content, host=row.host)
     return rows
 
 
