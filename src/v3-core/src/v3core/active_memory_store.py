@@ -1390,11 +1390,16 @@ class ActiveMemoryWriter:
             )
 
         if current_status == "archived":
+            derived_propagation, derived_receipt = (
+                self._maybe_propagate_after_archive(mid, target_prov)
+            )
             return MemoryArchiveResult(
                 memory_id=mid,
                 found=True,
                 already_archived=True,
                 status="archived",
+                derived_propagation=derived_propagation,
+                derived_receipt=derived_receipt,
             )
 
         try:

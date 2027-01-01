@@ -63,6 +63,7 @@ export function createMemoryRuntime({
   let handshakePromise = null;
   let nextRetryAt = 0;
   let handshakeWarned = false;
+  let scopesUnsupportedWarned = false;
 
   function invalidateHandshake() {
     handshake = { ok: false, reason: "unreachable" };
@@ -105,6 +106,7 @@ export function createMemoryRuntime({
       if (result.ok) {
         nextRetryAt = 0;
         handshakeWarned = false;
+        if (result.capabilities?.scopes) scopesUnsupportedWarned = false;
         return client;
       }
       nextRetryAt = now() + handshakeRetryMs;
@@ -176,8 +178,19 @@ export function createMemoryRuntime({
     const session = payload?.agent?.session ?? null;
     const readyClient = await ensureReady();
     const caps = handshake?.capabilities || {};
+    const hasScope = Boolean(
+      (typeof config.projectId === "string" && config.projectId.trim()) ||
+      (typeof config.agentId === "string" && config.agentId.trim())
+    );
+    if (readyClient && hasScope && !caps.scopes) {
+      if (!scopesUnsupportedWarned) {
+        scopesUnsupportedWarned = true;
+        warn("hippocampus: memory backend does not support scoped recall; skipping memory injection");
+      }
+      return downstream;
+    }
     const includeDiagnostics = Boolean(caps.prefetch_diagnostics);
-    const sendScope = Boolean(caps.scopes) && Boolean(config.projectId || config.agentId);
+    const sendScope = Boolean(caps.scopes) && hasScope;
     const prefetchOptions = (includeDiagnostics || sendScope)
       ? { includeDiagnostics, sendScope, projectId: config.projectId, agentId: config.agentId }
       : undefined;

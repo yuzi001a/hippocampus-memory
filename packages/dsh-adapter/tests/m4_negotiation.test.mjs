@@ -42,7 +42,7 @@ test("dsh degrades cleanly on legacy server and keeps exact normalized keys when
     "/prefetch": { payload: { ok: true, block: "LEGACY-DSH-BLOCK" } },
   });
   const rt = createMemoryRuntime({
-    config: { ...normPlain.config, projectId: "proj-a" },
+    config: { ...normPlain.config },
     fetchImpl,
   });
   const decision = await rt.onPreStep(preStep("sess-dsh", "hello"), async () => ({
@@ -58,6 +58,47 @@ test("dsh degrades cleanly on legacy server and keeps exact normalized keys when
   assert.equal(handoff.ok, false);
   assert.equal(handoff.reason, "unsupported");
   assert.equal(fetchImpl.calls.filter((c) => c.path === "/handoff").length, 0);
+});
+
+test("dsh skips scoped prefetch with one generic warning when capabilities.scopes is absent", async () => {
+  const baseConfig = {
+    mode: "external",
+    bridgeUrl: "http://127.0.0.1:9",
+    timeoutMs: 500,
+    memoryBudgetChars: 8000,
+    capture: true,
+    recall: true,
+  };
+  for (const scopeOverride of [{ projectId: "proj-a" }, { agentId: "dsh-1" }]) {
+    const fetchImpl = fakeFetch({
+      "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: { events: "v1", prefetch: "v1" } } },
+      "/prefetch": { payload: { ok: true, block: "SHOULD-NOT-BE-FETCHED" } },
+    });
+    const warnings = [];
+    const rt = createMemoryRuntime({
+      config: { ...baseConfig, ...scopeOverride },
+      fetchImpl,
+      warn: (m) => warnings.push(m),
+    });
+    const downstream1 = {
+      kind: "enter",
+      messages: [{ id: "u1", role: "user", content: "hello", source: { kind: "user" } }],
+    };
+    const decision1 = await rt.onPreStep(preStep("sess-dsh", "hello", 1), async () => downstream1);
+    assert.equal(decision1, downstream1);
+    assert.equal(decision1.messages.length, 1);
+
+    const downstream2 = {
+      kind: "enter",
+      messages: [{ id: "u2", role: "user", content: "again", source: { kind: "user" } }],
+    };
+    const decision2 = await rt.onPreStep(preStep("sess-dsh", "again", 2), async () => downstream2);
+    assert.equal(decision2, downstream2);
+
+    assert.equal(fetchImpl.calls.filter((c) => c.path === "/prefetch").length, 0);
+    assert.equal(warnings.length, 1);
+    assert.doesNotMatch(warnings[0], /proj-a|dsh-1|127\.0\.0\.1|http:\/\//);
+  }
 });
 
 test("dsh negotiates diagnostics, scope, and task_handoff when advertised", async () => {

@@ -146,7 +146,7 @@ def handle_v3_prefetch(args: dict, **kw) -> str:
             ensure_ascii=False,
         )
     try:
-        from ..topic_recall import TopicRecall
+        from ..topic_recall import resolve_topic_recall
         from ..config import resolve_config
         from ..embedding import safe_embed_cfg
         cfg = kw.get("effective_config")
@@ -197,7 +197,7 @@ def handle_v3_prefetch(args: dict, **kw) -> str:
 
         if fmt == "chain":
             # 链式召回: topic → 印上下文 → entries
-            recall = TopicRecall(embed_cfg, pool=pool)
+            recall = resolve_topic_recall(kw.get("core"), embed_cfg, pool=pool)
             chain = recall.chain_recall(query)
             return json.dumps({
                 "success": True, "format": "chain",
@@ -209,7 +209,7 @@ def handle_v3_prefetch(args: dict, **kw) -> str:
             }, ensure_ascii=False)
 
         # json / context / ids: 纯 topic 卡召回 (claim-enriched + temporal intent)
-        recall = TopicRecall(embed_cfg, pool=pool)
+        recall = resolve_topic_recall(kw.get("core"), embed_cfg, pool=pool)
         topic_matches = recall.match(query, top_k=limit)
         if not topic_matches:
             return json.dumps({"success": True, "format": fmt,

@@ -2973,8 +2973,35 @@ def _install(args) -> int:
     )
 
 
-def _build_import_pool():
-    """Construct the PgPool used by live imports from the resolved profile.
+def _resolve_import_target(explicit_profile_dir: str | None):
+    """Resolve ``(cfg, profile_dir)`` once for a live import.
+
+    When ``--profile-dir`` is provided, uses the fail-closed
+    :func:`v3core.config.resolve_config_for_profile_dir` loader so neither
+    ``_LEGACY_DEFAULT_CONFIG`` nor ambient credentials can silently redirect
+    writes. When omitted, resolves the active profile config once and derives
+    ``profile_dir`` from that same config.
+    """
+    from pathlib import Path as _Path
+
+    from v3core.config import (
+        _resolve_data_dir,
+        resolve_config,
+        resolve_config_for_profile_dir,
+    )
+
+    if explicit_profile_dir:
+        profile_dir = _Path(explicit_profile_dir).expanduser().resolve()
+        cfg = resolve_config_for_profile_dir(profile_dir)
+        return cfg, profile_dir
+
+    cfg = resolve_config()
+    profile_dir = _Path(_resolve_data_dir(cfg))
+    return cfg, profile_dir
+
+
+def _build_import_pool(cfg):
+    """Construct the PgPool used by live imports from the resolved V3Config.
 
     Returns ``(pool, None)`` on success or ``(None, error_message)``. The
     caller prints the error and exits — imports never silently no-op.
@@ -2982,18 +3009,19 @@ def _build_import_pool():
     try:
         import psycopg2
 
-        from v3core.config import resolve_config
         from v3core.pg_pool import PgPool
         from v3core.vector_recall import with_recall_configuration
 
-        cfg = resolve_config()
+        if cfg is None:
+            raise RuntimeError("resolved V3Config is required to construct an import pool")
         # V3Config exposes flat attributes (pg / embed / rerank / llm); the
         # nested `storage` shape kept silently evaluating to None.
         pg = getattr(cfg, "pg", None) or getattr(getattr(cfg, "storage", None), "pg", None)
         if pg is None:
             raise RuntimeError("no storage.pg block in the resolved profile config")
-        password = (os.environ.get("V3CORE_PG_PASSWORD")
-                    or os.environ.get("PGPASSWORD") or "")
+        password = getattr(pg, "password", "") or ""
+        if not password:
+            raise RuntimeError("V3CORE_PG_PASSWORD not configured in the resolved profile config")
 
         def _connect():
             return psycopg2.connect(
@@ -3019,8 +3047,6 @@ def _import_auto(args, importers) -> int:
     """I01: one-command import — discover → parse → write raw + QA pairs."""
     from pathlib import Path as _Path
 
-    profile_dir = _resolve_profile_dir(args.profile_dir)
-
     hosts = None
     if getattr(args, "hosts", None):
         hosts = [h.strip() for h in args.hosts.split(",") if h.strip()]
@@ -3035,8 +3061,23 @@ def _import_auto(args, importers) -> int:
         k, v = spec.split("=", 1)
         overrides[k.strip()] = _Path(v.strip()).expanduser().resolve()
 
-    if not args.dry_run:
-        pool, pool_err = _build_import_pool()
+    pool = None
+    if args.dry_run:
+        profile_dir = _resolve_profile_dir(args.profile_dir)
+    else:
+        try:
+            cfg, profile_dir = _resolve_import_target(args.profile_dir)
+        except Exception as exc:  # noqa: BLE001
+            print(json.dumps({
+                "command": "import.auto",
+                "status": "error",
+                "detail": (
+                    f"could not resolve profile config for the import: "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+            }, ensure_ascii=False))
+            return 1
+        pool, pool_err = _build_import_pool(cfg)
         if pool is None:
             print(json.dumps({"command": "import.auto", "status": "error",
                               "detail": pool_err}, ensure_ascii=False))
@@ -3062,11 +3103,21 @@ def _import_auto(args, importers) -> int:
         print(json.dumps({"command": "import.auto", "status": "error", "detail": str(exc)},
                          ensure_ascii=False))
         return 1
+    finally:
+        if pool is not None:
+            importers.install_pool(None)
+            try:
+                if hasattr(pool, "shutdown"):
+                    pool.shutdown()
+                elif hasattr(pool, "close"):
+                    pool.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     if getattr(args, "json", False):
         print(json.dumps({"command": "import.auto", **report},
                          ensure_ascii=False, indent=2, default=str))
-    return 0 if report["status"] in ("ok", "partial") else 1
+    return 0 if report["status"] == "ok" else 1
 
 
 def _import(args) -> int:
@@ -3092,13 +3143,26 @@ def _import(args) -> int:
         return 2
     from pathlib import Path as _Path
 
-    profile_dir = _resolve_profile_dir(args.profile_dir)
-
-    # Live imports need a real connection pool: the importer deliberately refuses
-    # to write without one (no silent no-op). Construct it from the resolved
-    # profile config, exactly as the engine does for its own writes.
-    if not args.dry_run:
-        pool, pool_err = _build_import_pool()
+    pool = None
+    if args.dry_run:
+        profile_dir = _resolve_profile_dir(args.profile_dir)
+    else:
+        # Live imports need a real connection pool: the importer deliberately refuses
+        # to write without one (no silent no-op). Construct it from the resolved
+        # profile config, exactly as the engine does for its own writes.
+        try:
+            cfg, profile_dir = _resolve_import_target(args.profile_dir)
+        except Exception as exc:  # noqa: BLE001
+            print(json.dumps({
+                "command": "import",
+                "status": "error",
+                "detail": (
+                    f"could not resolve profile config for the import: "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+            }, ensure_ascii=False))
+            return 1
+        pool, pool_err = _build_import_pool(cfg)
         if pool is None:
             print(json.dumps({
                 "command": "import", "status": "error", "detail": pool_err,
@@ -3120,9 +3184,30 @@ def _import(args) -> int:
     except Exception as exc:
         print(json.dumps({"command": "import", "status": "error", "detail": str(exc)}, ensure_ascii=False))
         return 1
-    print(json.dumps({"command": "import", "status": "ok", "dry_run": stats.dry_run, "stats": stats.as_dict()},
+    finally:
+        if pool is not None:
+            importers.install_pool(None)
+            try:
+                if hasattr(pool, "shutdown"):
+                    pool.shutdown()
+                elif hasattr(pool, "close"):
+                    pool.close()
+            except Exception:  # noqa: BLE001
+                pass
+    if stats.errors:
+        any_writes = (
+            stats.raw_messages > 0
+            or stats.user_curated > 0
+            or stats.legacy_derived > 0
+            or stats.qa_pairs_derived > 0
+            or stats.deduped > 0
+        )
+        status = "partial" if any_writes else "failed"
+    else:
+        status = "ok"
+    print(json.dumps({"command": "import", "status": status, "dry_run": stats.dry_run, "stats": stats.as_dict()},
                      ensure_ascii=False, indent=2))
-    return 0
+    return 0 if status == "ok" else 1
 
 
 def _rebuild(args) -> int:

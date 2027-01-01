@@ -173,33 +173,38 @@ def classify_host_event(
     content: str,
     display_kind: str | None = None,
     session_source: str | None = None,
+    host: str | None = None,
 ) -> str:
-    """Classify one Hermes host row into a :data:`HOST_EVENT_*` kind.
+    """Classify one host row into a :data:`HOST_EVENT_*` kind.
 
     Order is the contract (§2.1); first match wins. Deterministic and pure.
+    Hermes text-prefix rules apply only when ``host`` is ``"hermes"`` or
+    omitted (``None`` / empty). Structured field checks (``role``,
+    ``display_kind``, ``session_source``) remain active for every host.
     """
     role_l = (role or "").strip().lower()
     dk = (display_kind or "").strip().lower()
-    head = normalize_host_head(content)
+    is_hermes = host is None or str(host).strip().lower() in ("", "hermes")
+    head = normalize_host_head(content) if is_hermes else ""
 
     # 1. tool roles → NORMAL_TOOL
     if role_l in _TOOL_ROLES:
         return HOST_EVENT_NORMAL_TOOL
 
     # 2. display-only terminal rows → TERMINAL (never append to pending["a"])
-    if dk in _TERMINAL_DISPLAY_KINDS or head.startswith(_TERMINAL_CONTENT_PREFIXES):
+    if dk in _TERMINAL_DISPLAY_KINDS or (is_hermes and head.startswith(_TERMINAL_CONTENT_PREFIXES)):
         return HOST_EVENT_TERMINAL
 
     # 3. out-of-band real user → REAL_USER
-    if dk in _REAL_USER_DISPLAY_KINDS or head.startswith(_OOB_OPEN):
+    if dk in _REAL_USER_DISPLAY_KINDS or (is_hermes and head.startswith(_OOB_OPEN)):
         return HOST_EVENT_REAL_USER
 
     # 4. CONTINUATION (transparent) → CONTINUATION
-    if head.startswith(_CONTINUATION_PREFIXES):
+    if is_hermes and head.startswith(_CONTINUATION_PREFIXES):
         return HOST_EVENT_CONTINUATION
 
     # 5. ASYNC boundary → ASYNC_BOUNDARY
-    if head.startswith(_ASYNC_PREFIXES) or _ASYNC_NUMBERED_RE.match(head):
+    if is_hermes and (head.startswith(_ASYNC_PREFIXES) or _ASYNC_NUMBERED_RE.match(head)):
         return HOST_EVENT_ASYNC_BOUNDARY
 
     # 5a. P0-C2 metadata-only async completion → ASYNC_BOUNDARY
@@ -210,11 +215,11 @@ def classify_host_event(
         return HOST_EVENT_ASYNC_BOUNDARY
 
     # 5b. legacy coverage: 【IMPORTANT / 【ASYNC content-dispatch
-    if head.startswith(_CJK_PREFIXES):
+    if is_hermes and head.startswith(_CJK_PREFIXES):
         return _classify_cjk_bracket(head)
 
     # 6. NEW_ROOT → NEW_ROOT
-    if head.startswith(_NEW_ROOT_PREFIXES):
+    if is_hermes and head.startswith(_NEW_ROOT_PREFIXES):
         return HOST_EVENT_NEW_ROOT
 
     # 7. cron session user row without a real-user shape → NEW_ROOT (§9)
@@ -222,9 +227,9 @@ def classify_host_event(
         return HOST_EVENT_NEW_ROOT
 
     # 8. CONTROL → CONTROL
-    if head.startswith(_CONTROL_PREFIXES):
+    if is_hermes and head.startswith(_CONTROL_PREFIXES):
         return HOST_EVENT_CONTROL
-    if head.startswith(_TITLE_GEN_HEAD) and _TITLE_GEN_MARKER in head:
+    if is_hermes and head.startswith(_TITLE_GEN_HEAD) and _TITLE_GEN_MARKER in head:
         return HOST_EVENT_CONTROL
 
     # 9. plain user → REAL_USER
