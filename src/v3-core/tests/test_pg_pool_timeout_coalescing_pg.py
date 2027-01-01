@@ -175,7 +175,10 @@ def test_real_pg_split_lease_snapshot_parity(monkeypatch):
                     timestamp TEXT,
                     question TEXT,
                     answer TEXT,
-                    session_id TEXT
+                    session_id TEXT,
+                    scope TEXT,
+                    project_id TEXT,
+                    agent_id TEXT
                 )
                 """
             )
