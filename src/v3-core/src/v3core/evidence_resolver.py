@@ -298,20 +298,22 @@ def _schema_capabilities(cur: Any) -> dict[str, bool]:
         else:
             caps[f"conversation_stream.{col}"] = False
 
-    if caps["qa_pairs"]:
-        cur.execute(
-            """
-            SELECT EXISTS (
-                SELECT 1 FROM pg_attribute
-                 WHERE attrelid = to_regclass('public.qa_pairs')
-                   AND attname = 'merged_event_ids' AND NOT attisdropped
+    for col in ("merged_event_ids", "source_host", "source_event_id"):
+        if caps["qa_pairs"]:
+            cur.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_attribute
+                     WHERE attrelid = to_regclass('public.qa_pairs')
+                       AND attname = %s AND NOT attisdropped
+                )
+                """,
+                (col,),
             )
-            """
-        )
-        row = cur.fetchone()
-        caps["qa_pairs.merged_event_ids"] = bool(row and row[0] is True)
-    else:
-        caps["qa_pairs.merged_event_ids"] = False
+            row = cur.fetchone()
+            caps[f"qa_pairs.{col}"] = bool(row and row[0] is True)
+        else:
+            caps[f"qa_pairs.{col}"] = False
 
     for tbl in ("conversation_stream", "qa_pairs"):
         if caps[tbl]:
@@ -482,22 +484,44 @@ def _resolve_qas_map(
         )
         sess_clause = " AND s.session_id = ANY(%s)" if all_have_session else ""
         sess_params: tuple[Any, ...] = (ids, qa_sessions) if all_have_session else (ids,)
-        cur.execute(
-            f"""
-            SELECT q.id, {sel}
-              FROM public.conversation_stream s
-              CROSS JOIN LATERAL (
-                  VALUES
-                      ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id),
-                      ('qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id)
-              ) AS v(source_id)
-              JOIN public.qa_pairs q ON q.source_id = v.source_id
-             WHERE s.role = 'user'
-               AND {_CANONICAL_STREAM_MATCH_SQL}
-               AND q.id = ANY(%s){sess_clause}
-            """,
-            sess_params,
-        )
+        has_qa_canonical = bool(caps.get("qa_pairs.source_host") and caps.get("qa_pairs.source_event_id"))
+        if has_qa_canonical:
+            cur.execute(
+                f"""
+                SELECT DISTINCT q.id, {sel}
+                  FROM public.conversation_stream s
+                  JOIN public.qa_pairs q
+                    ON (
+                        (q.source_host = s.host AND q.session_id = s.session_id AND q.source_event_id = s.event_id)
+                        OR ((q.source_host IS NULL OR q.source_event_id IS NULL)
+                            AND q.source_id IN (
+                                'qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+                                'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id
+                            ))
+                    )
+                 WHERE s.role = 'user'
+                   AND {_CANONICAL_STREAM_MATCH_SQL}
+                   AND q.id = ANY(%s){sess_clause}
+                """,
+                sess_params,
+            )
+        else:
+            cur.execute(
+                f"""
+                SELECT q.id, {sel}
+                  FROM public.conversation_stream s
+                  CROSS JOIN LATERAL (
+                      VALUES
+                          ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id),
+                          ('qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id)
+                  ) AS v(source_id)
+                  JOIN public.qa_pairs q ON q.source_id = v.source_id
+                 WHERE s.role = 'user'
+                   AND {_CANONICAL_STREAM_MATCH_SQL}
+                   AND q.id = ANY(%s){sess_clause}
+                """,
+                sess_params,
+            )
         for r in cur.fetchall():
             qid = int(r[0])
             stream_hits.setdefault(qid, []).append(_stream_ref(r[1:]))
@@ -511,22 +535,43 @@ def _resolve_qas_map(
             }
         )
         if user_stream_ids:
-            cur.execute(
-                """
-                SELECT s.id
-                  FROM public.conversation_stream s
-                  CROSS JOIN LATERAL (
-                      VALUES
-                          ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id),
-                          ('qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id)
-                  ) AS v(source_id)
-                  JOIN public.qa_pairs q ON q.source_id = v.source_id
-                 WHERE s.id = ANY(%s)
-                 GROUP BY s.id
-                HAVING COUNT(DISTINCT q.id) > 1
-                """,
-                (user_stream_ids,),
-            )
+            if has_qa_canonical:
+                cur.execute(
+                    """
+                    SELECT s.id
+                      FROM public.conversation_stream s
+                      JOIN public.qa_pairs q
+                        ON (
+                            (q.source_host = s.host AND q.session_id = s.session_id AND q.source_event_id = s.event_id)
+                            OR ((q.source_host IS NULL OR q.source_event_id IS NULL)
+                                AND q.source_id IN (
+                                    'qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+                                    'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id
+                                ))
+                        )
+                     WHERE s.id = ANY(%s)
+                     GROUP BY s.id
+                    HAVING COUNT(DISTINCT q.id) > 1
+                    """,
+                    (user_stream_ids,),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT s.id
+                      FROM public.conversation_stream s
+                      CROSS JOIN LATERAL (
+                          VALUES
+                              ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id),
+                              ('qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id)
+                      ) AS v(source_id)
+                      JOIN public.qa_pairs q ON q.source_id = v.source_id
+                     WHERE s.id = ANY(%s)
+                     GROUP BY s.id
+                    HAVING COUNT(DISTINCT q.id) > 1
+                    """,
+                    (user_stream_ids,),
+                )
             ambiguous_stream_ids = {int(r[0]) for r in cur.fetchall()}
 
         # Resolve assistant merged_event_ids when canonical user host is known.
@@ -825,22 +870,45 @@ def _resolve_explicit_memories(
     stream_to_qa: dict[int, tuple[str, list[int]]] = {}
     if stream_ids_to_check and caps["conversation_stream"] and caps["qa_pairs"]:
         if caps["conversation_stream.host"] and caps["conversation_stream.event_id"]:
-            cur.execute(
-                f"""
-                SELECT s.id, s.role, s.host, s.session_id, s.event_id,
-                       array_agg(q.id) FILTER (WHERE q.id IS NOT NULL)
-                  FROM public.conversation_stream s
-                  LEFT JOIN LATERAL (
-                      VALUES
-                          ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id),
-                          ('qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id)
-                  ) AS v(source_id) ON {_CANONICAL_STREAM_MATCH_SQL}
-                  LEFT JOIN public.qa_pairs q ON q.source_id = v.source_id
-                 WHERE s.id = ANY(%s)
-                 GROUP BY s.id, s.role, s.host, s.session_id, s.event_id
-                """,
-                (sorted(stream_ids_to_check),),
-            )
+            has_qa_canonical = bool(caps.get("qa_pairs.source_host") and caps.get("qa_pairs.source_event_id"))
+            if has_qa_canonical:
+                cur.execute(
+                    f"""
+                    SELECT s.id, s.role, s.host, s.session_id, s.event_id,
+                           array_agg(DISTINCT q.id) FILTER (WHERE q.id IS NOT NULL)
+                      FROM public.conversation_stream s
+                      LEFT JOIN public.qa_pairs q
+                        ON {_CANONICAL_STREAM_MATCH_SQL}
+                       AND (
+                           (q.source_host = s.host AND q.session_id = s.session_id AND q.source_event_id = s.event_id)
+                           OR ((q.source_host IS NULL OR q.source_event_id IS NULL)
+                               AND q.source_id IN (
+                                   'qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+                                   'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id
+                               ))
+                       )
+                     WHERE s.id = ANY(%s)
+                     GROUP BY s.id, s.role, s.host, s.session_id, s.event_id
+                    """,
+                    (sorted(stream_ids_to_check),),
+                )
+            else:
+                cur.execute(
+                    f"""
+                    SELECT s.id, s.role, s.host, s.session_id, s.event_id,
+                           array_agg(q.id) FILTER (WHERE q.id IS NOT NULL)
+                      FROM public.conversation_stream s
+                      LEFT JOIN LATERAL (
+                          VALUES
+                              ('qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id),
+                              ('qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id)
+                      ) AS v(source_id) ON {_CANONICAL_STREAM_MATCH_SQL}
+                      LEFT JOIN public.qa_pairs q ON q.source_id = v.source_id
+                     WHERE s.id = ANY(%s)
+                     GROUP BY s.id, s.role, s.host, s.session_id, s.event_id
+                    """,
+                    (sorted(stream_ids_to_check),),
+                )
             for sid_int, role, *_rest, qids in cur.fetchall():
                 qlist = sorted({int(x) for x in (qids or []) if x is not None})
                 if str(role or "") != "user" or not qlist:
@@ -1573,9 +1641,28 @@ def _audit_qa_pairs(cur: Any, caps: dict[str, bool]) -> dict[str, Any] | None:
 
     resolvable = ambiguous = unmapped = 0
     if caps["conversation_stream"] and caps["conversation_stream.host"] and caps["conversation_stream.event_id"]:
-        cur.execute(
-            f"""
-            WITH stream_keys AS (
+        has_qa_canonical = bool(caps.get("qa_pairs.source_host") and caps.get("qa_pairs.source_event_id"))
+        if has_qa_canonical:
+            joined_cte = f"""
+            joined AS (
+                SELECT DISTINCT q.id AS qa_id,
+                       s.id AS stream_id
+                  FROM public.qa_pairs q
+                  JOIN public.conversation_stream s
+                    ON s.role = 'user'
+                   AND {_CANONICAL_STREAM_MATCH_SQL}
+                   AND (
+                       (q.source_host = s.host AND q.session_id = s.session_id AND q.source_event_id = s.event_id)
+                       OR ((q.source_host IS NULL OR q.source_event_id IS NULL)
+                           AND q.source_id IN (
+                               'qa_sync/' || s.host || '/' || s.session_id || '/' || s.event_id,
+                               'qa_import/' || s.host || '/' || s.session_id || '/' || s.event_id
+                           ))
+                   )
+            )"""
+        else:
+            joined_cte = f"""
+            stream_keys AS (
                 SELECT s.id AS stream_id,
                        v.source_id
                   FROM public.conversation_stream s
@@ -1592,7 +1679,10 @@ def _audit_qa_pairs(cur: Any, caps: dict[str, bool]) -> dict[str, Any] | None:
                        k.stream_id
                   FROM public.qa_pairs q
                   JOIN stream_keys k ON k.source_id = q.source_id
-            ),
+            )"""
+        cur.execute(
+            f"""
+            WITH {joined_cte},
             ambiguous_streams AS (
                 SELECT stream_id
                   FROM joined

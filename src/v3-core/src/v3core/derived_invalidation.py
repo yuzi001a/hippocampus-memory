@@ -396,9 +396,14 @@ def _resolve_stream_identity(cur: Any, raw_stream: Any) -> tuple[list[int], str]
         # turn is never inferred and a "nearest" QA is never selected.
         return [], SOURCE_NOT_MAPPED
 
+    h = str(host or "").strip()
+    s = str(session_id or "").strip()
+    e = str(event_id or "").strip()
     cur.execute(
-        f"SELECT id FROM {_QA_TABLE} WHERE source_id = ANY(%s)",
-        (candidates,),
+        f"SELECT id FROM {_QA_TABLE} "
+        f"WHERE ((source_host IS NULL OR source_event_id IS NULL) AND source_id = ANY(%s)) "
+        f"OR (source_host = %s AND session_id = %s AND source_event_id = %s)",
+        (candidates, h, s, e),
     )
     hits = sorted({int(r[0]) for r in cur.fetchall() if r and r[0] is not None})
     if not hits:
