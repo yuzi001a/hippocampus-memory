@@ -244,6 +244,8 @@ def handle_v3_delete(args: dict, **kw) -> str:
                     "source_id": source_id,
                     "durable_store": "explicit_memories",
                     "message": "explicit memory archived",
+                    "derived_propagation": archive_result.derived_propagation,
+                    "derived_receipt": archive_result.derived_receipt,
                 }, ensure_ascii=False)
             return json.dumps({
                 "success": False,
