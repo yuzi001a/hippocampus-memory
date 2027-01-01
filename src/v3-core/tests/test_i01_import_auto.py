@@ -262,3 +262,203 @@ def test_recall_ready_false_for_empty_source(fake_pool, tmp_path):
     src = report["sources"][0]
     assert src["qa_pairs_derived"] == 0
     assert src["recall_ready"] is False
+
+
+# ── SQL formatting, error surfacing, and CLI exit codes ───────────────
+
+
+def test_fake_cursor_sql_binds_with_python_percent_formatting(fake_pool):
+    """Every SQL statement emitted by import_auto must bind cleanly under `%` formatting."""
+    report, _ = _run(
+        ["hermes", "pi", "dsh"],
+        {"hermes": HERMES_FIX, "pi": PI_FIX, "dsh": DSH_FIX},
+        dry_run=False,
+    )
+    assert report["status"] == "ok"
+    assert report["totals"]["raw_imported"] == 21
+    assert report["totals"]["qa_pairs_derived"] == 9
+    for cur in fake_pool.cursors:
+        for sql, params in cur.statements:
+            # Mirrors psycopg2 positional `%` scanning; bare `%` in comments raises.
+            formatted = sql % params
+            assert formatted
+
+
+def test_total_write_failure_reports_failed_and_prints_source_errors(monkeypatch):
+    """When every source with items fails with zero writes, status is failed and errors print."""
+    M = _auto()
+
+    class _FailingCursor(_FakeCursor):
+        def execute(self, sql: str, params=None) -> None:
+            raise RuntimeError("simulated PG write failure")
+
+    class _FailingConn(_FakeConnection):
+        def cursor(self):
+            cur = _FailingCursor()
+            self._recorder.cursors.append(cur)
+            return cur
+
+    class _FailingLease(_FakeLease):
+        def __init__(self, recorder):
+            self._conn = _FailingConn(recorder)
+
+    class _FailingPool(FakePool):
+        def lease(self, timeout=None):
+            return _FailingLease(self)
+
+    M.install_pool(_FailingPool())
+    try:
+        report, text = _run(
+            ["hermes", "dsh"],
+            {"hermes": HERMES_FIX, "dsh": DSH_FIX},
+            dry_run=False,
+        )
+    finally:
+        M.install_pool(None)
+
+    assert report["status"] == "failed"
+    assert report["totals"]["raw_imported"] == 0
+    assert report["totals"]["qa_pairs_derived"] == 0
+    assert "Errors:" in text
+    assert "[hermes]" in text
+    assert "[dsh]" in text
+    assert "simulated PG write failure" in text
+    assert "Status: FAILED" in text
+
+
+def test_partial_failure_prints_per_source_error_details(fake_pool, tmp_path):
+    broken = tmp_path / "state.db"
+    broken.write_text("this is not a sqlite database", encoding="utf-8")
+    report, text = _run(
+        ["hermes", "dsh"], {"hermes": broken, "dsh": DSH_FIX}, dry_run=False
+    )
+    assert report["status"] == "partial"
+    assert "Errors:" in text
+    assert "[hermes]" in text
+    assert "state.db" in text
+    assert "Status: PARTIAL" in text
+
+
+def test_all_deduplicated_rerun_stays_ok(monkeypatch):
+    """An all-deduplicated run (raw_imported=0, duplicates_skipped>0, errors=[]) is ok."""
+    M = _auto()
+
+    class _DedupeCursor(_FakeCursor):
+        def execute(self, sql: str, params=None) -> None:
+            self.statements.append((" ".join(sql.split()), params or ()))
+            self._rowcount = 0
+
+    class _DedupeConn(_FakeConnection):
+        def cursor(self):
+            cur = _DedupeCursor()
+            self._recorder.cursors.append(cur)
+            return cur
+
+    class _DedupeLease(_FakeLease):
+        def __init__(self, recorder):
+            self._conn = _DedupeConn(recorder)
+
+    class _DedupePool(FakePool):
+        def lease(self, timeout=None):
+            return _DedupeLease(self)
+
+    M.install_pool(_DedupePool())
+    try:
+        report, text = _run(["dsh"], {"dsh": DSH_FIX}, dry_run=False)
+    finally:
+        M.install_pool(None)
+
+    assert report["status"] == "ok"
+    assert report["totals"]["raw_imported"] == 0
+    assert report["totals"]["duplicates_skipped"] == 9  # 6 raw + 3 QA deduped
+    assert "Errors:" not in text
+    assert "Status: OK" in text
+
+
+def test_cli_import_auto_exit_codes(monkeypatch, tmp_path, capsys):
+    from v3core import distribution_cli as dcli
+
+    M = _auto()
+    pool = FakePool()
+    monkeypatch.setattr(dcli, "_build_import_pool", lambda: (pool, None))
+    prof = tmp_path / "prof"
+
+    try:
+        # ok -> exit 0
+        rc_ok = dcli.main([
+            "import", "auto", "--hosts", "dsh",
+            "--override", f"dsh={DSH_FIX}",
+            "--profile-dir", str(prof), "--json",
+        ])
+        assert rc_ok == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "ok"
+
+        # partial -> exit 1
+        broken = tmp_path / "state.db"
+        broken.write_text("not sqlite", encoding="utf-8")
+        rc_partial = dcli.main([
+            "import", "auto", "--hosts", "hermes,dsh",
+            "--override", f"hermes={broken}",
+            "--override", f"dsh={DSH_FIX}",
+            "--profile-dir", str(prof), "--json",
+        ])
+        assert rc_partial == 1
+        assert json.loads(capsys.readouterr().out)["status"] == "partial"
+
+        # failed -> exit 1
+        rc_failed = dcli.main([
+            "import", "auto", "--hosts", "hermes",
+            "--override", f"hermes={broken}",
+            "--profile-dir", str(prof), "--json",
+        ])
+        assert rc_failed == 1
+        assert json.loads(capsys.readouterr().out)["status"] == "failed"
+    finally:
+        M.install_pool(None)
+
+
+def test_cli_single_source_import_exit_codes(monkeypatch, tmp_path, capsys):
+    from v3core import distribution_cli as dcli
+    from v3core.importers import ImportStats
+
+    M = _auto()
+    pool = FakePool()
+    monkeypatch.setattr(dcli, "_build_import_pool", lambda: (pool, None))
+    prof = tmp_path / "prof_single"
+
+    try:
+        # ok -> exit 0
+        monkeypatch.setattr(
+            M, "import_source",
+            lambda **kw: ImportStats(source_system="hermes", raw_messages=9, errors=[]),
+        )
+        rc_ok = dcli.main(["import", "hermes", "--root", str(HERMES_FIX), "--profile-dir", str(prof)])
+        p_ok = json.loads(capsys.readouterr().out)
+        assert rc_ok == 0
+        assert p_ok["status"] == "ok"
+
+        # partial (errors + some writes) -> exit 1
+        monkeypatch.setattr(
+            M, "import_source",
+            lambda **kw: ImportStats(
+                source_system="hermes", raw_messages=4, errors=["raw write failed: boom"]
+            ),
+        )
+        rc_partial = dcli.main(["import", "hermes", "--root", str(HERMES_FIX), "--profile-dir", str(prof)])
+        p_partial = json.loads(capsys.readouterr().out)
+        assert rc_partial == 1
+        assert p_partial["status"] == "partial"
+
+        # failed (errors + zero writes) -> exit 1
+        monkeypatch.setattr(
+            M, "import_source",
+            lambda **kw: ImportStats(
+                source_system="hermes", raw_messages=0, errors=["raw write failed: boom"]
+            ),
+        )
+        rc_failed = dcli.main(["import", "hermes", "--root", str(HERMES_FIX), "--profile-dir", str(prof)])
+        p_failed = json.loads(capsys.readouterr().out)
+        assert rc_failed == 1
+        assert p_failed["status"] == "failed"
+    finally:
+        M.install_pool(None)
