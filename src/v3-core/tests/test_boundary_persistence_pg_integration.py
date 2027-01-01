@@ -60,7 +60,6 @@ def test_live_buffer_real_writer_thread_persists_empty_boundary_and_rebuilds_del
         _cleanup(conn)
         try:
             buf = LiveBuffer(pg=store, config=cfg)
-            assert buf._writer is not None and buf._writer.is_alive()
 
             ok_boundary = buf.enqueue(
                 session_id,
@@ -82,6 +81,7 @@ def test_live_buffer_real_writer_thread_persists_empty_boundary_and_rebuilds_del
             )
             assert ok_boundary is True
             assert ok_assistant is True
+            assert buf._writer is not None and buf._writer.is_alive()
 
             # Wait for the real writer thread to flush both rows into PG16.
             deadline = time.time() + 10.0
@@ -140,4 +140,4 @@ def test_live_buffer_real_writer_thread_persists_empty_boundary_and_rebuilds_del
             if buf is not None:
                 buf.shutdown(timeout=3.0)
             _cleanup(conn)
-            pool.close()
+            pool.shutdown()
