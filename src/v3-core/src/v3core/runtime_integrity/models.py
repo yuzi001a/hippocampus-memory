@@ -179,6 +179,7 @@ class ProcessInfo:
     path_present: bool
     path_entry_count: int
     started_at: str | None
+    env_readable: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {

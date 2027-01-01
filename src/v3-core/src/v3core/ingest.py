@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import time
 import queue
 import threading
@@ -29,7 +30,7 @@ logger = logging.getLogger("v3core.ingest")
 import hashlib
 from .embedding import call_embedding, STREAM_PRIMARY_EMBED_POLICY, BATCH_EMBED_POLICY
 from .embed_failures import embed_for_write, EmbedOutcomeStatus
-from .config import resolve_config, _resolve_data_dir
+from .config import resolve_config, _resolve_data_dir, _test_mode_requested
 
 # ── LiveBuffer (实时 ingest) ──
 
@@ -170,6 +171,42 @@ LIVE_FLUSH_SEC = 30.0
 # 2026-08-27 pool-owner 回归修复: 断线重连参数显式化
 LIVE_RECONNECT_THROTTLE_SEC = 5.0        # 重连节流窗口(秒), 语义与原硬编码 5.0 一致
 LIVE_RECONNECT_LEASE_TIMEOUT_SEC = 5.0   # pool-backed 探测的有界 lease 上限(秒)
+# In-process per-event backoff redrive defaults (stdlib-only)
+LIVE_REDRIVE_BASE_BACKOFF_SEC = 1.0
+LIVE_REDRIVE_MAX_BACKOFF_SEC = 60.0
+LIVE_REDRIVE_JITTER_RATIO = 0.2
+LIVE_REDRIVE_POLL_SEC = 0.2
+LIVE_REDRIVE_RECONCILE_SEC = 5.0
+
+
+def _is_pg_connection_error(exc: BaseException) -> bool:
+    """Return True if *exc* indicates a transient PG or network connection failure."""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    try:
+        import psycopg2
+        if isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+            return True
+    except Exception:
+        pass
+    msg = str(exc).lower()
+    for needle in (
+        "server closed the connection",
+        "connection already closed",
+        "could not connect",
+        "connection refused",
+        "terminating connection",
+        "connection reset",
+        "connection timed out",
+        "ssl syscall error",
+        "broken pipe",
+        "not connected",
+        "pool exhausted",
+        "lease timeout",
+    ):
+        if needle in msg:
+            return True
+    return False
 
 class LiveBuffer:
     """sync_turn -> queue -> writer 线程 -> pg"""
@@ -183,6 +220,15 @@ class LiveBuffer:
         self._stop = threading.Event()
         self._pg = pg
         self._pg_config = config  # 存 config 用于断线重连
+        self._started_in_test_mode: bool = _test_mode_requested()
+        self._cached_base_dir: Path | None = None
+        if not self._started_in_test_mode:
+            try:
+                _init_base = _resolve_data_dir(self._pg_config)
+                if _init_base:
+                    self._cached_base_dir = Path(_init_base)
+            except Exception:
+                self._cached_base_dir = None
         # 2026-08-27 pool-owner fix: 若 pg 是 pool-backed store (携带 .pool owner),
         # 记录该共享 PgPool — 断线重连时以 ``PgEmbedStore(config, pool=shared_pool)``
         # 重建并保留同一 owner, 绝不退回 direct (无池) 构造。
@@ -208,6 +254,10 @@ class LiveBuffer:
         self._pending_identities: dict[tuple[str, str, str], tuple[str, str, str]] = {}
         self._pending_identity_jobs: dict[tuple[str, str, str], set[str]] = {}
         self._promoted_event_ids: dict[tuple[str, str, str], tuple[str, Any]] = {}
+        # In-memory per-event exponential backoff schedule keyed by job_id
+        # (never persisted into j/pending_live_buffer/<job_id>.json).
+        self._backoff_schedule: dict[str, dict[str, Any]] = {}
+        self._queued_jobs: set[str] = set()
         self._pending_jobs_lock = threading.Lock()
 
         # 从 config 提取 (V3Config / dict / None)
@@ -216,14 +266,51 @@ class LiveBuffer:
         if ib:
             self._batch = ib.get("batch", LIVE_BATCH)
             self._flush_sec = ib.get("flush_sec", LIVE_FLUSH_SEC)
+            self._redrive_base_backoff_sec = self._coerce_nonneg_float(
+                ib.get("redrive_base_backoff_sec"), LIVE_REDRIVE_BASE_BACKOFF_SEC
+            )
+            self._redrive_max_backoff_sec = max(
+                self._redrive_base_backoff_sec,
+                self._coerce_nonneg_float(
+                    ib.get("redrive_max_backoff_sec"), LIVE_REDRIVE_MAX_BACKOFF_SEC
+                ),
+            )
+            self._redrive_reconcile_sec = max(
+                0.05,
+                self._coerce_nonneg_float(
+                    ib.get("redrive_reconcile_sec"), LIVE_REDRIVE_RECONCILE_SEC
+                ),
+            )
+            self._redrive_jitter_ratio = min(
+                0.5,
+                self._coerce_nonneg_float(
+                    ib.get("redrive_jitter_ratio"), LIVE_REDRIVE_JITTER_RATIO
+                ),
+            )
         else:
             self._batch = LIVE_BATCH
             self._flush_sec = LIVE_FLUSH_SEC
+            self._redrive_base_backoff_sec = LIVE_REDRIVE_BASE_BACKOFF_SEC
+            self._redrive_max_backoff_sec = LIVE_REDRIVE_MAX_BACKOFF_SEC
+            self._redrive_reconcile_sec = LIVE_REDRIVE_RECONCILE_SEC
+            self._redrive_jitter_ratio = LIVE_REDRIVE_JITTER_RATIO
         # deterministic recovery of prior generation markers
         try:
             self._recover_live_pending()
         except Exception:
             pass
+
+    @staticmethod
+    def _coerce_nonneg_float(value: Any, default: float) -> float:
+        if value is None or isinstance(value, bool):
+            return default
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return default
+        if num < 0.0 or num == float("inf") or num != num:
+            return default
+        return num
 
     @staticmethod
     def _extract_cfg(config):
@@ -299,11 +386,15 @@ class LiveBuffer:
         )
         if st == "conflict":
             return False
-        if st in ("durable", "pending"):
+        if st == "durable":
+            return True
+        if st == "pending":
+            self._ensure_writer_running()
             return True
         if self.has_durable_marker(session_id, msg_id, content, role, turn_id,
                                    timestamp, tool_calls, tool_results,
                                    host=str(host or '')):
+            self._ensure_writer_running()
             return True
         # Compute the same job_id we will persist on disk; cheap sha256
         # over the deterministic payload.
@@ -315,12 +406,16 @@ class LiveBuffer:
         # LiveBuffer instance, treat as already accepted and return True.
         ident_key = _identity_key(str(host or ''), session_id, msg_id)
         if job_id is not None:
+            already_pending = False
             with self._pending_jobs_lock:
                 existing_attr = self._pending_identities.get(ident_key)
                 if existing_attr is not None and _attributions_conflict(norm_attr, existing_attr):
                     return False
                 if job_id in self._pending_jobs:
-                    return True
+                    already_pending = True
+            if already_pending:
+                self._ensure_writer_running()
+                return True
         # durable outbox first: atomic temp+flush+fsync+replace
         persisted = False
         try:
@@ -360,15 +455,10 @@ class LiveBuffer:
         if job_id is not None:
             with self._pending_jobs_lock:
                 self._pending_jobs.add(job_id)
+                self._queued_jobs.add(job_id)
                 self._pending_identities[ident_key] = norm_attr
                 self._pending_identity_jobs.setdefault(ident_key, set()).add(job_id)
-        with self._lock:
-            if self._writer is None or not self._writer.is_alive():
-                # do not restart if fenced/closed
-                if getattr(self, '_closed', False) or getattr(self, '_fenced', False) or not getattr(self, '_accepting', True):
-                    pass
-                else:
-                    self._start_writer()
+        self._ensure_writer_running()
         try:
             self._q.put(item)
         except Exception:
@@ -377,6 +467,7 @@ class LiveBuffer:
             if job_id is not None:
                 with self._pending_jobs_lock:
                     self._pending_jobs.discard(job_id)
+                    self._queued_jobs.discard(job_id)
                     if self._pending_identities.get(ident_key) == norm_attr:
                         self._pending_identities.pop(ident_key, None)
                     _jset = self._pending_identity_jobs.get(ident_key)
@@ -482,6 +573,12 @@ class LiveBuffer:
         )
         return True
     
+    def _ensure_writer_running(self):
+        with self._lock:
+            if self._writer is None or not self._writer.is_alive():
+                if not getattr(self, '_closed', False) and not getattr(self, '_fenced', False) and getattr(self, '_accepting', True):
+                    self._start_writer()
+
     def _start_writer(self):
         if getattr(self, '_closed', False) or getattr(self, '_fenced', False) or not getattr(self, '_accepting', True):
             return
@@ -489,9 +586,15 @@ class LiveBuffer:
         self._writer = threading.Thread(target=self._run, name="v3-live-writer", daemon=True)
         self._writer.start()
 
+    def _resolve_live_base_dir(self) -> Path | None:
+        if not getattr(self, "_started_in_test_mode", False) and _test_mode_requested():
+            return getattr(self, "_cached_base_dir", None)
+        base = _resolve_data_dir(self._pg_config)
+        return Path(base) if base else None
+
     def _live_pending_dir(self):
         try:
-            base = _resolve_data_dir(self._pg_config)
+            base = self._resolve_live_base_dir()
             if not base:
                 return None
             return Path(base) / "j" / "pending_live_buffer"
@@ -500,7 +603,7 @@ class LiveBuffer:
 
     def _live_accepted_dir(self):
         try:
-            base = _resolve_data_dir(self._pg_config)
+            base = self._resolve_live_base_dir()
             if not base:
                 return None
             return Path(base) / "j" / "accepted_live_buffer"
@@ -797,6 +900,8 @@ class LiveBuffer:
                 _ident = _identity_key(_host, _sid, _mid)
                 with self._pending_jobs_lock:
                     self._pending_jobs.discard(job_id)
+                    self._queued_jobs.discard(job_id)
+                    self._backoff_schedule.pop(job_id, None)
                     self._pending_identities.pop(_ident, None)
                     _jset = self._pending_identity_jobs.get(_ident)
                     if _jset is not None:
@@ -808,6 +913,204 @@ class LiveBuffer:
         except Exception:
             pass
 
+    def _schedule_backoff(self, item, *, error_class: str) -> dict[str, Any] | None:
+        """Schedule or advance bounded exponential backoff for a failed item in memory."""
+        if getattr(self, '_fenced', False) or getattr(self, '_closed', False):
+            return None
+        try:
+            job_id = self._live_job_id(item)
+        except Exception:
+            return None
+        _host = str(item[8]).strip() if len(item) > 8 and item[8] else ""
+        _sid = str(item[0]) if len(item) > 0 else ""
+        _mid = str(item[1]) if len(item) > 1 else ""
+        _attr = _normalize_attribution(item[11]) if len(item) > 11 else ("", "", "")
+        _ident = _identity_key(_host, _sid, _mid)
+
+        now_mono = time.monotonic()
+        base = max(0.0, float(getattr(self, "_redrive_base_backoff_sec", LIVE_REDRIVE_BASE_BACKOFF_SEC)))
+        cap = max(base, float(getattr(self, "_redrive_max_backoff_sec", LIVE_REDRIVE_MAX_BACKOFF_SEC)))
+        jitter_ratio = max(0.0, float(getattr(self, "_redrive_jitter_ratio", LIVE_REDRIVE_JITTER_RATIO)))
+
+        with self._pending_jobs_lock:
+            self._pending_jobs.add(job_id)
+            self._pending_identities.setdefault(_ident, _attr)
+            self._pending_identity_jobs.setdefault(_ident, set()).add(job_id)
+            self._queued_jobs.discard(job_id)
+            prev = self._backoff_schedule.get(job_id)
+            attempts = (int(prev["attempts"]) + 1) if prev is not None else 1
+            raw_delay = min(cap, base * (2 ** min(attempts - 1, 20)))
+            if jitter_ratio > 0.0 and raw_delay > 0.0:
+                delay = min(cap, max(0.0, raw_delay * (1.0 + random.uniform(-jitter_ratio, jitter_ratio))))
+            else:
+                delay = raw_delay
+            entry = {
+                "attempts": attempts,
+                "next_retry_mono": now_mono + delay,
+                "last_error_class": str(error_class or "UnknownError"),
+                "item": item,
+                "queued": False,
+            }
+            self._backoff_schedule[job_id] = entry
+            return dict(entry)
+
+    def _next_backoff_wait_s(self) -> float:
+        """Return bounded poll timeout for _run based on the earliest due backoff entry."""
+        now_mono = time.monotonic()
+        wait_s = LIVE_REDRIVE_POLL_SEC
+        with self._pending_jobs_lock:
+            for entry in self._backoff_schedule.values():
+                if entry.get("queued"):
+                    continue
+                rem = float(entry["next_retry_mono"]) - now_mono
+                if rem <= 0.0:
+                    return 0.01
+                if rem < wait_s:
+                    wait_s = rem
+        return max(0.01, min(LIVE_REDRIVE_POLL_SEC, wait_s))
+
+    def _drain_due_backoff_items(self) -> int:
+        """Re-enqueue backoff entries whose next_retry_mono has elapsed."""
+        if getattr(self, '_fenced', False) or getattr(self, '_closed', False) or self._stop.is_set():
+            return 0
+        now_mono = time.monotonic()
+        due: list[tuple[str, Any]] = []
+        with self._pending_jobs_lock:
+            for job_id, entry in self._backoff_schedule.items():
+                if entry.get("queued"):
+                    continue
+                if now_mono >= float(entry["next_retry_mono"]):
+                    entry["queued"] = True
+                    self._queued_jobs.add(job_id)
+                    due.append((job_id, entry["item"]))
+        enqueued = 0
+        for job_id, item in due:
+            if getattr(self, '_fenced', False) or getattr(self, '_closed', False) or self._stop.is_set():
+                with self._pending_jobs_lock:
+                    entry = self._backoff_schedule.get(job_id)
+                    if entry is not None:
+                        entry["queued"] = False
+                    self._queued_jobs.discard(job_id)
+                break
+            try:
+                self._q.put(item)
+                enqueued += 1
+            except Exception:
+                with self._pending_jobs_lock:
+                    entry = self._backoff_schedule.get(job_id)
+                    if entry is not None:
+                        entry["queued"] = False
+                    self._queued_jobs.discard(job_id)
+        return enqueued
+
+    def _load_pending_marker(self, path: Path) -> tuple[str, tuple, tuple[str, str, str], tuple[str, str, str], tuple[str, Any] | None]:
+        """Parse an immutable pending marker JSON file into canonical tuple + metadata."""
+        data = json.loads(path.read_text(encoding="utf-8"))
+        session_id = data.get("session_id", "")
+        msg_id = data.get("msg_id", "")
+        content = data.get("content", "")
+        role = data.get("role", "")
+        turn_id = data.get("turn_id", "")
+        ts_raw = data.get("timestamp")
+        ts = None
+        if ts_raw:
+            try:
+                from . import _parse_msg_timestamp
+                ts = _parse_msg_timestamp(ts_raw)
+            except Exception:
+                ts = None
+        tc = data.get("tool_calls")
+        tr = data.get("tool_results")
+        host = str(data.get("host") or "")
+        host_turn = str(data.get("host_turn") or "")
+        session_source = str(data.get("session_source") or "").strip()
+        attribution = _normalize_attribution(data.get("attribution"))
+        item = (session_id, msg_id, content, role, turn_id, ts, tc, tr,
+                host, host_turn, session_source, attribution)
+        rid = data.get("job_id") or self._live_job_id(item)
+        ident_key = _identity_key(host, session_id, msg_id)
+        promo_info: tuple[str, Any] | None = None
+        promo_eid = str(data.get("promoted_event_id") or "").strip()
+        if promo_eid and str(msg_id).startswith("fb:assistant|") and not promo_eid.startswith("fb:"):
+            promo_ts_raw = data.get("promoted_timestamp")
+            promo_ts = None
+            if promo_ts_raw:
+                try:
+                    from . import _parse_msg_timestamp
+                    promo_ts = _parse_msg_timestamp(promo_ts_raw)
+                except Exception:
+                    promo_ts = promo_ts_raw
+            promo_info = (promo_eid, promo_ts)
+        return rid, item, ident_key, attribution, promo_info
+
+    def _reconcile_pending_disk_markers(self) -> int:
+        """Scan j/pending_live_buffer/*.json and re-enqueue markers not tracked in memory."""
+        if getattr(self, '_fenced', False) or getattr(self, '_closed', False) or self._stop.is_set():
+            return 0
+        if not getattr(self, "_started_in_test_mode", False) and _test_mode_requested():
+            return 0
+        try:
+            dirp = self._live_pending_dir()
+            if dirp is None or not dirp.exists():
+                return 0
+            with self._inflight_lock:
+                inflight_snapshot = list(self._inflight) if isinstance(self._inflight, list) else []
+            inflight_job_ids: set[str] = set()
+            for it in inflight_snapshot:
+                try:
+                    inflight_job_ids.add(self._live_job_id(it))
+                except Exception:
+                    pass
+            reconciled = 0
+            with os.scandir(dirp) as entries:
+                marker_paths = sorted(
+                    Path(e.path)
+                    for e in entries
+                    if e.name.endswith(".json") and e.is_file(follow_symlinks=False)
+                )
+            for p in marker_paths:
+                if getattr(self, '_fenced', False) or getattr(self, '_closed', False) or self._stop.is_set():
+                    break
+                stem_id = p.stem
+                with self._pending_jobs_lock:
+                    if (
+                        stem_id in self._queued_jobs
+                        or stem_id in self._backoff_schedule
+                        or stem_id in inflight_job_ids
+                    ):
+                        continue
+                try:
+                    rid, item, ident_key, attribution, promo_info = self._load_pending_marker(p)
+                except Exception as e:
+                    logger.warning("LiveBuffer reconcile skip %s: %s", p.name, _safe_err(e)[:80])
+                    continue
+                with self._pending_jobs_lock:
+                    if (
+                        rid in self._queued_jobs
+                        or rid in self._backoff_schedule
+                        or rid in inflight_job_ids
+                    ):
+                        continue
+                    self._pending_jobs.add(rid)
+                    self._queued_jobs.add(rid)
+                    self._pending_identities[ident_key] = attribution
+                    self._pending_identity_jobs.setdefault(ident_key, set()).add(rid)
+                    if promo_info is not None:
+                        promo_eid, promo_ts = promo_info
+                        self._promoted_event_ids[ident_key] = (promo_eid, promo_ts)
+                        self._pending_identities[
+                            _identity_key(ident_key[0], ident_key[1], promo_eid)
+                        ] = attribution
+                try:
+                    self._q.put(item)
+                    reconciled += 1
+                except Exception:
+                    with self._pending_jobs_lock:
+                        self._queued_jobs.discard(rid)
+            return reconciled
+        except Exception:
+            return 0
+
     def _recover_live_pending(self):
         try:
             dirp = self._live_pending_dir()
@@ -817,64 +1120,23 @@ class LiveBuffer:
             recovered = 0
             for p in files:
                 try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    session_id = data.get("session_id", "")
-                    msg_id = data.get("msg_id", "")
-                    content = data.get("content", "")
-                    role = data.get("role", "")
-                    turn_id = data.get("turn_id", "")
-                    ts_raw = data.get("timestamp")
-                    ts = None
-                    if ts_raw:
-                        try:
-                            from . import _parse_msg_timestamp
-                            ts = _parse_msg_timestamp(ts_raw)
-                        except Exception:
-                            ts = None
-                    tc = data.get("tool_calls")
-                    tr = data.get("tool_results")
-                    # F2: restore the host carried in the durable payload so
-                    # the replayed item keeps its canonical identity (the
-                    # 9-tuple slot 8).  Pre-F2 payloads have no host key and
-                    # recover as "" (legacy namespace), as before.
-                    host = str(data.get("host") or "")
-                    # P0-A: restore host-turn provenance (10th slot). Payloads
-                    # written before P0-A have no key and recover as "" (unknown),
-                    # exactly as before.
-                    host_turn = str(data.get("host_turn") or "")
-                    session_source = str(data.get("session_source") or "").strip()
-                    attribution = _normalize_attribution(data.get("attribution"))
-                    item = (session_id, msg_id, content, role, turn_id, ts, tc, tr,
-                            host, host_turn, session_source, attribution)
+                    rid, item, ident_key, attribution, promo_info = self._load_pending_marker(p)
                     # 2026-09-07 (C): register the recovered job into the
                     # in-process pending set so the same LiveBuffer
                     # instance does not double-enqueue it.  The durable
                     # marker on disk is the cross-process guard; the
                     # in-memory set is the same-process dedupe.
                     try:
-                        rid = data.get("job_id") or self._live_job_id(item)
-                        ident_key = _identity_key(host, session_id, msg_id)
-                        promo_eid = str(data.get("promoted_event_id") or "").strip()
-                        promo_ts_raw = data.get("promoted_timestamp")
-                        promo_ts = None
-                        if promo_ts_raw:
-                            try:
-                                from . import _parse_msg_timestamp
-                                promo_ts = _parse_msg_timestamp(promo_ts_raw)
-                            except Exception:
-                                promo_ts = promo_ts_raw
                         with self._pending_jobs_lock:
                             self._pending_jobs.add(rid)
+                            self._queued_jobs.add(rid)
                             self._pending_identities[ident_key] = attribution
                             self._pending_identity_jobs.setdefault(ident_key, set()).add(rid)
-                            if (
-                                promo_eid
-                                and str(msg_id).startswith("fb:assistant|")
-                                and not promo_eid.startswith("fb:")
-                            ):
+                            if promo_info is not None:
+                                promo_eid, promo_ts = promo_info
                                 self._promoted_event_ids[ident_key] = (promo_eid, promo_ts)
                                 self._pending_identities[
-                                    _identity_key(host, session_id, promo_eid)
+                                    _identity_key(ident_key[0], ident_key[1], promo_eid)
                                 ] = attribution
                     except Exception:
                         pass
@@ -885,20 +1147,27 @@ class LiveBuffer:
                     logger.warning("LiveBuffer recover skip %s: %s", p.name, _safe_err(e)[:80])
             # ensure writer is running to drain recovered items (RC6: new generation must auto flush after unblock)
             if recovered > 0:
-                with self._lock:
-                    if not getattr(self, '_closed', False) and not getattr(self, '_fenced', False) and getattr(self, '_accepting', True):
-                        if self._writer is None or not self._writer.is_alive():
-                            self._start_writer()
+                self._ensure_writer_running()
         except Exception:
             pass
 
     def _run(self):
-        # durability + fence aware loop with stop signal and timeout get
+        # durability + fence aware loop with stop signal, bounded backoff wake, and disk reconcile
         deadline = time.time() + self._flush_sec
+        reconcile_interval = max(
+            0.05, float(getattr(self, "_redrive_reconcile_sec", LIVE_REDRIVE_RECONCILE_SEC))
+        )
+        next_reconcile_mono = time.monotonic() + reconcile_interval
         while not self._stop.is_set() and not getattr(self, '_fenced', False) and not getattr(self, '_closed', False):
             try:
+                self._drain_due_backoff_items()
+                now_mono = time.monotonic()
+                if now_mono >= next_reconcile_mono:
+                    self._reconcile_pending_disk_markers()
+                    next_reconcile_mono = time.monotonic() + reconcile_interval
+                wait_s = self._next_backoff_wait_s()
                 try:
-                    item = self._q.get(timeout=0.2)
+                    item = self._q.get(timeout=wait_s)
                 except queue.Empty:
                     if time.time() >= deadline:
                         # periodic flush (no items) -- only if not fenced
@@ -918,6 +1187,12 @@ class LiveBuffer:
                             self._inflight = list(batch)
                     except queue.Empty:
                         break
+                with self._pending_jobs_lock:
+                    for it in batch:
+                        try:
+                            self._queued_jobs.discard(self._live_job_id(it))
+                        except Exception:
+                            pass
                 # fence check before flush: if fenced after dequeue, put back and exit
                 if getattr(self, '_fenced', False) or getattr(self, '_closed', False):
                     # put batch back to queue (preserve) and exit loop
@@ -1111,8 +1386,10 @@ class LiveBuffer:
                     continue
                 sessions.setdefault(sid, []).append(item)
 
-            from .config import _resolve_data_dir
-            base = _resolve_data_dir(self._pg_config) / "j" / "_lost"
+            resolved_base = self._resolve_live_base_dir()
+            if resolved_base is None:
+                return
+            base = resolved_base / "j" / "_lost"
             base.mkdir(parents=True, exist_ok=True)
 
             for sid, session_items in sessions.items():
@@ -1127,7 +1404,8 @@ class LiveBuffer:
                         msg_id = it[1] if len(it) > 1 else "?"
                         content = it[2] if len(it) > 2 else ""
                         role = it[3] if len(it) > 3 else ""
-                        if not content:
+                        from .assistant_delivery import BOUNDARY_KINDS, kind_from_role
+                        if not content and kind_from_role(role) not in BOUNDARY_KINDS:
                             continue
                         # 与旧 turns.md 一致的 raw 格式: role + content, msg_id 写在 header 上
                         f.write(f"\n## {role or 'unknown'} ({msg_id}) {ts}\n")
@@ -1150,7 +1428,10 @@ class LiveBuffer:
             # P0 fix: PG 断连时尝试重连，而非静默丢弃
             if not self._try_reconnect():
                 self._last_flush_ts = time.time()
-                # 仍写不了 PG → 写 j/ 文件兜底（fallback）
+                # 仍写不了 PG → 调度退避重驱并写 j/ 文件兜底（fallback）
+                for _it in (items or []):
+                    if isinstance(_it, (tuple, list)) and len(_it) >= 2:
+                        self._schedule_backoff(_it, error_class="PgUnavailable")
                 self._write_fallback(items or [])
                 return
         if not items:
@@ -1173,7 +1454,8 @@ class LiveBuffer:
             ts_value = item[5] if len(item) > 5 else None
             tool_calls = item[6] if len(item) > 6 else None
             tool_results = item[7] if len(item) > 7 else None
-            if not content:
+            from .assistant_delivery import BOUNDARY_KINDS, kind_from_role
+            if not content and kind_from_role(role) not in BOUNDARY_KINDS:
                 # content empty -> ack to avoid leak (nothing to insert)
                 try:
                     self._ack_live_item(item)
@@ -1312,6 +1594,8 @@ class LiveBuffer:
                             with self._pending_jobs_lock:
                                 _jid = self._live_job_id(item)
                                 self._pending_jobs.discard(_jid)
+                                self._queued_jobs.discard(_jid)
+                                self._backoff_schedule.pop(_jid, None)
                                 self._pending_identities.pop(ident, None)
                                 self._promoted_event_ids.pop(ident, None)
                                 _jset = self._pending_identity_jobs.get(ident)
@@ -1348,10 +1632,18 @@ class LiveBuffer:
                     # if fenced during retry, stop
                     if getattr(self, '_fenced', False) or getattr(self, '_closed', False):
                         break
+                    if _is_pg_connection_error(_e):
+                        self._try_reconnect()
                     if _attempt < 3:
                         time.sleep(0.2)
                     else:
-                        logger.warning("LiveBuffer flush insert 失败 (重试3次后放弃): %s", str(_e)[:200])
+                        entry = self._schedule_backoff(item, error_class=type(_e).__name__)
+                        logger.warning(
+                            "LiveBuffer flush insert 失败 (重试3次后进入退避重驱, attempts=%s, error_class=%s): %s",
+                            entry["attempts"] if entry else "?",
+                            type(_e).__name__,
+                            str(_e)[:200],
+                        )
         # ack only successful PG inserts; failed/blocked retain marker for recovery
         for it in acked_items:
             try:

@@ -10,6 +10,134 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
+DEFAULT_LIVE_PENDING_DEGRADED_AGE_S = 120.0
+
+
+def _coerce_positive_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not (num > 0.0) or num == float("inf"):
+        return None
+    return num
+
+
+def _resolve_live_pending_degraded_age_s(config: Any) -> float:
+    """Resolve the degraded age threshold (seconds) for pending_live_buffer markers."""
+    if config is not None:
+        if isinstance(config, Mapping):
+            ingest_cfg = config.get("ingest")
+            if isinstance(ingest_cfg, Mapping):
+                lb_cfg = ingest_cfg.get("live_buffer")
+                if isinstance(lb_cfg, Mapping):
+                    val = _coerce_positive_float(lb_cfg.get("pending_degraded_age_s"))
+                    if val is not None:
+                        return val
+            health_cfg = config.get("health")
+            if isinstance(health_cfg, Mapping):
+                val = _coerce_positive_float(health_cfg.get("live_pending_degraded_age_s"))
+                if val is not None:
+                    return val
+            val = _coerce_positive_float(config.get("live_pending_degraded_age_s"))
+            if val is not None:
+                return val
+        else:
+            ingest_obj = getattr(config, "ingest", None)
+            if ingest_obj is not None:
+                val = _coerce_positive_float(
+                    getattr(ingest_obj, "live_buffer_pending_degraded_age_s", None)
+                )
+                if val is not None:
+                    return val
+            if hasattr(config, "get"):
+                try:
+                    ingest_cfg = config.get("ingest")
+                    if isinstance(ingest_cfg, Mapping):
+                        lb_cfg = ingest_cfg.get("live_buffer")
+                        if isinstance(lb_cfg, Mapping):
+                            val = _coerce_positive_float(lb_cfg.get("pending_degraded_age_s"))
+                            if val is not None:
+                                return val
+                    health_cfg = config.get("health")
+                    if isinstance(health_cfg, Mapping):
+                        val = _coerce_positive_float(health_cfg.get("live_pending_degraded_age_s"))
+                        if val is not None:
+                            return val
+                    val = _coerce_positive_float(config.get("live_pending_degraded_age_s"))
+                    if val is not None:
+                        return val
+                except Exception:
+                    pass
+    return DEFAULT_LIVE_PENDING_DEGRADED_AGE_S
+
+
+def collect_live_pending_health(
+    base_path: Path | None,
+    *,
+    config: Any = None,
+    degraded_age_s: float | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Read-only health summary for ``j/pending_live_buffer/`` without any DB access.
+
+    Scans ``j/pending_live_buffer/`` in a single ``os.scandir`` pass to compute:
+      * ``pending_live_markers``: number of ``*.json`` marker files (or ``None`` if unavailable)
+      * ``oldest_pending_live_age_s``: age in seconds of the oldest marker (0.0 when empty, ``None`` if unavailable)
+      * ``degraded_age_threshold_s``: configured threshold in seconds
+      * ``degraded``: ``True`` when at least one pending marker is at or older than the threshold
+    """
+    threshold_s = _coerce_positive_float(degraded_age_s)
+    if threshold_s is None:
+        threshold_s = _resolve_live_pending_degraded_age_s(config)
+
+    if base_path is None:
+        return {
+            "pending_live_markers": None,
+            "oldest_pending_live_age_s": None,
+            "degraded_age_threshold_s": threshold_s,
+            "degraded": False,
+        }
+
+    live_dir = Path(base_path) / "j" / "pending_live_buffer"
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    count = 0
+    oldest_mtime: float | None = None
+    try:
+        with os.scandir(live_dir) as entries:
+            for entry in entries:
+                if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
+                    count += 1
+                    mt = entry.stat(follow_symlinks=False).st_mtime
+                    if oldest_mtime is None or mt < oldest_mtime:
+                        oldest_mtime = mt
+    except FileNotFoundError:
+        return {
+            "pending_live_markers": 0,
+            "oldest_pending_live_age_s": 0.0,
+            "degraded_age_threshold_s": threshold_s,
+            "degraded": False,
+        }
+    except OSError:
+        return {
+            "pending_live_markers": None,
+            "oldest_pending_live_age_s": None,
+            "degraded_age_threshold_s": threshold_s,
+            "degraded": False,
+        }
+
+    oldest_age_s = 0.0 if oldest_mtime is None else round(max(0.0, ref_now - oldest_mtime), 2)
+    degraded = bool(count > 0 and oldest_age_s >= threshold_s)
+    return {
+        "pending_live_markers": count,
+        "oldest_pending_live_age_s": oldest_age_s,
+        "degraded_age_threshold_s": threshold_s,
+        "degraded": degraded,
+    }
+
+
 def _marker_count(directory: Path | None) -> int | None:
     if directory is None:
         return None

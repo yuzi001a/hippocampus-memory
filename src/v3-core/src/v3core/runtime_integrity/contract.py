@@ -39,10 +39,11 @@ def approved_from_wheel(
     *,
     tag: str | None = None,
     source: str = "official_release",
+    scope: str = SCOPE_CRITICAL,
 ) -> ApprovedArtifact:
     """Compute the approved identity from a wheel file (no network needed)."""
     p = Path(wheel_path)
-    fp, n = fingerprint_wheel(p, "v3core", scope=SCOPE_CRITICAL)
+    fp, n = fingerprint_wheel(p, "v3core", scope=scope)
     return ApprovedArtifact(
         source=source,
         wheel_path=str(p),
@@ -51,7 +52,7 @@ def approved_from_wheel(
         tag=tag,
         content_fingerprint=fp,
         capabilities=capabilities_from_wheel(p, "v3core"),
-        notes=[f"critical fingerprint over {n} files"] if fp else ["wheel has no v3core package"],
+        notes=[f"{scope} fingerprint over {n} files"] if fp else ["wheel has no v3core package"],
     )
 
 
@@ -128,10 +129,12 @@ def _build_process_info(proc, *, role: str, degraded: list[str]) -> ProcessInfo 
             info = proc.as_dict(attrs=["pid", "ppid", "name", "cmdline", "create_time", "exe"])
         cmd = " ".join(info.get("cmdline") or [])
         env: dict = {}
+        env_readable = True
         cwd = None
         try:
             env = proc.environ()
         except Exception:
+            env_readable = False
             degraded.append(f"pid {info['pid']}: environment unreadable")
         try:
             cwd = proc.cwd()
@@ -151,6 +154,7 @@ def _build_process_info(proc, *, role: str, degraded: list[str]) -> ProcessInfo 
             path_present=bool(path_val),
             path_entry_count=(path_val.count(os.pathsep) + 1) if path_val else 0,
             started_at=dt.datetime.fromtimestamp(info["create_time"]).strftime("%Y-%m-%d %H:%M:%S") if info.get("create_time") else None,
+            env_readable=env_readable,
         )
     except Exception:
         return None
@@ -352,6 +356,13 @@ def build_report(
     discovered_parent_map: dict[int, int] = {}
     for proc in procs:
         seen_pids.add(proc.pid)
+        if not getattr(proc, "env_readable", True):
+            probed.append(ProcessResolution(
+                process=proc, resolution=None,
+                verdict=VERDICT_PROCESS_UNVERIFIED, severity=SEVERITY_WARN,
+                notes=["process environment unreadable; cannot verify PYTHONPATH"],
+            ))
+            continue
         py = _probe_python_for(proc)
         if py is None:
             probed.append(ProcessResolution(
@@ -360,7 +371,10 @@ def build_report(
                 notes=["no usable python executable recorded for this process"],
             ))
             continue
-        res = probe_environment(py, pythonpath=proc.pythonpath, cwd=proc.cwd, timeout=probe_timeout)
+        probe_kwargs: dict = {"pythonpath": proc.pythonpath, "cwd": proc.cwd, "timeout": probe_timeout}
+        if scope != SCOPE_CRITICAL:
+            probe_kwargs["scope"] = scope
+        res = probe_environment(py, **probe_kwargs)
         if live_discovery and res.v3core_file is not None:
             _augment_copies_for_resolution(copies, res, approved=approved, scope=scope)
         verdict, severity, notes, details = verdict_for_process(
@@ -388,12 +402,23 @@ def build_report(
             )
             for cproc in child_procs:
                 seen_pids.add(cproc.pid)
-                cres = probe_environment(
-                    cproc.executable,
-                    pythonpath=cproc.pythonpath,
-                    cwd=cproc.cwd,
-                    timeout=probe_timeout,
-                )
+                if not getattr(cproc, "env_readable", True):
+                    probed.append(ProcessResolution(
+                        process=cproc,
+                        resolution=None,
+                        verdict=VERDICT_PROCESS_UNVERIFIED,
+                        severity=SEVERITY_WARN,
+                        notes=["process environment unreadable; cannot verify PYTHONPATH"],
+                    ))
+                    continue
+                c_probe_kwargs: dict = {
+                    "pythonpath": cproc.pythonpath,
+                    "cwd": cproc.cwd,
+                    "timeout": probe_timeout,
+                }
+                if scope != SCOPE_CRITICAL:
+                    c_probe_kwargs["scope"] = scope
+                cres = probe_environment(cproc.executable, **c_probe_kwargs)
                 if cres.v3core_file is None:
                     continue
                 _augment_copies_for_resolution(copies, cres, approved=approved, scope=scope)
@@ -459,7 +484,7 @@ def build_report(
         # upgraded but the process has not been restarted yet). A host in
         # that state must not read as a clean PASS.
         per_proc_worst = worst_severity([pr.severity for pr in process_resolutions])
-        if per_proc_worst == SEVERITY_WARN:
+        if per_proc_worst == SEVERITY_WARN or degraded:
             severity = SEVERITY_WARN
     else:
         verdict, severity = VERDICT_PROCESS_UNVERIFIED, SEVERITY_WARN
