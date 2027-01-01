@@ -46,10 +46,11 @@ def _dispatch_tool(core, name: str, args: dict) -> str:
             from .memory_scope import ScopeEnforcementError, enforce_read_scope
 
             _cfg = getattr(core, "config", None) or getattr(core, "_config", None)
-            _sid = str(args.get("session_id") or getattr(core, "_active_session_id", "") or "").strip()
+            _active_sid = str(getattr(core, "_active_session_id", "") or "").strip()
             resolved = enforce_read_scope(
                 _cfg,
-                session_id=_sid,
+                session_id=str(args.get("session_id") or "").strip(),
+                active_session_id=_active_sid,
                 project_id=str(args.get("project_id") or ""),
                 agent_id=str(args.get("agent_id") or ""),
                 include_scopes=args.get("include_scopes"),

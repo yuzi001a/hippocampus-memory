@@ -779,14 +779,13 @@ def handle_memory_target(args: dict, **kw) -> str:
         from ..memory_scope import ScopeEnforcementError, enforce_read_scope
 
         core = kw.get("core")
-        sid = str(
-            args.get("session_id")
-            or (getattr(core, "_active_session_id", "") if core is not None else "")
-            or ""
+        active_sid = str(
+            (getattr(core, "_active_session_id", "") if core is not None else "") or ""
         ).strip()
         resolved_scope = enforce_read_scope(
             cfg,
-            session_id=sid,
+            session_id=str(args.get("session_id") or "").strip(),
+            active_session_id=active_sid,
             project_id=str(args.get("project_id") or ""),
             agent_id=str(args.get("agent_id") or ""),
             include_scopes=args.get("include_scopes"),

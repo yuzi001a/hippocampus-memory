@@ -623,7 +623,8 @@ class V3HermesProvider(MemoryProvider):
                 _cfg = getattr(core, "config", None) or getattr(core, "_config", None)
                 resolved = enforce_read_scope(
                     _cfg,
-                    session_id=cur_sid or str(args.get("session_id") or "").strip(),
+                    session_id=str(args.get("session_id") or "").strip(),
+                    active_session_id=str(cur_sid or "").strip(),
                     project_id=str(args.get("project_id") or ""),
                     agent_id=str(args.get("agent_id") or ""),
                     include_scopes=args.get("include_scopes"),

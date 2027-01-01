@@ -288,6 +288,7 @@ def enforce_read_scope(
     cfg: Any,
     *,
     session_id: str = "",
+    active_session_id: str = "",
     project_id: str = "",
     agent_id: str = "",
     include_scopes: Any = None,
@@ -302,7 +303,10 @@ def enforce_read_scope(
     trusted profile. Unscoped profiles keep working normally when no boundary
     is configured.
     """
-    configured = ReadContext.from_config(cfg, session_id=session_id)
+    req_sid = str(session_id or "").strip()
+    trusted_sid = str(active_session_id or "").strip()
+    eff_sid = trusted_sid or req_sid
+    configured = ReadContext.from_config(cfg, session_id=eff_sid)
     profile_scoped = bool(configured.project_id or configured.agent_id)
     req_project = str(project_id or "").strip()
     req_agent = str(agent_id or "").strip()
@@ -321,8 +325,10 @@ def enforce_read_scope(
         normalized_inc = tuple(include_scopes)
 
     if profile_scoped:
-        if (req_project and req_project != configured.project_id) or (
-            req_agent and req_agent != configured.agent_id
+        if (
+            (req_project and req_project != configured.project_id)
+            or (req_agent and req_agent != configured.agent_id)
+            or (trusted_sid and req_sid and req_sid != trusted_sid)
         ):
             raise ScopeEnforcementError(
                 "scope conflicts with the bridge profile",

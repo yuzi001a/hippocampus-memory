@@ -298,15 +298,14 @@ def handle_v3_get_message_context(args: dict, **kw) -> str:
             core = V3Core(effective_config=cfg, pg_pool=pool)
         if cfg is None:
             cfg = getattr(core, "config", None) or getattr(core, "_config", None)
-        sid = str(
-            args.get("session_id")
-            or (getattr(core, "_active_session_id", "") if core is not None else "")
-            or ""
+        active_sid = str(
+            (getattr(core, "_active_session_id", "") if core is not None else "") or ""
         ).strip()
         try:
             resolved = enforce_read_scope(
                 cfg,
-                session_id=sid,
+                session_id=str(args.get("session_id") or "").strip(),
+                active_session_id=active_sid,
                 project_id=str(args.get("project_id") or ""),
                 agent_id=str(args.get("agent_id") or ""),
                 include_scopes=args.get("include_scopes"),

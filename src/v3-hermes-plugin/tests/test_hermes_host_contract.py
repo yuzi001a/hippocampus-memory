@@ -1658,6 +1658,14 @@ def test_hermes_handle_tool_call_guards_message_context_and_moc_tools(monkeypatc
     assert msg_calls[0][1].agent_id == "hermes-1"
     assert msg_calls[0][1].session_id == "s-hermes"
 
+    # Spoofed session_id conflicting with active provider session fails closed
+    res_spoof_sid = _json.loads(
+        provider.handle_tool_call("v3_get_message_context", {"source_id": "qa_1", "session_id": "s-other"})
+    )
+    assert res_spoof_sid["success"] is False
+    assert res_spoof_sid["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+    assert len(msg_calls) == 1
+
 
 
 

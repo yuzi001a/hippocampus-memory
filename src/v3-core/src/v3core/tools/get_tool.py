@@ -102,14 +102,13 @@ def _resolve_hm_read_context(args: dict, cfg, core=None):
     from ._scope import current_scope
 
     eff_cfg = cfg if cfg is not None else current_scope()
-    sid = str(
-        (args or {}).get("session_id")
-        or (getattr(core, "_active_session_id", "") if core is not None else "")
-        or ""
+    active_sid = str(
+        (getattr(core, "_active_session_id", "") if core is not None else "") or ""
     ).strip()
     return enforce_read_scope(
         eff_cfg,
-        session_id=sid,
+        session_id=str((args or {}).get("session_id") or "").strip(),
+        active_session_id=active_sid,
         project_id=str((args or {}).get("project_id") or ""),
         agent_id=str((args or {}).get("agent_id") or ""),
         include_scopes=(args or {}).get("include_scopes"),

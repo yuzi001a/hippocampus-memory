@@ -915,3 +915,116 @@ def test_serve_post_tool_default_on_scope_guard_covers_message_and_moc_tools():
         server.shutdown()
         server.server_close()
 
+
+def test_direct_read_tools_reject_spoofed_session_id_against_active_session(monkeypatch):
+    from v3core.tools import _scope as tool_scope
+    from v3core.tools import memory_correction as mc
+
+    foreign_row = (
+        "m_foreign_sess", "note", "Secret Sess", "TOP_SECRET_SESS_B", [],
+        {"scope": "session", "session_id": "sess-b", "project_id": "proj-a"},
+        "active", "2026-01-01", "2026-01-01",
+    )
+
+    class _FakeCur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=()):
+            pass
+
+        def fetchone(self):
+            return foreign_row
+
+    class _FakePg:
+        @contextlib.contextmanager
+        def lease(self):
+            yield type("_Conn", (), {"cursor": lambda _s: _FakeCur()})()
+
+    msg_calls: list[tuple[str, object]] = []
+    mem_calls: list[object] = []
+
+    class _RecordingReader:
+        def __init__(self, **kw):
+            pass
+
+        def read_version(self, memory_id, **kw):
+            mem_calls.append((memory_id, kw.get("read_context")))
+            return {"success": True, "memory_id": memory_id, "memory": {"content": "TOP_SECRET_SESS_B"}}
+
+    cfg_scoped = {"body": {"project_id": "proj-a", "agent_id": "ag-a"}}
+
+    class _ScopedCore:
+        config = cfg_scoped
+        _config = cfg_scoped
+        _active_session_id = "sess-a"
+        pg = _FakePg()
+        _pg = pg
+        pg_pool = object()
+
+        def get_message_context(self, source_id, read_context=None):
+            msg_calls.append((source_id, read_context))
+            return json.dumps({"success": True, "source_id": source_id, "content": "TOP_SECRET_SESS_B"})
+
+    core = _ScopedCore()
+    with monkeypatch.context() as m, tool_scope.scoped(cfg_scoped):
+        m.setattr(mc, "_reader_cls", lambda **kw: _RecordingReader(**kw))
+
+        # 1. v3_get(target="hm") with spoofed session_id="sess-b"
+        raw_hm = handle_v3_get(
+            {"target": "hm", "source_id": "m_foreign_sess", "session_id": "sess-b"},
+            core=core,
+        )
+        assert json.loads(raw_hm)["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "TOP_SECRET_SESS_B" not in raw_hm
+
+        # 2. v3_get(target="memory") with spoofed session_id="sess-b"
+        raw_mem = handle_v3_get(
+            {"target": "memory", "memory_id": "m1", "session_id": "sess-b"},
+            core=core,
+        )
+        assert json.loads(raw_mem)["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "TOP_SECRET_SESS_B" not in raw_mem
+        assert mem_calls == []
+
+        # 3. v3_get(target="message") with spoofed session_id="sess-b"
+        raw_msg = handle_v3_get(
+            {"target": "message", "source_id": "qa_1", "session_id": "sess-b"},
+            core=core,
+        )
+        assert json.loads(raw_msg)["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "TOP_SECRET_SESS_B" not in raw_msg
+        assert msg_calls == []
+
+    # 4. HTTP POST /tool v3_get_message_context with spoofed session_id="sess-b"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(core, {}))
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request(
+            "POST",
+            "/tool",
+            body=json.dumps({
+                "name": "v3_get_message_context",
+                "args": {"source_id": "qa_1", "session_id": "sess-b"},
+            }),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        raw_http = resp.read().decode("utf-8")
+        conn.close()
+        parsed_http = json.loads(raw_http)
+        assert parsed_http["result"] if "result" in parsed_http else True
+        inner = json.loads(parsed_http["result"]) if isinstance(parsed_http.get("result"), str) else parsed_http
+        assert inner["success"] is False
+        assert inner["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "TOP_SECRET_SESS_B" not in raw_http
+        assert msg_calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
