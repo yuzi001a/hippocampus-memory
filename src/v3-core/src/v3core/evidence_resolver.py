@@ -170,7 +170,7 @@ def classify_explicit_scope(
         return _missing_scope("legacy_correction_missing_scope")
     return ScopeAttribution(
         status=SCOPE_LEGACY_UNSCOPED,
-        scope="global",
+        scope="",
         project_id="",
         agent_id="",
         host=str(prov.get("host") or prov.get("writer_host") or "").strip(),
@@ -913,9 +913,7 @@ def _resolve_explicit_memories(
             validity = "active"
 
         source_bad = source_status in (SOURCE_AMBIGUOUS, SOURCE_IDENTITY_CONFLICT)
-        scoped_ok = (
-            scope_attr.status in (SCOPE_VERIFIED, SCOPE_LEGACY_UNSCOPED)
-        ) and not source_bad
+        scoped_ok = (scope_attr.status == SCOPE_VERIFIED) and not source_bad
         egress_ok = scoped_ok and scope_attr.scope == "global"
         out[mid] = ResolvedEvidence(
             artifact_kind="explicit_memory",
