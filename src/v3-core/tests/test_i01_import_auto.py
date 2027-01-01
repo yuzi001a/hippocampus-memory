@@ -379,9 +379,9 @@ def test_cli_import_auto_exit_codes(monkeypatch, tmp_path, capsys):
     from v3core import distribution_cli as dcli
 
     M = _auto()
-    pool = FakePool()
-    monkeypatch.setattr(dcli, "_build_import_pool", lambda: (pool, None))
     prof = tmp_path / "prof"
+    monkeypatch.setattr(dcli, "_resolve_import_target", lambda explicit: (object(), prof))
+    monkeypatch.setattr(dcli, "_build_import_pool", lambda _cfg: (FakePool(), None))
 
     try:
         # ok -> exit 0
@@ -422,9 +422,9 @@ def test_cli_single_source_import_exit_codes(monkeypatch, tmp_path, capsys):
     from v3core.importers import ImportStats
 
     M = _auto()
-    pool = FakePool()
-    monkeypatch.setattr(dcli, "_build_import_pool", lambda: (pool, None))
     prof = tmp_path / "prof_single"
+    monkeypatch.setattr(dcli, "_resolve_import_target", lambda explicit: (object(), prof))
+    monkeypatch.setattr(dcli, "_build_import_pool", lambda _cfg: (FakePool(), None))
 
     try:
         # ok -> exit 0

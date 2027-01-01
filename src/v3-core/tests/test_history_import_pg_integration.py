@@ -140,9 +140,9 @@ def _readback_counts() -> tuple[int, dict[str, int], int, int]:
 def test_pg_import_auto_writes_readback_and_idempotency(monkeypatch, tmp_path, capsys):
     """First run inserts 21 raw + 9 QA on PG16; SQL readback matches; second run inserts 0 with exit 0."""
     _cleanup_fixture_rows()
-    pool = _make_pool()
-    monkeypatch.setattr(dcli, "_build_import_pool", lambda: (pool, None))
     profile_dir = tmp_path / "prof"
+    monkeypatch.setattr(dcli, "_resolve_import_target", lambda explicit: (object(), profile_dir))
+    monkeypatch.setattr(dcli, "_build_import_pool", lambda _cfg: (_make_pool(), None))
     argv = [
         "import",
         "auto",
@@ -199,19 +199,15 @@ def test_pg_import_auto_writes_readback_and_idempotency(monkeypatch, tmp_path, c
         assert qa_total2 == 9
     finally:
         importers.install_pool(None)
-        try:
-            pool.shutdown(timeout=2.0)
-        except Exception:
-            pass
         _cleanup_fixture_rows()
 
 
 def test_pg_import_write_failure_exits_nonzero(monkeypatch, tmp_path, capsys):
     """Real PG16 write failure (read-only session) surfaces errors and exits with code 1."""
     _cleanup_fixture_rows()
-    pool = _make_pool(read_only=True)
-    monkeypatch.setattr(dcli, "_build_import_pool", lambda: (pool, None))
     profile_dir = tmp_path / "prof_fail"
+    monkeypatch.setattr(dcli, "_resolve_import_target", lambda explicit: (object(), profile_dir))
+    monkeypatch.setattr(dcli, "_build_import_pool", lambda _cfg: (_make_pool(read_only=True), None))
     try:
         # 1) import auto (human output)
         rc_auto = dcli.main([
@@ -258,19 +254,15 @@ def test_pg_import_write_failure_exits_nonzero(monkeypatch, tmp_path, capsys):
         assert payload["stats"]["errors"], payload
     finally:
         importers.install_pool(None)
-        try:
-            pool.shutdown(timeout=2.0)
-        except Exception:
-            pass
         _cleanup_fixture_rows()
 
 
 def test_pg_single_source_import_and_idempotency(monkeypatch, tmp_path, capsys):
     """Single-source `import hermes` writes 9 rows on PG16 and exits 0 on both runs."""
     _cleanup_fixture_rows()
-    pool = _make_pool()
-    monkeypatch.setattr(dcli, "_build_import_pool", lambda: (pool, None))
     profile_dir = tmp_path / "prof_single"
+    monkeypatch.setattr(dcli, "_resolve_import_target", lambda explicit: (object(), profile_dir))
+    monkeypatch.setattr(dcli, "_build_import_pool", lambda _cfg: (_make_pool(), None))
     argv = [
         "import",
         "hermes",
@@ -296,8 +288,4 @@ def test_pg_single_source_import_and_idempotency(monkeypatch, tmp_path, capsys):
         assert p2["stats"]["errors"] == [], p2
     finally:
         importers.install_pool(None)
-        try:
-            pool.shutdown(timeout=2.0)
-        except Exception:
-            pass
         _cleanup_fixture_rows()
