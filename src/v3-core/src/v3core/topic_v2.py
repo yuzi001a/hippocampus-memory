@@ -1828,13 +1828,15 @@ class TopicConsolidatorV2:
             resolved_actor = qa["actor"]
         elif isinstance(self.actor, ReadContext):
             resolved_actor = self.actor
-        else:
+        elif utt_scope.project_id or utt_scope.agent_id or utt_scope.session_id:
             resolved_actor = ReadContext(
                 agent_id=utt_scope.agent_id,
                 project_id=utt_scope.project_id,
                 session_id=utt_scope.session_id,
                 host=utt_scope.host,
             )
+        else:
+            resolved_actor = None
 
         return utt_scope, resolved_target_scope, resolved_actor
 
