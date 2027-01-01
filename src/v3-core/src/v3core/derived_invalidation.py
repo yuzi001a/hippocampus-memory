@@ -1121,6 +1121,7 @@ def propagate_archive_by_correction_id(
         )
 
     explicit_mid = memory_id.strip() if isinstance(memory_id, str) else ""
+    from .reliability.redaction import sanitize_text
     reader = _canonical.ActiveMemoryReader(*_canonical._lease_slots(pg))
 
     if explicit_mid:
@@ -1138,7 +1139,7 @@ def propagate_archive_by_correction_id(
                 status=_classify_db_error(exc), success=False, correction_id=cid,
                 source_memory_id=explicit_mid,
                 derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-                error=f"读取 {explicit_mid} 失败: {exc!r}",
+                error=f"读取 {explicit_mid} 失败: {sanitize_text(f'{type(exc).__name__}: {exc}', max_len=160)}",
             )
         if record is None:
             return _receipt(
@@ -1168,7 +1169,7 @@ def propagate_archive_by_correction_id(
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-            error=f"读取 {_INVALIDATION_TABLE} 失败: {exc!r}",
+            error=f"读取 {_INVALIDATION_TABLE} 失败: {sanitize_text(f'{type(exc).__name__}: {exc}', max_len=160)}",
         )
 
     for cand_mid in sidecar_mids:
@@ -1181,7 +1182,7 @@ def propagate_archive_by_correction_id(
                 status=_classify_db_error(exc), success=False, correction_id=cid,
                 source_memory_id=cand_mid,
                 derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-                error=f"读取 {cand_mid} 失败: {exc!r}",
+                error=f"读取 {cand_mid} 失败: {sanitize_text(f'{type(exc).__name__}: {exc}', max_len=160)}",
             )
         if record is not None and record.get("status") == "archived":
             return propagate_archive(
@@ -1198,7 +1199,7 @@ def propagate_archive_by_correction_id(
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-            error=f"读取 {_EXPLICIT_MEMORIES_TABLE} 失败: {exc!r}",
+            error=f"读取 {_EXPLICIT_MEMORIES_TABLE} 失败: {sanitize_text(f'{type(exc).__name__}: {exc}', max_len=160)}",
         )
 
     if resolved_mid:
@@ -1209,7 +1210,7 @@ def propagate_archive_by_correction_id(
                 status=_classify_db_error(exc), success=False, correction_id=cid,
                 source_memory_id=resolved_mid,
                 derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-                error=f"读取 {resolved_mid} 失败: {exc!r}",
+                error=f"读取 {resolved_mid} 失败: {sanitize_text(f'{type(exc).__name__}: {exc}', max_len=160)}",
             )
         if record is not None and record.get("status") == "archived":
             return propagate_archive(
