@@ -4697,140 +4697,140 @@ def _recall_pool_impl(
     _bg_vec_executor = None
     _bg_vec_future = None
     _bg_vec_reservation = None
-    if (
-        not scoped
-        and q_emb
-        and pg is not None
-        and _pg_pool is not None
-        and (include_message_vector or include_effective or include_yin or include_notes)
-    ):
-        _bg_owner = _pg_pool
-        while isinstance(_bg_owner, DeadlinePoolView):
-            _bg_owner = getattr(_bg_owner, "_pool", None)
-        if _bg_owner is not None and hasattr(_bg_owner, "try_reserve_workers"):
-            try:
-                _bg_sig = inspect.signature(_bg_owner.try_reserve_workers)
-                _bg_has_co = (
-                    "current_outer" in _bg_sig.parameters
-                    or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in _bg_sig.parameters.values())
-                )
-            except (TypeError, ValueError):
-                _bg_has_co = False
-            _bg_vec_reservation = (
-                _bg_owner.try_reserve_workers(desired=2, minimum=2, current_outer=outer_admitted)
-                if _bg_has_co
-                else _bg_owner.try_reserve_workers(desired=2, minimum=2)
-            )
-            if _bg_vec_reservation.granted >= 2:
-                def _run_bg_vector_and_yin_notes() -> dict[str, Any]:
-                    out: dict[str, Any] = {
-                        "msg_hits": [],
-                        "eff_hits": [],
-                        "yin_hits": [],
-                        "obs_hits": [],
-                        "obs_drops": [],
-                        "obs_sup_degraded": False,
-                        "yin_notes_ms": 0.0,
-                        "errors": [],
-                        "msg_warn": "",
-                    }
-                    _vec_lim = max(rerank_top_n or 0, limit * 3)
-                    if include_message_vector:
-                        if deadline is not None:
-                            deadline.check(context="message vector path")
-                        try:
-                            out["msg_hits"] = list(pg.search(q_emb, kind="message", limit=_vec_lim) or [])
-                        except PrefetchDeadlineExceeded:
-                            raise
-                        except Exception as _me:
-                            out["errors"].append(("vector", _me))
-                            out["msg_warn"] = _safe_err(_me)[:200]
-                    if include_effective:
-                        if deadline is not None:
-                            deadline.check(context="effective path")
-                        try:
-                            out["eff_hits"] = list(pg.search_effective(q_emb, limit=_vec_lim) or [])
-                        except (ValueError, PrefetchDeadlineExceeded):
-                            raise
-                        except Exception as _ee:
-                            out["errors"].append(("vector", _ee))
-                    if include_yin or include_notes:
-                        _t_bg_yn0 = time.perf_counter()
-                        try:
-                            if deadline is not None:
-                                deadline.check(context="yin and notes path")
-                            with _lease_pg_connection(pg) as _yn_conn:
-                                if _yn_conn:
-                                    if include_yin:
-                                        try:
-                                            from .yin_pool import search_yin
-                                            out["yin_hits"] = list(
-                                                search_yin(q_emb, keyword=query[:60], pg=_yn_conn, limit=max(limit, 3)) or []
-                                            )
-                                        except (ValueError, PrefetchDeadlineExceeded):
-                                            raise
-                                        except Exception as _ye:
-                                            try:
-                                                _yn_conn.rollback()
-                                            except Exception:
-                                                pass
-                                            out["errors"].append(("vector", _ye))
-                                    if include_notes:
-                                        if deadline is not None:
-                                            deadline.check(context="observation notes path")
-                                        try:
-                                            _emb_s = "[" + ",".join(str(x) for x in q_emb) + "]"
-                                            _obs_lim = max(limit, 3)
-                                            with _yn_conn.cursor() as _ncur:
-                                                _obs_parent_rows = _execute_observation_notes_query(
-                                                    _ncur, _emb_s, _obs_lim
-                                                )
-                                                _obs_child_rows = _fetch_observation_child_candidates(_ncur, _emb_s, limit)
-                                                from .derived_suppression import (
-                                                    DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
-                                                    read_suppression_cursor as _m03_read_sup_cur,
-                                                    table_installed as _m03_inv_table_installed,
-                                                )
-                                                if _m03_inv_table_installed(_ncur):
-                                                    _obs_sup = _m03_read_sup_cur(_ncur, _M03_KIND_OBS_NOTE)
-                                                    if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
-                                                        out["obs_sup_degraded"] = True
-                                                    if _obs_sup.ids:
-                                                        _kept_p = []
-                                                        for _pr in _obs_parent_rows:
-                                                            if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
-                                                                out["obs_drops"].append(f"note:{_pr[1]}")
-                                                                continue
-                                                            _kept_p.append(_pr)
-                                                        _obs_parent_rows = _kept_p
-                                                        _kept_c = []
-                                                        for _cr in _obs_child_rows:
-                                                            if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
-                                                                out["obs_drops"].append(f"note:{_cr[1]}")
-                                                                continue
-                                                            _kept_c.append(_cr)
-                                                        _obs_child_rows = _kept_c
-                                            out["obs_hits"] = _merge_observation_note_hits(
-                                                _obs_parent_rows, _obs_child_rows, limit=limit
-                                            )
-                                        except PrefetchDeadlineExceeded:
-                                            raise
-                                        except Exception as _ne:
-                                            out["errors"].append(("vector", _ne))
-                        finally:
-                            out["yin_notes_ms"] = round((time.perf_counter() - _t_bg_yn0) * 1000.0, 2)
-                    return out
-
-                _bg_vec_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v3-vec")
-                _bg_vec_future = _bg_vec_executor.submit(
-                    contextvars.copy_context().run, _run_bg_vector_and_yin_notes
-                )
-            else:
-                _bg_vec_reservation.token.close()
-                _bg_vec_reservation = None
-
     _bg_vec_result = None
     try:
+        if (
+            not scoped
+            and q_emb
+            and pg is not None
+            and _pg_pool is not None
+            and (include_message_vector or include_effective or include_yin or include_notes)
+        ):
+            _bg_owner = _pg_pool
+            while isinstance(_bg_owner, DeadlinePoolView):
+                _bg_owner = getattr(_bg_owner, "_pool", None)
+            if _bg_owner is not None and hasattr(_bg_owner, "try_reserve_workers"):
+                try:
+                    _bg_sig = inspect.signature(_bg_owner.try_reserve_workers)
+                    _bg_has_co = (
+                        "current_outer" in _bg_sig.parameters
+                        or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in _bg_sig.parameters.values())
+                    )
+                except (TypeError, ValueError):
+                    _bg_has_co = False
+                _bg_vec_reservation = (
+                    _bg_owner.try_reserve_workers(desired=2, minimum=2, current_outer=outer_admitted)
+                    if _bg_has_co
+                    else _bg_owner.try_reserve_workers(desired=2, minimum=2)
+                )
+                if _bg_vec_reservation.granted >= 2:
+                    def _run_bg_vector_and_yin_notes() -> dict[str, Any]:
+                        out: dict[str, Any] = {
+                            "msg_hits": [],
+                            "eff_hits": [],
+                            "yin_hits": [],
+                            "obs_hits": [],
+                            "obs_drops": [],
+                            "obs_sup_degraded": False,
+                            "yin_notes_ms": 0.0,
+                            "errors": [],
+                            "msg_warn": "",
+                        }
+                        _vec_lim = max(rerank_top_n or 0, limit * 3)
+                        if include_message_vector:
+                            if deadline is not None:
+                                deadline.check(context="message vector path")
+                            try:
+                                out["msg_hits"] = list(pg.search(q_emb, kind="message", limit=_vec_lim) or [])
+                            except PrefetchDeadlineExceeded:
+                                raise
+                            except Exception as _me:
+                                out["errors"].append(("vector", _me))
+                                out["msg_warn"] = _safe_err(_me)[:200]
+                        if include_effective:
+                            if deadline is not None:
+                                deadline.check(context="effective path")
+                            try:
+                                out["eff_hits"] = list(pg.search_effective(q_emb, limit=_vec_lim) or [])
+                            except (ValueError, PrefetchDeadlineExceeded):
+                                raise
+                            except Exception as _ee:
+                                out["errors"].append(("vector", _ee))
+                        if include_yin or include_notes:
+                            _t_bg_yn0 = time.perf_counter()
+                            try:
+                                if deadline is not None:
+                                    deadline.check(context="yin and notes path")
+                                with _lease_pg_connection(pg) as _yn_conn:
+                                    if _yn_conn:
+                                        if include_yin:
+                                            try:
+                                                from .yin_pool import search_yin
+                                                out["yin_hits"] = list(
+                                                    search_yin(q_emb, keyword=query[:60], pg=_yn_conn, limit=max(limit, 3)) or []
+                                                )
+                                            except (ValueError, PrefetchDeadlineExceeded):
+                                                raise
+                                            except Exception as _ye:
+                                                try:
+                                                    _yn_conn.rollback()
+                                                except Exception:
+                                                    pass
+                                                out["errors"].append(("vector", _ye))
+                                        if include_notes:
+                                            if deadline is not None:
+                                                deadline.check(context="observation notes path")
+                                            try:
+                                                _emb_s = "[" + ",".join(str(x) for x in q_emb) + "]"
+                                                _obs_lim = max(limit, 3)
+                                                with _yn_conn.cursor() as _ncur:
+                                                    _obs_parent_rows = _execute_observation_notes_query(
+                                                        _ncur, _emb_s, _obs_lim
+                                                    )
+                                                    _obs_child_rows = _fetch_observation_child_candidates(_ncur, _emb_s, limit)
+                                                    from .derived_suppression import (
+                                                        DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
+                                                        read_suppression_cursor as _m03_read_sup_cur,
+                                                        table_installed as _m03_inv_table_installed,
+                                                    )
+                                                    if _m03_inv_table_installed(_ncur):
+                                                        _obs_sup = _m03_read_sup_cur(_ncur, _M03_KIND_OBS_NOTE)
+                                                        if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
+                                                            out["obs_sup_degraded"] = True
+                                                        if _obs_sup.ids:
+                                                            _kept_p = []
+                                                            for _pr in _obs_parent_rows:
+                                                                if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
+                                                                    out["obs_drops"].append(f"note:{_pr[1]}")
+                                                                    continue
+                                                                _kept_p.append(_pr)
+                                                            _obs_parent_rows = _kept_p
+                                                            _kept_c = []
+                                                            for _cr in _obs_child_rows:
+                                                                if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
+                                                                    out["obs_drops"].append(f"note:{_cr[1]}")
+                                                                    continue
+                                                                _kept_c.append(_cr)
+                                                            _obs_child_rows = _kept_c
+                                                out["obs_hits"] = _merge_observation_note_hits(
+                                                    _obs_parent_rows, _obs_child_rows, limit=limit
+                                                )
+                                            except PrefetchDeadlineExceeded:
+                                                raise
+                                            except Exception as _ne:
+                                                out["errors"].append(("vector", _ne))
+                            finally:
+                                out["yin_notes_ms"] = round((time.perf_counter() - _t_bg_yn0) * 1000.0, 2)
+                        return out
+
+                    _bg_vec_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v3-vec")
+                    _bg_vec_future = _bg_vec_executor.submit(
+                        contextvars.copy_context().run, _run_bg_vector_and_yin_notes
+                    )
+                else:
+                    _bg_vec_reservation.token.close()
+                    _bg_vec_reservation = None
+
         if include_card_vector:
             if deadline is not None:
                 deadline.check(context="topic vector path")
@@ -5389,10 +5389,12 @@ def _recall_pool_impl(
                         pass
                     logger.debug("effective recall failed: %s", _safe_err(e)[:100])
     finally:
-        if _bg_vec_executor is not None:
-            _bg_vec_executor.shutdown(wait=True)
-        if _bg_vec_reservation is not None:
-            _bg_vec_reservation.token.close()
+        try:
+            if _bg_vec_executor is not None:
+                _bg_vec_executor.shutdown(wait=True)
+        finally:
+            if _bg_vec_reservation is not None:
+                _bg_vec_reservation.token.close()
 
     # Topic recall path (5th RRF path) — 层次化主题召回, 权重最高
     if _timings is not None:

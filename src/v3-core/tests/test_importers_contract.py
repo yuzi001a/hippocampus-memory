@@ -608,6 +608,11 @@ def test_end_to_end_idempotency_on_real_pg(importer_module):
         second = importer_module.import_source(
             source="hermes", root=HERMES_FIX, out=out2, dry_run=False,
         )
+        assert first.errors == [], f"first run recorded errors: {first.errors}"
+        assert first.raw_messages > 0, (
+            f"first run must insert > 0 raw rows; got first={first.raw_messages}"
+        )
+        assert second.errors == [], f"second run recorded errors: {second.errors}"
         assert second.raw_messages == 0, (
             "re-run must import 0 new rows; "
             f"first={first.raw_messages} second={second.raw_messages}"
@@ -617,6 +622,31 @@ def test_end_to_end_idempotency_on_real_pg(importer_module):
             pool.shutdown(timeout=2.0)
         except Exception:
             pass
+
+
+def test_raw_and_qa_sql_templates_have_no_bare_percent_tokens(importer_module):
+    """Offline guard: every SQL template must bind cleanly with psycopg2 `%s` rules."""
+    import re
+    from v3core.importers import qa_pairing
+
+    templates = [
+        ("_RAW_DEDUPE_SQL_F2", importer_module._RAW_DEDUPE_SQL_F2, 19),
+        ("_RAW_DEDUPE_SQL", importer_module._RAW_DEDUPE_SQL, 11),
+        ("_RAW_DEDUPE_SQL_NO_TS", importer_module._RAW_DEDUPE_SQL_NO_TS, 7),
+        ("_QA_INSERT_SQL", qa_pairing._QA_INSERT_SQL, 10),
+    ]
+    for name, sql, expected_arity in templates:
+        # Strip escaped %% and valid %s tokens; no stray % may remain (even in comments).
+        stripped = sql.replace("%%", "").replace("%s", "")
+        assert "%" not in stripped, f"{name} contains unescaped bare '%' token: {stripped!r}"
+        placeholders = re.findall(r"(?<!%)%s", sql)
+        assert len(placeholders) == expected_arity, (
+            f"{name} expected {expected_arity} %s placeholders, found {len(placeholders)}"
+        )
+        # Python `%` formatting mirrors psycopg2 positional scanning and would raise
+        # IndexError / TypeError / ValueError on stray `%` tokens.
+        formatted = sql % tuple(f"v{i}" for i in range(expected_arity))
+        assert "v0" in formatted
 
 
 def test_no_live_pg_sql_assertion_replaces_idempotency_proof(

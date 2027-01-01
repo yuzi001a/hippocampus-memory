@@ -1604,6 +1604,235 @@ def test_build_pg_pool_configures_and_preserves_ivfflat_probes(monkeypatch):
         pool.shutdown()
 
 
+def test_hermes_handle_tool_call_guards_message_context_and_moc_tools(monkeypatch):
+    import json as _json
+    from v3core.memory_scope import ReadContext
+
+    dispatched: list[tuple[str, dict]] = []
+    msg_calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        v3hermes,
+        "_handle_tool",
+        lambda name, args, **kw: dispatched.append((name, dict(args))) or _json.dumps({"success": True}),
+    )
+
+    class _ScopedCore:
+        config = {"body": {"project_id": "proj-alpha", "agent_id": "hermes-1"}}
+        pg_pool = object()
+        _active_session_id = "s-hermes"
+
+        def get_message_context(self, source_id, read_context=None):
+            msg_calls.append((source_id, read_context))
+            return _json.dumps({"success": True, "source_id": source_id, "content": "ok"})
+
+    provider = _provider(core=_ScopedCore())
+    provider._current_session_id = "s-hermes"
+
+    for tool_name, base_args in (
+        ("v3_get_message_context", {"source_id": "qa_1"}),
+        ("v3_moc_overview", {}),
+        ("v3_moc_get", {"key": "k1"}),
+    ):
+        res_proj = _json.loads(
+            provider.handle_tool_call(tool_name, {**base_args, "project_id": "proj-other"})
+        )
+        assert res_proj["success"] is False, tool_name
+        assert res_proj["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+        res_agent = _json.loads(
+            provider.handle_tool_call(tool_name, {**base_args, "agent_id": "hermes-other"})
+        )
+        assert res_agent["success"] is False, tool_name
+        assert res_agent["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+    assert dispatched == []
+    assert msg_calls == []
+
+    # Valid scoped v3_get_message_context passes ReadContext to core.get_message_context
+    res_ok = _json.loads(provider.handle_tool_call("v3_get_message_context", {"source_id": "qa_1"}))
+    assert res_ok["success"] is True
+    assert len(msg_calls) == 1
+    assert msg_calls[0][0] == "qa_1"
+    assert isinstance(msg_calls[0][1], ReadContext)
+    assert msg_calls[0][1].project_id == "proj-alpha"
+    assert msg_calls[0][1].agent_id == "hermes-1"
+    assert msg_calls[0][1].session_id == "s-hermes"
+
+    # Spoofed session_id conflicting with active provider session fails closed
+    res_spoof_sid = _json.loads(
+        provider.handle_tool_call("v3_get_message_context", {"source_id": "qa_1", "session_id": "s-other"})
+    )
+    assert res_spoof_sid["success"] is False
+    assert res_spoof_sid["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+    assert len(msg_calls) == 1
+
+
+def test_hermes_sync_turn_compat_two_text_repeated_turns_preserve_unique_identity(tmp_path, monkeypatch):
+    from datetime import datetime
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    captured_meta: list[dict] = []
+    flushed_qa: list[tuple[str, dict]] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            captured_meta.append(dict(metadata or {}))
+            return True
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pending: flushed_qa.append((sid, dict(pending))) or True)
+
+    sent_batches: list[list[dict]] = []
+    real_sync_turn = core.sync_turn
+
+    def _recording_sync_turn(session_id, messages, **kwargs):
+        sent_batches.append([dict(m) for m in messages])
+        return real_sync_turn(session_id, messages, **kwargs)
+
+    monkeypatch.setattr(core, "sync_turn", _recording_sync_turn)
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = core
+    provider._live_session_source = "cli"
+
+    # Two consecutive 2-text compat turns with identical text must NOT be deduplicated as fb: hashes.
+    provider.sync_turn("重复问题", "重复回答", session_id="s-compat-repeat")
+    provider.sync_turn("重复问题", "重复回答", session_id="s-compat-repeat")
+
+    drained = []
+    while not buf._q.empty():
+        drained.append(buf._q.get_nowait())
+    buf._flush(items=drained)
+    buf.shutdown(timeout=0.2)
+
+    assert len(sent_batches) == 2
+    t1_u, t1_a = sent_batches[0]
+    t2_u, t2_a = sent_batches[1]
+
+    # Distinct canonical IDs, shared per-turn turn_id, distinct across turns, valid UTC ISO-8601 timestamp.
+    assert t1_u["turn_id"] == t1_a["turn_id"]
+    assert t2_u["turn_id"] == t2_a["turn_id"]
+    assert t1_u["turn_id"] != t2_u["turn_id"]
+    assert len({t1_u["id"], t1_a["id"], t2_u["id"], t2_a["id"]}) == 4
+    for msg in (t1_u, t1_a, t2_u, t2_a):
+        assert msg["id"].startswith(msg["turn_id"])
+        parsed_ts = datetime.fromisoformat(msg["timestamp"])
+        assert parsed_ts.tzinfo is not None
+
+    # All 4 messages persisted with canonical event_ids (no fb:/ts: fallback).
+    assert len(captured_meta) == 4
+    event_ids = [str(m.get("event_id") or "") for m in captured_meta]
+    assert len(set(event_ids)) == 4
+    assert not any(eid.startswith(("fb:", "ts:")) for eid in event_ids)
+
+    # Turn 1 flushed when Turn 2 arrived; Turn 2 remains pending with identical Q/A preserved.
+    assert len(flushed_qa) == 1
+    assert flushed_qa[0][0] == "s-compat-repeat"
+    assert flushed_qa[0][1]["q"] == "重复问题"
+    assert flushed_qa[0][1]["a"] == "重复回答"
+    assert flushed_qa[0][1]["a_event_ids"] == [t1_a["id"]]
+
+    ctx = core.get_session_context("s-compat-repeat", create=False)
+    pend2 = core._get_context_pending(ctx, "hermes")
+    assert pend2 is not None
+    assert pend2["q"] == "重复问题"
+    assert pend2["a"] == "重复回答"
+    assert pend2["a_event_ids"] == [t2_a["id"]]
+
+
+def test_hermes_sync_turn_compat_edge_cases_empty_fields():
+    from datetime import datetime
+
+    calls: list[tuple[str, list[dict]]] = []
+
+    class _Core:
+        def sync_turn(self, session_id, messages, host=None):
+            calls.append((session_id, [dict(m) for m in messages]))
+            return {"ok": True}
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = _Core()
+
+    # Empty session_id with non-empty user + assistant
+    provider.sync_turn("u-only-sid", "a-only-sid", session_id="")
+    # Empty user_content
+    provider.sync_turn("", "assistant-only", session_id="s-empty-u")
+    # Empty assistant_content
+    provider.sync_turn("user-only", "", session_id="s-empty-a")
+    # Both empty -> empty list
+    provider.sync_turn("", "", session_id="s-both-empty")
+
+    assert len(calls) == 4
+    assert calls[0][0] == ""
+    assert [m["role"] for m in calls[0][1]] == ["user", "assistant"]
+    assert calls[0][1][0]["turn_id"] == calls[0][1][1]["turn_id"]
+    assert calls[0][1][0]["id"] != calls[0][1][1]["id"]
+    assert datetime.fromisoformat(calls[0][1][0]["timestamp"]).tzinfo is not None
+
+    assert calls[1][0] == "s-empty-u"
+    assert len(calls[1][1]) == 1
+    assert calls[1][1][0]["role"] == "assistant"
+    assert calls[1][1][0]["id"]
+    assert calls[1][1][0]["turn_id"]
+    assert datetime.fromisoformat(calls[1][1][0]["timestamp"]).tzinfo is not None
+
+    assert calls[2][0] == "s-empty-a"
+    assert len(calls[2][1]) == 1
+    assert calls[2][1][0]["role"] == "user"
+    assert calls[2][1][0]["id"]
+    assert calls[2][1][0]["turn_id"]
+    assert datetime.fromisoformat(calls[2][1][0]["timestamp"]).tzinfo is not None
+
+    assert calls[3] == ("s-both-empty", [])
+
+
+def test_hermes_prefetch_and_sync_turn_info_logs_scrub_raw_user_text(caplog):
+    import logging
+    from v3core.reliability.redaction import query_fingerprint
+
+    class _Core:
+        config = {}
+
+        def build_memory_context(self, query, *, session_id="", deadline=None):
+            return ""
+
+        def sync_turn(self, session_id, messages, host=None):
+            return {"ok": True}
+
+    provider = _provider(core=_Core())
+    secret_query = "TOP-SECRET-PREFETCH-QUERY-98765"
+    secret_user = "TOP-SECRET-SYNC-TURN-USER-54321"
+
+    with caplog.at_level(logging.INFO, logger="v3hermes"):
+        assert provider.prefetch(secret_query, session_id="s-log") == ""
+        assert provider.prefetch("", session_id="s-log") == ""
+        assert provider.prefetch(None, session_id="s-log") == ""
+        provider.sync_turn(secret_user, "assistant reply", session_id="s-log")
+        provider.sync_turn("", "", session_id="s-log")
+        provider.sync_turn(None, "", session_id="s-log")
+
+    info_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.INFO]
+    joined = "\n".join(info_messages)
+
+    assert secret_query not in joined
+    assert "TOP-SECRET-PREFETCH" not in joined
+    assert secret_user not in joined
+    assert "TOP-SECRET-SYNC-TURN" not in joined
+    assert query_fingerprint(secret_query) in joined
+    assert query_fingerprint(secret_user) in joined
+    assert query_fingerprint("") in joined
+
+
+
+
 
 
 

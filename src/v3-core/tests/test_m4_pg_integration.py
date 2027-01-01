@@ -67,6 +67,13 @@ def _cleanup(conn) -> None:
         cur.execute("DELETE FROM public.session_checkpoints WHERE session_id LIKE %s", (_PREFIX + "%",))
         cur.execute("DELETE FROM public.qa_pairs WHERE session_id LIKE %s", (_PREFIX + "%",))
         cur.execute("DELETE FROM public.conversation_stream WHERE session_id LIKE %s", (_PREFIX + "%",))
+        cur.execute("SELECT to_regclass('public.derived_memory_invalidations')")
+        if cur.fetchone()[0]:
+            cur.execute(
+                "DELETE FROM public.derived_memory_invalidations "
+                "WHERE invalidation_id LIKE %s OR correction_id LIKE %s OR source_memory_id LIKE %s",
+                (_PREFIX + "%", _PREFIX + "%", _PREFIX + "%"),
+            )
         cur.execute("SELECT to_regclass('public.task_events')")
         if cur.fetchone()[0]:
             cur.execute("DELETE FROM public.task_events WHERE task_id LIKE %s", (_PREFIX + "%",))
@@ -463,6 +470,171 @@ def test_review_pr_a_pg16_unscoped_observer_filter_and_handoff_background():
             assert any(b["source_id"] == _PREFIX + "pra_bg_mem" for b in pkt.relevant_background)
             assert pkt.task_events_status == "empty"
             assert pkt.task_events_degraded is False
+        finally:
+            pool.shutdown()
+            _cleanup(conn)
+
+
+def test_m4_pg16_stale_checkpoint_invalidated_memory_and_superseded_qa(tmp_path):
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _ensure_task_events_ddl(conn)
+        _cleanup(conn)
+        try:
+            proj_a = _PREFIX + "proj_stale_cp"
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=None)
+            mem_id = _PREFIX + "mem_stale_src"
+            r1 = writer.create(
+                category="decision",
+                title="将被更正的旧决策",
+                content="旧端口 5432",
+                memory_id=mem_id,
+                provenance={"scope": "project", "project_id": proj_a, "agent_id": "hermes-1"},
+            )
+            assert r1.success is True
+            r_cor = writer.correct(
+                mem_id,
+                replacement_content="新端口 55432",
+                replacement_title="已更正的新决策",
+                correction_reason="端口变更",
+                authority="user_explicit",
+                actor_agent_id="hermes-1",
+                actor_project_id=proj_a,
+            )
+            assert r_cor["success"] is True
+
+            # Insert a QA row and mark it superseded in public.derived_memory_invalidations
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO public.qa_pairs (session_id, question, answer, source_id, scope, project_id) "
+                    "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                    (
+                        _PREFIX + "sess_stale_qa",
+                        "旧端口是多少？",
+                        "旧端口 5432",
+                        f"qa_sync/hermes/{_PREFIX}sess_stale_qa/ev1",
+                        "project",
+                        proj_a,
+                    ),
+                )
+                superseded_qa_id = int(cur.fetchone()[0])
+                cur.execute(
+                    "INSERT INTO public.derived_memory_invalidations "
+                    "(invalidation_id, correction_id, canonical_qa_id, derived_kind, derived_id, source_memory_id, state) "
+                    "VALUES (%s, %s, %s, 'topic', %s, %s, 'stale')",
+                    (
+                        _PREFIX + "inv_qa_1",
+                        _PREFIX + "cor_qa_1",
+                        superseded_qa_id,
+                        _PREFIX + "topic_unused",
+                        mem_id,
+                    ),
+                )
+                conn.commit()
+
+            # 1. Checkpoint citing the superseded/archived memory ID must be marked stale
+            sess_mem = _PREFIX + "sess_cp_mem"
+            save_checkpoint(
+                SessionCheckpoint(
+                    checkpoint_id=_PREFIX + "cp_refs_mem",
+                    session_id=sess_mem,
+                    goal="依赖旧记忆的检查点目标",
+                    evidence_refs=[mem_id],
+                    created_at="2026-12-14T12:00:00+00:00",
+                    project_id=proj_a,
+                    scope="project",
+                ),
+                pg=pool,
+                state_dir=tmp_path,
+            )
+            pkt_mem = build_task_handoff_from_store(
+                pool,
+                session_id=sess_mem,
+                read_context=ReadContext(project_id=proj_a),
+                state_dir=tmp_path,
+            )
+            assert pkt_mem.goal == ""
+            assert pkt_mem.superseded_checkpoint_fields
+            assert pkt_mem.superseded_checkpoint_fields[0]["reason"] == "invalidated_artifact_ref"
+            assert f"memory:{mem_id}" in pkt_mem.superseded_checkpoint_fields[0]["refs"]
+
+            # 2. Checkpoint citing the superseded canonical QA ID must be marked stale
+            sess_qa = _PREFIX + "sess_cp_qa"
+            save_checkpoint(
+                SessionCheckpoint(
+                    checkpoint_id=_PREFIX + "cp_refs_qa",
+                    session_id=sess_qa,
+                    goal="依赖旧QA的检查点目标",
+                    evidence_refs=[f"qa_{superseded_qa_id}"],
+                    created_at="2026-12-14T12:05:00+00:00",
+                    project_id=proj_a,
+                    scope="project",
+                ),
+                pg=pool,
+                state_dir=tmp_path,
+            )
+            pkt_qa = build_task_handoff_from_store(
+                pool,
+                session_id=sess_qa,
+                read_context=ReadContext(project_id=proj_a),
+                state_dir=tmp_path,
+            )
+            assert pkt_qa.goal == ""
+            assert pkt_qa.superseded_checkpoint_fields
+            assert pkt_qa.superseded_checkpoint_fields[0]["reason"] == "invalidated_artifact_ref"
+            assert f"qa:{superseded_qa_id}" in pkt_qa.superseded_checkpoint_fields[0]["refs"]
+        finally:
+            pool.shutdown()
+            _cleanup(conn)
+
+
+def test_m4_pg16_scoped_handoff_not_evicted_by_60_other_project_memories():
+    pool = PgPool(connect=lambda: _REAL_CONNECT(_TEST_DSN), max_connections=4, min_connections=1)
+    with _REAL_CONNECT(_TEST_DSN) as conn:
+        _ensure_task_events_ddl(conn)
+        _cleanup(conn)
+        try:
+            proj_a = _PREFIX + "proj_evict_a"
+            proj_b = _PREFIX + "proj_evict_b"
+            mem_a_id = _PREFIX + "mem_proj_a_keep"
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=None)
+
+            r_a = writer.create(
+                category="decision",
+                title="Project A 关键背景记忆",
+                content="Project A 记忆不应被 Project B 挤出前 50 条",
+                memory_id=mem_a_id,
+                provenance={"scope": "project", "project_id": proj_a},
+            )
+            assert r_a.success is True
+
+            # Insert 60 strictly newer explicit memories in Project B
+            with conn.cursor() as cur:
+                for idx in range(60):
+                    cur.execute(
+                        "INSERT INTO public.explicit_memories "
+                        "(memory_id, category, title, content, provenance, status, created_at, updated_at) "
+                        "VALUES (%s, 'fact', %s, %s, %s::jsonb, 'active', "
+                        "        NOW() + make_interval(secs => %s), NOW() + make_interval(secs => %s))",
+                        (
+                            f"{_PREFIX}mem_proj_b_{idx:02d}",
+                            f"Project B update {idx}",
+                            f"Project B newer content {idx}",
+                            json.dumps({"scope": "project", "project_id": proj_b}),
+                            idx + 10,
+                            idx + 10,
+                        ),
+                    )
+                conn.commit()
+
+            pkt = build_task_handoff_from_store(
+                pool,
+                task_id=_PREFIX + "task_evict_check",
+                read_context=ReadContext(project_id=proj_a),
+            )
+            bg_ids = {item["source_id"] for item in pkt.relevant_background}
+            assert mem_a_id in bg_ids
+            assert not any(mid.startswith(f"{_PREFIX}mem_proj_b_") for mid in bg_ids)
         finally:
             pool.shutdown()
             _cleanup(conn)

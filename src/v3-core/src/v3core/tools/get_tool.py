@@ -96,6 +96,25 @@ def _read_parameters(args: dict) -> tuple[str, bool]:
     return mode, include_history
 
 
+def _resolve_hm_read_context(args: dict, cfg, core=None):
+    """Resolve fail-closed ReadContext for hm_get / _canonical_explicit_read."""
+    from ..memory_scope import enforce_read_scope
+    from ._scope import current_scope
+
+    eff_cfg = cfg if cfg is not None else current_scope()
+    active_sid = str(
+        (getattr(core, "_active_session_id", "") if core is not None else "") or ""
+    ).strip()
+    return enforce_read_scope(
+        eff_cfg,
+        session_id=str((args or {}).get("session_id") or "").strip(),
+        active_session_id=active_sid,
+        project_id=str((args or {}).get("project_id") or ""),
+        agent_id=str((args or {}).get("agent_id") or ""),
+        include_scopes=(args or {}).get("include_scopes"),
+    )
+
+
 def _canonical_explicit_read(source_id: str, args: dict, core, kw: dict) -> str:
     """Read an explicit memory through the canonical version-aware reader.
 
@@ -154,6 +173,32 @@ def _canonical_explicit_read(source_id: str, args: dict, core, kw: dict) -> str:
             ensure_ascii=False,
         )
     try:
+        from ..memory_scope import ScopeEnforcementError
+
+        resolved_scope = _resolve_hm_read_context(args, cfg, core=core)
+    except ScopeEnforcementError as exc:
+        return json.dumps(
+            {
+                "success": False,
+                "source_id": source_id,
+                "error_code": exc.error_code,
+                "code": exc.error_code,
+                "error": exc.message,
+            },
+            ensure_ascii=False,
+        )
+    except Exception as e:  # noqa: BLE001
+        return json.dumps(
+            {
+                "success": False,
+                "source_id": source_id,
+                "error_code": SCOPE_UNAVAILABLE,
+                "code": SCOPE_UNAVAILABLE,
+                "error": f"memory version read unavailable: {_safe_err(e)}",
+            },
+            ensure_ascii=False,
+        )
+    try:
         rv_kwargs = {
             "mode": mode,
             "include_history": include_history,
@@ -163,6 +208,8 @@ def _canonical_explicit_read(source_id: str, args: dict, core, kw: dict) -> str:
             "pg": pg,
             "config": cfg,
         }
+        if resolved_scope.read_context is not None:
+            rv_kwargs["read_context"] = resolved_scope.read_context
         if from_ts is not None or to_ts is not None:
             rv_kwargs["from_ts"] = from_ts
             rv_kwargs["to_ts"] = to_ts
@@ -283,8 +330,41 @@ def handle_hm_get(args: dict, **kw) -> str:
                 ensure_ascii=False,
             )
 
+        from ..memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ScopeEnforcementError
+
+        _init_core = kw.get("core")
+        _init_cfg = kw.get("effective_config")
+        if _init_cfg is None and _init_core is not None:
+            _init_cfg = getattr(_init_core, "config", None) or getattr(_init_core, "_config", None)
+        try:
+            _resolved_scope = _resolve_hm_read_context(args, _init_cfg, core=_init_core)
+        except ScopeEnforcementError as exc:
+            return json.dumps(
+                {
+                    "success": False,
+                    "source_id": source_id,
+                    "error_code": exc.error_code,
+                    "code": exc.error_code,
+                    "error": exc.message,
+                },
+                ensure_ascii=False,
+            )
+        _read_ctx = _resolved_scope.read_context
+        _is_scoped = _read_ctx is not None and not getattr(_read_ctx, "unrestricted", False)
+
         # 1. Handbook path (explicit "handbook/" prefix)
         if source_id.startswith("handbook/"):
+            if _is_scoped:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "source_id": source_id,
+                        "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                        "code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                        "error": "handbook entry is outside caller scope",
+                    },
+                    ensure_ascii=False,
+                )
             key = source_id[len("handbook/"):]
             from ..handbook import HandbookManager
             from ._scope import current_scope, handbook_manager
@@ -364,6 +444,26 @@ def handle_hm_get(args: dict, **kw) -> str:
             effective_config=kw.get("effective_config"),
             pg_pool=kw.get("pool") if kw.get("pool") is not None else kw.get("pg_pool"),
         )
+        _eff_cfg = kw.get("effective_config")
+        if _eff_cfg is None:
+            _eff_cfg = getattr(core, "config", None) or getattr(core, "_config", None)
+        try:
+            _resolved_scope = _resolve_hm_read_context(args, _eff_cfg, core=core)
+        except ScopeEnforcementError as exc:
+            return json.dumps(
+                {
+                    "success": False,
+                    "source_id": source_id,
+                    "error_code": exc.error_code,
+                    "code": exc.error_code,
+                    "error": exc.message,
+                },
+                ensure_ascii=False,
+            )
+        _read_ctx = _resolved_scope.read_context
+        _is_scoped = _read_ctx is not None and not getattr(_read_ctx, "unrestricted", False)
+
+        _explicit_record = None
         try:
             pg = getattr(core, "_pg", None)
             if pg is None:
@@ -386,49 +486,82 @@ def handle_hm_get(args: dict, **kw) -> str:
                         )
                         row = cur.fetchone()
                 if row:
-                    record = dict(row) if hasattr(row, "keys") else dict(zip(columns, row))
-                    # An explicit-memory exact hit. Two contracts:
-                    #
-                    #   * a plain read (no history parameters) of an
-                    #     ACTIVE row keeps the existing raw payload. By
-                    #     the canonical invariant an active row has no
-                    #     outgoing corrects edge, so "current" and "raw"
-                    #     are the same version here — the legacy shape
-                    #     (source_id/content/metadata) stays byte-stable.
-                    #   * an ARCHIVED row, or any explicit history
-                    #     request, goes through the canonical reader so
-                    #     a plain source inspection can never answer
-                    #     with a superseded payload.
-                    if _explicit_history_requested(args) or str(
-                        record.get("status", "") or ""
-                    ) != "active":
-                        return _canonical_explicit_read(
-                            source_id, args, core, kw
-                        )
-                    return json.dumps(
-                        {
-                            "success": True,
-                            "source_id": source_id,
-                            "content": record.get("content", ""),
-                            "source": "explicit_memories",
-                            "metadata": {
-                                "title": record.get("title", ""),
-                                "category": record.get("category", ""),
-                                "tags": record.get("tags", []) or [],
-                                "provenance": record.get("provenance", {}) or {},
-                                "status": record.get("status", ""),
-                                "created_at": str(record.get("created_at", "") or ""),
-                                "updated_at": str(record.get("updated_at", "") or ""),
-                            },
-                        },
-                        ensure_ascii=False,
+                    _explicit_record = (
+                        dict(row) if hasattr(row, "keys") else dict(zip(columns, row))
                     )
         except Exception as e:
             logger.debug("explicit memory source read unavailable: %s", _safe_err(e))
 
-        # 3. V3Core path (PG messages -> PG cards -> file fallback)
+        if _explicit_record is not None:
+            record = _explicit_record
+            if _read_ctx is not None:
+                from ..active_memory_store import _row_visible_for_read_context
 
-        raw = core.get_message_context(source_id)
+                if not _row_visible_for_read_context(record, _read_ctx):
+                    return json.dumps(
+                        {
+                            "success": False,
+                            "source_id": source_id,
+                            "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                            "code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                            "error": "memory is outside caller scope",
+                        },
+                        ensure_ascii=False,
+                    )
+            # An explicit-memory exact hit. Two contracts:
+            #
+            #   * a plain read (no history parameters) of an
+            #     ACTIVE row keeps the existing raw payload. By
+            #     the canonical invariant an active row has no
+            #     outgoing corrects edge, so "current" and "raw"
+            #     are the same version here — the legacy shape
+            #     (source_id/content/metadata) stays byte-stable.
+            #   * an ARCHIVED row, or any explicit history
+            #     request, goes through the canonical reader so
+            #     a plain source inspection can never answer
+            #     with a superseded payload.
+            if _explicit_history_requested(args) or str(
+                record.get("status", "") or ""
+            ) != "active":
+                return _canonical_explicit_read(
+                    source_id, args, core, kw
+                )
+            return json.dumps(
+                {
+                    "success": True,
+                    "source_id": source_id,
+                    "content": record.get("content", ""),
+                    "source": "explicit_memories",
+                    "metadata": {
+                        "title": record.get("title", ""),
+                        "category": record.get("category", ""),
+                        "tags": record.get("tags", []) or [],
+                        "provenance": record.get("provenance", {}) or {},
+                        "status": record.get("status", ""),
+                        "created_at": str(record.get("created_at", "") or ""),
+                        "updated_at": str(record.get("updated_at", "") or ""),
+                    },
+                },
+                ensure_ascii=False,
+            )
+
+        # 3. V3Core path (PG messages -> PG cards -> file fallback)
+        if _read_ctx is not None:
+            try:
+                raw = core.get_message_context(source_id, read_context=_read_ctx)
+            except TypeError as exc:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "source_id": source_id,
+                        "error_code": SCOPE_UNAVAILABLE,
+                        "code": SCOPE_UNAVAILABLE,
+                        "error": f"hm read scope unavailable: {_safe_err(exc)}",
+                    },
+                    ensure_ascii=False,
+                )
+        else:
+            raw = core.get_message_context(source_id)
         result = json.loads(raw)
 
         if result.get("success"):
@@ -451,76 +584,78 @@ def handle_hm_get(args: dict, **kw) -> str:
                 ensure_ascii=False,
             )
 
-        # 3. Fallback: try handbook lookup for bare keys
-        from ..handbook import HandbookManager
+        # 3. Fallback: try handbook lookup for bare keys (legacy unscoped only)
+        if not _is_scoped:
+            from ..handbook import HandbookManager
 
-        from ._scope import current_scope, handbook_manager
-        h = handbook_manager(current_scope())
-        entry = h.get(source_id)
-        if entry is not None:
-            return json.dumps(
-                {
-                    "success": True,
-                    "source_id": source_id,
-                    "content": entry.get("content", ""),
-                    "source": "handbook",
-                    "metadata": {
-                        "title": entry.get("title", ""),
-                        "tags": entry.get("tags", []),
-                        "updated_at": entry.get("updated_at", ""),
-                    },
-                },
-                ensure_ascii=False,
-            )
-
-        # 4. Fallback: try reading card file from disk
-        try:
-            from ..card_store import DeepStore
-            from ..config import resolve_config
-            _cfg = kw.get("effective_config")
-            if _cfg is None:
-                # A supplied core already carries its own booted config.
-                _cfg = getattr(core, "config", None)
-            if _cfg is None:
-                if _declared_runtime:
-                    # A runtime was declared but no config can be resolved
-                    # without falling back to the DEFAULT profile, which the
-                    # caller did not declare. Fail closed, same shape as the
-                    # entry guard.
-                    return json.dumps(
-                        {
-                            "success": False,
-                            "source_id": source_id,
-                            "error_code": SCOPE_UNAVAILABLE,
-                            "code": SCOPE_UNAVAILABLE,
-                            "error": "hm read scope unavailable: "
-                            "effective config is missing",
-                        },
-                        ensure_ascii=False,
-                    )
-                _cfg = resolve_config()
-            _store = DeepStore(_cfg)
-            # Try with .md extension first, then without
-            _card = _store.read_card(source_id + ".md")
-            if _card is None:
-                _card = _store.read_card(source_id)
-            if _card is not None:
+            from ._scope import current_scope, handbook_manager
+            h = handbook_manager(current_scope())
+            entry = h.get(source_id)
+            if entry is not None:
                 return json.dumps(
                     {
                         "success": True,
                         "source_id": source_id,
-                        "content": _card.content or "",
-                        "source": "card",
+                        "content": entry.get("content", ""),
+                        "source": "handbook",
                         "metadata": {
-                            "title": _card.title or "",
-                            "tags": _card.tags or [],
-                            "category": _card.category or "",
+                            "title": entry.get("title", ""),
+                            "tags": entry.get("tags", []),
+                            "updated_at": entry.get("updated_at", ""),
                         },
                     },
                     ensure_ascii=False,
                 )
-        except Exception:
-            pass
+
+        # 4. Fallback: try reading card file from disk (legacy unscoped only)
+        if not _is_scoped:
+            try:
+                from ..card_store import DeepStore
+                from ..config import resolve_config
+                _cfg = kw.get("effective_config")
+                if _cfg is None:
+                    # A supplied core already carries its own booted config.
+                    _cfg = getattr(core, "config", None)
+                if _cfg is None:
+                    if _declared_runtime:
+                        # A runtime was declared but no config can be resolved
+                        # without falling back to the DEFAULT profile, which the
+                        # caller did not declare. Fail closed, same shape as the
+                        # entry guard.
+                        return json.dumps(
+                            {
+                                "success": False,
+                                "source_id": source_id,
+                                "error_code": SCOPE_UNAVAILABLE,
+                                "code": SCOPE_UNAVAILABLE,
+                                "error": "hm read scope unavailable: "
+                                "effective config is missing",
+                            },
+                            ensure_ascii=False,
+                        )
+                    _cfg = resolve_config()
+                _store = DeepStore(_cfg)
+                # Try with .md extension first, then without
+                _card = _store.read_card(source_id + ".md")
+                if _card is None:
+                    _card = _store.read_card(source_id)
+                if _card is not None:
+                    return json.dumps(
+                        {
+                            "success": True,
+                            "source_id": source_id,
+                            "content": _card.content or "",
+                            "source": "card",
+                            "metadata": {
+                                "title": _card.title or "",
+                                "tags": _card.tags or [],
+                                "category": _card.category or "",
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+            except Exception:
+                pass
 
         # 5. All sources exhausted
         return json.dumps(

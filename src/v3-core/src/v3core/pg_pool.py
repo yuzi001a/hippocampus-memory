@@ -81,6 +81,13 @@ class _NoopToken:
     def close(self) -> None:
         self._closed = True
 
+    def __enter__(self) -> "_NoopToken":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
+
     def __repr__(self) -> str:
         return "<AdmissionToken rejected=True closed=%r>" % (self._closed,)
 
@@ -1129,10 +1136,11 @@ class PgPool:
     # ── 观测 ──────────────────────────────────────────────────────
 
     def stats(self) -> Dict[str, int]:
-        """返回 total/idle/in_use/closed。
+        """返回 total/idle/in_use/closed/evicted_idle/outer_readers/worker_reserved。
 
         total 是当前存活物理连接数, 恒等于 idle + in_use
-        (创建中的槽位未成形不计入); closed 是累计 close/discard 计数。
+        (创建中的槽位未成形不计入); closed 是累计 close/discard 计数;
+        outer_readers 与 worker_reserved 是当前逻辑 admission 槽位计数。
         """
         with self._cond:
             return {
@@ -1141,6 +1149,8 @@ class PgPool:
                 "in_use": len(self._in_use),
                 "closed": self._closed_count,
                 "evicted_idle": self._evicted_idle_count,
+                "outer_readers": self._outer_readers,
+                "worker_reserved": self._worker_reserved,
             }
 
     # ── 池所有权 admission (P1.3 + A2) ────────────────────────────

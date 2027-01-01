@@ -176,9 +176,21 @@ class _FakeCursor:
             self._one = (mid,)
             self.rowcount = 1
         elif op == "read_memory":
-            row = conn.memories.get(p[0])
-            if row is not None:
-                self._one = tuple(row.get(c) for c in MEMORY_COLS)
+            if "WHERE STATUS = 'ARCHIVED'" in s:
+                archived = [
+                    r for r in conn.memories.values()
+                    if r.get("status") == "archived"
+                ]
+                archived.sort(
+                    key=lambda r: (str(r.get("updated_at") or ""), str(r.get("memory_id") or "")),
+                    reverse=True,
+                )
+                self._many = [(r["memory_id"],) for r in archived]
+                self._one = self._many[0] if self._many else None
+            else:
+                row = conn.memories.get(p[0])
+                if row is not None:
+                    self._one = tuple(row.get(c) for c in MEMORY_COLS)
         elif op == "read_edge":
             row = None
             if "WHERE CORRECTION_ID = %S" in s:
@@ -270,6 +282,41 @@ class _FakeCursor:
             rows = list(conn.invalidations.values())
             if "CORRECTION_ID = %S" in s:
                 rows = [r for r in rows if r["correction_id"] == p[0]]
+            if "DERIVED_KIND = %S" in s:
+                rows = [r for r in rows if r["derived_kind"] == p[0]]
+            if "REPLACEMENT_DERIVED_ID IS NOT NULL" in s:
+                rows = [r for r in rows if r.get("replacement_derived_id") is not None]
+                if "DERIVED_ID = %S" in s:
+                    rows = [r for r in rows if r["derived_id"] == p[1]]
+                if "REPLACEMENT_MEMORY_ID = %S OR REBUILT_FROM_MEMORY_ID = %S" in s:
+                    rows = [
+                        r for r in rows
+                        if r.get("replacement_memory_id") == p[1]
+                        or r.get("rebuilt_from_memory_id") == p[2]
+                    ]
+                    if "CORRECTION_ID <> %S" in s:
+                        rows = [r for r in rows if r["correction_id"] != p[3]]
+                else:
+                    if "REPLACEMENT_MEMORY_ID = %S" in s:
+                        rows = [r for r in rows if r.get("replacement_memory_id") == p[1]]
+                    if "CORRECTION_ID <> %S" in s:
+                        rows = [r for r in rows if r["correction_id"] != p[2]]
+                ordered = sorted(
+                    rows,
+                    key=lambda r: (str(r.get("created_at")), str(r["invalidation_id"])),
+                    reverse=True,
+                )
+                self._many = [(r["replacement_derived_id"],) for r in ordered]
+                self._one = self._many[0] if self._many else None
+                return
+            if "SELECT DISTINCT SOURCE_MEMORY_ID FROM" in s:
+                mids = sorted({
+                    str(r["source_memory_id"])
+                    for r in rows
+                    if r.get("source_memory_id") is not None
+                })
+                self._many = [(m,) for m in mids]
+                return
             if "INVALIDATION_ID = ANY(%S)" in s:
                 wanted = {str(x) for x in (p[0] if p else [])}
                 self._many = [(r["invalidation_id"],) for r in rows
@@ -806,6 +853,119 @@ def test_rerun_entry_reports_migration_required_for_a_missing_sidecar():
     assert out["success"] is False
     assert out["status"] == "MIGRATION_REQUIRED", out["status"]
     assert out["derived_propagation"] == "pending"
+
+
+def test_rerun_entry_replays_arc_id_without_memory_id_and_deduplicates():
+    from v3core.tools.api_update import handle_v3_update
+
+    di = _di()
+    db, seed = _ab_db()
+    seed.topic_entry("t_x", 42)
+    seed.note(7, 40, 45, "note body")
+    arc_cid = di.archive_correction_id("mem_a")
+
+    first = json.loads(handle_v3_update(
+        {"action": "propagate", "correction_id": arc_cid},
+        pool=db, effective_config={},
+    ))
+    assert first["success"] is True, first
+    assert first["action"] == "propagate"
+    assert first["status"] == "PROPAGATION_APPLIED", first["status"]
+    assert first["derived_propagation"] == "applied"
+    assert first["source_memory_id"] == "mem_a"
+    assert first["counts"]["invalidated"] == 2, first["counts"]
+    assert len(db.invalidations) == 2
+
+    second = json.loads(handle_v3_update(
+        {"action": "propagate", "correction_id": arc_cid},
+        pool=db, effective_config={},
+    ))
+    assert second["success"] is True, second
+    assert second["status"] == "PROPAGATION_DEDUPLICATED", second["status"]
+    assert second["derived_propagation"] == "deduplicated"
+    assert second["counts"]["invalidated"] == 0, second["counts"]
+    assert len(db.invalidations) == 2
+
+
+def test_rerun_entry_replays_arc_id_with_explicit_memory_id_and_dry_run():
+    from v3core.tools.api_update import handle_v3_update
+
+    di = _di()
+    db, seed = _ab_db()
+    seed.topic_entry("t_x", 42)
+    seed.note(7, 40, 45, "note body")
+    arc_cid = di.archive_correction_id("mem_a")
+
+    dry = json.loads(handle_v3_update(
+        {
+            "action": "propagate",
+            "correction_id": arc_cid,
+            "memory_id": "mem_a",
+            "propagate_dry_run": True,
+        },
+        pool=db, effective_config={},
+    ))
+    assert dry["success"] is True, dry
+    assert dry["dry_run"] is True
+    assert dry["status"] == "PROPAGATION_APPLIED"
+    assert dry["counts"]["would_invalidate"] == 2, dry["counts"]
+    assert db.invalidations == {}
+
+    applied = json.loads(handle_v3_update(
+        {
+            "action": "propagate",
+            "correction_id": arc_cid,
+            "memory_id": "mem_a",
+        },
+        pool=db, effective_config={},
+    ))
+    assert applied["success"] is True, applied
+    assert applied["status"] == "PROPAGATION_APPLIED"
+    assert applied["derived_propagation"] == "applied"
+    assert applied["counts"]["invalidated"] == 2
+    assert len(db.invalidations) == 2
+
+
+def test_rerun_entry_arc_id_fails_closed_on_unknown_mismatched_or_active_memory():
+    from v3core.tools.api_update import handle_v3_update
+
+    di = _di()
+    db, seed = _ab_db()
+    seed.topic_entry("t_x", 42)
+    arc_a = di.archive_correction_id("mem_a")
+    arc_b = di.archive_correction_id("mem_b")  # active, not archived
+    arc_unknown = di.archive_correction_id("mem_missing")
+
+    for payload in (
+        {"action": "propagate", "correction_id": arc_unknown},
+        {"action": "propagate", "correction_id": arc_a, "memory_id": "mem_b"},
+        {"action": "propagate", "correction_id": arc_b, "memory_id": "mem_b"},
+        {"action": "propagate", "correction_id": arc_b},
+    ):
+        out = json.loads(handle_v3_update(payload, pool=db, effective_config={}))
+        assert out["success"] is False, (payload, out)
+        assert out["status"] == "PROPAGATION_FAILED", (payload, out)
+        assert out["derived_propagation"] == "pending", (payload, out)
+    assert db.invalidations == {}
+
+
+def test_rerun_entry_arc_id_reports_migration_required_for_missing_sidecar():
+    from v3core.tools.api_update import handle_v3_update
+
+    di = _di()
+    db, seed = _ab_db()
+    seed.topic_entry("t_x", 42)
+    db.missing_invalidations = True
+    arc_a = di.archive_correction_id("mem_a")
+
+    for payload in (
+        {"action": "propagate", "correction_id": arc_a},
+        {"action": "propagate", "correction_id": arc_a, "memory_id": "mem_a"},
+    ):
+        out = json.loads(handle_v3_update(payload, pool=db, effective_config={}))
+        assert out["success"] is False, (payload, out)
+        assert out["status"] == "MIGRATION_REQUIRED", (payload, out)
+        assert out["derived_propagation"] == "pending", (payload, out)
 
 
 # ═══════════════════════════ D. doctor wiring ═════════════════════════════
