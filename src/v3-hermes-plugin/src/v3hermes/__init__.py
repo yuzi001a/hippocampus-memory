@@ -618,8 +618,26 @@ class V3HermesProvider(MemoryProvider):
                 return json.dumps({"success": False, "error": _safe_err(e)})
         if name == 'v3_get_message_context':
             try:
-                result = core.get_message_context(args.get('source_id', ''))
+                from v3core.memory_scope import ScopeEnforcementError, enforce_read_scope
+
+                _cfg = getattr(core, "config", None) or getattr(core, "_config", None)
+                resolved = enforce_read_scope(
+                    _cfg,
+                    session_id=cur_sid or str(args.get("session_id") or "").strip(),
+                    project_id=str(args.get("project_id") or ""),
+                    agent_id=str(args.get("agent_id") or ""),
+                    include_scopes=args.get("include_scopes"),
+                )
+                if resolved.read_context is not None:
+                    result = core.get_message_context(
+                        args.get('source_id', ''),
+                        read_context=resolved.read_context,
+                    )
+                else:
+                    result = core.get_message_context(args.get('source_id', ''))
                 return result
+            except ScopeEnforcementError as exc:
+                return json.dumps(exc.to_tool_payload(), ensure_ascii=False)
             except Exception as e:
                 return json.dumps({"success": False, "error": _safe_err(e)})
         # 其余工具也必须复用当前 Runtime-backed Core/Pool；不能让

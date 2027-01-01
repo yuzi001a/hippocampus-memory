@@ -280,7 +280,10 @@ export class MemoryAdapter {
   async readSource(sourceId) {
     const client = await this.#ensureClient();
     if (!client) return { ok: false, reason: "unavailable", found: false, text: "" };
-    const response = await client.tool("v3_get", { target: "message", source_id: sourceId });
+    const toolArgs = { target: "message", source_id: sourceId };
+    if (this.config?.projectId) toolArgs.project_id = this.config.projectId;
+    if (this.config?.agentId) toolArgs.agent_id = this.config.agentId;
+    const response = await client.tool("v3_get", toolArgs);
     if (!response.ok) return { ok: false, reason: "failed", found: false, text: "" };
     let found = true;
     if (typeof response.result === "string") {

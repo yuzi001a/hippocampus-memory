@@ -4761,30 +4761,41 @@ class V3Core:
         if self._injector is not None:
             self._injector.reset(session_id=session_id)
 
-    def get_message_context(self, source_id: str) -> str:
+    def get_message_context(self, source_id: str, read_context: Any = None) -> str:
         """按 source_id 取原文 — PG 优先, 文件兜底"""
         import json as _json
+        cfg = getattr(self, "_config", None) or getattr(self, "config", None) or {}
+        if read_context is None:
+            active_sid = str(getattr(self, "_active_session_id", "") or "").strip()
+            read_context = recall_read_context(cfg, session_id=active_sid)
+        is_scoped = read_context is not None and not getattr(read_context, "unrestricted", False)
         if self.pg:
             try:
-                result = self.pg.get_message_context(source_id)
+                if read_context is not None:
+                    result = self.pg.get_message_context(source_id, read_context=read_context)
+                else:
+                    result = self.pg.get_message_context(source_id)
                 if result:
                     return _json.dumps({"success": True, "source_id": source_id, "content": result["content"], "metadata": result["metadata"]}, ensure_ascii=False)
             except Exception:
                 pass
             try:
-                row = self.pg.get_card_by_source_id(source_id)
+                if read_context is not None:
+                    row = self.pg.get_card_by_source_id(source_id, read_context=read_context)
+                else:
+                    row = self.pg.get_card_by_source_id(source_id)
                 if row:
                     return _json.dumps({"success": True, "source_id": source_id, "content": row.get("content", ""), "metadata": {}}, ensure_ascii=False)
             except Exception:
                 pass
-        try:
-            from .j_writer import get_message_context as j_get
-            cfg = self._config or {}
-            result = j_get(source_id, cfg)
-            if result:
-                return _json.dumps({"success": True, "source_id": source_id, "session_id": result["session_id"], "content": result["content"]}, ensure_ascii=False)
-        except Exception:
-            pass
+        if not is_scoped:
+            try:
+                from .j_writer import get_message_context as j_get
+                result = j_get(source_id, cfg)
+                if result:
+                    return _json.dumps({"success": True, "source_id": source_id, "session_id": result["session_id"], "content": result["content"]}, ensure_ascii=False)
+            except Exception:
+                pass
         return _json.dumps({"success": False, "error": f"source_id 未找到: {source_id}"}, ensure_ascii=False)
 
     # ── 手帐 ──

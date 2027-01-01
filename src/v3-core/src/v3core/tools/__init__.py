@@ -286,14 +286,56 @@ def handle_v3_get_message_context(args: dict, **kw) -> str:
         return json.dumps({"success": False, "error": "缺少 source_id"}, ensure_ascii=False)
     try:
         from .. import V3Core
+        from ..memory_scope import ScopeEnforcementError, enforce_read_scope
+
         core = kw.get("core")
+        cfg = kw.get("effective_config")
         if core is None:
             from ..config import resolve_config
-            cfg = kw.get("effective_config")
             if cfg is None:
                 cfg = resolve_config()
             pool = kw.get("pool") if kw.get("pool") is not None else kw.get("pg_pool")
             core = V3Core(effective_config=cfg, pg_pool=pool)
+        if cfg is None:
+            cfg = getattr(core, "config", None) or getattr(core, "_config", None)
+        sid = str(
+            args.get("session_id")
+            or (getattr(core, "_active_session_id", "") if core is not None else "")
+            or ""
+        ).strip()
+        try:
+            resolved = enforce_read_scope(
+                cfg,
+                session_id=sid,
+                project_id=str(args.get("project_id") or ""),
+                agent_id=str(args.get("agent_id") or ""),
+                include_scopes=args.get("include_scopes"),
+            )
+        except ScopeEnforcementError as exc:
+            return json.dumps(
+                {
+                    "success": False,
+                    "source_id": source_id,
+                    "error_code": exc.error_code,
+                    "code": exc.error_code,
+                    "error": exc.message,
+                },
+                ensure_ascii=False,
+            )
+        if resolved.read_context is not None:
+            try:
+                return core.get_message_context(source_id, read_context=resolved.read_context)
+            except TypeError as exc:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "source_id": source_id,
+                        "error_code": "SCOPE_UNAVAILABLE",
+                        "code": "SCOPE_UNAVAILABLE",
+                        "error": f"message read scope unavailable: {_safe_err(exc)}",
+                    },
+                    ensure_ascii=False,
+                )
         return core.get_message_context(source_id)
     except Exception as e:
         return json.dumps({"success": False, "error": _safe_err(e)}, ensure_ascii=False)

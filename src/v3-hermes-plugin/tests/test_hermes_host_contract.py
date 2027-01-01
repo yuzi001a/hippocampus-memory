@@ -1604,6 +1604,62 @@ def test_build_pg_pool_configures_and_preserves_ivfflat_probes(monkeypatch):
         pool.shutdown()
 
 
+def test_hermes_handle_tool_call_guards_message_context_and_moc_tools(monkeypatch):
+    import json as _json
+    from v3core.memory_scope import ReadContext
+
+    dispatched: list[tuple[str, dict]] = []
+    msg_calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        v3hermes,
+        "_handle_tool",
+        lambda name, args, **kw: dispatched.append((name, dict(args))) or _json.dumps({"success": True}),
+    )
+
+    class _ScopedCore:
+        config = {"body": {"project_id": "proj-alpha", "agent_id": "hermes-1"}}
+        pg_pool = object()
+        _active_session_id = "s-hermes"
+
+        def get_message_context(self, source_id, read_context=None):
+            msg_calls.append((source_id, read_context))
+            return _json.dumps({"success": True, "source_id": source_id, "content": "ok"})
+
+    provider = _provider(core=_ScopedCore())
+    provider._current_session_id = "s-hermes"
+
+    for tool_name, base_args in (
+        ("v3_get_message_context", {"source_id": "qa_1"}),
+        ("v3_moc_overview", {}),
+        ("v3_moc_get", {"key": "k1"}),
+    ):
+        res_proj = _json.loads(
+            provider.handle_tool_call(tool_name, {**base_args, "project_id": "proj-other"})
+        )
+        assert res_proj["success"] is False, tool_name
+        assert res_proj["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+        res_agent = _json.loads(
+            provider.handle_tool_call(tool_name, {**base_args, "agent_id": "hermes-other"})
+        )
+        assert res_agent["success"] is False, tool_name
+        assert res_agent["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
+
+    assert dispatched == []
+    assert msg_calls == []
+
+    # Valid scoped v3_get_message_context passes ReadContext to core.get_message_context
+    res_ok = _json.loads(provider.handle_tool_call("v3_get_message_context", {"source_id": "qa_1"}))
+    assert res_ok["success"] is True
+    assert len(msg_calls) == 1
+    assert msg_calls[0][0] == "qa_1"
+    assert isinstance(msg_calls[0][1], ReadContext)
+    assert msg_calls[0][1].project_id == "proj-alpha"
+    assert msg_calls[0][1].agent_id == "hermes-1"
+    assert msg_calls[0][1].session_id == "s-hermes"
+
+
+
 
 
 

@@ -29,6 +29,14 @@ SCOPED_TOOL_NAMES: tuple[str, ...] = (
     "hm_write",
     "v3_search",
     "v3_get",
+    "v3_get_message_context",
+    "v3_moc_overview",
+    "v3_moc_get",
+    "hm_get",
+    "hm_handbook_get",
+    "hm_handbook_list",
+    "hm_handbook_set",
+    "hm_handbook_del",
     "v3_update",
     "v3_delete",
     "v3_topic_correct",
@@ -396,8 +404,6 @@ def enforce_tool_scope(
     eff_sid = str(session_id or patched.get("session_id") or "").strip()
     configured = ReadContext.from_config(cfg, session_id=eff_sid)
     if not (configured.project_id or configured.agent_id):
-        return patched
-    if tool_name not in SCOPED_TOOL_NAMES:
         return patched
 
     req_project = str(patched.get("project_id") or "").strip()

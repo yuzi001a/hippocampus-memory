@@ -776,6 +776,47 @@ def handle_memory_target(args: dict, **kw) -> str:
         )
 
     try:
+        from ..memory_scope import ScopeEnforcementError, enforce_read_scope
+
+        core = kw.get("core")
+        sid = str(
+            args.get("session_id")
+            or (getattr(core, "_active_session_id", "") if core is not None else "")
+            or ""
+        ).strip()
+        resolved_scope = enforce_read_scope(
+            cfg,
+            session_id=sid,
+            project_id=str(args.get("project_id") or ""),
+            agent_id=str(args.get("agent_id") or ""),
+            include_scopes=args.get("include_scopes"),
+        )
+    except ScopeEnforcementError as exc:
+        return json.dumps(
+            {
+                "success": False,
+                "memory_id": memory_id,
+                "mode": mode,
+                "error_code": exc.error_code,
+                "code": exc.error_code,
+                "error": exc.message,
+            },
+            ensure_ascii=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps(
+            {
+                "success": False,
+                "memory_id": memory_id,
+                "mode": mode,
+                "error_code": SCOPE_UNAVAILABLE,
+                "code": SCOPE_UNAVAILABLE,
+                "error": f"memory read unavailable: {_short(exc)}",
+            },
+            ensure_ascii=False,
+        )
+
+    try:
         rv_kwargs: dict[str, Any] = {
             "mode": mode,
             "include_history": include_history,
@@ -785,6 +826,8 @@ def handle_memory_target(args: dict, **kw) -> str:
             "pg": pg,
             "config": cfg,
         }
+        if resolved_scope.read_context is not None:
+            rv_kwargs["read_context"] = resolved_scope.read_context
         if from_ts is not None or to_ts is not None:
             rv_kwargs["from_ts"] = from_ts
             rv_kwargs["to_ts"] = to_ts
