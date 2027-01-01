@@ -375,23 +375,402 @@ class TestQaKeywordCacheCarriesTailQuota:
 
         params = recorded.get("params")
         assert isinstance(params, tuple), params
-        assert len(params) == 4, (
-            "prefill cache identity tuple omits the tail quota: "
-            f"expected a 4-tuple, got {params!r}"
+        assert len(params) == 5, (
+            "prefill cache identity tuple must carry tail quota and read_context key: "
+            f"expected a 5-tuple, got {params!r}"
         )
         assert isinstance(params[3], int) and params[3] >= 0, (
             f"tail quota element must be a non-negative int, got {params[3]!r}"
         )
         assert params[3] == 3, f"prefill ignored prefetch.qa_tail_quota: {params!r}"
+        assert params[4] == recall_pool.read_context_cache_key(None), (
+            f"prefill cache identity tuple missing read_context key: {params!r}"
+        )
 
         # A change in T (all other cache params equal) must invalidate the cache
         # so a stale head-only admission set is never served for a tail-enabled call.
         base = (params[0], params[1], params[2])
-        c0 = real_cache_for_pool(pool, (10, 100), base + (0,))
+        scope_key = params[4]
+        c0 = real_cache_for_pool(pool, (10, 100), base + (0, scope_key))
         c0["terms"]["sentinel"] = (1, [])
-        c3 = real_cache_for_pool(pool, (10, 100), base + (3,))
+        c3 = real_cache_for_pool(pool, (10, 100), base + (3, scope_key))
         assert "sentinel" not in c3["terms"], (
             "cache served a stale admission set across a tail-quota change"
+        )
+
+
+class TestQaCacheKeyLockAndScopedPrefill:
+    """Key parity, lock-protected resets, scoped prefill skip, and serial fallback."""
+
+    def test_prefill_and_main_lookup_share_5_tuple_key_for_cache_hit(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from v3core.memory_scope import ReadContext, read_context_cache_key
+
+        pool = SimpleNamespace(_max_connections=4)
+        terms = [f"term{i}" for i in range(8)]
+        parallel_calls: list[list[str]] = []
+        serial_calls: list[list[str]] = []
+
+        class _Cur:
+            def execute(self, *a, **k):
+                return None
+
+            def fetchone(self):
+                return (10, 100)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _Conn:
+            def cursor(self):
+                return _Cur()
+
+        @contextlib.contextmanager
+        def _lease(pg, timeout=None, deadline=None):
+            yield _Conn()
+
+        def _fake_parallel(pg, missing_terms, **kwargs):
+            parallel_calls.append(list(missing_terms))
+            freqs = {t.lower(): 2 for t in missing_terms}
+            rows = [[(idx + 1, _TS, f"{t} q", f"{t} a", "sess")] for idx, t in enumerate(missing_terms)]
+            return freqs, rows
+
+        def _fake_serial(cursor, missing_terms, **kwargs):
+            serial_calls.append(list(missing_terms))
+            return {t.lower(): 0 for t in missing_terms}, [[] for _ in missing_terms]
+
+        monkeypatch.setattr(recall_pool, "_lease_pg_connection", _lease)
+        monkeypatch.setattr(recall_pool, "_combined_qa_keyword_lookup_parallel", _fake_parallel)
+        monkeypatch.setattr(recall_pool, "_combined_qa_keyword_lookup", _fake_serial)
+
+        cfg = {"prefetch": {"qa_tail_quota": 3}}
+        ctx_a = ReadContext(project_id="proj-a", agent_id="agent-1")
+        ctx_b = ReadContext(project_id="proj-b", agent_id="agent-1")
+
+        # 1. Prefill with ctx_a populates the pool cache under the 5-tuple key.
+        ok = recall_pool._qa_prefill_parallel_cache(
+            object(), pool, terms, rerank_top_n=30, limit=5, config=cfg, read_context=ctx_a,
+        )
+        assert ok is True
+        assert len(parallel_calls) == 1
+        assert serial_calls == []
+
+        # 2. Main lookup using the exact 5-tuple key hits the cache with zero SQL calls.
+        expected_params = (
+            30,
+            10,
+            40,
+            3,
+            read_context_cache_key(ctx_a),
+        )
+        cache = recall_pool._qa_keyword_cache_for_pool(pool, (10, 100), expected_params)
+        assert cache is not None
+        assert len(cache["terms"]) == len(terms), "main lookup wiped prefilled cache on key mismatch"
+
+        freqs, rows = recall_pool._qa_keyword_cache_lookup(
+            None,
+            terms,
+            cache,
+            pg=object(),
+            parallel=False,
+            rare_limit=30,
+            per_term_limit=10,
+            freq_limit=40,
+            tail_quota=3,
+        )
+        assert all(freqs[t] == 2 for t in terms)
+        assert all(len(r) == 1 for r in rows)
+        assert len(parallel_calls) == 1, "cache hit unexpectedly spawned parallel workers"
+        assert serial_calls == [], "cache hit unexpectedly fell back to serial SQL"
+
+        # 3. A different ReadContext invalidates the cached entries.
+        other_params = (30, 10, 40, 3, read_context_cache_key(ctx_b))
+        cache_b = recall_pool._qa_keyword_cache_for_pool(pool, (10, 100), other_params)
+        assert cache_b is not None
+        assert cache_b["terms"] == {}
+
+    def test_scoped_table_skips_prefill_without_reserving_workers(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        reserve_called = False
+        executed_sql: list[str] = []
+        lookup_called = False
+
+        class _Pool:
+            _max_connections = 4
+
+            def try_reserve_workers(self, *a, **k):
+                nonlocal reserve_called
+                reserve_called = True
+                raise AssertionError("scoped table prefill must not reserve workers")
+
+        class _Cur:
+            def execute(self, sql, *a, **k):
+                executed_sql.append(str(sql))
+
+            def fetchone(self):
+                return (10, 100)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _Conn:
+            def cursor(self):
+                return _Cur()
+
+        @contextlib.contextmanager
+        def _lease(pg, timeout=None, deadline=None):
+            yield _Conn()
+
+        def _forbid_lookup(*a, **k):
+            nonlocal lookup_called
+            lookup_called = True
+            raise AssertionError("scoped table prefill must not run worker queries")
+
+        monkeypatch.setattr(recall_pool, "_lease_pg_connection", _lease)
+        monkeypatch.setattr(recall_pool, "has_table_scope_columns", lambda cur, table: table == "qa_pairs")
+        monkeypatch.setattr(recall_pool, "_qa_keyword_cache_lookup", _forbid_lookup)
+        monkeypatch.setattr(recall_pool, "_combined_qa_keyword_lookup_parallel", _forbid_lookup)
+
+        ok = recall_pool._qa_prefill_parallel_cache(
+            object(),
+            _Pool(),
+            [f"t{i}" for i in range(8)],
+            rerank_top_n=30,
+            limit=5,
+            config={},
+        )
+        assert ok is False
+        assert reserve_called is False
+        assert lookup_called is False
+        assert executed_sql == []
+
+    def test_cache_for_pool_resets_under_lock_and_concurrent_readers_are_safe(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from v3core.revision_guard import invalidate_recall_caches
+
+        # Part 1: Deterministic proof that _qa_keyword_cache_for_pool acquires
+        # cache["lock"] before mutating version/params/terms.
+        pool = SimpleNamespace(_max_connections=4)
+        p1 = (30, 10, 40, 3, ("unscoped",))
+        p2 = (30, 10, 40, 0, ("unscoped",))
+        cache = recall_pool._qa_keyword_cache_for_pool(pool, (1, 10), p1)
+        assert cache is not None
+        cache["terms"]["alpha"] = (1, [(1, _TS, "alpha", "ans", "sess")])
+
+        reset_done = threading.Event()
+        reset_started = threading.Event()
+
+        def _reset_worker():
+            reset_started.set()
+            recall_pool._qa_keyword_cache_for_pool(pool, (2, 20), p2)
+            reset_done.set()
+
+        with cache["lock"]:
+            t = threading.Thread(target=_reset_worker)
+            t.start()
+            assert reset_started.wait(timeout=2.0)
+            # While cache["lock"] is held, reset must NOT wipe terms.
+            assert not reset_done.wait(timeout=0.05)
+            assert "alpha" in cache["terms"]
+        t.join(timeout=2.0)
+        assert reset_done.is_set()
+        assert cache["version"] == (2, 20)
+        assert cache["params"] == p2
+        assert cache["terms"] == {}
+
+        # Part 2: Concurrent fresh-pool initialization + reads + resets + invalidation.
+        fresh_pool = SimpleNamespace(_max_connections=4)
+        seen_ids: set[int] = set()
+        seen_lock = threading.Lock()
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(6)
+
+        def _fake_serial(cursor, missing_terms, **kwargs):
+            return (
+                {t.lower(): 1 for t in missing_terms},
+                [[(1, _TS, t, "a", "sess")] for t in missing_terms],
+            )
+
+        monkeypatch.setattr(recall_pool, "_combined_qa_keyword_lookup", _fake_serial)
+
+        def _reader(idx: int):
+            try:
+                barrier.wait(timeout=5.0)
+                for step in range(40):
+                    ver = (1 + (step % 3), 100 + (step % 3))
+                    prms = (30, 10, 40, step % 2, ("unscoped",))
+                    c = recall_pool._qa_keyword_cache_for_pool(fresh_pool, ver, prms)
+                    assert c is not None
+                    with seen_lock:
+                        seen_ids.add(id(c))
+                    freqs, rows = recall_pool._qa_keyword_cache_lookup(
+                        None,
+                        ["alpha", "beta"],
+                        c,
+                        pg=None,
+                        parallel=False,
+                        rare_limit=30,
+                        per_term_limit=10,
+                        freq_limit=40,
+                        tail_quota=3,
+                    )
+                    assert freqs["alpha"] == 1 and freqs["beta"] == 1
+                    assert len(rows) == 2
+                    if idx == 0 and step % 5 == 0:
+                        invalidate_recall_caches(fresh_pool)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_reader, args=(i,)) for i in range(6)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10.0)
+
+        assert errors == [], f"concurrent cache access raised: {errors!r}"
+        assert len(seen_ids) == 1, f"fresh pool created duplicate cache dicts: {seen_ids!r}"
+
+    def test_recall_pool_main_lease_never_spawns_parallel_workers_on_cache_miss(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from v3core.pg_pool import PgPool
+
+        class _FakeReservation:
+            granted = 3
+
+            class _Token:
+                closed = False
+
+                def close(self):
+                    self.closed = True
+
+            def __init__(self):
+                self.token = self._Token()
+
+        class _FakePool(PgPool):
+            def __init__(self):
+                # Bypass real psycopg2 pool creation; only metadata is needed.
+                self._max_connections = 4
+                self.reservations: list[_FakeReservation] = []
+
+            def try_reserve_workers(self, desired=3, minimum=2, current_outer=False):
+                res = _FakeReservation()
+                self.reservations.append(res)
+                return res
+
+        fake_pool = _FakePool()
+        fake_pg = SimpleNamespace(pool=fake_pool)
+
+        # Simulate a concurrent write advancing (COUNT(*), MAX(id)) between
+        # prefill (returns (10, 100)) and the main lease (returns (11, 101)).
+        versions = iter([(10, 100), (11, 101)])
+        active_leases = 0
+        parallel_calls_during_lease = 0
+        parallel_calls_outside_lease = 0
+        serial_calls_during_lease = 0
+        lookup_parallel_flags_during_lease: list[bool] = []
+
+        class _Cur:
+            def execute(self, sql, *a, **k):
+                self._last_sql = str(sql)
+
+            def fetchone(self):
+                if "qa_pairs" in getattr(self, "_last_sql", ""):
+                    return next(versions, (11, 101))
+                return (0, 0)
+
+            def fetchall(self):
+                return []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _Conn:
+            def cursor(self):
+                return _Cur()
+
+            def rollback(self):
+                return None
+
+        @contextlib.contextmanager
+        def _lease(pg, timeout=None, deadline=None):
+            nonlocal active_leases
+            active_leases += 1
+            try:
+                yield _Conn()
+            finally:
+                active_leases -= 1
+
+        real_cache_lookup = recall_pool._qa_keyword_cache_lookup
+
+        def _spy_cache_lookup(*args, **kwargs):
+            if active_leases > 0:
+                lookup_parallel_flags_during_lease.append(bool(kwargs.get("parallel", False)))
+            return real_cache_lookup(*args, **kwargs)
+
+        def _fake_parallel(pg, missing_terms, **kwargs):
+            nonlocal parallel_calls_during_lease, parallel_calls_outside_lease
+            if active_leases > 0:
+                parallel_calls_during_lease += 1
+            else:
+                parallel_calls_outside_lease += 1
+            return (
+                {t.lower(): 1 for t in missing_terms},
+                [[(1, _TS, f"{t} q", f"{t} a", "sess")] for t in missing_terms],
+            )
+
+        def _fake_serial(cursor, missing_terms, **kwargs):
+            nonlocal serial_calls_during_lease
+            if active_leases > 0:
+                serial_calls_during_lease += 1
+            return (
+                {t.lower(): 1 for t in missing_terms},
+                [[(2, _TS, f"{t} q2", f"{t} a2", "sess")] for t in missing_terms],
+            )
+
+        monkeypatch.setattr(recall_pool, "_lease_pg_connection", _lease)
+        monkeypatch.setattr(recall_pool, "_pg_is_connected", lambda pg, deadline=None: True)
+        monkeypatch.setattr(recall_pool, "_qa_keyword_cache_lookup", _spy_cache_lookup)
+        monkeypatch.setattr(recall_pool, "_combined_qa_keyword_lookup_parallel", _fake_parallel)
+        monkeypatch.setattr(recall_pool, "_combined_qa_keyword_lookup", _fake_serial)
+
+        query = "alpha beta gamma delta epsilon zeta eta theta"
+        cfg = {"prefetch": {"qa_snapshot_min_terms": 0, "qa_tail_quota": 3}}
+        recall_pool._recall_pool_impl(
+            query,
+            pg=fake_pg,
+            limit=5,
+            rerank_top_n=30,
+            include_topic=False,
+            include_yin=False,
+            include_notes=False,
+            include_message_vector=False,
+            include_effective=False,
+            config=cfg,
+        )
+
+        assert parallel_calls_outside_lease == 1, "prefill should have run once before main lease"
+        assert len(fake_pool.reservations) == 1 and fake_pool.reservations[0].token.closed is True
+        assert lookup_parallel_flags_during_lease == [False], (
+            f"main lease must pass parallel=False to _qa_keyword_cache_lookup, got {lookup_parallel_flags_during_lease!r}"
+        )
+        assert parallel_calls_during_lease == 0, (
+            "main lease spawned parallel workers while holding _pg_conn"
+        )
+        assert serial_calls_during_lease == 1, (
+            "cache miss inside main lease did not fall back serially on _pg_cur"
         )
 
 

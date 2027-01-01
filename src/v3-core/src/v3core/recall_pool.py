@@ -2258,6 +2258,7 @@ def _qa_prefill_parallel_cache(
     limit: int,
     config: Any,
     current_outer: bool = False,
+    read_context: Any = None,
 ) -> bool:
     """Prefill long-query QA terms before the main keyword lease is held.
 
@@ -2298,6 +2299,8 @@ def _qa_prefill_parallel_cache(
             if conn is None:
                 return False
             with conn.cursor() as cur:
+                if has_table_scope_columns(cur, "qa_pairs"):
+                    return False
                 cur.execute("SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs")
                 row = cur.fetchone() or ()
                 if len(row) > 1:
@@ -2312,7 +2315,13 @@ def _qa_prefill_parallel_cache(
     cache = _qa_keyword_cache_for_pool(
         pool,
         version,
-        (int(rare_limit), int(per_term_limit), int(freq_limit), int(tail_quota)),
+        (
+            int(rare_limit),
+            int(per_term_limit),
+            int(freq_limit),
+            int(tail_quota),
+            read_context_cache_key(read_context),
+        ),
     )
     # ── A2 admission gate ──────────────────────────────────────────
     # Only reserve worker slots when there is real work to do (i.e. cache
@@ -2439,10 +2448,13 @@ def _qa_prefill_parallel_cache(
         return True
 
 
+_QA_KEYWORD_CACHE_INIT_LOCK = threading.Lock()
+
+
 def _qa_keyword_cache_for_pool(
     pool: Any,
     version: tuple[int, int] | None,
-    params: tuple[int, ...],
+    params: tuple[Any, ...],
 ) -> dict[str, Any] | None:
     """Return a pool-scoped read cache when a stable QA version is available.
 
@@ -2460,19 +2472,22 @@ def _qa_keyword_cache_for_pool(
     if owner is None:
         return None
     try:
-        cache = getattr(owner, "_prefetch_qa_keyword_cache", None)
-        if not isinstance(cache, dict):
-            cache = {"version": None, "params": None, "terms": {}, "lock": threading.RLock()}
-            setattr(owner, "_prefetch_qa_keyword_cache", cache)
-        if cache.get("version") != version or cache.get("params") != params:
-            cache["version"] = version
-            cache["params"] = params
-            cache["terms"] = {}
-        terms = cache.get("terms")
-        if not isinstance(terms, dict):
-            cache["terms"] = {}
-        if cache.get("lock") is None:
-            cache["lock"] = threading.RLock()
+        with _QA_KEYWORD_CACHE_INIT_LOCK:
+            cache = getattr(owner, "_prefetch_qa_keyword_cache", None)
+            if not isinstance(cache, dict):
+                cache = {"version": None, "params": None, "terms": {}, "lock": threading.RLock()}
+                setattr(owner, "_prefetch_qa_keyword_cache", cache)
+            lock = cache.get("lock")
+            if lock is None:
+                lock = threading.RLock()
+                cache["lock"] = lock
+        with lock:
+            if cache.get("version") != version or cache.get("params") != params:
+                cache["version"] = version
+                cache["params"] = params
+                cache["terms"] = {}
+            elif not isinstance(cache.get("terms"), dict):
+                cache["terms"] = {}
         return cache
     except Exception:
         # A custom pool without writable instance attributes is not cacheable;
@@ -2503,8 +2518,11 @@ def _qa_keyword_cache_lookup(
     """
     lock = cache.get("lock")
     if lock is None:
-        lock = threading.RLock()
-        cache["lock"] = lock
+        with _QA_KEYWORD_CACHE_INIT_LOCK:
+            lock = cache.get("lock")
+            if lock is None:
+                lock = threading.RLock()
+                cache["lock"] = lock
     with lock:
         cached_terms = cache.get("terms")
         if not isinstance(cached_terms, dict):
@@ -3525,9 +3543,8 @@ def _recall_pool_impl(
             # race when the prefill was rejected (granted<2) or failed.
             # Snapshot-served long queries must not reserve workers — the
             # _snapshot_eligible short-circuit above skips this whole branch.
-            qa_prefill_parallel_ok = False
             if _pg_connected and not _snapshot_eligible and _qa_parallel_allowed(_pg_pool, _terms):
-                qa_prefill_parallel_ok = _qa_prefill_parallel_cache(
+                _qa_prefill_parallel_cache(
                     pg,
                     _pg_pool,
                     _terms,
@@ -3535,6 +3552,7 @@ def _recall_pool_impl(
                     limit=limit,
                     config=config,
                     current_outer=outer_admitted,
+                    read_context=read_context,
                 )
 
             if _pg_connected:
@@ -3670,18 +3688,13 @@ def _recall_pool_impl(
                                                 _terms,
                                                 _qa_cache,
                                                 pg=pg,
-                                                # P1.3 + A2 follow-up: main lookup
-                                                # only spins up the parallel race
-                                                # when the prefill gate granted it.
-                                                # ``_qa_parallel_allowed`` is the
-                                                # capability gate (pool size, term
-                                                # count); ``qa_prefill_parallel_ok``
-                                                # is the runtime admission gate
-                                                # (reservation actually granted ≥ 2).
-                                                parallel=(
-                                                    qa_prefill_parallel_ok
-                                                    and _qa_parallel_allowed(_pg_pool, _terms)
-                                                ),
+                                                # Prefill already ran (and closed its worker
+                                                # reservation) before _lease_pg_connection.
+                                                # Serve prefilled terms from cache here and
+                                                # fall back serially on _pg_cur on any miss so
+                                                # we never acquire extra leases while holding
+                                                # _pg_conn.
+                                                parallel=False,
                                                 rare_limit=_qa_rare_limit,
                                                 per_term_limit=_qa_per_term_limit,
                                                 freq_limit=_qa_freq_limit,
