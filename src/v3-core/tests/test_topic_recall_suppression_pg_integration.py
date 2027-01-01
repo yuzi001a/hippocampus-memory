@@ -255,4 +255,4 @@ def test_pg16_topic_suppression_and_backfill_parity_cold_warm_and_late_invalidat
             if cache2 is not None:
                 cache2.close(timeout=2.0)
             _cleanup(conn)
-            pool.close()
+            pool.shutdown(timeout=5.0)
