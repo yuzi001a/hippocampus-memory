@@ -77,9 +77,9 @@ Config is read from `HIPPOCAMPUS_PI_CONFIG`, else `<cwd>/.pi/hippocampus.json`.
 No endpoint, credential, model or profile is hardcoded. A missing or invalid config makes
 memory unavailable with a warning; it never stops pi.
 
-The file lives at `<cwd>/.pi/hippocampus.json` — `<cwd>` is wherever you launch pi, which is
-also what becomes `project_id`. Point `HIPPOCAMPUS_PI_CONFIG` at an absolute path if you want
-one config to cover several projects.
+The file lives at `<cwd>/.pi/hippocampus.json` — `<cwd>` is wherever you launch pi. `project_id`
+is omitted unless `projectId` is configured in `.pi/hippocampus.json`. Point
+`HIPPOCAMPUS_PI_CONFIG` at an absolute path if you want one config to cover several projects.
 
 Copyable starting point for `external` mode (borrow a bridge you already started yourself):
 

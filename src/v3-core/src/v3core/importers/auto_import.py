@@ -102,7 +102,19 @@ def import_auto(
     if top_errors:
         status = "failed"
     elif any(s.get("errors") for s in sources):
-        status = "partial"
+        any_writes = (
+            totals["raw_imported"] > 0
+            or totals["qa_pairs_derived"] > 0
+            or totals["user_curated_imported"] > 0
+            or totals["duplicates_skipped"] > 0
+        )
+        any_dry_ok = dry_run and any(
+            s.get("found")
+            and not s.get("errors")
+            and (s.get("messages", 0) > 0 or s.get("curated_found", 0) > 0)
+            for s in sources
+        )
+        status = "partial" if (any_writes or any_dry_ok) else "failed"
     else:
         status = "ok"
 
@@ -447,11 +459,18 @@ def _print_human(report: dict, out) -> None:
         if t["oldest"]:
             lines.append(f"Oldest: {t['oldest']}")
             lines.append(f"Newest: {t['newest']}")
-    if report["errors"]:
+    source_errors = [
+        (s["host"], err)
+        for s in report["sources"]
+        for err in (s.get("errors") or [])
+    ]
+    if report["errors"] or source_errors:
         lines.append("")
         lines.append("Errors:")
         for e in report["errors"]:
             lines.append(f"  - {e}")
+        for host, e in source_errors:
+            lines.append(f"  - [{host}] {e}")
     lines.append(f"Status: {report['status'].upper()}")
     print("\n".join(lines), file=out)
 
