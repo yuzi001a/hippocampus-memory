@@ -115,7 +115,7 @@ import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ._deadline import DeadlinePoolView, PrefetchDeadlineExceeded
 from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, MemoryScope
@@ -2731,6 +2731,87 @@ def _relation_row_to_dict(row: Any) -> dict[str, Any]:
 # ── reader ─────────────────────────────────────────────────────────────────
 
 
+def _row_visible_for_read_context(row: Any, reader: Any) -> bool:
+    """In-memory visibility check mirroring ``_read_scope_filter`` (fail-closed)."""
+    if reader is None:
+        return True
+    if not isinstance(row, Mapping):
+        return False
+    prov = row.get("provenance")
+    if isinstance(prov, str):
+        try:
+            prov = json.loads(prov)
+        except ValueError:
+            prov = {}
+    if not isinstance(prov, Mapping):
+        prov = {}
+    raw_scope = str(prov.get("scope") or "").strip().lower()
+    reader_proj = str(getattr(reader, "project_id", "") or "").strip()
+    reader_ag = str(getattr(reader, "agent_id", "") or "").strip()
+    reader_sess = str(getattr(reader, "session_id", "") or "").strip()
+    is_scoped_reader = bool(reader_proj or reader_ag or reader_sess)
+    if is_scoped_reader:
+        scope = raw_scope
+    elif raw_scope:
+        scope = raw_scope
+    elif "corrected_from" in prov:
+        scope = ""
+    else:
+        scope = "global"
+
+    include_scopes = getattr(reader, "include_scopes", None)
+    if include_scopes is not None and scope not in include_scopes:
+        return False
+    if getattr(reader, "unrestricted", False):
+        return True
+    if not scope:
+        return False
+    if scope == "global":
+        return True
+    if scope == "project":
+        proj = str(prov.get("project_id") or prov.get("project") or "").strip()
+        return bool(reader_proj) and proj == reader_proj
+    if scope == "agent":
+        ag = str(prov.get("agent_id") or prov.get("agent") or "").strip()
+        return bool(reader_ag) and ag == reader_ag
+    if scope == "session":
+        sess = str(prov.get("session_id") or "").strip()
+        if not reader_sess or sess != reader_sess:
+            return False
+        proj = str(prov.get("project_id") or prov.get("project") or "").strip()
+        ag = str(prov.get("agent_id") or prov.get("agent") or "").strip()
+        if proj and reader_proj and proj != reader_proj:
+            return False
+        if ag and reader_ag and ag != reader_ag:
+            return False
+        return True
+    return False
+
+
+def _build_visibility_predicate(
+    visibility_check: Optional[Callable[[dict[str, Any]], bool]],
+    read_context: Any,
+) -> Optional[Callable[[Any], bool]]:
+    """Build a fail-closed row visibility predicate, or None when unscoped."""
+    if visibility_check is None and read_context is None:
+        return None
+
+    def _is_row_visible(row: Any) -> bool:
+        if not isinstance(row, Mapping):
+            return False
+        if read_context is not None and not _row_visible_for_read_context(row, read_context):
+            return False
+        if visibility_check is not None:
+            try:
+                if not bool(visibility_check(dict(row))):
+                    return False
+            except Exception:
+                return False
+        return True
+
+    return _is_row_visible
+
+
 def _read_scope_filter(reader: Any) -> tuple[str, list[Any]]:
     """SQL visibility for explicit memories, before applying a candidate limit.
 
@@ -3044,6 +3125,8 @@ class ActiveMemoryReader:
         basis: Optional[str] = None,
         from_ts: Any = None,
         to_ts: Any = None,
+        visibility_check: Optional[Callable[[dict[str, Any]], bool]] = None,
+        read_context: Any = None,
     ) -> dict[str, Any]:
         """Read one memory through its correction chain (M01 public API).
 
@@ -3184,10 +3267,19 @@ class ActiveMemoryReader:
                 )
 
         if from_dt is not None and to_dt is not None:
-            return self._read_version_interval(mid, from_dt, to_dt, str(basis))
+            return self._read_version_interval(
+                mid, from_dt, to_dt, str(basis),
+                visibility_check=visibility_check,
+                read_context=read_context,
+            )
         if as_of_dt is not None:
-            return self._read_version_as_of(mid, as_of_dt, str(basis))
+            return self._read_version_as_of(
+                mid, as_of_dt, str(basis),
+                visibility_check=visibility_check,
+                read_context=read_context,
+            )
 
+        is_row_visible = _build_visibility_predicate(visibility_check, read_context)
         want_history = include_history or mode == "history"
 
         try:
@@ -3196,12 +3288,26 @@ class ActiveMemoryReader:
                 requested = snap.read_one(mid)
                 if requested is None:
                     raise _ReadNotFound(mid)
+                if is_row_visible is not None and not is_row_visible(requested):
+                    raise _ScopeDenied(mid)
                 outgoing = snap.read_edge_by_from(mid)
                 chain = snap.read_chain(mid)
+                if is_row_visible is not None and chain is not None:
+                    for ver in chain.get("versions") or []:
+                        if not is_row_visible(ver):
+                            raise _ScopeDenied(mid)
+                    cur_row = chain.get("current_row")
+                    if cur_row is not None and not is_row_visible(cur_row):
+                        raise _ScopeDenied(mid)
         except _ReadNotFound:
             return _read_version_error(
                 ERR_NOT_FOUND, mid,
                 f"{mid} 不在 public.explicit_memories 中",
+            )
+        except _ScopeDenied:
+            return _read_version_error(
+                ERR_SCOPE_OWNERSHIP_CONFLICT, mid,
+                "memory is outside caller scope",
             )
         except _ChainCorrupt as exc:
             return _read_version_error(
@@ -3274,7 +3380,13 @@ class ActiveMemoryReader:
     # ── M04: time-point read ─────────────────────────────────────────
 
     def _read_version_as_of(
-        self, mid: str, as_of_dt: datetime, basis: str,
+        self,
+        mid: str,
+        as_of_dt: datetime,
+        basis: str,
+        *,
+        visibility_check: Optional[Callable[[dict[str, Any]], bool]] = None,
+        read_context: Any = None,
     ) -> dict[str, Any]:
         """Answer "which version was the chain's current version at T".
 
@@ -3284,23 +3396,41 @@ class ActiveMemoryReader:
         that is active today says nothing about the past.
         """
         now = datetime.now(timezone.utc)
+        is_row_visible = _build_visibility_predicate(visibility_check, read_context)
         try:
             with _read_snapshot(self._pool, self._pg,
                                 deadline=self._deadline) as snap:
                 requested = snap.read_one(mid)
                 if requested is None:
                     raise _ReadNotFound(mid)
+                if is_row_visible is not None and not is_row_visible(requested):
+                    raise _ScopeDenied(mid)
                 chain = snap.read_chain(mid)
                 if chain is None:  # pragma: no cover - read_chain raises
                     raise _ChainCorrupt(f"{mid} 的版本链为空")
+                if is_row_visible is not None:
+                    for ver in chain.get("versions") or []:
+                        if not is_row_visible(ver):
+                            raise _ScopeDenied(mid)
                 built = self._walk_timeline(mid, chain, as_of_dt, basis)
                 resolved_row = (
                     snap.read_one(built["current_id"])
                     if built["current_id"] else None
                 )
+                if (
+                    is_row_visible is not None
+                    and resolved_row is not None
+                    and not is_row_visible(resolved_row)
+                ):
+                    raise _ScopeDenied(mid)
         except _ReadNotFound:
             return _read_version_error(
                 ERR_NOT_FOUND, mid, f"{mid} 不在 public.explicit_memories 中")
+        except _ScopeDenied:
+            return _read_version_error(
+                ERR_SCOPE_OWNERSHIP_CONFLICT, mid,
+                "memory is outside caller scope",
+            )
         except _ChainCorrupt as exc:
             return _read_version_error(ERR_DURABLE_FAILED, mid, str(exc))
         except Exception as exc:
@@ -3520,19 +3650,33 @@ class ActiveMemoryReader:
     # ── M04-2: interval trajectory read ──────────────────────────────
 
     def _read_version_interval(
-        self, mid: str, from_dt: datetime, to_dt: datetime, basis: str,
+        self,
+        mid: str,
+        from_dt: datetime,
+        to_dt: datetime,
+        basis: str,
+        *,
+        visibility_check: Optional[Callable[[dict[str, Any]], bool]] = None,
+        read_context: Any = None,
     ) -> dict[str, Any]:
         """Answer how the chain evolved across ``[from_dt, to_dt]`` in ONE snapshot."""
         now = datetime.now(timezone.utc)
+        is_row_visible = _build_visibility_predicate(visibility_check, read_context)
         try:
             with _read_snapshot(self._pool, self._pg,
                                 deadline=self._deadline) as snap:
                 requested = snap.read_one(mid)
                 if requested is None:
                     raise _ReadNotFound(mid)
+                if is_row_visible is not None and not is_row_visible(requested):
+                    raise _ScopeDenied(mid)
                 chain = snap.read_chain(mid)
                 if chain is None:  # pragma: no cover - read_chain raises
                     raise _ChainCorrupt(f"{mid} 的版本链为空")
+                if is_row_visible is not None:
+                    for ver in chain.get("versions") or []:
+                        if not is_row_visible(ver):
+                            raise _ScopeDenied(mid)
                 built = self._walk_interval(mid, chain, from_dt, to_dt, basis)
                 row_cache: dict[str, Optional[dict[str, Any]]] = {}
                 for seg in built["segments"]:
@@ -3542,16 +3686,34 @@ class ActiveMemoryReader:
                     else:
                         if sid not in row_cache:
                             row_cache[sid] = snap.read_one(sid)
-                        seg["memory"] = row_cache[sid]
+                        seg_row = row_cache[sid]
+                        if (
+                            is_row_visible is not None
+                            and seg_row is not None
+                            and not is_row_visible(seg_row)
+                        ):
+                            raise _ScopeDenied(mid)
+                        seg["memory"] = seg_row
                 final_id = built["final_memory_id"]
                 final_row = (
                     row_cache.get(final_id)
                     if final_id is not None and final_id in row_cache
                     else (snap.read_one(final_id) if final_id is not None else None)
                 )
+                if (
+                    is_row_visible is not None
+                    and final_row is not None
+                    and not is_row_visible(final_row)
+                ):
+                    raise _ScopeDenied(mid)
         except _ReadNotFound:
             return _read_version_error(
                 ERR_NOT_FOUND, mid, f"{mid} 不在 public.explicit_memories 中")
+        except _ScopeDenied:
+            return _read_version_error(
+                ERR_SCOPE_OWNERSHIP_CONFLICT, mid,
+                "memory is outside caller scope",
+            )
         except _ChainCorrupt as exc:
             return _read_version_error(ERR_DURABLE_FAILED, mid, str(exc))
         except Exception as exc:
@@ -3867,6 +4029,14 @@ class ActiveMemoryReader:
 
 class _ReadNotFound(Exception):
     """The requested memory row does not exist at all."""
+
+    def __init__(self, memory_id: str) -> None:
+        super().__init__(memory_id)
+        self.memory_id = memory_id
+
+
+class _ScopeDenied(Exception):
+    """A row in the requested timeline failed the caller visibility check."""
 
     def __init__(self, memory_id: str) -> None:
         super().__init__(memory_id)
