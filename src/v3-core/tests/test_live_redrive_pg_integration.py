@@ -137,8 +137,8 @@ def test_pg16_outage_recovery_in_process_redrive_and_health_gating(pg16_redrive_
 
     try:
         # 1. Enqueue messages during active PostgreSQL outage (> 0.6s)
-        assert buf.enqueue(sid, "ev-pg-1", "outage message alpha", "user", "t1", host="pg16-test") is True
-        assert buf.enqueue(sid, "ev-pg-2", "outage message beta", "assistant", "t1", host="pg16-test") is True
+        assert buf.enqueue(sid, "ev-pg-1", "outage message alpha", "user", 1, host="pg16-test") is True
+        assert buf.enqueue(sid, "ev-pg-2", "outage message beta", "assistant", 1, host="pg16-test") is True
 
         pending_dir = tmp_path / "j" / "pending_live_buffer"
         assert _wait_until(
@@ -191,7 +191,7 @@ def test_pg16_outage_recovery_in_process_redrive_and_health_gating(pg16_redrive_
         assert len(list(accepted_dir.glob("*.json"))) == 2
 
         # 5. Replay after recovery stays idempotent and creates zero duplicates
-        assert buf.enqueue(sid, "ev-pg-1", "outage message alpha", "user", "t1", host="pg16-test") is True
+        assert buf.enqueue(sid, "ev-pg-1", "outage message alpha", "user", 1, host="pg16-test") is True
         with real_pg.lease(timeout=5.0) as conn:
             with conn.cursor() as cur:
                 cur.execute(

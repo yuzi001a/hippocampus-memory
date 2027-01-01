@@ -30,7 +30,7 @@ logger = logging.getLogger("v3core.ingest")
 import hashlib
 from .embedding import call_embedding, STREAM_PRIMARY_EMBED_POLICY, BATCH_EMBED_POLICY
 from .embed_failures import embed_for_write, EmbedOutcomeStatus
-from .config import resolve_config, _resolve_data_dir
+from .config import resolve_config, _resolve_data_dir, _test_mode_requested
 
 # ── LiveBuffer (实时 ingest) ──
 
@@ -220,6 +220,15 @@ class LiveBuffer:
         self._stop = threading.Event()
         self._pg = pg
         self._pg_config = config  # 存 config 用于断线重连
+        self._started_in_test_mode: bool = _test_mode_requested()
+        self._cached_base_dir: Path | None = None
+        if not self._started_in_test_mode:
+            try:
+                _init_base = _resolve_data_dir(self._pg_config)
+                if _init_base:
+                    self._cached_base_dir = Path(_init_base)
+            except Exception:
+                self._cached_base_dir = None
         # 2026-08-27 pool-owner fix: 若 pg 是 pool-backed store (携带 .pool owner),
         # 记录该共享 PgPool — 断线重连时以 ``PgEmbedStore(config, pool=shared_pool)``
         # 重建并保留同一 owner, 绝不退回 direct (无池) 构造。
@@ -577,9 +586,15 @@ class LiveBuffer:
         self._writer = threading.Thread(target=self._run, name="v3-live-writer", daemon=True)
         self._writer.start()
 
+    def _resolve_live_base_dir(self) -> Path | None:
+        if not getattr(self, "_started_in_test_mode", False) and _test_mode_requested():
+            return getattr(self, "_cached_base_dir", None)
+        base = _resolve_data_dir(self._pg_config)
+        return Path(base) if base else None
+
     def _live_pending_dir(self):
         try:
-            base = _resolve_data_dir(self._pg_config)
+            base = self._resolve_live_base_dir()
             if not base:
                 return None
             return Path(base) / "j" / "pending_live_buffer"
@@ -588,7 +603,7 @@ class LiveBuffer:
 
     def _live_accepted_dir(self):
         try:
-            base = _resolve_data_dir(self._pg_config)
+            base = self._resolve_live_base_dir()
             if not base:
                 return None
             return Path(base) / "j" / "accepted_live_buffer"
@@ -1032,6 +1047,8 @@ class LiveBuffer:
         """Scan j/pending_live_buffer/*.json and re-enqueue markers not tracked in memory."""
         if getattr(self, '_fenced', False) or getattr(self, '_closed', False) or self._stop.is_set():
             return 0
+        if not getattr(self, "_started_in_test_mode", False) and _test_mode_requested():
+            return 0
         try:
             dirp = self._live_pending_dir()
             if dirp is None or not dirp.exists():
@@ -1369,8 +1386,10 @@ class LiveBuffer:
                     continue
                 sessions.setdefault(sid, []).append(item)
 
-            from .config import _resolve_data_dir
-            base = _resolve_data_dir(self._pg_config) / "j" / "_lost"
+            resolved_base = self._resolve_live_base_dir()
+            if resolved_base is None:
+                return
+            base = resolved_base / "j" / "_lost"
             base.mkdir(parents=True, exist_ok=True)
 
             for sid, session_items in sessions.items():

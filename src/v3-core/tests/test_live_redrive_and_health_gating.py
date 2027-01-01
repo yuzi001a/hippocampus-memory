@@ -483,3 +483,39 @@ def test_http_get_health_reports_pending_live_markers_and_degraded_flag(tmp_path
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_non_test_mode_livebuffer_writer_ignores_later_test_mode_toggle(tmp_path, monkeypatch):
+    """A LiveBuffer created outside TEST mode must not trigger os._exit(70) if V3CORE_TEST_MODE is enabled later."""
+    from v3core.ingest import LiveBuffer
+
+    monkeypatch.delenv("V3CORE_TEST_MODE", raising=False)
+    monkeypatch.delenv("V3CORE_CONFIG", raising=False)
+
+    exits: list[int] = []
+    monkeypatch.setattr(os, "_exit", lambda code: exits.append(code))
+
+    cfg = {
+        "basePath": str(tmp_path),
+        "ingest": {
+            "live_buffer": {
+                "batch": 4,
+                "flush_sec": 30.0,
+                "redrive_base_backoff_sec": 0.05,
+                "redrive_max_backoff_sec": 0.1,
+                "redrive_reconcile_sec": 0.05,
+                "redrive_jitter_ratio": 0.0,
+            }
+        },
+    }
+    buf = LiveBuffer(pg=None, config=cfg)
+    buf._embed_cfg = {}
+    try:
+        assert buf.enqueue("s-iso", "m-iso-1", "isolation check", "user", 1) is True
+        monkeypatch.setenv("V3CORE_TEST_MODE", "1")
+        monkeypatch.delenv("V3CORE_CONFIG", raising=False)
+        time.sleep(0.35)
+        assert exits == []
+    finally:
+        buf.shutdown(timeout=1.0)
+
