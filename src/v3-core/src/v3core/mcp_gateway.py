@@ -330,6 +330,71 @@ def _is_explicit_memory_visible(
     return False
 
 
+def _collect_timeline_memory_candidates(res: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Collect all explicit-memory records embedded in a ``read_version`` payload.
+
+    Inspects top-level records (``memory``, ``requested``, ``current``, legacy
+    ``requested_memory``), ``history["versions"]`` (or list-valued ``history``),
+    ``timeline["versions"]`` entries carrying ``provenance``, top-level
+    ``versions``, and each non-null ``segment["memory"]`` wrapper. Segments with
+    ``memory=None`` (e.g. gaps before creation or after withdrawal) are skipped.
+    """
+    candidates: list[Mapping[str, Any]] = []
+    for key in ("memory", "requested", "current", "requested_memory"):
+        val = res.get(key)
+        if isinstance(val, Mapping):
+            candidates.append(val)
+
+    hist = res.get("history")
+    if isinstance(hist, Mapping):
+        h_vers = hist.get("versions")
+        if isinstance(h_vers, Sequence) and not isinstance(h_vers, (str, bytes)):
+            for item in h_vers:
+                if isinstance(item, Mapping):
+                    candidates.append(item)
+    elif isinstance(hist, Sequence) and not isinstance(hist, (str, bytes)):
+        for item in hist:
+            if isinstance(item, Mapping):
+                candidates.append(item)
+
+    tl = res.get("timeline")
+    if isinstance(tl, Mapping):
+        tl_vers = tl.get("versions")
+        if isinstance(tl_vers, Sequence) and not isinstance(tl_vers, (str, bytes)):
+            for item in tl_vers:
+                if isinstance(item, Mapping) and "provenance" in item:
+                    candidates.append(item)
+    elif isinstance(tl, Sequence) and not isinstance(tl, (str, bytes)):
+        for item in tl:
+            if isinstance(item, Mapping) and "provenance" in item:
+                candidates.append(item)
+
+    top_vers = res.get("versions")
+    if isinstance(top_vers, Sequence) and not isinstance(top_vers, (str, bytes)):
+        for item in top_vers:
+            if isinstance(item, Mapping):
+                candidates.append(item)
+
+    segs = res.get("segments")
+    if isinstance(segs, Sequence) and not isinstance(segs, (str, bytes)):
+        for seg in segs:
+            if not isinstance(seg, Mapping):
+                continue
+            if "memory" in seg:
+                seg_mem = seg.get("memory")
+                if seg_mem is None:
+                    continue
+                if isinstance(seg_mem, Mapping):
+                    candidates.append(seg_mem)
+                else:
+                    # Non-null non-mapping payload cannot be verified — fail closed.
+                    candidates.append({})
+            else:
+                candidates.append(seg)
+
+    return candidates
+
+
 def _can_mutate_explicit_memory(
     provenance: Any,
     identity: MCPCallerIdentity,
@@ -1341,47 +1406,36 @@ class MCPGateway:
         if pool is None and pg is None:
             return _json_err(ERR_SCOPE_UNAVAILABLE, "PG pool/connection unavailable for memory_timeline")
 
+        visibility_check = (
+            (lambda row: _is_explicit_memory_visible(
+                row.get("provenance") if isinstance(row, Mapping) else None,
+                self.identity,
+            ))
+            if not self.identity.is_unscoped
+            else None
+        )
+
         try:
             from .active_memory_store import ActiveMemoryReader
 
             reader = ActiveMemoryReader(pool=pool, pg=pg)
-            raw_res = reader.read_version(
-                mid,
-                mode=str(mode or "current"),
-                include_history=bool(include_history),
-                as_of=as_of,
-                basis=basis,
-                from_ts=from_ts,
-                to_ts=to_ts,
-            )
+            read_kwargs: dict[str, Any] = {
+                "mode": str(mode or "current"),
+                "include_history": bool(include_history),
+                "as_of": as_of,
+                "basis": basis,
+                "from_ts": from_ts,
+                "to_ts": to_ts,
+            }
+            if visibility_check is not None:
+                read_kwargs["visibility_check"] = visibility_check
+            raw_res = reader.read_version(mid, **read_kwargs)
             res = dict(raw_res) if isinstance(raw_res, Mapping) else {"success": False, "error": str(raw_res)}
         except Exception as exc:
             return _json_err(ERR_INTERNAL, f"memory_timeline failed: {_safe_err(exc)}", memory_id=mid)
 
-        if not res.get("success"):
-            code = str(res.get("error_code") or res.get("code") or ERR_INTERNAL)
-            res.setdefault("error_code", code)
-            res.setdefault("code", code)
-            return json.dumps(res, ensure_ascii=False)
-
         if not self.identity.is_unscoped:
-            candidates: list[Mapping[str, Any]] = []
-            for key in ("memory", "requested_memory"):
-                val = res.get(key)
-                if isinstance(val, Mapping):
-                    candidates.append(val)
-            for list_key in ("versions", "history", "segments"):
-                lst = res.get(list_key)
-                if isinstance(lst, Sequence) and not isinstance(lst, (str, bytes)):
-                    for item in lst:
-                        if isinstance(item, Mapping):
-                            candidates.append(item)
-            if not candidates:
-                return _json_err(
-                    ERR_SCOPE_OWNERSHIP_CONFLICT,
-                    "memory provenance cannot be verified for scoped caller",
-                    memory_id=mid,
-                )
+            candidates = _collect_timeline_memory_candidates(res)
             for cand in candidates:
                 if not _is_explicit_memory_visible(cand.get("provenance"), self.identity):
                     return _json_err(
@@ -1389,6 +1443,32 @@ class MCPGateway:
                         "memory is outside caller scope",
                         memory_id=mid,
                     )
+            if res.get("success") and not candidates:
+                return _json_err(
+                    ERR_SCOPE_OWNERSHIP_CONFLICT,
+                    "memory provenance cannot be verified for scoped caller",
+                    memory_id=mid,
+                )
+            if not res.get("success"):
+                code = str(res.get("error_code") or res.get("code") or ERR_INTERNAL)
+                if code == ERR_SCOPE_OWNERSHIP_CONFLICT:
+                    return _json_err(
+                        ERR_SCOPE_OWNERSHIP_CONFLICT,
+                        str(res.get("error") or "memory is outside caller scope"),
+                        memory_id=mid,
+                    )
+                if code == "EFFECTIVE_TIME_INDETERMINATE" and not candidates:
+                    return _json_err(
+                        ERR_SCOPE_OWNERSHIP_CONFLICT,
+                        "memory provenance cannot be verified for scoped caller",
+                        memory_id=mid,
+                    )
+
+        if not res.get("success"):
+            code = str(res.get("error_code") or res.get("code") or ERR_INTERNAL)
+            res.setdefault("error_code", code)
+            res.setdefault("code", code)
+            return json.dumps(res, ensure_ascii=False)
 
         return _json_ok({
             "read_only": True,

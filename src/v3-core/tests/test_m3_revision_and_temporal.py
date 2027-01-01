@@ -294,3 +294,280 @@ def test_invalidate_recall_caches_and_stale_checkpoint_filter(tmp_path):
     )
     inj = MemoryInjector(fake_core)
     assert inj._get_session_checkpoint("s1") == ("", "")
+
+
+def test_verify_retiring_note_blocks_hypothetical_and_hearsay_for_evolve_and_correct():
+    consolidator = TopicConsolidatorV2(llm_fn=lambda *a, **k: "{}", embed_fn=lambda *a, **k: [1.0])
+    target = TopicDossier(
+        topic_id="t_db",
+        title="数据库选型",
+        scope=MemoryScope(scope="project", project_id="mine"),
+        current_claims=[
+            TopicClaim(claim_id="c_1", text="当前采用 SQLite", kind="decision", evidence_qa_ids=[1])
+        ],
+    )
+
+    cases = [
+        ("如果改用 PostgreSQL 会更快。", "改用 PostgreSQL"),
+        ("Suppose we switch to PostgreSQL.", "switch to PostgreSQL"),
+        ("他说改用 PostgreSQL 更好。", "改用 PostgreSQL"),
+        ("Alice mentioned PostgreSQL in the meeting.", "PostgreSQL"),
+    ]
+    for update_type in ("evolve", "correct"):
+        for question, claim_text in cases:
+            note = Phase1Note(
+                action="attach",
+                target_topic_id="t_db",
+                topic_title="数据库选型",
+                update_type=update_type,
+                claim_text=claim_text,
+                replaces_text="SQLite",
+                reason="test",
+                keywords=[],
+                evidence_qa_id=2,
+                timestamp="2026-12-10T00:00:00Z",
+                replaces_claim_ids=("c_1",),
+                user_evidence=question,
+            )
+            qa = {
+                "id": 2,
+                "timestamp": "2026-12-10T00:00:00Z",
+                "question": question,
+                "answer": "收到。",
+                "scope": "project",
+                "project_id": "mine",
+            }
+            verdict = consolidator._verify_retiring_note(note, qa, target)
+            assert verdict.allowed is False
+            assert verdict.outcome == "reject"
+            assert verdict.reason_code == "USER_CHANGE_NOT_GROUNDED"
+
+    # Valid explicit misstatement correction in matching scope still succeeds.
+    valid_q = "更正一下，当初就是 PostgreSQL，SQLite 是误述。"
+    valid_note = Phase1Note(
+        action="attach",
+        target_topic_id="t_db",
+        topic_title="数据库选型",
+        update_type="correct",
+        claim_text="当初就是 PostgreSQL",
+        replaces_text="SQLite",
+        reason="用户更正误述",
+        keywords=[],
+        evidence_qa_id=3,
+        timestamp="2026-12-11T00:00:00Z",
+        replaces_claim_ids=("c_1",),
+        user_evidence=valid_q,
+    )
+    valid_qa = {
+        "id": 3,
+        "timestamp": "2026-12-11T00:00:00Z",
+        "question": valid_q,
+        "answer": "已更正。",
+        "scope": "project",
+        "project_id": "mine",
+    }
+    ok_verdict = consolidator._verify_retiring_note(valid_note, valid_qa, target)
+    assert ok_verdict.allowed is True
+    assert ok_verdict.outcome == "record_misstatement_correction"
+    assert ok_verdict.reason_code == "MISSTATEMENT_CORRECTION_VERIFIED"
+    assert ok_verdict.verified_quote is True
+
+
+def test_verify_revision_proposal_rejects_empty_auto_and_cross_scope_utterances():
+    active = [
+        TopicClaim(
+            claim_id="c_1",
+            text="Dune 走红线",
+            kind="decision",
+            evidence_qa_ids=[10],
+            updated_at="2026-12-01T00:00:00+00:00",
+        )
+    ]
+
+    # Empty quote on auto proposal with empty utterances -> reject QUOTE_ROLE_UNVERIFIED.
+    v_empty_both = verify_revision_proposal(
+        RevisionProposal(claim_text="Dune 改用绿线", quote="", proposal_kind="auto"),
+        utterances=[],
+        active_claims=active,
+    )
+    assert v_empty_both.allowed is False
+    assert v_empty_both.outcome == "reject"
+    assert v_empty_both.reason_code == "QUOTE_ROLE_UNVERIFIED"
+    assert v_empty_both.verified_quote is False
+
+    # Empty quote on auto proposal with non-empty utterances (not retry, not tentative) -> reject.
+    v_empty_quote = verify_revision_proposal(
+        RevisionProposal(claim_text="Dune 改用绿线", quote="", proposal_kind="auto"),
+        utterances=[SourceUtterance(qa_id=20, role="user", text="Dune 改用绿线。")],
+        active_claims=active,
+    )
+    assert v_empty_quote.allowed is False
+    assert v_empty_quote.outcome == "reject"
+    assert v_empty_quote.reason_code == "QUOTE_ROLE_UNVERIFIED"
+
+    # Non-empty quote with empty utterances -> reject QUOTE_ROLE_UNVERIFIED.
+    v_empty_utts = verify_revision_proposal(
+        RevisionProposal(claim_text="Dune 改用绿线", quote="改用绿线", proposal_kind="auto"),
+        utterances=[],
+        active_claims=active,
+    )
+    assert v_empty_utts.allowed is False
+    assert v_empty_utts.outcome == "reject"
+    assert v_empty_utts.reason_code == "QUOTE_ROLE_UNVERIFIED"
+
+    # Empty quote on auto proposal with misstatement cue still rejects (never mutates unquoted).
+    v_empty_mis = verify_revision_proposal(
+        RevisionProposal(claim_text="Dune 误述更正为绿线", quote="", proposal_kind="auto"),
+        utterances=[SourceUtterance(qa_id=21, role="user", text="红线是误述，当初就是绿线。")],
+        active_claims=active,
+    )
+    assert v_empty_mis.allowed is False
+    assert v_empty_mis.outcome == "reject"
+    assert v_empty_mis.reason_code == "QUOTE_ROLE_UNVERIFIED"
+
+    # Explicit non-mutating auto outcomes still proceed without altering active claims.
+    v_auto_retry = verify_revision_proposal(
+        RevisionProposal(claim_text="Dune 走红线", quote="", proposal_kind="auto"),
+        utterances=[SourceUtterance(qa_id=10, role="user", text="Dune 走红线。")],
+        active_claims=active,
+    )
+    assert v_auto_retry.allowed is True
+    assert v_auto_retry.outcome == "link_existing_experience"
+
+    v_auto_temp = verify_revision_proposal(
+        RevisionProposal(claim_text="Dune 暂用黄线", quote="", proposal_kind="auto"),
+        utterances=[SourceUtterance(qa_id=22, role="user", text="Dune 暂用黄线。")],
+        active_claims=active,
+    )
+    assert v_auto_temp.allowed is True
+    assert v_auto_temp.outcome == "keep_context_or_candidate"
+
+    # Cross-scope SourceUtterance (project:other -> target project:mine) -> SCOPE_OWNERSHIP_CONFLICT.
+    v_cross_scope = verify_revision_proposal(
+        RevisionProposal(
+            claim_text="Dune 改用绿线",
+            quote="改用绿线",
+            proposal_kind="effective_change",
+            target_claim_ids=("c_1",),
+            actor=ReadContext(project_id="mine"),
+            target_scope=MemoryScope(scope="project", project_id="mine"),
+        ),
+        utterances=[
+            SourceUtterance(
+                qa_id=23,
+                role="user",
+                text="改用绿线。",
+                scope=MemoryScope(scope="project", project_id="other"),
+            )
+        ],
+        active_claims=active,
+    )
+    assert v_cross_scope.allowed is False
+    assert v_cross_scope.outcome == "reject"
+    assert v_cross_scope.reason_code == "SCOPE_OWNERSHIP_CONFLICT"
+    assert v_cross_scope.authorized is False
+
+    # Same-scope SourceUtterance (project:mine -> target project:mine) -> allowed.
+    v_same_scope = verify_revision_proposal(
+        RevisionProposal(
+            claim_text="Dune 改用绿线",
+            quote="改用绿线",
+            proposal_kind="effective_change",
+            target_claim_ids=("c_1",),
+            actor=ReadContext(project_id="mine"),
+            target_scope=MemoryScope(scope="project", project_id="mine"),
+        ),
+        utterances=[
+            SourceUtterance(
+                qa_id=24,
+                role="user",
+                text="改用绿线。",
+                scope=MemoryScope(scope="project", project_id="mine"),
+            )
+        ],
+        active_claims=active,
+    )
+    assert v_same_scope.allowed is True
+    assert v_same_scope.outcome == "create_effective_version"
+
+
+def test_verify_retiring_note_forwards_scope_actor_and_is_import():
+    consolidator = TopicConsolidatorV2(llm_fn=lambda *a, **k: "{}", embed_fn=lambda *a, **k: [1.0])
+    target = TopicDossier(
+        topic_id="t_scope",
+        title="部署端口",
+        scope=MemoryScope(scope="project", project_id="mine"),
+        current_claims=[
+            TopicClaim(claim_id="c_1", text="部署端口使用 6000", kind="decision", evidence_qa_ids=[1])
+        ],
+    )
+
+    # 1. Cross-scope utterance from project:other cannot mutate project:mine target.
+    cross_note = Phase1Note(
+        action="attach",
+        target_topic_id="t_scope",
+        topic_title="部署端口",
+        update_type="evolve",
+        claim_text="改用端口 6100",
+        replaces_text="6000",
+        reason="upgrade",
+        keywords=[],
+        evidence_qa_id=2,
+        timestamp="2026-12-10T00:00:00+00:00",
+        replaces_claim_ids=("c_1",),
+        user_evidence="现在改用端口 6100。",
+    )
+    cross_qa = {
+        "id": 2,
+        "timestamp": "2026-12-10T00:00:00+00:00",
+        "question": "现在改用端口 6100。",
+        "answer": "已记录。",
+        "scope": "project",
+        "project_id": "other",
+    }
+    v_cross = consolidator._verify_retiring_note(cross_note, cross_qa, target)
+    assert v_cross.allowed is False
+    assert v_cross.outcome == "reject"
+    assert v_cross.reason_code == "SCOPE_OWNERSHIP_CONFLICT"
+
+    # 2. Unauthorized explicit actor is rejected even when utterance scope matches target.
+    same_scope_qa = {
+        **cross_qa,
+        "project_id": "mine",
+        "actor": ReadContext(project_id="other"),
+    }
+    v_actor = consolidator._verify_retiring_note(cross_note, same_scope_qa, target)
+    assert v_actor.allowed is False
+    assert v_actor.outcome == "reject"
+    assert v_actor.reason_code == "SCOPE_OWNERSHIP_CONFLICT"
+
+    # 3. Imported utterance forwards is_import=True so import time is not treated as effective_at.
+    import_note = Phase1Note(
+        action="attach",
+        target_topic_id="t_scope",
+        topic_title="部署端口",
+        update_type="evolve",
+        claim_text="改用端口 6100",
+        replaces_text="6000",
+        reason="upgrade",
+        keywords=[],
+        evidence_qa_id=3,
+        timestamp="2026-12-10T00:00:00+00:00",
+        replaces_claim_ids=("c_1",),
+        user_evidence="现在改用端口 6100。",
+        effective_at="2026-12-10T00:00:00+00:00",
+    )
+    import_qa = {
+        "id": 3,
+        "timestamp": "2026-12-10T00:00:00+00:00",
+        "question": "现在改用端口 6100。",
+        "answer": "已记录。",
+        "scope": "project",
+        "project_id": "mine",
+        "is_import": True,
+    }
+    v_import = consolidator._verify_retiring_note(import_note, import_qa, target)
+    assert v_import.allowed is True
+    assert v_import.outcome == "create_effective_version"
+    assert v_import.effective_at is None
+
