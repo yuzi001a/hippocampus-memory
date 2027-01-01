@@ -324,6 +324,8 @@ class MemoryArchiveResult:
     already_archived: bool = False
     status: str = ""
     error: Optional[str] = None
+    derived_propagation: str = "none"
+    derived_receipt: Optional[dict[str, Any]] = None
 
 
 # ── lease / pool plumbing ─────────────────────────────────────────────────
@@ -1388,11 +1390,16 @@ class ActiveMemoryWriter:
             )
 
         if current_status == "archived":
+            derived_propagation, derived_receipt = (
+                self._maybe_propagate_after_archive(mid, target_prov)
+            )
             return MemoryArchiveResult(
                 memory_id=mid,
                 found=True,
                 already_archived=True,
                 status="archived",
+                derived_propagation=derived_propagation,
+                derived_receipt=derived_receipt,
             )
 
         try:
@@ -1417,9 +1424,61 @@ class ActiveMemoryWriter:
                 memory_id=mid, found=True, error=f"archive UPDATE failed: {exc!r}"
             )
 
-        return MemoryArchiveResult(
-            memory_id=mid, found=True, archived=True, status="archived"
+        derived_propagation, derived_receipt = (
+            self._maybe_propagate_after_archive(mid, target_prov)
         )
+
+        return MemoryArchiveResult(
+            memory_id=mid,
+            found=True,
+            archived=True,
+            status="archived",
+            derived_propagation=derived_propagation,
+            derived_receipt=derived_receipt,
+        )
+
+    def _maybe_propagate_after_archive(
+        self, memory_id: str, source_provenance: Any
+    ) -> tuple[str, dict]:
+        """Run M03 deterministic invalidation for a COMMITTED soft archive.
+
+        Never raises and never rolls back the archive. A failure is turned
+        into ``derived_propagation='pending'`` plus a truthful receipt.
+        """
+        from . import derived_invalidation as _di
+
+        pg = self._pool if self._pool is not None else self._pg
+        try:
+            receipt = _di.propagate_archive(
+                pg, memory_id=memory_id, provenance=source_provenance,
+            )
+        except Exception as exc:  # noqa: BLE001 - derived fault, archive stays
+            from .reliability.redaction import sanitize_text
+
+            safe_exc = sanitize_text(repr(exc), max_len=200)
+            logger.warning(
+                "M03 archive derived propagation failed for %s (archive stays durable): %s",
+                memory_id, safe_exc,
+            )
+            return _di.DERIVED_PROPAGATION_PENDING, {
+                "status": _di.PROPAGATION_FAILED,
+                "success": False,
+                "correction_id": _di.archive_correction_id(memory_id),
+                "source_memory_id": memory_id,
+                "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
+                "error": f"archive derived propagation raised: {safe_exc}",
+            }
+        if not isinstance(receipt, dict):
+            return _di.DERIVED_PROPAGATION_PENDING, {
+                "status": _di.PROPAGATION_FAILED,
+                "success": False,
+                "correction_id": _di.archive_correction_id(memory_id),
+                "source_memory_id": memory_id,
+                "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
+                "error": "archive derived propagation returned an unusable receipt",
+            }
+        value = receipt.get("derived_propagation") or _di.DERIVED_PROPAGATION_PENDING
+        return value, receipt
 
     # ── M01: explicit memory correction ───────────────────────────────
 
@@ -1992,7 +2051,9 @@ class ActiveMemoryWriter:
                 prov = json.loads(prov)
             except ValueError:
                 prov = {}
-        if not _source_prov_declared(prov):
+        if not _source_prov_declared(prov) and not (
+            isinstance(prov, dict) and prov.get("corrected_from")
+        ):
             return _di.DERIVED_PROPAGATION_NONE, {
                 "status": _di.PROPAGATION_NO_LINEAGE,
                 "success": True,

@@ -1,6 +1,7 @@
 """v3-hermes-plugin — Hermes MemoryProvider 适配层 (v4.0.0)"""
 from __future__ import annotations
 import copy
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -9,6 +10,7 @@ import queue
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger("v3hermes")
@@ -51,6 +53,7 @@ from v3core._deadline import (
 from v3core.session_context import V3SessionContext
 from v3core.config import _find_config, resolve_config
 from v3core.pg_pool import PgPool
+from v3core.reliability.redaction import query_fingerprint
 from v3core.runtime import RuntimeIdentity, RuntimeRegistry, RuntimeState, StaleRuntimeError
 from v3core.tools import get_tool_schemas as _get_schemas, handle_tool_call as _handle_tool
 from v3core.vector_recall import with_recall_configuration
@@ -618,8 +621,27 @@ class V3HermesProvider(MemoryProvider):
                 return json.dumps({"success": False, "error": _safe_err(e)})
         if name == 'v3_get_message_context':
             try:
-                result = core.get_message_context(args.get('source_id', ''))
+                from v3core.memory_scope import ScopeEnforcementError, enforce_read_scope
+
+                _cfg = getattr(core, "config", None) or getattr(core, "_config", None)
+                resolved = enforce_read_scope(
+                    _cfg,
+                    session_id=str(args.get("session_id") or "").strip(),
+                    active_session_id=str(cur_sid or "").strip(),
+                    project_id=str(args.get("project_id") or ""),
+                    agent_id=str(args.get("agent_id") or ""),
+                    include_scopes=args.get("include_scopes"),
+                )
+                if resolved.read_context is not None:
+                    result = core.get_message_context(
+                        args.get('source_id', ''),
+                        read_context=resolved.read_context,
+                    )
+                else:
+                    result = core.get_message_context(args.get('source_id', ''))
                 return result
+            except ScopeEnforcementError as exc:
+                return json.dumps(exc.to_tool_payload(), ensure_ascii=False)
             except Exception as e:
                 return json.dumps({"success": False, "error": _safe_err(e)})
         # 其余工具也必须复用当前 Runtime-backed Core/Pool；不能让
@@ -686,7 +708,11 @@ class V3HermesProvider(MemoryProvider):
                 deadline=deadline,
             )
             if not block:
-                logger.info("prefetch 未召回任何结果 (query=%r, session=%s)", query, session_id)
+                logger.info(
+                    "prefetch 未召回任何结果 (query=%s, session=%s)",
+                    query_fingerprint(query),
+                    session_id,
+                )
             return block
         except PrefetchDeadlineExceeded as exc:
             logger.warning(
@@ -968,8 +994,12 @@ class V3HermesProvider(MemoryProvider):
         # V3_SYNC_DISABLED=1 时跳过写入，用于数据重建期间
         if os.environ.get("V3_SYNC_DISABLED", "") == "1":
             return
-        logger.info("sync_turn 调用: session=%s, user=%s, msgs=%s",
-                    session_id, str(user_content)[:40], len(messages) if messages else 0)
+        logger.info(
+            "sync_turn 调用: session=%s, user=(%s), msgs=%s",
+            session_id,
+            query_fingerprint(user_content),
+            len(messages) if messages else 0,
+        )
         # F4-FIX-syncturn: messages 缺失或为空时，用 user_content/assistant_content 构造
         # 一对标准消息，避免上游只传两个 content 时静默丢 turn 漏记记忆。
         # sync_turn carries the session_id for the retained lifecycle hooks.
@@ -978,10 +1008,29 @@ class V3HermesProvider(MemoryProvider):
 
         if not messages:
             msgs: list[dict] = []
-            if user_content:
-                msgs.append({"role": "user", "content": user_content})
-            if assistant_content:
-                msgs.append({"role": "assistant", "content": assistant_content})
+            if user_content or assistant_content:
+                turn_id = f"hermes-compat-{uuid.uuid4().hex}"
+                ts = datetime.now(timezone.utc).isoformat()
+                if user_content:
+                    msgs.append(
+                        {
+                            "id": f"{turn_id}:user",
+                            "turn_id": turn_id,
+                            "timestamp": ts,
+                            "role": "user",
+                            "content": user_content,
+                        }
+                    )
+                if assistant_content:
+                    msgs.append(
+                        {
+                            "id": f"{turn_id}:assistant",
+                            "turn_id": turn_id,
+                            "timestamp": ts,
+                            "role": "assistant",
+                            "content": assistant_content,
+                        }
+                    )
             messages = msgs
         enriched = self._enrich_sync_messages(messages)
         if self._core:
