@@ -152,6 +152,7 @@ def handle_v3_get(args: dict, **kw) -> str:
                 "query": args.get("query", ""),
                 "category": args.get("category"),
                 "limit": args.get("limit", 10),
+                "session_id": args.get("session_id", ""),
             }, **kw)
         elif target == "overview":
             from .moc_tools import handle_v3_moc_overview
