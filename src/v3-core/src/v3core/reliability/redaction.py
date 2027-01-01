@@ -26,6 +26,7 @@ import hashlib
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 
 # Path labels.
@@ -67,38 +68,108 @@ def path_label(path: str | Path, kind: str, *, debug_paths: bool = False) -> dic
 # Text sanitization.
 
 # DSN userinfo:  scheme://user:password@host  ->  scheme://***@host
-_DSN_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/@\s]+:[^/@\s]+@")
+_DSN_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/@\s]+:[^/@\s]*@")
 
-# Common key=value forms (password=, api_key=, token=, secret=, bearer ...).
-# Captured key is kept; value is replaced. We don't try to be clever about
-# nested quoting — operators who embed secrets in JSON bodies need a deeper
-# fix, not a regex. This catches the 99% case of accidental log leak.
-# Two forms are recognized:
-#   bearer <space> VALUE       (HTTP Authorization header style)
-#   password|api_key|... := VALUE  (URL / config-file style)
-_KV_RE = re.compile(
-    r"(?i)\b(password|passwd|pwd|api[_-]?key|access[_-]?token|auth[_-]?token|"
-    r"secret|token)\b\s*[:=]\s*([^\s,;'\"&)]+)"
+# Partial DSN userinfo without '@' (e.g. already truncated before '@'):
+# scheme://user:partial_pass  ->  scheme://***
+# Preserves valid host:port (1-5 digit port followed by '/', boundary, or EOL)
+# and bracketed IPv6 hosts such as http://[::1]:8080/v1.
+_DSN_PARTIAL_USERINFO_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/@\s\[]+:(?![0-9]{1,5}(?:[/\s,;'\"\)\]}]|$))[^/@\s]+"
 )
+
+# Common credential key names (unquoted and JSON/dict quoted forms).
+_SECRET_KEY_PATTERN = (
+    r"password|passwd|pwd|api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"refresh[_-]?token|client[_-]?secret|api[_-]?secret|secret(?:[_-]?key)?|token"
+)
+
+# JSON / Python-dict quoted keys: "apiKey": "sk-...", 'password': '...',
+# including truncated quoted values missing their closing quote.
+_JSON_KV_RE = re.compile(
+    rf"""(?i)(["'])({_SECRET_KEY_PATTERN})\1\s*[:=]\s*"""
+    r"""(?:(["'])(?:\\.|(?!\3).)*(?:\3|$)|([^\s,;'"{}\[\]&)]+))"""
+)
+
+# Unquoted key=value / key: value forms (URL / config / error text).
+_KV_RE = re.compile(
+    rf"""(?i)\b({_SECRET_KEY_PATTERN})\b\s*[:=]\s*"""
+    r"""(?:(["'])(?:\\.|(?!\2).)*(?:\2|$)|([^\s,;'\"&)]+))"""
+)
+
+# HTTP Authorization header style: Bearer <token>
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._\-+/=]+)")
 
 
 def sanitize_text(text: str, max_len: int = 240) -> str:
-    """Scrub DSN userinfo and ``key=value`` secret patterns.
+    """Scrub DSN userinfo (full or partial), bearer tokens, and secret key/value
+    patterns (both unquoted and JSON-quoted).
 
-    Truncates to ``max_len`` (default 240 chars) after scrubbing. Trailing
-    ``...`` sentinel is appended to mark truncation, so callers can tell
-    a full value from a clipped one.
+    Always scrubs the full input string before truncating to ``max_len``
+    (default 240 chars). Trailing ``...`` sentinel is appended to mark
+    truncation when ``max_len > 3``.
     """
     if text is None:
         return ""
     s = str(text)
     s = _DSN_USERINFO_RE.sub(r"\1***@", s)
+    s = _DSN_PARTIAL_USERINFO_RE.sub(r"\1***", s)
+    s = _JSON_KV_RE.sub(r"\1\2\1: \1<redacted>\1", s)
     s = _BEARER_RE.sub(r"bearer=<redacted>", s)
     s = _KV_RE.sub(r"\1=<redacted>", s)
-    if len(s) > max_len:
-        s = s[: max(0, max_len - 3)] + "..."
+    if max_len is not None and len(s) > max_len:
+        if max_len <= 3:
+            s = s[: max(0, max_len)]
+        else:
+            s = s[: max_len - 3] + "..."
     return s
+
+
+def sanitize_url(url: str | None) -> str:
+    """Remove userinfo, query parameters, and fragments from a URL.
+
+    Uses only ``urllib.parse`` from the Python standard library. Preserves
+    scheme, host, port, and path. Handles partial/malformed credential URLs
+    fail-closed without leaking secrets.
+    """
+    if url is None:
+        return ""
+    raw = str(url).strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        base = raw.split("?", 1)[0].split("#", 1)[0]
+        return sanitize_text(base, max_len=len(base) + 32)
+
+    if parsed.scheme and parsed.netloc:
+        netloc = parsed.netloc
+        if "@" in netloc:
+            netloc = netloc.rsplit("@", 1)[1]
+        elif ":" in netloc and not netloc.startswith("["):
+            # Guard against partial DSN like postgresql://user:secret_pass
+            _, maybe_port = netloc.rsplit(":", 1)
+            if not (maybe_port.isdigit() and 1 <= int(maybe_port) <= 65535):
+                netloc = "***"
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+    # Schemeless URL or bare path (e.g. "user:pass@host/v1?api_key=x")
+    path = parsed.path
+    if "@" in path:
+        head, sep, tail = path.partition("/")
+        if "@" in head:
+            head = head.rsplit("@", 1)[1]
+            path = f"{head}{sep}{tail}" if sep else head
+    cleaned = urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+    return sanitize_text(cleaned, max_len=max(240, len(cleaned) + 32))
+
+
+def query_fingerprint(query: str | None) -> str:
+    """Return a PII-free ``len=<n> sha256=<8-hex>`` summary for query logging."""
+    s = "" if query is None else str(query)
+    digest = hashlib.sha256(s.encode("utf-8", errors="replace")).hexdigest()[:8]
+    return f"len={len(s)} sha256={digest}"
 
 
 # Production-target predicate.
@@ -134,6 +205,8 @@ __all__ = [
     "PROD_PORT",
     "PROD_LOCAL_DB",
     "path_label",
+    "query_fingerprint",
     "sanitize_text",
+    "sanitize_url",
     "is_production_target",
 ]

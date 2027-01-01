@@ -111,8 +111,14 @@ export function userQueryOf(messages) {
 
 // Turn attribution: `turn/start` and `step/start` carry the coordinates the
 // message envelopes do not. Only what the host actually reported is kept.
+const DEFAULT_MAX_SESSIONS = 256;
+const SESSION_TEARDOWN_EVENTS = new Set(["session/end", "session/close", "session/dispose"]);
+
 export class TurnTracker {
-  constructor() { this.turns = new Map(); }
+  constructor({ maxSessions = DEFAULT_MAX_SESSIONS } = {}) {
+    this.maxSessions = Number.isInteger(maxSessions) && maxSessions > 0 ? maxSessions : DEFAULT_MAX_SESSIONS;
+    this.turns = new Map();
+  }
 
   observe(session, event) {
     const sessionId = sessionIdOf(session);
@@ -120,14 +126,27 @@ export class TurnTracker {
     const type = event?.type;
     if (type === "turn/start") {
       const turn = event?.data?.turn;
-      if (typeof turn === "number") this.turns.set(sessionId, turn);
+      if (typeof turn === "number") {
+        if (this.turns.has(sessionId)) {
+          this.turns.delete(sessionId);
+        } else if (this.turns.size >= this.maxSessions) {
+          const oldest = this.turns.keys().next().value;
+          if (oldest !== undefined) this.forget(oldest);
+        }
+        this.turns.set(sessionId, turn);
+      }
     } else if (type === "turn/end") {
       const turn = event?.data?.turn;
       if (this.turns.get(sessionId) === turn) this.turns.delete(sessionId);
+    } else if (SESSION_TEARDOWN_EVENTS.has(type)) {
+      this.forget(session);
     }
   }
 
   turnOf(session) { return this.turns.get(sessionIdOf(session)); }
 
-  forget(session) { this.turns.delete(sessionIdOf(session)); }
+  forget(session) {
+    const sessionId = typeof session === "string" ? session : sessionIdOf(session);
+    if (sessionId) this.turns.delete(sessionId);
+  }
 }

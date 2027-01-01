@@ -170,6 +170,7 @@ test("long session beyond 10000 messages uses incremental cursor and does not re
 // ── 4. failure: retry + order ───────────────────────────────────────────
 test("a failed event stays retryable and stops the drain so the answer cannot pass it", async () => {
   let userAttempts = 0;
+  let clock = 1000;
   const { adapter, fetchImpl } = makeAdapter({
     "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL } },
     "/events": (body) => {
@@ -179,14 +180,15 @@ test("a failed event stays retryable and stops the drain so the answer cannot pa
         ? { status: 503, payload: { ok: false, status: "retryable" } }
         : { payload: { ok: true, status: "accepted" } };
     },
-  });
+  }, { now: () => clock });
   const entries = [userEntry("u1", null, "q"), assistantEntry("a1", "u1", "a")];
   await adapter.drain(ctxFor(entries));
   const ids = fetchImpl.calls.filter((c) => c.path === "/events").map((c) => c.body.event_id);
   assert.deepEqual(ids, ["u1"], "assistant must not be sent past a failed user event");
   assert.equal(adapter.seen.has("sess-1::u1"), false);
 
-  await adapter.drain(ctxFor(entries));   // retry now succeeds
+  clock += 5000;
+  await adapter.drain(ctxFor(entries));   // retry now succeeds after backoff window
   const retried = fetchImpl.calls.filter((c) => c.path === "/events").map((c) => c.body.event_id);
   assert.deepEqual(retried, ["u1", "u1", "a1"]);
   assert.equal(adapter.seen.has("sess-1::a1"), true);
@@ -819,4 +821,170 @@ test("concurrent readSource and drain in owned mode spawn only one child process
   assert.equal(spawnCount, 1);
   assert.equal(readRes.ok, true);
   await adapter.shutdown();
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 10. HARDENING REGRESSIONS: backoff, child exit recovery, 4xx, SIGKILL
+// ═══════════════════════════════════════════════════════════════════════════
+
+test("onBeforeAgentStart incurs at most one handshake attempt per outage window", async () => {
+  let clock = 1000;
+  const { adapter, fetchImpl, warnings } = makeAdapter(
+    { "/health": new Error("ECONNREFUSED") },
+    { handshakeRetryMs: 5000, now: () => clock },
+  );
+  const ctx = ctxFor([userEntry("u1", null, "hello")]);
+  adapter.recallArmed = true;
+  const res1 = await adapter.onBeforeAgentStart({ prompt: "hello" }, ctx);
+  assert.equal(res1, undefined);
+  assert.equal(fetchImpl.calls.filter((c) => c.path === "/health").length, 1,
+    "drain trips backoff so the prefetch step on the same turn fast-fails");
+  assert.equal(warnings.length, 1);
+
+  // Subsequent turn inside backoff window fast-fails with zero network calls.
+  clock += 2000;
+  adapter.recallArmed = true;
+  const res2 = await adapter.onBeforeAgentStart({ prompt: "still down?" }, ctx);
+  assert.equal(res2, undefined);
+  assert.equal(fetchImpl.calls.filter((c) => c.path === "/health").length, 1);
+  assert.equal(warnings.length, 1);
+
+  // After backoff expires, a new handshake attempt is made.
+  clock += 3000;
+  adapter.recallArmed = true;
+  await adapter.onBeforeAgentStart({ prompt: "retry now" }, ctx);
+  assert.equal(fetchImpl.calls.filter((c) => c.path === "/health").length, 2);
+});
+
+test("crashed owned child is detected on next #ensureClient and respawned after backoff", async () => {
+  let clock = 1000;
+  let spawnCount = 0;
+  const children = [];
+  const spawnImpl = () => {
+    spawnCount += 1;
+    const port = 52000 + spawnCount;
+    const child = fakeChild({ ready: { event: "ready", host: "127.0.0.1", port } });
+    children.push(child);
+    return child;
+  };
+  let failSend = false;
+  const fetchImpl = fakeFetch({
+    "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL } },
+    "/events": () => (failSend ? new Error("ECONNRESET") : OK),
+  });
+  const warnings = [];
+  const adapter = new MemoryAdapter({
+    config: { mode: "owned", pythonExecutable: "/abs/python", coreConfig: "/abs/cfg.yaml",
+      profile: "test", timeoutMs: 500, memoryBudgetChars: 8000 },
+    spawnImpl,
+    fetchImpl,
+    handshakeRetryMs: 5000,
+    now: () => clock,
+    warn: (m) => warnings.push(m),
+  });
+
+  const entries = [userEntry("u1", null, "first")];
+  await adapter.drain(ctxFor(entries));
+  assert.equal(spawnCount, 1);
+  assert.equal(adapter.seen.has("sess-1::u1"), true);
+
+  // Simulate mid-session crash of the owned child accompanied by a failed send.
+  failSend = true;
+  entries.push(userEntry("u2", "u1", "second"));
+  await adapter.drain(ctxFor(entries));
+  children[0].exitCode = 1;
+  children[0].emit("exit", 1, null);
+  assert.equal(adapter.owned.exited, true);
+
+  // Within backoff window: dead client/owned state is cleared and fast-fails without respawning.
+  clock += 1000;
+  await adapter.drain(ctxFor(entries));
+  assert.equal(spawnCount, 1);
+  assert.equal(adapter.client, null);
+  assert.equal(adapter.owned, null);
+
+  // After backoff expires: respawns a fresh owned child and drains u2.
+  failSend = false;
+  clock += 4000;
+  await adapter.drain(ctxFor(entries));
+  assert.equal(spawnCount, 2);
+  assert.equal(adapter.seen.has("sess-1::u2"), true);
+  assert.ok(fetchImpl.calls.some((c) => c.host === "127.0.0.1:52002" && c.path === "/events"));
+  await adapter.shutdown();
+});
+
+test("permanent 400, 403, and 409 rejections advance cursor with throttled warning without blocking later events", async () => {
+  let clock = 1000;
+  const statusByEvent = new Map([
+    ["u-400", 400],
+    ["u-403", 403],
+    ["u-409", 409],
+  ]);
+  const { adapter, fetchImpl, warnings } = makeAdapter({
+    "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL } },
+    "/events": (body) => {
+      const code = statusByEvent.get(body.event_id);
+      if (code) return { status: code, payload: { ok: false, status: "rejected", error: "secret payload /tmp/p" } };
+      return OK;
+    },
+  }, { handshakeRetryMs: 5000, now: () => clock });
+
+  const entries = [
+    userEntry("u-400", null, "bad request"),
+    userEntry("u-403", "u-400", "forbidden"),
+    userEntry("u-409", "u-403", "conflict"),
+    userEntry("u-ok", "u-409", "good turn"),
+  ];
+  await adapter.drain(ctxFor(entries));
+
+  const sentIds = fetchImpl.calls.filter((c) => c.path === "/events").map((c) => c.body.event_id);
+  assert.deepEqual(sentIds, ["u-400", "u-403", "u-409", "u-ok"],
+    "permanent 4xx rejections do not block later events in the same session");
+  assert.equal(adapter.seen.has("sess-1::u-400"), false, "rejected event is never marked as stored/seen");
+  assert.equal(adapter.seen.has("sess-1::u-403"), false);
+  assert.equal(adapter.seen.has("sess-1::u-409"), false);
+  assert.equal(adapter.seen.has("sess-1::u-ok"), true);
+  assert.equal(warnings.length, 1, "multiple permanent rejections within throttle window emit one warning");
+  assert.doesNotMatch(warnings[0], /secret|\/tmp\/p|bad request/, "zero-PII generic warning");
+
+  // Subsequent drain with a new entry starts past the rejected entries and does not replay them.
+  entries.push(userEntry("u-next", "u-ok", "later turn"));
+  await adapter.drain(ctxFor(entries));
+  const afterIds = fetchImpl.calls.filter((c) => c.path === "/events").map((c) => c.body.event_id);
+  assert.deepEqual(afterIds, ["u-400", "u-403", "u-409", "u-ok", "u-next"]);
+});
+
+test("OwnedBackend.close escalates from SIGTERM to SIGKILL when child ignores SIGTERM", async () => {
+  const signals = [];
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stdout.resume = () => {};
+  child.stderr = new EventEmitter();
+  child.stderr.resume = () => {};
+  child.killed = false;
+  child.exitCode = null;
+  child.kill = (signal = "SIGTERM") => {
+    signals.push(signal);
+    child.killed = true;
+    if (signal === "SIGKILL") {
+      child.exitCode = 137;
+      setImmediate(() => child.emit("exit", 137, "SIGKILL"));
+    }
+    return true;
+  };
+  setImmediate(() => child.stdout.emit("data", `${JSON.stringify({ event: "ready", host: "127.0.0.1", port: 51799 })}\n`));
+
+  const owned = new OwnedBackend({
+    pythonExecutable: "/abs/python",
+    coreConfig: "/abs/cfg.yaml",
+    profile: "test",
+    closeTimeoutMs: 120,
+    killGraceMs: 30,
+    spawnImpl: () => child,
+  });
+  assert.equal(await owned.start(), "http://127.0.0.1:51799");
+  const result = await owned.close();
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"], "escalated from SIGTERM to SIGKILL after grace timeout");
+  assert.equal(result.ok, true);
+  assert.equal(result.reason, "exited");
 });

@@ -27,6 +27,8 @@ from typing import Any, Iterable, NamedTuple
 
 import requests
 
+from .reliability.redaction import sanitize_text, sanitize_url
+
 
 try:
     from . import _safe_err
@@ -703,16 +705,16 @@ def call_embedding(
             # 403 可能是缺 apiKey
             if e.response is not None and e.response.status_code == 403 and not api_key:
                 logger.warning("embedding 403: 需配置 apiKey (config.yaml storage.embed.apiKey)")
-            # 400/4xx: 打印服务端响应体（服务端会说明具体原因：长度/格式/参数）+ 请求体长度
+            # 400/4xx: 打印脱敏后的服务端响应体 + 请求体长度
             _resp_body = ""
             if e.response is not None:
                 try:
-                    _resp_body = (e.response.text or "")[:300].replace("\n", " ")
+                    _resp_body = sanitize_text((e.response.text or "").replace("\n", " "), max_len=240)
                 except Exception:
                     pass
             logger.warning(
                 "embedding HTTP %s: url=%s model=%s fp=%s input_len=%d body=%s",
-                e.response.status_code if e.response is not None else "?", endpoint, model, fp,
+                e.response.status_code if e.response is not None else "?", sanitize_url(endpoint), model, fp,
                 len(text), _resp_body,
             )
             last_err = e
@@ -735,20 +737,21 @@ def call_embedding(
         if not last_class.retryable:
             logger.error(
                 "embedding 确定性失败, 不重试: class=%s fp=%s model=%s err=%s",
-                last_class.value, fp, model, str(last_err)[:200],
+                last_class.value, fp, model, _safe_err(last_err, max_len=200),
             )
             break
         if attempt < eff_retries:
             _t.sleep(2 ** attempt)  # 指数退避 1s/2s/4s
     # 阶段1 契约: **不再返回空向量兜底**, raise 真实错误 (现在携带完整失败上下文)
+    safe_last_err = _safe_err(last_err, max_len=200)
     logger.error(
         "embedding 调用失败 (重试%d次后 raise, 不再静默): fp=%s model=%s class=%s err=%s",
-        eff_retries, fp, model, last_class.value, str(last_err)[:200],
+        eff_retries, fp, model, last_class.value, safe_last_err,
     )
     raise EmbeddingCallError(
         f"embedding 调用失败: class={last_class.value} attempts={attempts_made} "
         f"elapsed={(_t.time() - started):.2f}s policy={eff_policy.name} "
-        f"err={str(last_err)[:200]}",
+        f"err={safe_last_err}",
         error_class=last_class,
         attempts=attempts_made,
         elapsed=_t.time() - started,
@@ -918,13 +921,13 @@ def embed_batch(
             _resp_body = ""
             if e.response is not None:
                 try:
-                    _resp_body = (e.response.text or "")[:300].replace("\n", " ")
+                    _resp_body = sanitize_text((e.response.text or "").replace("\n", " "), max_len=240)
                 except Exception:
                     pass
             logger.warning(
                 "embed_batch HTTP %s: url=%s model=%s fp=%s texts=%d body=%s",
                 e.response.status_code if e.response is not None else "?",
-                endpoint, model, fp, len(unique), _resp_body,
+                sanitize_url(endpoint), model, fp, len(unique), _resp_body,
             )
             last_err = e
             if attempt < retries - 1:

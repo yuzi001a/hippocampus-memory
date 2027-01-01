@@ -20,6 +20,7 @@ from v3core import mcp_server  # noqa: E402
 from v3core.__main__ import main as cli_main  # noqa: E402
 from v3core.mcp_gateway import (  # noqa: E402
     ERR_ECHO_RECAPTURE_REJECTED,
+    ERR_INTERNAL,
     ERR_INVALID_REQUEST,
     ERR_PERMISSION_DENIED,
     ERR_SCOPE_OWNERSHIP_CONFLICT,
@@ -1230,5 +1231,82 @@ def test_cli_mcp_help_documents_legacy_tools_unscoped_full_requirement(monkeypat
     assert "--legacy-tools" in help_text
     assert "--tier full --allow-unscoped" in help_text
     assert "unscoped profile" in help_text
+
+
+def test_call_tool_invalid_and_missing_arguments_return_invalid_request():
+    core = _FakeCore()
+    ident = resolve_caller_identity({}, harness="codex", machine_id="m1", project_id="proj_a")
+    gw = MCPGateway(core, ident)
+
+    # Unknown keyword argument -> ERR_INVALID_REQUEST (not unhandled TypeError)
+    res_unknown = json.loads(gw.call_tool("memory_status", {"bogus_kwarg": "val"}))
+    assert res_unknown["success"] is False
+    assert res_unknown["error_code"] == ERR_INVALID_REQUEST
+
+    # Missing required argument on memory_recall -> ERR_INVALID_REQUEST
+    res_missing = json.loads(gw.call_tool("memory_recall", {}))
+    assert res_missing["success"] is False
+    assert res_missing["error_code"] == ERR_INVALID_REQUEST
+
+    # Missing required arguments on memory_remember -> ERR_INVALID_REQUEST
+    res_missing_rem = json.loads(gw.call_tool("memory_remember", {"category": "facts"}))
+    assert res_missing_rem["success"] is False
+    assert res_missing_rem["error_code"] == ERR_INVALID_REQUEST
+
+    # Non-mapping arguments -> ERR_INVALID_REQUEST
+    res_non_map = json.loads(gw.call_tool("memory_status", ["not", "a", "dict"]))  # type: ignore[arg-type]
+    assert res_non_map["success"] is False
+    assert res_non_map["error_code"] == ERR_INVALID_REQUEST
+
+
+def test_store_query_exceptions_return_sanitized_internal_errors(monkeypatch):
+    import v3core.session_checkpoint as sc
+    import v3core.task_handoff as th
+    import v3core.topic_v2 as tv2
+
+    dsn_secret = "supersecret_pg_pass_99"
+    db_exc = RuntimeError(f"postgresql://hippo:{dsn_secret}@db.internal:5432/hippo connection failed")
+
+    # 1) memory_checkpoint(action="list") catches store failure without leaking secret
+    monkeypatch.setattr(sc, "list_checkpoints", lambda *_a, **_kw: (_ for _ in ()).throw(db_exc))
+    core = _FakeCore()
+    ident = resolve_caller_identity({}, harness="codex", machine_id="m1", project_id="proj_a")
+    gw = MCPGateway(core, ident)
+
+    raw_cp = gw.call_tool("memory_checkpoint", {"action": "list", "session_id": "*"})
+    res_cp = json.loads(raw_cp)
+    assert res_cp["success"] is False
+    assert res_cp["error_code"] == ERR_INTERNAL
+    assert dsn_secret not in raw_cp
+
+    # 2) memory_handoff fallback store path (core without get_task_handoff) catches store failure
+    class _FallbackCore:
+        def __init__(self):
+            self.config = {}
+            self._config = {}
+            self._pg_pool = object()
+            self._pg = None
+
+    monkeypatch.setattr(th, "build_task_handoff_from_store", lambda *_a, **_kw: (_ for _ in ()).throw(db_exc))
+    fb_gw = MCPGateway(_FallbackCore(), ident)
+    raw_ho = fb_gw.call_tool("memory_handoff", {"task_id": "task_1"})
+    res_ho = json.loads(raw_ho)
+    assert res_ho["success"] is False
+    assert res_ho["error_code"] == ERR_INTERNAL
+    assert dsn_secret not in raw_ho
+
+    # 3) memory_timeline(target="topic") catches store failure without leaking secret
+    monkeypatch.setattr(tv2, "query_topic_claims_timeline", lambda *_a, **_kw: (_ for _ in ()).throw(db_exc))
+    unscoped_ident = resolve_caller_identity(
+        {}, harness="hermes", machine_id="m1", permission_tier="full", allow_unscoped=True,
+    )
+    unscoped_gw = MCPGateway(core, unscoped_ident)
+    raw_tl = unscoped_gw.call_tool("memory_timeline", {"target": "topic", "topic_id": "topic_99"})
+    res_tl = json.loads(raw_tl)
+    assert res_tl["success"] is False
+    assert res_tl["error_code"] == ERR_INTERNAL
+    assert res_tl["topic_id"] == "topic_99"
+    assert dsn_secret not in raw_tl
+
 
 

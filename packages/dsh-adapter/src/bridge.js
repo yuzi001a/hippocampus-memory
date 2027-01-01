@@ -19,12 +19,19 @@ export class BridgeClient {
   // Every call carries an abort deadline: a bridge that accepts a connection
   // and then stalls must never hold a DSH turn open.
   async #request(path, body) {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method: body === undefined ? "GET" : "POST",
-      headers: { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    let response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch {
+      const err = new Error("transport-error");
+      err.transportError = true;
+      throw err;
+    }
     const payload = await response.json().catch(() => null);
     if (!payload || typeof payload !== "object") throw new Error("malformed-response");
     return { status: response.status, payload };
@@ -58,8 +65,10 @@ export class BridgeClient {
         if (typeof payload.error === "string" && payload.error.trim()) out.error = payload.error.trim().slice(0, 120);
       }
       return out;
-    } catch {
-      return { ok: false, status: "failed" };
+    } catch (err) {
+      return err?.transportError
+        ? { ok: false, status: "failed", transportError: true }
+        : { ok: false, status: "failed" };
     }
   }
 
@@ -79,8 +88,10 @@ export class BridgeClient {
       const out = { ok: true, block: payload.block, references };
       if (payload.diagnostics && typeof payload.diagnostics === "object") out.diagnostics = payload.diagnostics;
       return out;
-    } catch {
-      return { ok: false, block: "" };
+    } catch (err) {
+      return err?.transportError
+        ? { ok: false, block: "", transportError: true }
+        : { ok: false, block: "" };
     }
   }
 
