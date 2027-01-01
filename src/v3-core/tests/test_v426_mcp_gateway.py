@@ -474,3 +474,571 @@ def test_active_memory_reader_for_unwraps_pool_backed_pg_store():
     assert unpooled_reader is not None
     assert unpooled_reader._pool is None
     assert unpooled_reader._pg is unpooled_store
+
+
+# ── 6. ActiveMemoryReader & MCPGateway Timeline Scope Isolation ──────────────
+
+
+def _make_timeline_row(
+    memory_id: str,
+    *,
+    provenance: dict,
+    title: str = "",
+    content: str = "",
+    status: str = "active",
+    created_at: str = "2026-01-01T00:00:00+00:00",
+) -> dict:
+    return {
+        "memory_id": memory_id,
+        "source_id": memory_id,
+        "category": "decisions",
+        "title": title or f"Title-{memory_id}",
+        "tags": [f"tag-{memory_id}"],
+        "content": content or f"Secret content of {memory_id}",
+        "content_preview": content or f"Secret content of {memory_id}",
+        "provenance": dict(provenance),
+        "status": status,
+        "created_at": created_at,
+        "updated_at": created_at,
+        "embedding": None,
+        "embed_model": None,
+        "kind": "active_memory",
+    }
+
+
+def _make_timeline_edge(
+    relation_id: str,
+    from_id: str,
+    to_id: str | None,
+    *,
+    recorded_at: str,
+    effective_at: str | None = None,
+    relation_type: str = "supersedes",
+) -> dict:
+    return {
+        "relation_id": relation_id,
+        "relation_type": relation_type,
+        "from_memory_id": from_id,
+        "to_memory_id": to_id,
+        "correction_id": f"cor_{relation_id}",
+        "authority": "user_explicit",
+        "correction_reason": "update",
+        "correction_source_id": None,
+        "provenance": "explicit_tool_request",
+        "effective_at": effective_at,
+        "recorded_at": recorded_at,
+        "request": {},
+    }
+
+
+def _make_timeline_chain(rows: list[dict], edges: list[dict]) -> dict:
+    edge_by_from = {e["from_memory_id"]: e for e in edges if e.get("from_memory_id")}
+    terminal = rows[-1]
+    withdrawn = any(
+        e.get("from_memory_id") == terminal["memory_id"]
+        and e.get("relation_type") == "withdraws"
+        for e in edges
+    )
+    if withdrawn or terminal.get("status") != "active":
+        current_id = None
+        current_row = None
+        current_status = "withdrawn" if withdrawn else "archived"
+    else:
+        current_id = terminal["memory_id"]
+        current_row = terminal
+        current_status = "active"
+
+    versions = []
+    for row in rows:
+        vid = row["memory_id"]
+        is_cur = current_id is not None and vid == current_id
+        versions.append({
+            "memory_id": vid,
+            "label": "current" if is_cur else "superseded",
+            "is_current": is_cur,
+            "status": row["status"],
+            "category": row["category"],
+            "title": row["title"],
+            "content": row["content"],
+            "tags": row["tags"],
+            "provenance": row["provenance"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "transition": edge_by_from.get(vid),
+        })
+    return {
+        "versions": versions,
+        "edges": list(edges),
+        "current_memory_id": current_id,
+        "current_row": current_row,
+        "current_status": current_status,
+    }
+
+
+class _MultiChainFakeSnapshot:
+    def __init__(self, chains_by_member: dict[str, dict], rows_by_id: dict[str, dict]):
+        self._chains = chains_by_member
+        self._rows = rows_by_id
+
+    def read_one(self, memory_id: str):
+        row = self._rows.get(memory_id)
+        return dict(row) if row is not None else None
+
+    def read_chain(self, memory_id: str):
+        return self._chains.get(memory_id)
+
+    def read_edge_by_from(self, memory_id: str):
+        chain = self._chains.get(memory_id)
+        if not chain:
+            return None
+        for edge in chain.get("edges", []):
+            if edge.get("from_memory_id") == memory_id:
+                return dict(edge)
+        return None
+
+
+def _install_fake_snapshot(monkeypatch, chains: list[dict]):
+    import contextlib
+    import v3core.active_memory_store as ams
+
+    rows_by_id: dict[str, dict] = {}
+    chains_by_member: dict[str, dict] = {}
+    for ch in chains:
+        for v in ch["versions"]:
+            vid = v["memory_id"]
+            rows_by_id[vid] = _make_timeline_row(
+                vid,
+                provenance=v["provenance"],
+                title=v["title"],
+                content=v["content"],
+                status=v["status"],
+                created_at=v["created_at"],
+            )
+            chains_by_member[vid] = ch
+
+    snap = _MultiChainFakeSnapshot(chains_by_member, rows_by_id)
+
+    @contextlib.contextmanager
+    def _factory(*_a, **_kw):
+        yield snap
+
+    monkeypatch.setattr(ams, "_read_snapshot", _factory)
+
+
+def _build_scope_fixture_chains() -> list[dict]:
+    # 1) Owned proj_a chain with declared effective_at (T0 -> T1)
+    a1 = _make_timeline_row(
+        "mem_a_v1",
+        provenance={"scope": "project", "project_id": "proj_a"},
+        title="AlphaV1",
+        content="alpha v1 payload",
+        status="archived",
+        created_at="2026-01-10T00:00:00+00:00",
+    )
+    a2 = _make_timeline_row(
+        "mem_a_v2",
+        provenance={"scope": "project", "project_id": "proj_a"},
+        title="AlphaV2",
+        content="alpha v2 payload",
+        status="active",
+        created_at="2026-01-20T00:00:00+00:00",
+    )
+    ch_a = _make_timeline_chain(
+        [a1, a2],
+        [_make_timeline_edge(
+            "rel_a_12", "mem_a_v1", "mem_a_v2",
+            recorded_at="2026-01-20T00:00:00+00:00",
+            effective_at="2026-01-15T00:00:00+00:00",
+        )],
+    )
+
+    # 2) Foreign proj_b chain with NULL effective_at -> EFFECTIVE_TIME_INDETERMINATE
+    b1 = _make_timeline_row(
+        "mem_b_v1",
+        provenance={"scope": "project", "project_id": "proj_b"},
+        title="BetaSecretTitle",
+        content="beta confidential payload",
+        status="archived",
+        created_at="2026-01-10T00:00:00+00:00",
+    )
+    b2 = _make_timeline_row(
+        "mem_b_v2",
+        provenance={"scope": "project", "project_id": "proj_b"},
+        title="BetaSecretV2",
+        content="beta v2 confidential payload",
+        status="active",
+        created_at="2026-01-20T00:00:00+00:00",
+    )
+    ch_b = _make_timeline_chain(
+        [b1, b2],
+        [_make_timeline_edge(
+            "rel_b_12", "mem_b_v1", "mem_b_v2",
+            recorded_at="2026-01-20T00:00:00+00:00",
+            effective_at=None,
+        )],
+    )
+
+    # 3) Legacy default unscoped chain with NULL effective_at -> EFFECTIVE_TIME_INDETERMINATE
+    d1 = _make_timeline_row(
+        "mem_legacy_v1",
+        provenance={"source": "legacy_cli"},
+        title="LegacyDefaultSecret",
+        content="legacy default confidential payload",
+        status="archived",
+        created_at="2026-01-10T00:00:00+00:00",
+    )
+    d2 = _make_timeline_row(
+        "mem_legacy_v2",
+        provenance={"source": "legacy_cli"},
+        title="LegacyDefaultV2",
+        content="legacy default v2 confidential payload",
+        status="active",
+        created_at="2026-01-20T00:00:00+00:00",
+    )
+    ch_legacy = _make_timeline_chain(
+        [d1, d2],
+        [_make_timeline_edge(
+            "rel_legacy_12", "mem_legacy_v1", "mem_legacy_v2",
+            recorded_at="2026-01-20T00:00:00+00:00",
+            effective_at=None,
+        )],
+    )
+
+    # 4) Mixed chain: owned proj_a row superseded by unreadable proj_b row
+    m1 = _make_timeline_row(
+        "mem_mix_a1",
+        provenance={"scope": "project", "project_id": "proj_a"},
+        title="MixAlphaHead",
+        content="alpha head",
+        status="archived",
+        created_at="2026-01-10T00:00:00+00:00",
+    )
+    m2 = _make_timeline_row(
+        "mem_mix_b2",
+        provenance={"scope": "project", "project_id": "proj_b"},
+        title="MixBetaLeak",
+        content="beta leaked successor",
+        status="active",
+        created_at="2026-01-20T00:00:00+00:00",
+    )
+    ch_mix = _make_timeline_chain(
+        [m1, m2],
+        [_make_timeline_edge(
+            "rel_mix_12", "mem_mix_a1", "mem_mix_b2",
+            recorded_at="2026-01-20T00:00:00+00:00",
+            effective_at="2026-01-15T00:00:00+00:00",
+        )],
+    )
+
+    return [ch_a, ch_b, ch_legacy, ch_mix]
+
+
+def test_active_memory_reader_scope_filtering_all_modes(monkeypatch):
+    from v3core.active_memory_store import ActiveMemoryReader, ERR_EFFECTIVE_TIME_INDETERMINATE
+    from v3core.memory_scope import ReadContext
+
+    _install_fake_snapshot(monkeypatch, _build_scope_fixture_chains())
+    reader = ActiveMemoryReader(pg=object())
+    ctx_a = ReadContext(project_id="proj_a")
+
+    # 1) Foreign and legacy indeterminate queries fail closed with zero leaked fields
+    for forbidden_id, secret_marker in (
+        ("mem_b_v1", "BetaSecretTitle"),
+        ("mem_legacy_v1", "LegacyDefaultSecret"),
+    ):
+        for kwargs in (
+            {"mode": "current"},
+            {"mode": "history"},
+            {"as_of": "2026-01-18T00:00:00+00:00", "basis": "effective"},
+            {
+                "from_ts": "2026-01-05T00:00:00+00:00",
+                "to_ts": "2026-01-25T00:00:00+00:00",
+                "basis": "effective",
+            },
+        ):
+            res = reader.read_version(forbidden_id, read_context=ctx_a, **kwargs)
+            assert res["success"] is False
+            assert res["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+            assert res["requested"] is None
+            assert res["memory"] is None
+            assert "segments" not in res
+            assert "timeline" not in res
+            assert "history" not in res
+            assert "indeterminate_edge" not in res
+            assert secret_marker not in json.dumps(res)
+
+    # 2) Owned proj_a memory succeeds across current, history, as_of, and interval (with leading gap memory=None)
+    res_cur = reader.read_version("mem_a_v1", mode="current", read_context=ctx_a)
+    assert res_cur["success"] is True
+    assert res_cur["resolved_memory_id"] == "mem_a_v2"
+
+    res_hist = reader.read_version("mem_a_v1", mode="history", read_context=ctx_a)
+    assert res_hist["success"] is True
+    assert len(res_hist["history"]["versions"]) == 2
+
+    res_as_of = reader.read_version(
+        "mem_a_v1",
+        as_of="2026-01-12T00:00:00+00:00",
+        basis="effective",
+        read_context=ctx_a,
+    )
+    assert res_as_of["success"] is True
+    assert res_as_of["resolved_memory_id"] == "mem_a_v1"
+
+    res_iv = reader.read_version(
+        "mem_a_v1",
+        from_ts="2026-01-05T00:00:00+00:00",
+        to_ts="2026-01-25T00:00:00+00:00",
+        basis="effective",
+        read_context=ctx_a,
+    )
+    assert res_iv["success"] is True
+    assert res_iv["segments"][0]["memory"] is None
+    assert res_iv["segments"][0]["status"] == "absent"
+    assert [s["memory_id"] for s in res_iv["segments"]] == [None, "mem_a_v1", "mem_a_v2"]
+
+    # 3) Owned head with unreadable chain member fails closed in every mode
+    for kwargs in (
+        {"mode": "current"},
+        {"mode": "history"},
+        {"as_of": "2026-01-12T00:00:00+00:00", "basis": "effective"},
+        {
+            "from_ts": "2026-01-05T00:00:00+00:00",
+            "to_ts": "2026-01-25T00:00:00+00:00",
+            "basis": "effective",
+        },
+    ):
+        res_mix = reader.read_version("mem_mix_a1", read_context=ctx_a, **kwargs)
+        assert res_mix["success"] is False
+        assert res_mix["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "MixBetaLeak" not in json.dumps(res_mix)
+
+    # 4) Missing memory still returns NOT_FOUND
+    res_missing = reader.read_version("mem_does_not_exist", read_context=ctx_a)
+    assert res_missing["success"] is False
+    assert res_missing["error_code"] == "NOT_FOUND"
+
+    # 5) Unscoped call (no filter) preserves diagnostic EFFECTIVE_TIME_INDETERMINATE payload
+    res_unscoped = reader.read_version(
+        "mem_b_v1",
+        as_of="2026-01-18T00:00:00+00:00",
+        basis="effective",
+    )
+    assert res_unscoped["success"] is False
+    assert res_unscoped["error_code"] == ERR_EFFECTIVE_TIME_INDETERMINATE
+    assert res_unscoped["requested"]["memory_id"] == "mem_b_v1"
+    assert res_unscoped["indeterminate_edge"]["relation_id"] == "rel_b_12"
+
+
+def test_mcp_gateway_memory_timeline_scope_isolation_and_interval_modes(monkeypatch):
+    from v3core.active_memory_store import ERR_EFFECTIVE_TIME_INDETERMINATE
+
+    _install_fake_snapshot(monkeypatch, _build_scope_fixture_chains())
+    core = _FakeCore()
+
+    scoped_ident = resolve_caller_identity(
+        {}, harness="codex", machine_id="m1", project_id="proj_a", permission_tier="scoped_write",
+    )
+    scoped_gw = MCPGateway(core, scoped_ident)
+
+    unscoped_ident = resolve_caller_identity(
+        {}, harness="hermes", machine_id="m1", permission_tier="full", allow_unscoped=True,
+    )
+    unscoped_gw = MCPGateway(core, unscoped_ident)
+
+    # 1) Scoped proj_a caller querying foreign proj_b & legacy default indeterminate timelines
+    for forbidden_id, leak_tokens in (
+        ("mem_b_v1", ("BetaSecretTitle", "beta confidential", "tag-mem_b_v1", "rel_b_12")),
+        ("mem_legacy_v1", ("LegacyDefaultSecret", "legacy default", "tag-mem_legacy_v1", "rel_legacy_12")),
+    ):
+        for args in (
+            {
+                "target": "memory",
+                "memory_id": forbidden_id,
+                "as_of": "2026-01-18T00:00:00+00:00",
+                "basis": "effective",
+            },
+            {
+                "target": "memory",
+                "memory_id": forbidden_id,
+                "from_ts": "2026-01-05T00:00:00+00:00",
+                "to_ts": "2026-01-25T00:00:00+00:00",
+                "basis": "effective",
+            },
+        ):
+            raw = scoped_gw.call_tool("memory_timeline", args)
+            res = json.loads(raw)
+            assert res["success"] is False
+            assert res["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+            assert "requested" not in res
+            assert "segments" not in res
+            assert "timeline" not in res
+            assert "indeterminate_edge" not in res
+            for tok in leak_tokens:
+                assert tok not in raw
+
+    # 2) Scoped proj_a caller querying owned proj_a memory in all modes including interval with gap
+    cur = json.loads(scoped_gw.call_tool("memory_timeline", {
+        "target": "memory", "memory_id": "mem_a_v1", "mode": "current",
+    }))
+    assert cur["success"] is True
+    assert cur["resolved_memory_id"] == "mem_a_v2"
+
+    hist = json.loads(scoped_gw.call_tool("memory_timeline", {
+        "target": "memory", "memory_id": "mem_a_v1", "mode": "history",
+    }))
+    assert hist["success"] is True
+    assert len(hist["history"]["versions"]) == 2
+
+    as_of = json.loads(scoped_gw.call_tool("memory_timeline", {
+        "target": "memory",
+        "memory_id": "mem_a_v1",
+        "as_of": "2026-01-12T00:00:00+00:00",
+        "basis": "effective",
+    }))
+    assert as_of["success"] is True
+    assert as_of["resolved_memory_id"] == "mem_a_v1"
+
+    iv = json.loads(scoped_gw.call_tool("memory_timeline", {
+        "target": "memory",
+        "memory_id": "mem_a_v1",
+        "from_ts": "2026-01-05T00:00:00+00:00",
+        "to_ts": "2026-01-25T00:00:00+00:00",
+        "basis": "effective",
+    }))
+    assert iv["success"] is True
+    assert iv["segments"][0]["memory"] is None
+    assert [s["memory_id"] for s in iv["segments"]] == [None, "mem_a_v1", "mem_a_v2"]
+    assert iv["segments"][1]["memory"]["memory_id"] == "mem_a_v1"
+    assert iv["segments"][2]["memory"]["memory_id"] == "mem_a_v2"
+
+    # 3) Scoped proj_a caller querying owned memory with unreadable row in history chain
+    mix = json.loads(scoped_gw.call_tool("memory_timeline", {
+        "target": "memory", "memory_id": "mem_mix_a1", "mode": "current",
+    }))
+    assert mix["success"] is False
+    assert mix["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    # 4) Missing memory still returns NOT_FOUND
+    missing = json.loads(scoped_gw.call_tool("memory_timeline", {
+        "target": "memory", "memory_id": "mem_unknown_404",
+    }))
+    assert missing["success"] is False
+    assert missing["error_code"] == "NOT_FOUND"
+
+    # 5) Unscoped full-tier caller receives unchanged EFFECTIVE_TIME_INDETERMINATE diagnostics
+    for target_id, rel_id in (("mem_b_v1", "rel_b_12"), ("mem_legacy_v1", "rel_legacy_12")):
+        u_as_of = json.loads(unscoped_gw.call_tool("memory_timeline", {
+            "target": "memory",
+            "memory_id": target_id,
+            "as_of": "2026-01-18T00:00:00+00:00",
+            "basis": "effective",
+        }))
+        assert u_as_of["success"] is False
+        assert u_as_of["error_code"] == ERR_EFFECTIVE_TIME_INDETERMINATE
+        assert u_as_of["requested"]["memory_id"] == target_id
+        assert u_as_of["indeterminate_edge"]["relation_id"] == rel_id
+        assert u_as_of["timeline"]["versions"]
+
+        u_iv = json.loads(unscoped_gw.call_tool("memory_timeline", {
+            "target": "memory",
+            "memory_id": target_id,
+            "from_ts": "2026-01-05T00:00:00+00:00",
+            "to_ts": "2026-01-25T00:00:00+00:00",
+            "basis": "effective",
+        }))
+        assert u_iv["success"] is False
+        assert u_iv["error_code"] == ERR_EFFECTIVE_TIME_INDETERMINATE
+        assert u_iv["requested"]["memory_id"] == target_id
+        assert u_iv["indeterminate_edge"]["relation_id"] == rel_id
+
+
+def test_mcp_gateway_memory_timeline_post_read_defense_in_depth(monkeypatch):
+    import v3core.active_memory_store as ams
+
+    owned_row = _make_timeline_row("mem_a", provenance={"scope": "project", "project_id": "proj_a"})
+    foreign_row = _make_timeline_row(
+        "mem_b",
+        provenance={"scope": "project", "project_id": "proj_b"},
+        title="ForeignSecret",
+        content="must never leak",
+    )
+    responses = {}
+
+    class _LeakyReader:
+        def __init__(self, **kwargs):
+            pass
+
+        def read_version(self, mid, **kwargs):
+            # Deliberately ignores visibility_check to test gateway post-read guard
+            return dict(responses[mid])
+
+    monkeypatch.setattr(ams, "ActiveMemoryReader", _LeakyReader)
+    core = _FakeCore()
+    ident = resolve_caller_identity({}, harness="codex", machine_id="m1", project_id="proj_a")
+    gw = MCPGateway(core, ident)
+
+    # 1) success=False EFFECTIVE_TIME_INDETERMINATE with foreign requested
+    responses["case_indet_foreign"] = {
+        "success": False,
+        "error_code": "EFFECTIVE_TIME_INDETERMINATE",
+        "requested": foreign_row,
+        "timeline": {"versions": [{"memory_id": "mem_b", "label": "indeterminate"}], "edges": []},
+    }
+    raw1 = gw.call_tool("memory_timeline", {"target": "memory", "memory_id": "case_indet_foreign"})
+    r1 = json.loads(raw1)
+    assert r1["success"] is False
+    assert r1["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+    assert "ForeignSecret" not in raw1
+
+    # 2) success=False with foreign provenance inside timeline["versions"]
+    responses["case_indet_tl"] = {
+        "success": False,
+        "error_code": "EFFECTIVE_TIME_INDETERMINATE",
+        "requested": owned_row,
+        "timeline": {"versions": [owned_row, foreign_row], "edges": []},
+    }
+    r2 = json.loads(gw.call_tool("memory_timeline", {"target": "memory", "memory_id": "case_indet_tl"}))
+    assert r2["success"] is False
+    assert r2["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    # 3) success=True interval with memory=None gap + owned segment["memory"] -> allowed
+    responses["case_iv_ok"] = {
+        "success": True,
+        "requested": owned_row,
+        "memory": owned_row,
+        "segments": [
+            {"memory_id": None, "status": "absent", "memory": None},
+            {"memory_id": "mem_a", "status": "active", "memory": owned_row},
+        ],
+    }
+    r3 = json.loads(gw.call_tool("memory_timeline", {"target": "memory", "memory_id": "case_iv_ok"}))
+    assert r3["success"] is True
+    assert len(r3["segments"]) == 2
+
+    # 4) success=True interval with foreign segment["memory"] -> blocked
+    responses["case_iv_bad"] = {
+        "success": True,
+        "requested": owned_row,
+        "memory": owned_row,
+        "segments": [
+            {"memory_id": "mem_a", "status": "active", "memory": owned_row},
+            {"memory_id": "mem_b", "status": "active", "memory": foreign_row},
+        ],
+    }
+    r4 = json.loads(gw.call_tool("memory_timeline", {"target": "memory", "memory_id": "case_iv_bad"}))
+    assert r4["success"] is False
+    assert r4["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    # 5) success=True history dict with foreign row in history["versions"] -> blocked
+    responses["case_hist_bad"] = {
+        "success": True,
+        "requested": owned_row,
+        "current": owned_row,
+        "memory": owned_row,
+        "history": {"versions": [owned_row, foreign_row], "edges": []},
+    }
+    r5 = json.loads(gw.call_tool("memory_timeline", {"target": "memory", "memory_id": "case_hist_bad"}))
+    assert r5["success"] is False
+    assert r5["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
