@@ -88,6 +88,37 @@ def test_memory_scope_validation_visibility_and_mutation():
     assert [x["title"] for x in filter_items_by_scope(items, r_b)] == ["g"]
 
 
+def test_filter_items_by_scope_legacy_and_unscoped_isolation():
+    items = [
+        {"title": "global", "provenance": {"scope": "global"}},
+        {"title": "legacy-missing"},
+        {"title": "legacy-empty", "provenance": {"scope": ""}},
+        {"title": "proj-a", "provenance": {"scope": "project", "project_id": "proj-a"}},
+        {"title": "proj-b", "provenance": {"scope": "project", "project_id": "proj-b"}},
+        {"title": "agent-1", "provenance": {"scope": "agent", "agent_id": "agent-1"}},
+        {"title": "sess-1", "provenance": {"scope": "session", "session_id": "sess-1"}},
+        {"title": "invalid-proj", "provenance": {"scope": "project"}},
+        {"title": "invalid-bogus", "provenance": {"scope": "bogus"}},
+    ]
+
+    # Default unscoped reader (reader=None): keep global + legacy unscoped only; drop scoped/invalid.
+    assert [x["title"] for x in filter_items_by_scope(items, reader=None)] == [
+        "global",
+        "legacy-missing",
+        "legacy-empty",
+    ]
+
+    # Scoped reader: drop legacy unscoped and invalid-scope items; keep verified global + matching scope.
+    scoped_reader = ReadContext(project_id="proj-a")
+    assert [x["title"] for x in filter_items_by_scope(items, reader=scoped_reader)] == [
+        "global",
+        "proj-a",
+    ]
+
+    # Unrestricted reader without include_scopes sees everything.
+    assert len(filter_items_by_scope(items, reader=ReadContext(unrestricted=True))) == len(items)
+
+
 def test_body_identity_config_and_provenance_forwarding(tmp_path: Path):
     cfg = from_legacy_dict({
         "mode": "local",
