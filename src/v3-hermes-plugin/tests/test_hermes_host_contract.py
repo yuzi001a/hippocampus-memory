@@ -1509,6 +1509,101 @@ def test_hermes_handle_tool_call_fails_closed_when_scope_validation_raises(monke
     assert dispatched[-1] == ("v3_search", {"query": "q"})
 
 
+def test_build_pg_pool_configures_and_preserves_ivfflat_probes(monkeypatch):
+    """_build_pg_pool must apply ivfflat.probes on new connections and after DISCARD ALL."""
+    import psycopg2
+
+    class _FakeCursor:
+        def __init__(self, conn):
+            self.conn = conn
+            self.last_sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, _params=None):
+            stmt = str(sql)
+            self.last_sql = stmt
+            self.conn.statements.append(stmt)
+            if stmt == "DISCARD ALL":
+                self.conn.probes = 1
+            elif stmt.startswith("SET ivfflat.probes = "):
+                self.conn.probes = int(stmt.split("=", 1)[1].strip())
+            elif stmt.startswith("SELECT tbl.oid"):
+                self.conn.catalog_queries += 1
+
+        def fetchall(self):
+            if self.last_sql.startswith("SELECT tbl.oid"):
+                return [
+                    (10, 12, "CREATE INDEX qa_idx USING ivfflat (embedding vector_cosine_ops) WITH (lists=100)")
+                ]
+            return []
+
+    class _FakeConn:
+        def __init__(self):
+            self.autocommit = False
+            self.closed = False
+            self.probes = 1
+            self.catalog_queries = 0
+            self.statements: list[str] = []
+
+        def get_transaction_status(self):
+            return 0
+
+        def rollback(self):
+            pass
+
+        def cursor(self):
+            return _FakeCursor(self)
+
+        def close(self):
+            self.closed = True
+
+    created: list[_FakeConn] = []
+
+    def _fake_connect(**_kwargs):
+        conn = _FakeConn()
+        created.append(conn)
+        return conn
+
+    monkeypatch.setattr(psycopg2, "connect", _fake_connect)
+
+    cfg = SimpleNamespace(
+        pg=SimpleNamespace(
+            host="127.0.0.1",
+            port=5432,
+            database="hippo_test",
+            user="tester",
+            password="",
+            pool_max_connections=2,
+            pool_min_connections=0,
+        )
+    )
+    pool = v3hermes._build_pg_pool(cfg)
+    try:
+        with pool.lease() as lease1:
+            conn1 = lease1.connection
+            assert conn1.probes == 100
+            assert conn1.catalog_queries == 1
+
+        # Release executed DISCARD ALL then reapplied ivfflat.probes without re-querying pg_index.
+        assert conn1.probes == 100
+        assert conn1.catalog_queries == 1
+        discard_idx = conn1.statements.index("DISCARD ALL")
+        assert conn1.statements[discard_idx + 1] == "SET ivfflat.probes = 100"
+
+        with pool.lease() as lease2:
+            assert lease2.connection is conn1
+            assert lease2.connection.probes == 100
+
+        assert len(created) == 1
+    finally:
+        pool.shutdown()
+
+
 
 
 

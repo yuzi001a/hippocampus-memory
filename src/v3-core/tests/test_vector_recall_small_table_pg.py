@@ -215,3 +215,35 @@ def test_large_table_estimate_leaves_ivfflat_probes_unchanged(small_yin_table, m
             assert cur.fetchone()[0] == "1"
     finally:
         conn.close()
+
+
+def test_pg_pool_preserves_ivfflat_probes_across_release_and_reuse(small_yin_table):
+    from v3core.pg_pool import PgPool
+    from v3core.vector_recall import with_recall_configuration
+
+    schema, query_vectors = small_yin_table
+    connect_with_recall = with_recall_configuration(_connect_real)
+    pool = PgPool(
+        connect=connect_with_recall,
+        after_reset=connect_with_recall.after_reset,
+        max_connections=1,
+        min_connections=0,
+    )
+    try:
+        with pool.lease() as lease1:
+            first_conn = lease1.connection
+            with first_conn.cursor() as cur:
+                cur.execute("SHOW ivfflat.probes")
+                assert cur.fetchone()[0] == "100"
+
+        # Release ran DISCARD ALL followed by after_reset; reuse must retain probes=100.
+        with pool.lease() as lease2:
+            assert lease2.connection is first_conn
+            _prepare_ann_connection(lease2.connection, schema, probes=None)
+            with lease2.connection.cursor() as cur:
+                cur.execute("SHOW ivfflat.probes")
+                assert cur.fetchone()[0] == "100"
+                reused_rows = _ann_rows(cur, query_vectors[0])
+            assert len(reused_rows) == 3
+    finally:
+        pool.shutdown()
