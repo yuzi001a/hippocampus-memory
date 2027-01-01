@@ -10,6 +10,8 @@ export const MEMORY_CUSTOM_TYPE = "hippocampus-memory";
 const TEXT_ONLY_NOTE = "[hippocampus memory — recalled context, not a new user fact]";
 const MAX_SEEN = 10000;
 const MAX_SESSIONS = 256;
+const DEFAULT_HANDSHAKE_RETRY_MS = 5000;
+const PERMANENT_REJECT_STATUSES = new Set([400, 403, 409]);
 
 // Only these two roles are recordable; custom/system/toolResult entries and
 // compaction/branch summaries are structurally not messages we own.
@@ -55,7 +57,17 @@ export function mapEntry(entry, { sessionId, projectId } = {}) {
 }
 
 export class MemoryAdapter {
-  constructor({ config, configState = "ok", fetchImpl, spawnImpl, readyTimeoutMs, warn = () => {} } = {}) {
+  constructor({
+    config,
+    configState = "ok",
+    fetchImpl,
+    spawnImpl,
+    readyTimeoutMs,
+    handshakeRetryMs = DEFAULT_HANDSHAKE_RETRY_MS,
+    warnThrottleMs = undefined,
+    now = Date.now,
+    warn = () => {},
+  } = {}) {
     this.config = config || null;
     this.configState = config ? "ok" : configState;
     this.fetchImpl = fetchImpl;
@@ -63,18 +75,41 @@ export class MemoryAdapter {
     // Internal runtime bound for owned readiness. Deliberately NOT a config
     // file field: config owns the HTTP timeout only.
     this.readyTimeoutMs = readyTimeoutMs;
+    this.handshakeRetryMs = Number.isInteger(handshakeRetryMs) && handshakeRetryMs >= 0
+      ? handshakeRetryMs
+      : DEFAULT_HANDSHAKE_RETRY_MS;
+    this.warnThrottleMs = Number.isInteger(warnThrottleMs) && warnThrottleMs >= 0
+      ? warnThrottleMs
+      : (this.handshakeRetryMs > 0 ? this.handshakeRetryMs : DEFAULT_HANDSHAKE_RETRY_MS);
+    this.now = now;
     this.warn = warn;
     this.sessionEnabled = Boolean(config);
     this.client = null;
     this._clientPromise = null;
     this.owned = null;
     this.handshake = null;
+    this._nextRetryAt = 0;
+    this._handshakeWarned = false;
+    this._lastWarnAt = new Map();
     this.seen = new Set();          // `${sessionId}::${entryId}` — native identity only
     this.cursors = new Map();       // sessionId -> { index, lastId } incremental anchor
     this.recallArmed = false;        // per-input latch; local control, not an event
     this.lastRecallDiagnostics = null;
     this.chain = Promise.resolve();  // serial drain
     this.closed = false;
+  }
+
+  #warnThrottled(key, message) {
+    const current = this.now();
+    const last = this._lastWarnAt.get(key);
+    if (last !== undefined && current - last < this.warnThrottleMs) return;
+    this._lastWarnAt.set(key, current);
+    this.warn(message);
+  }
+
+  #tripBackoff() {
+    this.client = null;
+    this._nextRetryAt = this.now() + this.handshakeRetryMs;
   }
 
   get state() {
@@ -86,28 +121,53 @@ export class MemoryAdapter {
   // Deduplicated via `_clientPromise` so concurrent callers (e.g. readSource +
   // drain in owned mode) can never spawn two child processes.
   async #ensureClient() {
+    if (this.owned?.exited) {
+      this.client = null;
+      this.owned = null;
+      this.handshake = { ok: false, reason: "unreachable" };
+    }
     if (this.client) return this.client;
     if (this._clientPromise) return await this._clientPromise;
     if (!this.config || !this.sessionEnabled || this.closed) return null;
+    if (this.now() < this._nextRetryAt) return null;
     this._clientPromise = (async () => {
       // External mode always talks to the configured URL. Owned mode binds an
       // ephemeral port the child reports at readiness, so THAT url is the only
       // correct base: user config is never rewritten to hide the difference.
       let baseUrl = this.config.bridgeUrl;
       if (this.config.mode === "owned") {
-        this.owned = new OwnedBackend({ ...this.config, spawnImpl: this.spawnImpl,
-          readyTimeoutMs: this.readyTimeoutMs });
-        baseUrl = await this.owned.start();
-        if (!baseUrl) { this.owned = null; this.warn("hippocampus: backend did not become ready"); return null; }
+        if (this.owned && !this.owned.exited && this.owned.baseUrl) {
+          baseUrl = this.owned.baseUrl;
+        } else {
+          this.owned = new OwnedBackend({ ...this.config, spawnImpl: this.spawnImpl,
+            readyTimeoutMs: this.readyTimeoutMs });
+          baseUrl = await this.owned.start();
+          if (!baseUrl) {
+            this.owned = null;
+            this.handshake = { ok: false, reason: "unreachable" };
+            this.#tripBackoff();
+            if (!this._handshakeWarned) {
+              this._handshakeWarned = true;
+              this.warn("hippocampus: backend did not become ready");
+            }
+            return null;
+          }
+        }
       }
       const client = new BridgeClient({ baseUrl, timeoutMs: this.config.timeoutMs,
         fetchImpl: this.fetchImpl });
       this.handshake = await client.handshake();
       if (!this.handshake.ok) {
-        this.warn("hippocampus: memory backend unavailable (handshake failed)");
+        this.#tripBackoff();
+        if (!this._handshakeWarned) {
+          this._handshakeWarned = true;
+          this.warn("hippocampus: memory backend unavailable (handshake failed)");
+        }
         if (this.owned) { await this.owned.close(); this.owned = null; }
         return null;
       }
+      this._nextRetryAt = 0;
+      this._handshakeWarned = false;
       this.client = client;
       return this.client;
     })();
@@ -193,7 +253,16 @@ export class MemoryAdapter {
         const key = `${sessionId}::${event.event_id}`;
         if (!this.seen.has(key)) {
           const ack = await client.sendEvent(event);
-          if (!ack.ok) { this.warn("hippocampus: event not acknowledged; will retry"); return; }
+          if (!ack.ok) {
+            if (PERMANENT_REJECT_STATUSES.has(ack.httpStatus)) {
+              this.#warnThrottled("permanent-reject", "hippocampus: event rejected by memory backend; skipped");
+              this.#rememberCursor(sessionId, i + 1, event.event_id);
+              continue;
+            }
+            this.#warnThrottled("event-retry", "hippocampus: event not acknowledged; will retry");
+            this.#tripBackoff();
+            return;
+          }
           this.#rememberSeen(key);
         }
         this.#rememberCursor(sessionId, i + 1, event.event_id);
@@ -242,8 +311,9 @@ export class MemoryAdapter {
         : await client.prefetch(query, sessionId);
       this.lastRecallDiagnostics = result.diagnostics || null;
       if (!result.ok) {
+        if (result.transportError) this.#tripBackoff();
         // One generic warning: no raw error, endpoint or path ever escapes.
-        this.warn("hippocampus: recall unavailable; continuing without memory context");
+        this.#warnThrottled("recall-failed", "hippocampus: recall unavailable; continuing without memory context");
         return undefined;
       }
       if (!result.block.trim()) return undefined;

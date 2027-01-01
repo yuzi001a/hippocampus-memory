@@ -708,3 +708,329 @@ def test_jsonrpc_batch_size_and_initialize_rejection():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_tools_call_invalid_args_and_unexpected_exception(monkeypatch):
+    from v3core.mcp_gateway import ERR_INVALID_REQUEST
+
+    core = _FakeCore()
+    reg = MCPTokenRegistry.from_single_token("tok-err", config={}, harness="codex", project_id="proj_a")
+    handler_cls = build_mcp_http_handler(core, reg, bind_host="127.0.0.1")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    hdrs = {"Authorization": "Bearer tok-err"}
+    try:
+        # Unknown tool argument returns structured isError=True with ERR_INVALID_REQUEST
+        st, _, data = _http_req(
+            port,
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "memory_status", "arguments": {"unknown_arg": 1}},
+            },
+            headers=hdrs,
+        )
+        assert st == 200
+        res = json.loads(data)["result"]
+        assert res["isError"] is True
+        assert json.loads(res["content"][0]["text"])["error_code"] == ERR_INVALID_REQUEST
+
+        # Missing required tool argument returns structured isError=True with ERR_INVALID_REQUEST
+        st, _, data = _http_req(
+            port,
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "memory_recall", "arguments": {}},
+            },
+            headers=hdrs,
+        )
+        assert st == 200
+        res2 = json.loads(data)["result"]
+        assert res2["isError"] is True
+        assert json.loads(res2["content"][0]["text"])["error_code"] == ERR_INVALID_REQUEST
+
+        # Unexpected exception escaping MCPGateway.call_tool returns JSON-RPC -32603 without leaking secrets
+        def _boom(*_a, **_kw):
+            raise RuntimeError("postgresql://user:topsecret@db.internal:5432/hippo failed")
+
+        monkeypatch.setattr(mcp_http.MCPGateway, "call_tool", _boom)
+        st, _, data = _http_req(
+            port,
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "memory_status", "arguments": {}},
+            },
+            headers=hdrs,
+        )
+        assert st == 200
+        parsed = json.loads(data)
+        assert parsed["id"] == 3
+        assert parsed["error"]["code"] == -32603
+        assert "topsecret" not in data
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_http_handlers_top_level_exception_returns_500_json(monkeypatch, caplog):
+    import logging
+
+    core = _FakeCore()
+    reg = MCPTokenRegistry.from_single_token("tok-500", config={}, harness="codex", project_id="proj_a")
+    disp = mcp_http.MCPStreamableHTTPDispatcher(core)
+    handler_cls = build_mcp_http_handler(core, reg, bind_host="127.0.0.1", dispatcher=disp)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    hdrs = {"Authorization": "Bearer tok-500"}
+    try:
+        with caplog.at_level(logging.ERROR, logger="v3core.mcp_http"):
+            # do_GET unexpected failure -> HTTP 500 JSON
+            monkeypatch.setattr(
+                mcp_http,
+                "get_bridge_capabilities",
+                lambda: (_ for _ in ()).throw(RuntimeError("postgresql://u:secret_get@host/db crash")),
+            )
+            st, _, data = _http_req(port, "GET", "/health")
+            assert st == 500
+            assert json.loads(data) == {"ok": False, "error": "internal server error"}
+            assert "secret_get" not in data
+
+            # do_POST unexpected failure -> HTTP 500 JSON
+            monkeypatch.setattr(
+                disp,
+                "handle_jsonrpc",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("postgresql://u:secret_post@host/db crash")),
+            )
+            st, _, data = _http_req(
+                port,
+                "POST",
+                "/mcp",
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers=hdrs,
+            )
+            assert st == 500
+            assert json.loads(data) == {"ok": False, "error": "internal server error"}
+            assert "secret_post" not in data
+
+            # do_DELETE unexpected failure -> HTTP 500 JSON
+            monkeypatch.setattr(
+                disp,
+                "close_session",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("postgresql://u:secret_del@host/db crash")),
+            )
+            st, _, data = _http_req(
+                port,
+                "DELETE",
+                "/mcp",
+                headers={**hdrs, "Mcp-Session-Id": "mcp_any"},
+            )
+            assert st == 500
+            assert json.loads(data) == {"ok": False, "error": "internal server error"}
+            assert "secret_del" not in data
+
+        err_logs = "\n".join(r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
+        assert "MCP HTTP GET unhandled error" in err_logs
+        assert "MCP HTTP POST unhandled error" in err_logs
+        assert "MCP HTTP DELETE unhandled error" in err_logs
+        assert "secret_get" not in err_logs
+        assert "secret_post" not in err_logs
+        assert "secret_del" not in err_logs
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_256_sessions_health_and_validation_no_false_404():
+    assert mcp_http.MAX_HTTP_SESSIONS == 256
+    tokens_per_slot = mcp_http.MAX_HTTP_SESSIONS // mcp_http.MAX_HTTP_SESSIONS_PER_TOKEN
+    assert tokens_per_slot * mcp_http.MAX_HTTP_SESSIONS_PER_TOKEN == 256
+
+    core = _FakeCore()
+    reg = MCPTokenRegistry.from_definitions(
+        [
+            {
+                "token_id": f"tok_{i}",
+                "token": f"secret-{i}",
+                "harness": "codex",
+                "machine_id": f"m{i}",
+                "project_id": "proj_a",
+            }
+            for i in range(tokens_per_slot)
+        ],
+        config={},
+    )
+    disp = mcp_http.MCPStreamableHTTPDispatcher(core)
+
+    oldest_sid = ""
+    oldest_secret = ""
+    for i, entry in enumerate(reg.entries):
+        for j in range(mcp_http.MAX_HTTP_SESSIONS_PER_TOKEN):
+            status, _resp, out_hdrs = disp.handle_jsonrpc(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                entry=entry,
+            )
+            assert status == 200
+            sid = out_hdrs["Mcp-Session-Id"]
+            if i == 0 and j == 0:
+                oldest_sid = sid
+                oldest_secret = f"secret-{i}"
+
+    assert disp.active_sessions == 256
+
+    handler_cls = build_mcp_http_handler(core, reg, bind_host="127.0.0.1", dispatcher=disp)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        # GET /health at 256 active sessions must NOT evict any session
+        st, _, data = _http_req(port, "GET", "/health")
+        assert st == 200
+        assert json.loads(data)["active_sessions"] == 256
+
+        # Validating the oldest session at 256 active sessions must succeed (no false 404)
+        st, _, data = _http_req(
+            port,
+            "POST",
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            headers={"Authorization": f"Bearer {oldest_secret}", "Mcp-Session-Id": oldest_sid},
+        )
+        assert st == 200
+        assert json.loads(data)["result"] == {}
+        assert disp.active_sessions == 256
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_run_mcp_http_sigterm_graceful_shutdown_and_non_main_thread(monkeypatch):
+    import signal
+    import v3core
+
+    # 1) Main-thread SIGTERM triggers server.shutdown() -> server.server_close() -> core.shutdown()
+    events: list[str] = []
+    registered_handlers: list[tuple[int, object]] = []
+    prev_sentinel = object()
+
+    class _StubCore:
+        def __init__(self, profile="default"):
+            self.profile = profile
+            self.config = {}
+
+        def initialize(self):
+            events.append("core.initialize")
+
+        def shutdown(self):
+            events.append("core.shutdown")
+
+    class _StubServer:
+        def __init__(self, addr, _handler_cls):
+            self.server_address = (addr[0], 39999)
+            self._stop = threading.Event()
+
+        def serve_forever(self):
+            events.append("server.serve_forever")
+            assert self._stop.wait(timeout=5.0), "server.shutdown() was not triggered by SIGTERM"
+
+        def shutdown(self):
+            events.append("server.shutdown")
+            self._stop.set()
+
+        def server_close(self):
+            events.append("server.server_close")
+
+    def _fake_signal(signum, handler):
+        registered_handlers.append((signum, handler))
+        if len(registered_handlers) == 1:
+            # Trigger the newly registered SIGTERM handler once serve_forever starts
+            def _fire():
+                while "server.serve_forever" not in events:
+                    threading.Event().wait(0.01)
+                handler(signum, None)
+
+            threading.Thread(target=_fire, daemon=True).start()
+            return prev_sentinel
+        return handler
+
+    monkeypatch.setattr(v3core, "V3Core", _StubCore)
+    monkeypatch.setattr(mcp_http, "ThreadingHTTPServer", _StubServer)
+    monkeypatch.setattr(mcp_http.signal, "signal", _fake_signal)
+    monkeypatch.setenv("TEST_SIGTERM_MCP_TOKEN", "tok-sigterm")
+
+    mcp_http.run_mcp_http(
+        profile="default",
+        host="127.0.0.1",
+        port=0,
+        token_env="TEST_SIGTERM_MCP_TOKEN",
+        harness="codex",
+        project_id="proj_a",
+    )
+
+    assert "server.shutdown" in events
+    assert "server.server_close" in events
+    assert "core.shutdown" in events
+    assert events.index("server.shutdown") < events.index("server.server_close")
+    assert events.index("server.server_close") < events.index("core.shutdown")
+    assert len(registered_handlers) == 2
+    assert registered_handlers[0][0] == signal.SIGTERM
+    assert registered_handlers[1] == (signal.SIGTERM, prev_sentinel)
+
+    # 2) Non-main-thread ValueError from signal.signal is caught cleanly without failing run_mcp_http
+    events2: list[str] = []
+
+    class _StubCore2:
+        def __init__(self, profile="default"):
+            self.config = {}
+
+        def initialize(self):
+            events2.append("core.initialize")
+
+        def shutdown(self):
+            events2.append("core.shutdown")
+
+    class _ImmediateServer:
+        def __init__(self, addr, _handler_cls):
+            self.server_address = (addr[0], 39998)
+
+        def serve_forever(self):
+            events2.append("server.serve_forever")
+
+        def shutdown(self):
+            events2.append("server.shutdown")
+
+        def server_close(self):
+            events2.append("server.server_close")
+
+    def _raise_value_error(_signum, _handler):
+        raise ValueError("signal only works in main thread of the main interpreter")
+
+    monkeypatch.setattr(v3core, "V3Core", _StubCore2)
+    monkeypatch.setattr(mcp_http, "ThreadingHTTPServer", _ImmediateServer)
+    monkeypatch.setattr(mcp_http.signal, "signal", _raise_value_error)
+
+    mcp_http.run_mcp_http(
+        profile="default",
+        host="127.0.0.1",
+        port=0,
+        token_env="TEST_SIGTERM_MCP_TOKEN",
+        harness="codex",
+        project_id="proj_a",
+    )
+    assert events2 == ["core.initialize", "server.serve_forever", "server.server_close", "core.shutdown"]
+
