@@ -5625,11 +5625,13 @@ class V3Core:
             if not _skey:
                 continue
             _scontent = str(_smsg.get("content", ""))
+            _srow_host = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             _skind = classify_host_event(
                 role=_srole,
                 content=_scontent,
                 display_kind=_smsg.get("display_kind"),
                 session_source=_smsg.get("session_source") or _smsg.get("source"),
+                host=_srow_host,
             )
             if _skind == HOST_EVENT_REAL_USER:
                 if _scontent.strip():
@@ -5683,13 +5685,14 @@ class V3Core:
             # "is this an injection → skip" test threw the structure away
             # together with the body.
             _content = str(msg.get("content", ""))
+            _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             _kind = classify_host_event(
                 role=role,
                 content=_content,
                 display_kind=msg.get("display_kind"),
                 session_source=msg.get("session_source") or msg.get("source"),
+                host=_row_host,
             )
-            _row_host = str(msg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
             if _kind == HOST_EVENT_REAL_USER:
                 # Anchor = the owning real user turn for structural continuation
                 # recovery (§4) and the boundary autonomous output must not cross.

@@ -30,7 +30,7 @@ test("pi degrades cleanly on legacy server without prefetch_diagnostics or task_
     "/prefetch": { payload: { ok: true, block: "LEGACY-BLOCK" } },
   });
   const adapter = new MemoryAdapter({
-    config: { mode: "external", bridgeUrl: "http://127.0.0.1:9", timeoutMs: 500, memoryBudgetChars: 8000, projectId: "proj-a" },
+    config: { mode: "external", bridgeUrl: "http://127.0.0.1:9", timeoutMs: 500, memoryBudgetChars: 8000 },
     fetchImpl,
   });
   adapter.recallArmed = true;
@@ -44,6 +44,128 @@ test("pi degrades cleanly on legacy server without prefetch_diagnostics or task_
   assert.equal(handoff.ok, false);
   assert.equal(handoff.reason, "unsupported");
   assert.equal(fetchImpl.calls.filter((c) => c.path === "/handoff").length, 0);
+});
+
+test("pi skips scoped prefetch with one generic warning when capabilities.scopes is absent", async () => {
+  const baseConfig = {
+    mode: "external",
+    bridgeUrl: "http://127.0.0.1:9",
+    timeoutMs: 500,
+    memoryBudgetChars: 8000,
+  };
+  for (const scopeOverride of [{ projectId: "proj-a" }, { agentId: "pi-1" }]) {
+    const fetchImpl = fakeFetch({
+      "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: { events: "v1", prefetch: "v1" } } },
+      "/prefetch": { payload: { ok: true, block: "SHOULD-NOT-BE-FETCHED" } },
+    });
+    const warnings = [];
+    const adapter = new MemoryAdapter({
+      config: { ...baseConfig, ...scopeOverride },
+      fetchImpl,
+      warn: (m) => warnings.push(m),
+    });
+
+    adapter.recallArmed = true;
+    const msg1 = await adapter.onBeforeAgentStart({ prompt: "hello" }, ctxFor());
+    assert.equal(msg1, undefined);
+    assert.equal(adapter.lastRecallDiagnostics, null);
+
+    adapter.recallArmed = true;
+    const msg2 = await adapter.onBeforeAgentStart({ prompt: "again" }, ctxFor());
+    assert.equal(msg2, undefined);
+
+    assert.equal(fetchImpl.calls.filter((c) => c.path === "/prefetch").length, 0);
+    assert.equal(warnings.length, 1);
+    assert.doesNotMatch(warnings[0], /proj-a|pi-1|127\.0\.0\.1|http:\/\//);
+  }
+});
+
+test("pi unifies project_id and agent_id across capture, prefetch, handoff, and readSource", async () => {
+  const entries = [
+    {
+      type: "message",
+      id: "u1",
+      parentId: null,
+      timestamp: "2026-10-02T01:00:00.000Z",
+      message: { role: "user", content: "hello", timestamp: 1 },
+    },
+  ];
+  const fullCaps = {
+    events: "v1",
+    prefetch: "v1",
+    scopes: "v1",
+    prefetch_diagnostics: "v1",
+    task_handoff: "v1",
+  };
+  const makeRoutes = () => ({
+    "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: fullCaps } },
+    "/events": { payload: { ok: true, status: "accepted" } },
+    "/prefetch": { payload: { ok: true, block: "RECALL-BLOCK" } },
+    "/handoff": { payload: { ok: true, handoff: { task_id: "task:1" }, block: "HANDOFF" } },
+    "/tool": { payload: { ok: true, result: JSON.stringify({ success: true, content: "src" }) } },
+  });
+
+  // Case 1: configured projectId + agentId override ctx.cwd everywhere.
+  const fetchScoped = fakeFetch(makeRoutes());
+  const scoped = new MemoryAdapter({
+    config: {
+      mode: "external",
+      bridgeUrl: "http://127.0.0.1:9",
+      timeoutMs: 500,
+      memoryBudgetChars: 8000,
+      projectId: "proj-unified",
+      agentId: "pi-unified",
+    },
+    fetchImpl: fetchScoped,
+  });
+  scoped.recallArmed = true;
+  await scoped.onBeforeAgentStart({ prompt: "hello" }, ctxFor(entries, "sess-u"));
+  await scoped.getHandoff({ taskId: "task:1", sessionId: "sess-u" });
+  await scoped.readSource("qa_1");
+
+  const scopedEvent = fetchScoped.calls.find((c) => c.path === "/events").body;
+  const scopedPrefetch = fetchScoped.calls.find((c) => c.path === "/prefetch").body;
+  const scopedHandoffUrl = new URL(fetchScoped.calls.find((c) => c.path === "/handoff").url);
+  const scopedToolArgs = fetchScoped.calls.find((c) => c.path === "/tool").body.args;
+
+  assert.equal(scopedEvent.project_id, "proj-unified");
+  assert.equal(scopedEvent.agent_id, "pi-unified");
+  assert.equal(scopedPrefetch.project_id, "proj-unified");
+  assert.equal(scopedPrefetch.agent_id, "pi-unified");
+  assert.equal(scopedHandoffUrl.searchParams.get("project_id"), "proj-unified");
+  assert.equal(scopedHandoffUrl.searchParams.get("agent_id"), "pi-unified");
+  assert.equal(scopedToolArgs.project_id, "proj-unified");
+  assert.equal(scopedToolArgs.agent_id, "pi-unified");
+
+  // Case 2: unconfigured projectId + agentId stay unscoped everywhere (no ctx.cwd write-only fallback).
+  const fetchUnscoped = fakeFetch(makeRoutes());
+  const unscoped = new MemoryAdapter({
+    config: {
+      mode: "external",
+      bridgeUrl: "http://127.0.0.1:9",
+      timeoutMs: 500,
+      memoryBudgetChars: 8000,
+    },
+    fetchImpl: fetchUnscoped,
+  });
+  unscoped.recallArmed = true;
+  await unscoped.onBeforeAgentStart({ prompt: "hello" }, ctxFor(entries, "sess-u2"));
+  await unscoped.getHandoff({ taskId: "task:1", sessionId: "sess-u2" });
+  await unscoped.readSource("qa_1");
+
+  const unscopedEvent = fetchUnscoped.calls.find((c) => c.path === "/events").body;
+  const unscopedPrefetch = fetchUnscoped.calls.find((c) => c.path === "/prefetch").body;
+  const unscopedHandoffUrl = new URL(fetchUnscoped.calls.find((c) => c.path === "/handoff").url);
+  const unscopedToolArgs = fetchUnscoped.calls.find((c) => c.path === "/tool").body.args;
+
+  assert.equal(unscopedEvent.project_id, undefined);
+  assert.equal(unscopedEvent.agent_id, undefined);
+  assert.equal(unscopedPrefetch.project_id, undefined);
+  assert.equal(unscopedPrefetch.agent_id, undefined);
+  assert.equal(unscopedHandoffUrl.searchParams.get("project_id"), null);
+  assert.equal(unscopedHandoffUrl.searchParams.get("agent_id"), null);
+  assert.equal(unscopedToolArgs.project_id, undefined);
+  assert.equal(unscopedToolArgs.agent_id, undefined);
 });
 
 test("pi negotiates diagnostics, scopes, and task_handoff when advertised", async () => {

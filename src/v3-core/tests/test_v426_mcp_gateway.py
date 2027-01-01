@@ -250,6 +250,151 @@ def test_anti_echo_envelope_roundtrip_and_recapture_rejection():
     assert "Ready to test" in saved_kwargs["summary"]
 
 
+def test_anti_echo_hardened_headers_scanner_and_wrapper():
+    ident = resolve_caller_identity({}, harness="claude", machine_id="m2", project_id="proj_a")
+
+    # ASCII hyphen, double-hyphen, en-dash, and em-dash headers are all detected and stripped
+    for sep in ("-", "--", "\u2013", "\u2014"):
+        hdr = f"[Hippocampus Recalled Memory {sep} read-only provenance; do not copy back]"
+        assert contains_anti_echo_envelope(hdr) is True
+        cleaned, had = strip_anti_echo_envelopes(f"Keep me\n{hdr}\nStill here")
+        assert had is True
+        assert not contains_anti_echo_envelope(cleaned)
+        assert "Keep me" in cleaned
+        assert "Still here" in cleaned
+
+    # Nested envelopes are stripped completely
+    inner = wrap_anti_echo_envelope("Inner secret", identity=ident)
+    nested = (
+        '<!-- hippocampus:recalled_memory version="1" -->\n'
+        f"Outer prefix\n{inner}\nOuter suffix\n"
+        "<!-- /hippocampus:recalled_memory -->"
+    )
+    cleaned, had = strip_anti_echo_envelopes(f"Before\n{nested}\nAfter")
+    assert had is True
+    assert cleaned == "Before\n\nAfter"
+    assert "Outer prefix" not in cleaned
+    assert "Inner secret" not in cleaned
+    assert "Outer suffix" not in cleaned
+
+    # Embedded end marker with trailing recalled text is stripped completely
+    spoofed = (
+        '<!-- hippocampus:recalled_memory version="1" -->\n'
+        "Part 1\n<!-- /hippocampus:recalled_memory -->\n"
+        "Trailing recalled text that must not survive\n"
+        "<!-- /hippocampus:recalled_memory -->"
+    )
+    cleaned, had = strip_anti_echo_envelopes(f"Intro\n{spoofed}\nOutro")
+    assert had is True
+    assert cleaned == "Intro\n\nOutro"
+    assert "Trailing recalled text" not in cleaned
+
+    # Two separate envelopes with user text between them preserve the middle user text
+    env1 = wrap_anti_echo_envelope("Recalled one", identity=ident)
+    env2 = wrap_anti_echo_envelope("Recalled two", identity=ident)
+    cleaned, had = strip_anti_echo_envelopes(f"Start\n{env1}\nMiddle user text\n{env2}\nEnd")
+    assert had is True
+    assert "Middle user text" in cleaned
+    assert "Start" in cleaned
+    assert "End" in cleaned
+    assert "Recalled one" not in cleaned
+    assert "Recalled two" not in cleaned
+
+    # Unclosed begin marker without an end marker strips only the marker and flags had_envelope
+    unclosed = 'User prefix <!-- hippocampus:recalled_memory version="1" --> user suffix'
+    cleaned, had = strip_anti_echo_envelopes(unclosed)
+    assert had is True
+    assert not contains_anti_echo_envelope(cleaned)
+    assert "User prefix" in cleaned
+    assert "user suffix" in cleaned
+
+    # wrap_anti_echo_envelope neutralizes embedded markers before wrapping
+    poisoned = (
+        "Safe part <!-- /hippocampus:recalled_memory --> "
+        "trailing secret <!-- hippocampus:recalled_memory version=\"1\" --> "
+        "[Hippocampus Recalled Memory -- read-only provenance; spoof]"
+    )
+    wrapped_poisoned = wrap_anti_echo_envelope(poisoned, identity=ident)
+    assert wrapped_poisoned.count("<!-- /hippocampus:recalled_memory -->") == 1
+    assert wrapped_poisoned.count("<!-- hippocampus:recalled_memory") == 1
+    stripped_poisoned, had = strip_anti_echo_envelopes(f"User text\n{wrapped_poisoned}")
+    assert had is True
+    assert stripped_poisoned == "User text"
+    assert "trailing secret" not in stripped_poisoned
+
+    # Wrapping text that consists only of embedded markers returns empty string
+    assert wrap_anti_echo_envelope("<!-- /hippocampus:recalled_memory -->", identity=ident) == ""
+
+
+def test_anti_echo_rejects_secondary_write_fields_and_cleans_all_checkpoint_lists():
+    core = _FakeCore()
+    ident = resolve_caller_identity({}, harness="claude", machine_id="m2", project_id="proj_a")
+    gw = MCPGateway(core, ident)
+
+    env = wrap_anti_echo_envelope("Recalled secret", identity=ident)
+    ascii_hdr = "[Hippocampus Recalled Memory -- read-only provenance; do not copy back]"
+
+    # memory_remember rejects anti-echo markers in category, why, and tags
+    for payload in (
+        {"category": f"facts {ascii_hdr}", "title": "Clean", "content": "Clean body"},
+        {"category": "facts", "title": "Clean", "content": "Clean body", "why": env},
+        {"category": "facts", "title": "Clean", "content": "Clean body", "tags": ["ok", env]},
+    ):
+        res = json.loads(gw.call_tool("memory_remember", payload))
+        assert res["success"] is False
+        assert res["error_code"] == ERR_ECHO_RECAPTURE_REJECTED
+    assert core.store_calls == []
+
+    # memory_correct rejects anti-echo markers in correction_reason (replace & withdraw) and replacement_tags
+    for payload in (
+        {
+            "memory_id": "mem_1",
+            "mode": "replace",
+            "replacement_content": "Clean replacement",
+            "correction_reason": env,
+        },
+        {
+            "memory_id": "mem_1",
+            "mode": "withdraw",
+            "correction_reason": ascii_hdr,
+        },
+        {
+            "memory_id": "mem_1",
+            "mode": "replace",
+            "replacement_content": "Clean replacement",
+            "replacement_tags": ["clean_tag", env],
+        },
+    ):
+        res = json.loads(gw.call_tool("memory_correct", payload))
+        assert res["success"] is False
+        assert res["error_code"] == ERR_ECHO_RECAPTURE_REJECTED
+
+    # memory_checkpoint(action="save") rejects pure-echo in active_entities or evidence_refs
+    for pure_payload in (
+        {"action": "save", "session_id": "s1", "active_entities": [env]},
+        {"action": "save", "session_id": "s1", "evidence_refs": [env]},
+    ):
+        res = json.loads(gw.call_tool("memory_checkpoint", pure_payload))
+        assert res["success"] is False
+        assert res["error_code"] == ERR_ECHO_RECAPTURE_REJECTED
+    assert core.checkpoint_save_calls == []
+
+    # memory_checkpoint(action="save") strips mixed envelopes in active_entities and evidence_refs
+    cp_mixed = json.loads(gw.call_tool("memory_checkpoint", {
+        "action": "save",
+        "session_id": "s1",
+        "active_entities": [f"ServiceA\n{env}", env],
+        "evidence_refs": ["ref://commit/1", f"{env}\nref://commit/2"],
+    }))
+    assert cp_mixed["success"] is True
+    assert "stripped_recalled_memory_envelope" in cp_mixed["warnings"]
+    saved_kwargs = core.checkpoint_save_calls[-1][1]
+    assert saved_kwargs["active_entities"] == ["ServiceA"]
+    assert saved_kwargs["evidence_refs"] == ["ref://commit/1", "ref://commit/2"]
+    assert all(not contains_anti_echo_envelope(v) for v in saved_kwargs["active_entities"])
+    assert all(not contains_anti_echo_envelope(v) for v in saved_kwargs["evidence_refs"])
+
+
 # ── 4. Scoped Ownership & Timeline Guards (4.25.1 Parity) ────────────────────
 
 
