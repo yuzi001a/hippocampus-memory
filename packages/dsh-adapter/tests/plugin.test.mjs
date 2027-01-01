@@ -610,3 +610,202 @@ test("failed handshake backs off and recovers once backend becomes healthy", asy
   await rt.whenIdle();
   assert.equal(rt.seen.size, 1);
 });
+
+test("post-handshake sendEvent transport failure invalidates readiness and fast-fails until backoff expires", async () => {
+  let clock = 1000;
+  let bridgeDown = false;
+  let healthCalls = 0;
+  let eventCalls = 0;
+  let prefetchCalls = 0;
+  const warnings = [];
+  const fetchImpl = async (url) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "");
+    if (path === "/health") {
+      healthCalls += 1;
+      if (bridgeDown) throw new Error("ECONNREFUSED");
+      return { status: 200, json: async () => HEALTH.payload };
+    }
+    if (path === "/events") {
+      eventCalls += 1;
+      if (bridgeDown) throw new Error("ECONNRESET");
+      return { status: 200, json: async () => ACCEPTED.payload };
+    }
+    if (path === "/prefetch") {
+      prefetchCalls += 1;
+      if (bridgeDown) throw new Error("ECONNRESET");
+      return { status: 200, json: async () => ({ ok: true, block: BLOCK, references: REFERENCES }) };
+    }
+    return { status: 404, json: async () => ({ ok: false }) };
+  };
+
+  const rt = createMemoryRuntime({
+    config: CONFIG,
+    fetchImpl,
+    warn: (m) => warnings.push(m),
+    handshakeRetryMs: 5000,
+    now: () => clock,
+  });
+  const session = { id: "sess-drop", header: {} };
+
+  // Initial healthy send establishes handshake.
+  rt.onSessionEvent(session, userEvent("u1", "ok"));
+  await rt.whenIdle();
+  assert.equal(healthCalls, 1);
+  assert.equal(eventCalls, 1);
+
+  // Bridge crashes mid-session: sendEvent fails with transport error -> invalidates handshake.
+  bridgeDown = true;
+  rt.onSessionEvent(session, userEvent("u2", "during outage"));
+  await rt.whenIdle();
+  assert.equal(eventCalls, 2);
+  assert.ok(rt.status().startsWith("unavailable"), "handshake invalidated after transport failure");
+
+  // During backoff window: subsequent capture and recall fast-fail without hitting network.
+  clock += 1000;
+  rt.onSessionEvent(session, userEvent("u3", "still down"));
+  await rt.whenIdle();
+  const messages = claimed("fast fail recall?");
+  const decision = await rt.onPreStep(preStep("sess-drop", messages, { turn: 2 }), async () => enterDecision(messages));
+  assert.equal(decision.messages, messages);
+  assert.equal(eventCalls, 2, "no /events call during backoff");
+  assert.equal(prefetchCalls, 0, "no /prefetch call during backoff");
+  assert.equal(healthCalls, 1, "no /health call during backoff");
+
+  // After backoff expires and bridge recovers: handshake succeeds and capture resumes.
+  bridgeDown = false;
+  clock += 4000;
+  rt.onSessionEvent(session, userEvent("u2", "during outage"));
+  await rt.whenIdle();
+  assert.equal(healthCalls, 2);
+  assert.equal(rt.seen.has("sess-drop::u2"), true);
+});
+
+test("post-handshake prefetch transport failure invalidates readiness and fast-fails turns until backoff expires", async () => {
+  let clock = 1000;
+  let bridgeDown = false;
+  let healthCalls = 0;
+  let prefetchCalls = 0;
+  const fetchImpl = async (url) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "");
+    if (path === "/health") {
+      healthCalls += 1;
+      if (bridgeDown) throw new Error("ECONNREFUSED");
+      return { status: 200, json: async () => HEALTH.payload };
+    }
+    if (path === "/prefetch") {
+      prefetchCalls += 1;
+      if (bridgeDown) throw new Error("ECONNRESET");
+      return { status: 200, json: async () => ({ ok: true, block: BLOCK, references: REFERENCES }) };
+    }
+    return { status: 404, json: async () => ({ ok: false }) };
+  };
+
+  const rt = createMemoryRuntime({
+    config: CONFIG,
+    fetchImpl,
+    warn: () => {},
+    handshakeRetryMs: 5000,
+    now: () => clock,
+  });
+
+  // Turn 1 succeeds.
+  const m1 = claimed("first?");
+  const d1 = await rt.onPreStep(preStep("sess-p", m1, { turn: 1 }), async () => enterDecision(m1));
+  assert.equal(d1.messages.length, 2);
+  assert.equal(prefetchCalls, 1);
+
+  // Turn 2 hits transport error on prefetch -> invalidates handshake.
+  bridgeDown = true;
+  const m2 = claimed("second?");
+  const d2 = await rt.onPreStep(preStep("sess-p", m2, { turn: 2 }), async () => enterDecision(m2));
+  assert.equal(d2.messages, m2);
+  assert.equal(prefetchCalls, 2);
+  assert.ok(rt.status().startsWith("unavailable"));
+
+  // Turn 3 inside backoff window fast-fails with zero network calls.
+  clock += 2000;
+  const m3 = claimed("third?");
+  const d3 = await rt.onPreStep(preStep("sess-p", m3, { turn: 3 }), async () => enterDecision(m3));
+  assert.equal(d3.messages, m3);
+  assert.equal(prefetchCalls, 2, "fast-failed without calling /prefetch");
+  assert.equal(healthCalls, 1, "fast-failed without calling /health");
+
+  // Turn 4 after backoff expires and bridge recovers succeeds.
+  bridgeDown = false;
+  clock += 3000;
+  const m4 = claimed("fourth?");
+  const d4 = await rt.onPreStep(preStep("sess-p", m4, { turn: 4 }), async () => enterDecision(m4));
+  assert.equal(d4.messages.length, 2);
+  assert.equal(healthCalls, 2);
+  assert.equal(prefetchCalls, 3);
+});
+
+test("capture chain enforces maxPending cap, throttles warnings, and re-checks seen inside queued tasks", async () => {
+  let clock = 1000;
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  let eventCalls = 0;
+  const sentIds = [];
+  const warnings = [];
+  const fetchImpl = async (url, init = {}) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "");
+    if (path === "/health") return { status: 200, json: async () => HEALTH.payload };
+    if (path === "/events") {
+      eventCalls += 1;
+      const body = JSON.parse(init.body);
+      sentIds.push(body.event_id);
+      if (eventCalls === 1) await firstGate;
+      return { status: 200, json: async () => ACCEPTED.payload };
+    }
+    return { status: 404, json: async () => ({ ok: false }) };
+  };
+
+  const rt = createMemoryRuntime({
+    config: CONFIG,
+    fetchImpl,
+    warn: (m) => warnings.push(m),
+    maxPending: 3,
+    handshakeRetryMs: 5000,
+    now: () => clock,
+  });
+  const session = { id: "sess-cap", header: {} };
+
+  // Queue u1, duplicate u1 (before u1 completes), u2, then overflow with u3..u7.
+  rt.onSessionEvent(session, userEvent("u1", "first"));
+  rt.onSessionEvent(session, userEvent("u1", "first")); // queued before u1 finishes; must be deduped inside task
+  rt.onSessionEvent(session, userEvent("u2", "second"));
+  assert.equal(rt.pendingCount, 3);
+
+  for (let i = 3; i <= 7; i += 1) {
+    rt.onSessionEvent(session, userEvent(`u${i}`, `overflow-${i}`));
+  }
+  assert.equal(rt.pendingCount, 3, "pending queue depth never exceeds maxPending");
+  assert.equal(warnings.filter((w) => /queue full/i.test(w)).length, 1,
+    "overflow warnings are throttled to one per window");
+
+  releaseFirst();
+  await rt.whenIdle();
+  assert.equal(rt.pendingCount, 0);
+  assert.deepEqual(sentIds, ["u1", "u2"], "in-queue seen re-check prevented duplicate send of u1");
+});
+
+test("repeated capture failure warnings are throttled within warnThrottleMs", async () => {
+  let clock = 1000;
+  const warnings = [];
+  const rt = createMemoryRuntime({
+    config: CONFIG,
+    fetchImpl: fakeFetch({
+      "/health": HEALTH,
+      "/events": { status: 500, payload: { ok: false, status: "retryable" } },
+    }),
+    warn: (m) => warnings.push(m),
+    handshakeRetryMs: 5000,
+    now: () => clock,
+  });
+  const session = { id: "sess-warn", header: {} };
+  for (let i = 1; i <= 5; i += 1) {
+    rt.onSessionEvent(session, userEvent(`u-${i}`, `msg-${i}`));
+  }
+  await rt.whenIdle();
+  assert.equal(warnings.length, 1, "5 consecutive failures within throttle window emit only 1 warning");
+});
