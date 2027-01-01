@@ -153,7 +153,7 @@ def handle_v3_get(args: dict, **kw) -> str:
                 "category": args.get("category"),
                 "limit": args.get("limit", 10),
             }
-            for key in ("session_id", "project_id", "agent_id", "include_scopes", "scope"):
+            for key in ("project_id", "agent_id", "session_id", "include_scopes", "scope"):
                 if key in args:
                     search_args[key] = args[key]
             return handle_v3_search(search_args, **kw)

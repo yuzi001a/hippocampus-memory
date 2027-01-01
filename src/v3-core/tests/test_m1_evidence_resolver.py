@@ -132,7 +132,7 @@ def test_resolve_batch_preserves_order_and_handles_explicit_memory_conflicts():
             return []
         if "FROM public.conversation_stream s" in sql and "GROUP BY s.id" in sql:
             return [(100, "user", "pi", "s1", "e1", [11])]
-        if "JOIN public.qa_pairs q ON q.source_id = v.source_id" in sql:
+        if "JOIN public.qa_pairs q" in sql and "FROM public.conversation_stream s" in sql and "GROUP BY" not in sql:
             return [(10, 99, "pi", "s1", "e0", "user", "tui", now), (11, 100, "pi", "s1", "e1", "user", "tui", now)]
         if "FROM public.qa_pairs q" in sql:
             return [(10, "qa_sync/pi/s1/e0", "s1", "ok", now, [], None, None, None), (11, "qa_sync/pi/s1/e1", "s1", "ok", now, [], None, None, None)]

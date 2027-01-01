@@ -395,24 +395,40 @@ def _clean_nul(text: str) -> tuple[str, int]:
     return text.replace("\x00", ""), 1
 
 
-def emit_qa_pairs(*, pool, pairs: list[QAPair], stats, source_tag: str = "import") -> None:
-    """Write QA pairs with ``qa_pairs.source_id`` idempotency.
+def _canonical_qa_identity(pair: QAPair) -> tuple[str | None, str | None]:
+    """Return (source_host, source_event_id) for canonical imported pairs, else (None, None)."""
+    host = str(pair.host or "").strip()
+    sess = str(pair.session_id or "").strip()
+    ev = str(pair.q_event_id or "").strip()
+    if (
+        host
+        and host.lower() not in ("legacy", "unknown")
+        and sess
+        and ev
+        and not ev.startswith("derived:")
+    ):
+        return host, ev
+    return None, None
 
-    ``WHERE NOT EXISTS (source_id)`` — a re-run inserts 0 new rows. Rows
-    carry question/answer verbatim; embedding stays NULL (base import never
-    calls embedding — §10 durability before derivation).
-    """
-    import json as _json
 
-    sql = """
+_QA_INSERT_SQL = """
         INSERT INTO public.qa_pairs
-            (source_id, session_id, turn_id, question, answer, chars, timestamp,
-             source, tool_calls, tool_results)
-        SELECT %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), %s,
-               '[]'::jsonb, '[]'::jsonb
-        WHERE NOT EXISTS (
-            SELECT 1 FROM public.qa_pairs WHERE source_id = %s
-        )
+            (source_id, source_host, source_event_id, session_id, turn_id,
+             question, answer, chars, timestamp, source, tool_calls, tool_results)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), %s,
+                '[]'::jsonb, '[]'::jsonb)
+        ON CONFLICT DO NOTHING
+    """
+
+
+def emit_qa_pairs(*, pool, pairs: list[QAPair], stats, source_tag: str = "import") -> None:
+    """Write QA pairs with atomic canonical + ``source_id`` idempotency.
+
+    ``ON CONFLICT DO NOTHING`` atomically deduplicates against both
+    ``qa_pairs_source_id_key`` and ``qa_pairs_canonical_source_uniq`` so
+    re-runs and live-synced turns insert 0 duplicate rows. Rows carry
+    question/answer verbatim; embedding stays NULL (base import never calls
+    embedding — §10 durability before derivation).
     """
     for pair in pairs:
         lease = pool.lease(timeout=5.0)
@@ -422,10 +438,13 @@ def emit_qa_pairs(*, pool, pairs: list[QAPair], stats, source_tag: str = "import
             a, an = _clean_nul(pair.answer)
             if qn or an:
                 stats.nul_sanitized += 1
+            src_host, src_event_id = _canonical_qa_identity(pair)
             cur.execute(
-                sql,
+                _QA_INSERT_SQL,
                 (
                     pair.source_id,
+                    src_host,
+                    src_event_id,
                     pair.session_id,
                     pair.turn_id,
                     q,
@@ -433,7 +452,6 @@ def emit_qa_pairs(*, pool, pairs: list[QAPair], stats, source_tag: str = "import
                     len(q) + len(a),
                     _iso_or_none(pair.occurred_at),
                     source_tag,
-                    pair.source_id,
                 ),
             )
             inserted = bool(getattr(cur, "rowcount", 0))
@@ -462,25 +480,13 @@ def _iso_or_none(value: str | None):
     return value
 
 
-_QA_INSERT_SQL = """
-        INSERT INTO public.qa_pairs
-            (source_id, session_id, turn_id, question, answer, chars, timestamp,
-             source, tool_calls, tool_results)
-        SELECT %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), %s,
-               '[]'::jsonb, '[]'::jsonb
-        WHERE NOT EXISTS (
-            SELECT 1 FROM public.qa_pairs WHERE source_id = %s
-        )
-    """
-
-
 def emit_qa_pairs_bulk(*, pool, pairs: list[QAPair], stats, source_tag: str = "import",
                        batch_size: int = 500) -> None:
     """Batched QA writer — one lease and one commit per batch.
 
-    Same SQL and same ``source_id`` idempotency as ``emit_qa_pairs``; only
-    the transaction granularity changes. A failing batch is rolled back as
-    a unit and reported, never dropped silently.
+    Same SQL and same atomic ``ON CONFLICT DO NOTHING`` idempotency as
+    ``emit_qa_pairs``; only the transaction granularity changes. A failing
+    batch is rolled back as a unit and reported, never dropped silently.
     """
     for start in range(0, len(pairs), batch_size):
         chunk = pairs[start:start + batch_size]
@@ -495,10 +501,13 @@ def emit_qa_pairs_bulk(*, pool, pairs: list[QAPair], stats, source_tag: str = "i
                 a, an = _clean_nul(pair.answer)
                 if qn or an:
                     stats.nul_sanitized += 1
+                src_host, src_event_id = _canonical_qa_identity(pair)
                 cur.execute(
                     _QA_INSERT_SQL,
                     (
                         pair.source_id,
+                        src_host,
+                        src_event_id,
                         pair.session_id,
                         pair.turn_id,
                         q,
@@ -506,7 +515,6 @@ def emit_qa_pairs_bulk(*, pool, pairs: list[QAPair], stats, source_tag: str = "i
                         len(q) + len(a),
                         _iso_or_none(pair.occurred_at),
                         source_tag,
-                        pair.source_id,
                     ),
                 )
                 inserted += 1 if getattr(cur, "rowcount", 0) else 0

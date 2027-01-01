@@ -168,7 +168,13 @@ CREATE TABLE IF NOT EXISTS public.derived_memory_invalidations (
     -- The rebuilt derived artifact that replaces the stale one, when a rebuild
     -- actually ran. NULL when no rebuild ran: the stale artifact is suppressed,
     -- never replaced by an invention.
-    replacement_derived_id TEXT
+    replacement_derived_id TEXT,
+
+    -- The canonical active memory_id actually used to rebuild the replacement
+    -- derived artifact. NULL until rebuilt; may differ from
+    -- replacement_memory_id when a delayed rebuild runs after chained
+    -- corrections (A -> B -> C), while preserving replacement_memory_id = B.
+    rebuilt_from_memory_id TEXT
 );
 
 -- -----------------------------------------------------------------------------
@@ -196,6 +202,12 @@ CREATE INDEX IF NOT EXISTS derived_memory_invalidations_created_at_idx
 -- asks "which derived artifacts came from this qa id?" by this column alone.
 CREATE INDEX IF NOT EXISTS derived_memory_invalidations_canonical_qa_id_idx
     ON public.derived_memory_invalidations (canonical_qa_id);
+
+-- Delayed rebuild lineage lookup: archiving or correcting a later version C
+-- discovers topics rebuilt from C even when replacement_memory_id stays B.
+CREATE INDEX IF NOT EXISTS derived_memory_invalidations_rebuilt_from_memory_id_idx
+    ON public.derived_memory_invalidations (rebuilt_from_memory_id)
+    WHERE rebuilt_from_memory_id IS NOT NULL;
 
 -- =============================================================================
 -- End of artifact. Do NOT add ad-hoc DDL below — extend this file in version
