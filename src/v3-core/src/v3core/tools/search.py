@@ -90,6 +90,19 @@ def handle_v3_search(args: dict, **kw) -> str:
             topic_matches = recall.match(query, top_k=limit)
 
             if topic_matches:
+                from .._current_fact_filter import filter_topic_matches
+
+                sup_pg = pool
+                if sup_pg is None and kw.get("core") is not None:
+                    sup_pg = getattr(kw["core"], "pg", None) or getattr(kw["core"], "_pg", None)
+                topic_matches, _sup_removed, _sup_degraded = filter_topic_matches(
+                    topic_matches,
+                    sup_pg,
+                    where="v3_search topic lane",
+                    log=logger,
+                )
+
+            if topic_matches:
                 results = []
                 for sim, topic in topic_matches:
                     results.append(

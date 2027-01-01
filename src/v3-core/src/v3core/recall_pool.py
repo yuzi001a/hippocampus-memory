@@ -45,11 +45,13 @@ from ._deadline import (
 from ._expand_query import _maybe_expand_query
 from . import config as _config
 from .pg_pool import PgPool
-from .derived_suppression import (
-    DERIVED_KIND_TOPIC as _M03_KIND_TOPIC,
-    log_degraded as _m03_log_degraded,
-    read_suppression as _m03_read_suppression,
-    suppress_topic_hits as _m03_suppress_topic_hits,
+from ._current_fact_filter import (
+    _scoped_qa_invalidation_clause,
+    apply_topic_v2_supersession_guard as _apply_topic_v2_supersession_guard,
+    clear_scoped_qa_invalidation_cache,
+    filter_observation_note_rows as _filter_observation_note_rows,
+    filter_topic_entry_rows as _filter_topic_entry_rows,
+    suppress_topic_hits as _suppress_topic_hits,
 )
 
 
@@ -565,12 +567,19 @@ def _fetch_facts(source_ids, pg, include_superseded=False):
                 return {}
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT topic_id, id, question, answer, timestamp "
+                    "SELECT topic_id, id, question, answer, timestamp, source_qa_id "
                     "FROM topic_entries WHERE topic_id = ANY(%s) "
                     "ORDER BY topic_id, timestamp DESC NULLS LAST",
                     (source_ids,),
                 )
-                for row in cur.fetchall():
+                rows = _filter_topic_entry_rows(
+                    cur,
+                    cur.fetchall() or [],
+                    include_superseded=bool(include_superseded),
+                    where="recall_pool _fetch_facts",
+                    log=logger,
+                )
+                for row in rows:
                     sid = row[0]
                     question = row[2] or ""
                     answer = row[3] or ""
@@ -2951,46 +2960,6 @@ def _merge_observation_note_hits(parent_rows, child_rows, *, limit: int) -> list
     return _out
 
 
-_SCOPED_INV_CACHE_TTL_S = 30.0
-_SCOPED_INV_CACHE: dict[str, tuple[float, bool]] = {}
-_SCOPED_INV_CACHE_LOCK = threading.Lock()
-
-
-def clear_scoped_qa_invalidation_cache() -> None:
-    """Clear the process-local ``_scoped_qa_invalidation_clause`` TTL cache."""
-    with _SCOPED_INV_CACHE_LOCK:
-        _SCOPED_INV_CACHE.clear()
-
-
-def _scoped_qa_invalidation_clause(cur: Any, alias: str = "q") -> str:
-    real_cur = _is_real_pg_cursor(cur)
-    dsn_key = str(getattr(getattr(cur, "connection", None), "dsn", "") or "") if real_cur else ""
-    has_inv: bool | None = None
-    if real_cur and dsn_key:
-        now = time.monotonic()
-        with _SCOPED_INV_CACHE_LOCK:
-            cached = _SCOPED_INV_CACHE.get(dsn_key)
-            if cached is not None and (now - cached[0]) < _SCOPED_INV_CACHE_TTL_S:
-                has_inv = cached[1]
-    if has_inv is None:
-        try:
-            cur.execute("SELECT to_regclass('public.derived_memory_invalidations')")
-            row = cur.fetchone()
-            has_inv = bool(row and row[0])
-            if real_cur and dsn_key:
-                with _SCOPED_INV_CACHE_LOCK:
-                    _SCOPED_INV_CACHE[dsn_key] = (time.monotonic(), has_inv)
-        except Exception:
-            has_inv = False
-    if has_inv:
-        return (
-            f" AND NOT EXISTS ("
-            f"SELECT 1 FROM public.derived_memory_invalidations d "
-            f"WHERE d.canonical_qa_id = {alias}.id)"
-        )
-    return ""
-
-
 def _search_scoped_qa_keyword(
     pg: Any,
     terms: list[str],
@@ -4502,30 +4471,19 @@ def _recall_pool_impl(
                                                     _ncur, _emb_s, _obs_lim
                                                 )
                                                 _obs_child_rows = _fetch_observation_child_candidates(_ncur, _emb_s, limit)
-                                                from .derived_suppression import (
-                                                    DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
-                                                    read_suppression_cursor as _m03_read_sup_cur,
-                                                    table_installed as _m03_inv_table_installed,
+                                                _obs_parent_rows, _obs_child_rows, _obs_drops, _obs_degraded = (
+                                                    _filter_observation_note_rows(
+                                                        _ncur,
+                                                        _obs_parent_rows,
+                                                        _obs_child_rows,
+                                                        where="recall_pool observation_notes lane",
+                                                        log=logger,
+                                                    )
                                                 )
-                                                if _m03_inv_table_installed(_ncur):
-                                                    _obs_sup = _m03_read_sup_cur(_ncur, _M03_KIND_OBS_NOTE)
-                                                    if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
-                                                        out["obs_sup_degraded"] = True
-                                                    if _obs_sup.ids:
-                                                        _kept_p = []
-                                                        for _pr in _obs_parent_rows:
-                                                            if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
-                                                                out["obs_drops"].append(f"note:{_pr[1]}")
-                                                                continue
-                                                            _kept_p.append(_pr)
-                                                        _obs_parent_rows = _kept_p
-                                                        _kept_c = []
-                                                        for _cr in _obs_child_rows:
-                                                            if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
-                                                                out["obs_drops"].append(f"note:{_cr[1]}")
-                                                                continue
-                                                            _kept_c.append(_cr)
-                                                        _obs_child_rows = _kept_c
+                                                if _obs_degraded:
+                                                    out["obs_sup_degraded"] = True
+                                                if _obs_drops:
+                                                    out["obs_drops"].extend(_obs_drops)
                                             out["obs_hits"] = _merge_observation_note_hits(
                                                 _obs_parent_rows, _obs_child_rows, limit=limit
                                             )
@@ -5273,30 +5231,19 @@ def _recall_pool_impl(
                                 )
                                 _obs_child_rows = _fetch_observation_child_candidates(
                                     cur, emb_str, limit)
-                                from .derived_suppression import (
-                                    DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
-                                    read_suppression_cursor as _m03_read_sup_cur,
-                                    table_installed as _m03_inv_table_installed,
+                                _obs_parent_rows, _obs_child_rows, _obs_drops, _obs_degraded = (
+                                    _filter_observation_note_rows(
+                                        cur,
+                                        _obs_parent_rows,
+                                        _obs_child_rows,
+                                        where="recall_pool observation_notes lane",
+                                        log=logger,
+                                    )
                                 )
-                                if _m03_inv_table_installed(cur):
-                                    _obs_sup = _m03_read_sup_cur(cur, _M03_KIND_OBS_NOTE)
-                                    if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
-                                        _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool observation_notes lane)')
-                                    if _obs_sup.ids:
-                                        _kept_parents = []
-                                        for _pr in _obs_parent_rows:
-                                            if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
-                                                _probe(trace, 'drop', f"note:{_pr[1]}", 'M03_INVALIDATED', stage='suppression')
-                                                continue
-                                            _kept_parents.append(_pr)
-                                        _obs_parent_rows = _kept_parents
-                                        _kept_children = []
-                                        for _cr in _obs_child_rows:
-                                            if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
-                                                _probe(trace, 'drop', f"note:{_cr[1]}", 'M03_INVALIDATED', stage='suppression')
-                                                continue
-                                            _kept_children.append(_cr)
-                                        _obs_child_rows = _kept_children
+                                if _obs_degraded:
+                                    _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool observation_notes lane)')
+                                for _drop_sid in _obs_drops:
+                                    _probe(trace, 'drop', _drop_sid, 'M03_INVALIDATED', stage='suppression')
                             for _obs_hit in _merge_observation_note_hits(
                                     _obs_parent_rows, _obs_child_rows, limit=limit):
                                 _sid = _obs_hit.source_id
@@ -5551,10 +5498,12 @@ def _recall_pool_impl(
     # layer is touched: non-invalidated candidates and every rank map / score
     # computation below are unchanged, and Recall V2 is not rewritten. A sidecar
     # read failure fails OPEN (keeps injecting) but is made visible.
-    _m03_sup = _m03_read_suppression(pg, _M03_KIND_TOPIC)
-    if _m03_log_degraded(_m03_sup, "recall_pool topic lane", logger):
+    _m03_removed, _m03_degraded = _suppress_topic_hits(
+        hits, pg, where="recall_pool topic lane", log=logger
+    )
+    if _m03_degraded:
         _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool topic lane)')
-    for _m03_sid in _m03_suppress_topic_hits(hits, _m03_sup):
+    for _m03_sid in _m03_removed:
         _probe(trace, 'drop', _m03_sid, 'M03_INVALIDATED', stage='suppression')
 
     # P0-B4-A: expose each physical RRF path and its exact additive term.
@@ -5751,40 +5700,16 @@ def _recall_pool_impl(
     # Topic V2 freshness / supersession guard (enabled by default; set false to disable).
     _tv2_guard_info = None
     if _resolve_topic_v2_mode(config):
-        try:
-            from .topic_v2 import (
-                apply_topic_v2_ranking_guard,
-                fetch_pg_superseded_qa_ids,
-            )
-
-            _pg_sup_qas: set[int] = set()
-            _recalled_qids = [
-                int(h.source_id[3:])
-                for h in scored
-                if getattr(h, "kind", "") == "qa"
-                and isinstance(getattr(h, "source_id", ""), str)
-                and h.source_id.startswith("qa_")
-                and h.source_id[3:].isdigit()
-            ]
-            if _recalled_qids:
-                _tv2_state_dir = None
-                try:
-                    _tv2_state_dir = _config._resolve_data_dir(config)
-                except Exception:
-                    _tv2_state_dir = None
-                _pg_sup_qas = fetch_pg_superseded_qa_ids(
-                    pg, _recalled_qids, state_dir=_tv2_state_dir
-                )
-
-            _tv2_guard_info = apply_topic_v2_ranking_guard(
-                scored,
-                query=query,
-                trace=trace,
-                probe_fn=_probe,
-                extra_superseded_qa_ids=_pg_sup_qas,
-            )
-        except Exception as _tv2_exc:
-            logger.debug("topic_v2 ranking guard failed (skipped): %s", _safe_err(_tv2_exc)[:120])
+        _tv2_guard_info = _apply_topic_v2_supersession_guard(
+            scored,
+            query=query,
+            pg=pg,
+            config=config,
+            trace=trace,
+            probe_fn=_probe,
+            log=logger,
+            safe_err=_safe_err,
+        )
 
     # P0-B4 deterministic-ordering: ``scored`` is built by iterating the ``hits``
     # dict (insertion-ordered, but populated from several hash-ordered lanes),

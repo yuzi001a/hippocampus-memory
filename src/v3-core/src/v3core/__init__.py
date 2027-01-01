@@ -2831,19 +2831,50 @@ class V3Core:
                            rerank_top_n=_resolve_rerank_top_n(rerank_cfg, default=10),
                            rerank_cfg=rerank_cfg, limit=limit,
                            pg_was_connected=self._pg_was_connected,
+                           core=self,
                            config=cfg,
                            sqlite_store=self.store.sqlite,
                            **scope_kw)
 
-        result = [{
-            "source_id": h.source_id,
-            "title": h.title,
-            "category": h.category,
-            "content_preview": h.content_preview[:500],
-            "tags": h.tags,
-            "cosine": h.cosine,
-            "rrf_score": h.rrf_score,
-        } for h in hits]
+        result = []
+        for h in hits:
+            item = {
+                "source_id": h.source_id,
+                "title": h.title,
+                "category": h.category,
+                "content_preview": h.content_preview[:500],
+                "tags": h.tags,
+                "cosine": h.cosine,
+                "rrf_score": h.rrf_score,
+            }
+            kind = getattr(h, "kind", None)
+            if kind:
+                item["kind"] = kind
+            act_claims = getattr(h, "active_claims", None)
+            if act_claims:
+                item["active_claims"] = [
+                    {
+                        "claim_id": str(c.get("claim_id") or ""),
+                        "claim_text": str(c.get("claim_text") or ""),
+                        "effective_at": c.get("effective_at"),
+                        "evidence_qa_ids": list(c.get("evidence_qa_ids") or ()),
+                    }
+                    for c in act_claims
+                    if isinstance(c, dict)
+                ]
+            sup_claims = getattr(h, "superseded_claims", None)
+            if sup_claims:
+                item["superseded_claims"] = [
+                    {
+                        "claim_id": str(s.get("claim_id") or ""),
+                        "claim_text": str(s.get("claim_text") or ""),
+                        "supersede_reason": str(s.get("supersede_reason") or ""),
+                        "superseded_at": s.get("superseded_at"),
+                    }
+                    for s in sup_claims
+                    if isinstance(s, dict)
+                ]
+            result.append(item)
         
         if pg_fail:
             result.append({"warning": "PG disconnected - search degraded to keyword only"})
