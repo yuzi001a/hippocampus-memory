@@ -1256,24 +1256,27 @@ class MCPGateway:
         except Exception:
             state_dir = None
 
-        from .session_checkpoint import list_checkpoints
-
         query_sid = eff_sid or "*"
         query_proj = "" if self.identity.is_unscoped else self.identity.project_id
         query_ag = "" if (self.identity.is_unscoped or query_proj) else self.identity.effective_agent_id
-        rows = list_checkpoints(
-            query_sid,
-            pg=pg_target,
-            state_dir=state_dir,
-            limit=min(100, lim * 4),
-            project_id=query_proj,
-            agent_id=query_ag,
-        )
-        visible = [
-            cp_obj.to_dict()
-            for cp_obj in rows
-            if _is_checkpoint_visible(cp_obj.to_dict(), self.identity)
-        ][:lim]
+        try:
+            from .session_checkpoint import list_checkpoints
+
+            rows = list_checkpoints(
+                query_sid,
+                pg=pg_target,
+                state_dir=state_dir,
+                limit=min(100, lim * 4),
+                project_id=query_proj,
+                agent_id=query_ag,
+            )
+            visible = [
+                cp_obj.to_dict()
+                for cp_obj in rows
+                if _is_checkpoint_visible(cp_obj.to_dict(), self.identity)
+            ][:lim]
+        except Exception as exc:
+            return _json_err(ERR_INTERNAL, f"checkpoint list failed: {_safe_err(exc)}")
         return _json_ok({
             "read_only": True,
             "do_not_re_store": True,
@@ -1330,18 +1333,21 @@ class MCPGateway:
                     state_dir = _resolve_data_dir(cfg)
             except Exception:
                 state_dir = None
-            from .task_handoff import build_task_handoff_from_store
+            try:
+                from .task_handoff import build_task_handoff_from_store
 
-            packet = build_task_handoff_from_store(
-                pg_target,
-                task_id=eff_task,
-                session_id=eff_sid,
-                parent_session_id=eff_parent,
-                read_context=read_ctx,
-                state_dir=state_dir,
-            )
-            handoff_dict = packet.to_dict()
-            block = packet.format_handoff_block(max_chars=budget)
+                packet = build_task_handoff_from_store(
+                    pg_target,
+                    task_id=eff_task,
+                    session_id=eff_sid,
+                    parent_session_id=eff_parent,
+                    read_context=read_ctx,
+                    state_dir=state_dir,
+                )
+                handoff_dict = packet.to_dict()
+                block = packet.format_handoff_block(max_chars=budget)
+            except Exception as exc:
+                return _json_err(ERR_INTERNAL, f"memory_handoff failed: {_safe_err(exc)}")
 
         envelope_block = wrap_anti_echo_envelope(block, identity=self.identity) if block else ""
         return _json_ok({
@@ -1390,20 +1396,23 @@ class MCPGateway:
                     state_dir = _resolve_data_dir(cfg)
             except Exception:
                 state_dir = None
-            from .topic_v2 import query_topic_claims_timeline
+            try:
+                from .topic_v2 import query_topic_claims_timeline
 
-            res = query_topic_claims_timeline(
-                pg_target,
-                tid,
-                include_user_quotes=True,
-                as_of=as_of,
-                known_at=known_at,
-                from_ts=from_ts,
-                to_ts=to_ts,
-                basis=str(basis or "recorded"),
-                state_dir=state_dir,
-            )
-            return json.dumps(res, ensure_ascii=False)
+                res = query_topic_claims_timeline(
+                    pg_target,
+                    tid,
+                    include_user_quotes=True,
+                    as_of=as_of,
+                    known_at=known_at,
+                    from_ts=from_ts,
+                    to_ts=to_ts,
+                    basis=str(basis or "recorded"),
+                    state_dir=state_dir,
+                )
+                return json.dumps(res, ensure_ascii=False)
+            except Exception as exc:
+                return _json_err(ERR_INTERNAL, f"memory_timeline failed: {_safe_err(exc)}", topic_id=tid)
 
         # tgt == "memory"
         mid = str(memory_id or "").strip()

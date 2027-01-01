@@ -23,6 +23,7 @@ import hmac
 import json
 import logging
 import os
+import signal
 import sys
 import threading
 import time
@@ -670,7 +671,14 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def do_GET(self) -> None:  # noqa: N802
+    def _send_internal_error(self, method: str, exc: Exception) -> None:
+        logger.error("MCP HTTP %s unhandled error: %s", method, _safe_err(exc))
+        try:
+            self._send_json(500, {"ok": False, "error": "internal server error"})
+        except Exception:
+            pass
+
+    def _handle_get(self) -> None:
         if not self._check_transport_guards():
             return
         path = self.path.split("?", 1)[0]
@@ -701,7 +709,13 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"ok": False, "error": "not found"})
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:  # noqa: N802
+        try:
+            self._handle_get()
+        except Exception as exc:
+            self._send_internal_error("GET", exc)
+
+    def _handle_post(self) -> None:
         if not self._check_transport_guards():
             return
         path = self.path.split("?", 1)[0]
@@ -755,7 +769,13 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(status, resp, extra_headers=extra_headers)
 
-    def do_DELETE(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:  # noqa: N802
+        try:
+            self._handle_post()
+        except Exception as exc:
+            self._send_internal_error("POST", exc)
+
+    def _handle_delete(self) -> None:
         if not self._check_transport_guards():
             return
         path = self.path.split("?", 1)[0]
@@ -777,6 +797,12 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"ok": False, "error": "Mcp-Session-Id belongs to another token"})
         else:
             self._send_json(404, {"ok": False, "error": "unknown or expired Mcp-Session-Id"})
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        try:
+            self._handle_delete()
+        except Exception as exc:
+            self._send_internal_error("DELETE", exc)
 
 
 def build_mcp_http_handler(
@@ -899,11 +925,33 @@ def run_mcp_http(
             flush=True,
         )
 
+    shutdown_started = threading.Event()
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
+        logger.info("v3core.mcp_http received SIGTERM, shutting down...")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    prev_sigterm: Any = None
+    sigterm_registered = False
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        sigterm_registered = True
+    except (ValueError, OSError, AttributeError) as exc:
+        logger.warning("SIGTERM handler registration skipped: %s", _safe_err(exc))
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         logger.info("v3core.mcp_http received KeyboardInterrupt, shutting down...")
     finally:
+        if sigterm_registered:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError, AttributeError):
+                pass
         try:
             server.server_close()
         except Exception:
