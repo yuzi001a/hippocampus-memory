@@ -578,9 +578,12 @@ class PgPool:
         *,
         connect_timeout: Optional[float] = None,
         max_idle_age: Optional[float] = DEFAULT_MAX_IDLE_AGE,
+        after_reset: Optional[Callable[[Any], None]] = None,
     ) -> None:
         if not callable(connect):
             raise TypeError("connect 必须是可调用工厂 connect() -> connection")
+        if after_reset is not None and not callable(after_reset):
+            raise TypeError("after_reset 必须是可调用对象 after_reset(conn) -> None")
         max_connections = int(max_connections)
         min_connections = int(min_connections)
         if max_connections < 1:
@@ -597,6 +600,7 @@ class PgPool:
                 )
 
         self._connect = connect
+        self._after_reset = after_reset
         self._max_connections = max_connections
         self._min_connections = min_connections
         # This is a constructor contract, not an inferred timeout.  The
@@ -966,8 +970,7 @@ class PgPool:
                 self._idle_since[id(conn)] = time.monotonic()
             cond.notify_all()  # 唤醒等待 lease 的线程与 shutdown 等待者
 
-    @staticmethod
-    def _reset_session(conn: Any) -> bool:
+    def _reset_session(self, conn: Any) -> bool:
         """§4.1 归还前 reset 顺序; 成功返回 True, 任何失败返回 False。"""
         # 物理连接已被借用方关闭 → 无从 reset, 直接按失败 discard。
         if getattr(conn, "closed", False):
@@ -983,6 +986,22 @@ class PgPool:
             # 3) session reset: 至少 DISCARD ALL 级别
             with conn.cursor() as cur:
                 cur.execute(_RESET_SQL)
+            # 4) 可选 post-reset 钩子 (在 DISCARD ALL 清理完前任状态之后执行)
+            if self._after_reset is not None:
+                self._after_reset(conn)
+                if getattr(conn, "closed", False):
+                    logger.debug("pg_pool: connection closed during after_reset; discarding")
+                    return False
+                if _connection_in_transaction(conn):
+                    logger.debug(
+                        "pg_pool: connection left in open transaction after after_reset; discarding"
+                    )
+                    return False
+                if getattr(conn, "autocommit", True) is not True:
+                    logger.debug(
+                        "pg_pool: connection autocommit disabled after after_reset; discarding"
+                    )
+                    return False
             return True
         except Exception as exc:
             logger.debug("pg_pool: session reset failed; discarding connection: %s", exc)
