@@ -274,7 +274,7 @@ def main():
     mcp_p.add_argument("--allow-unscoped", action="store_true",
                        help="显式允许 unscoped full 访问 (仅限无 project/agent 的 default profile + --tier full)")
     mcp_p.add_argument("--legacy-tools", action="store_true",
-                       help="兼容模式: 暴露旧版 13 个 v3_* union 工具 (read_only 下禁用)")
+                       help="兼容模式: 暴露旧版 13 个 v3_* union 工具 (仅限无 project/agent 的 unscoped profile + --tier full --allow-unscoped；跳过 gateway 隔离/权限/anti-echo 守卫)")
     serve_p = sub.add_parser("serve", help="HTTP serve 模式 — 让外部进程通过 HTTP 调用 v3 记忆能力")
     serve_p.add_argument("--host", default="127.0.0.1", help="监听地址 (默认 127.0.0.1)")
     serve_p.add_argument("--port", type=int, default=39090, help="监听端口 (默认 39090)")

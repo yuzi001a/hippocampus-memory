@@ -3001,7 +3001,12 @@ def _build_import_pool():
                 user=pg.user, password=password, connect_timeout=10,
             )
 
-        return PgPool(connect=with_recall_configuration(_connect), max_connections=4), None
+        connect_with_recall = with_recall_configuration(_connect)
+        return PgPool(
+            connect=connect_with_recall,
+            after_reset=connect_with_recall.after_reset,
+            max_connections=4,
+        ), None
     except Exception as exc:  # noqa: BLE001
         return None, (
             f"could not construct a database pool for the import: "
