@@ -338,6 +338,7 @@ jobs:
               tests/test_phase3b_crl_and_checkpoints.py \
               tests/test_phase4_shared_brain_and_dim.py \
               tests/test_delivery_baseline_and_acceptance.py \
+              tests/test_fallback_promotion_durability.py \
               tests/test_v425_scoped_rollout_and_hardening.py \
               tests/test_v426_mcp_gateway.py \
               tests/test_v4261_mcp_http.py

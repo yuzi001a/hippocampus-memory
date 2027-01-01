@@ -5735,6 +5735,10 @@ class V3Core:
                                     except Exception:
                                         _u_suppressed = False
                         if _u_suppressed:
+                            _struct_anchor = {
+                                "msg_id": key,
+                                "turn": str(msg.get("turn_id") or ""),
+                            }
                             _struct_boundary = False
                             _segment_anchor = f"u:{key}"
                             _segment_user_digest = _u_digest
@@ -5925,6 +5929,7 @@ class V3Core:
                         _snapshot_reliable_user_fps.add((_row_host, _segment_user_digest, role, _rel_digest))
                     _snapshot_reliable_session_fps.add((_row_host, role, _rel_digest))
                     _promoted_fallback_fps.add(_rel_fp_key)
+                    _snapshot_fallback_fps.pop(_rel_fp_key, None)
                     continue
             processed_attributions[cursor_key] = _msg_attr
             # NON-LIVE-SYNC-BY-DESIGN: Hermes compression may inject a
@@ -6167,6 +6172,10 @@ class V3Core:
                     _receipt["rejected"].append(msg_id)
                     # Do not mutate pending QA until source ingest accepts.
                     continue
+                if not _reliable and _content.strip():
+                    _snapshot_fallback_fps[
+                        (_row_host, _segment_anchor, role, _assistant_content_digest(_content))
+                    ] = msg_id
                 _is_dup = (_status == "duplicate")
                 # ── P0-A (2026-10-04): source-accepted != QA-derived ──
                 # The late-derivation state machine is gated to a REAL host.
@@ -6415,9 +6424,9 @@ class V3Core:
                 _cur_fb_fps = _session_fb_fps_map.setdefault(session_id, {})
                 if len(_cur_fb_fps) > 512:
                     _cur_fb_fps.clear()
+                _cur_fb_fps.update(_snapshot_fallback_fps)
                 for _pfp in _promoted_fallback_fps:
                     _cur_fb_fps.pop(_pfp, None)
-                _cur_fb_fps.update(_snapshot_fallback_fps)
         # ── P0-C2: persist derived autonomous deliveries (idempotent) ──
         # Only derive when every source enqueue in this snapshot succeeded or
         # was already durable.  Otherwise retry the whole snapshot later; a

@@ -1396,8 +1396,11 @@ class PgEmbedStore:
     ) -> bool:
         """Promote a persisted ``fb:assistant|...`` row to its canonical event_id.
 
-        Never modifies ``content``. Guarded by ``NOT EXISTS`` on the canonical
-        ``(host, session_id, event_id)`` so duplicate rows are never created.
+        Never modifies ``content``. Rewrites ``source_id`` to
+        ``live/<session_id>/<canonical_event_id>`` when the column is present,
+        guarded by ``NOT EXISTS`` on both canonical ``(host, session_id, event_id)``
+        and canonical ``source_id`` so duplicate rows or unique-constraint errors
+        never occur. Records the canonical accepted tombstone on promotion.
         """
         sid = str(session_id or "").strip()
         fb_eid = str(fb_event_id or "").strip()
@@ -1407,93 +1410,212 @@ class PgEmbedStore:
         _host = str(host or "").strip() or "legacy"
         _anchor = str(anchor_user_event_id or "").strip()
         ts_val = _normalize_timestamp(timestamp)
+        canon_source_id = f"live/{sid}/{canon_eid}"
+
+        def _exec_promote(cur, include_source_id: bool) -> None:
+            if _anchor:
+                if include_source_id:
+                    cur.execute(
+                        """
+                        WITH anchor AS (
+                            SELECT id FROM public.conversation_stream
+                            WHERE session_id = %s
+                              AND COALESCE(host, 'legacy') = %s
+                              AND role = 'user'
+                              AND event_id = %s
+                            ORDER BY id DESC LIMIT 1
+                        ),
+                        next_bound AS (
+                            SELECT MIN(b.id) AS bound_id
+                            FROM public.conversation_stream b, anchor
+                            WHERE b.session_id = %s
+                              AND COALESCE(b.host, 'legacy') = %s
+                              AND b.id > anchor.id
+                              AND b.role <> 'assistant'
+                        ),
+                        candidate AS (
+                            SELECT c.id
+                            FROM public.conversation_stream c, anchor, next_bound
+                            WHERE c.session_id = %s
+                              AND COALESCE(c.host, 'legacy') = %s
+                              AND c.role = 'assistant'
+                              AND c.event_id = %s
+                              AND c.id > anchor.id
+                              AND c.id < COALESCE(next_bound.bound_id, 9223372036854775807)
+                            ORDER BY c.id DESC LIMIT 1
+                        )
+                        UPDATE public.conversation_stream cs
+                        SET event_id = %s,
+                            source_id = %s,
+                            timestamp = COALESCE(%s::timestamptz, cs.timestamp)
+                        FROM candidate
+                        WHERE cs.id = candidate.id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM public.conversation_stream ex
+                              WHERE (
+                                  ex.session_id = %s
+                                  AND COALESCE(ex.host, 'legacy') = %s
+                                  AND ex.event_id = %s
+                              ) OR ex.source_id = %s
+                          )
+                        """,
+                        (
+                            sid, _host, _anchor,
+                            sid, _host,
+                            sid, _host, fb_eid,
+                            canon_eid, canon_source_id, ts_val,
+                            sid, _host, canon_eid, canon_source_id,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        WITH anchor AS (
+                            SELECT id FROM public.conversation_stream
+                            WHERE session_id = %s
+                              AND COALESCE(host, 'legacy') = %s
+                              AND role = 'user'
+                              AND event_id = %s
+                            ORDER BY id DESC LIMIT 1
+                        ),
+                        next_bound AS (
+                            SELECT MIN(b.id) AS bound_id
+                            FROM public.conversation_stream b, anchor
+                            WHERE b.session_id = %s
+                              AND COALESCE(b.host, 'legacy') = %s
+                              AND b.id > anchor.id
+                              AND b.role <> 'assistant'
+                        ),
+                        candidate AS (
+                            SELECT c.id
+                            FROM public.conversation_stream c, anchor, next_bound
+                            WHERE c.session_id = %s
+                              AND COALESCE(c.host, 'legacy') = %s
+                              AND c.role = 'assistant'
+                              AND c.event_id = %s
+                              AND c.id > anchor.id
+                              AND c.id < COALESCE(next_bound.bound_id, 9223372036854775807)
+                            ORDER BY c.id DESC LIMIT 1
+                        )
+                        UPDATE public.conversation_stream cs
+                        SET event_id = %s,
+                            timestamp = COALESCE(%s::timestamptz, cs.timestamp)
+                        FROM candidate
+                        WHERE cs.id = candidate.id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM public.conversation_stream ex
+                              WHERE ex.session_id = %s
+                                AND COALESCE(ex.host, 'legacy') = %s
+                                AND ex.event_id = %s
+                          )
+                        """,
+                        (
+                            sid, _host, _anchor,
+                            sid, _host,
+                            sid, _host, fb_eid,
+                            canon_eid, ts_val,
+                            sid, _host, canon_eid,
+                        ),
+                    )
+            else:
+                if include_source_id:
+                    cur.execute(
+                        """
+                        WITH candidate AS (
+                            SELECT c.id
+                            FROM public.conversation_stream c
+                            WHERE c.session_id = %s
+                              AND COALESCE(c.host, 'legacy') = %s
+                              AND c.role = 'assistant'
+                              AND c.event_id = %s
+                            ORDER BY c.id DESC LIMIT 1
+                        )
+                        UPDATE public.conversation_stream cs
+                        SET event_id = %s,
+                            source_id = %s,
+                            timestamp = COALESCE(%s::timestamptz, cs.timestamp)
+                        FROM candidate
+                        WHERE cs.id = candidate.id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM public.conversation_stream ex
+                              WHERE (
+                                  ex.session_id = %s
+                                  AND COALESCE(ex.host, 'legacy') = %s
+                                  AND ex.event_id = %s
+                              ) OR ex.source_id = %s
+                          )
+                        """,
+                        (
+                            sid, _host, fb_eid,
+                            canon_eid, canon_source_id, ts_val,
+                            sid, _host, canon_eid, canon_source_id,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        WITH candidate AS (
+                            SELECT c.id
+                            FROM public.conversation_stream c
+                            WHERE c.session_id = %s
+                              AND COALESCE(c.host, 'legacy') = %s
+                              AND c.role = 'assistant'
+                              AND c.event_id = %s
+                            ORDER BY c.id DESC LIMIT 1
+                        )
+                        UPDATE public.conversation_stream cs
+                        SET event_id = %s,
+                            timestamp = COALESCE(%s::timestamptz, cs.timestamp)
+                        FROM candidate
+                        WHERE cs.id = candidate.id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM public.conversation_stream ex
+                              WHERE ex.session_id = %s
+                                AND COALESCE(ex.host, 'legacy') = %s
+                                AND ex.event_id = %s
+                          )
+                        """,
+                        (
+                            sid, _host, fb_eid,
+                            canon_eid, ts_val,
+                            sid, _host, canon_eid,
+                        ),
+                    )
+
+        conn = None
         try:
             with self.lease() as conn:
                 if not conn:
                     return False
                 with conn.cursor() as cur:
-                    if _anchor:
-                        cur.execute(
-                            """
-                            WITH anchor AS (
-                                SELECT id FROM public.conversation_stream
-                                WHERE session_id = %s
-                                  AND COALESCE(host, 'legacy') = %s
-                                  AND role = 'user'
-                                  AND event_id = %s
-                                ORDER BY id DESC LIMIT 1
-                            ),
-                            next_bound AS (
-                                SELECT MIN(b.id) AS bound_id
-                                FROM public.conversation_stream b, anchor
-                                WHERE b.session_id = %s
-                                  AND COALESCE(b.host, 'legacy') = %s
-                                  AND b.id > anchor.id
-                                  AND b.role <> 'assistant'
-                            ),
-                            candidate AS (
-                                SELECT c.id
-                                FROM public.conversation_stream c, anchor, next_bound
-                                WHERE c.session_id = %s
-                                  AND COALESCE(c.host, 'legacy') = %s
-                                  AND c.role = 'assistant'
-                                  AND c.event_id = %s
-                                  AND c.id > anchor.id
-                                  AND c.id < COALESCE(next_bound.bound_id, 9223372036854775807)
-                                ORDER BY c.id DESC LIMIT 1
-                            )
-                            UPDATE public.conversation_stream cs
-                            SET event_id = %s,
-                                timestamp = COALESCE(%s::timestamptz, cs.timestamp)
-                            FROM candidate
-                            WHERE cs.id = candidate.id
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM public.conversation_stream ex
-                                  WHERE ex.session_id = %s
-                                    AND COALESCE(ex.host, 'legacy') = %s
-                                    AND ex.event_id = %s
-                              )
-                            """,
-                            (
-                                sid, _host, _anchor,
-                                sid, _host,
-                                sid, _host, fb_eid,
-                                canon_eid, ts_val,
-                                sid, _host, canon_eid,
-                            ),
+                    try:
+                        _exec_promote(cur, include_source_id=True)
+                    except Exception as _src_err:
+                        _err_txt = str(_src_err).lower()
+                        _missing_source_id = (
+                            self._missing_optional_provenance_column(_src_err, ("source_id",)) == "source_id"
+                            or ("source_id" in _err_txt and "does not exist" in _err_txt)
                         )
-                    else:
-                        cur.execute(
-                            """
-                            WITH candidate AS (
-                                SELECT c.id
-                                FROM public.conversation_stream c
-                                WHERE c.session_id = %s
-                                  AND COALESCE(c.host, 'legacy') = %s
-                                  AND c.role = 'assistant'
-                                  AND c.event_id = %s
-                                ORDER BY c.id DESC LIMIT 1
-                            )
-                            UPDATE public.conversation_stream cs
-                            SET event_id = %s,
-                                timestamp = COALESCE(%s::timestamptz, cs.timestamp)
-                            FROM candidate
-                            WHERE cs.id = candidate.id
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM public.conversation_stream ex
-                                  WHERE ex.session_id = %s
-                                    AND COALESCE(ex.host, 'legacy') = %s
-                                    AND ex.event_id = %s
-                              )
-                            """,
-                            (
-                                sid, _host, fb_eid,
-                                canon_eid, ts_val,
-                                sid, _host, canon_eid,
-                            ),
-                        )
+                        if not _missing_source_id:
+                            raise
+                        if getattr(conn, "autocommit", None) is not True:
+                            conn.rollback()
+                        _exec_promote(cur, include_source_id=False)
                     promoted = bool(cur.rowcount and cur.rowcount > 0)
                 conn.commit()
+                if promoted:
+                    try:
+                        from .ingest import persist_accepted_tombstone
+
+                        persist_accepted_tombstone(
+                            self._config,
+                            sid,
+                            canon_eid,
+                            host=str(host or "").strip(),
+                            fallback_event_id=fb_eid,
+                        )
+                    except Exception:
+                        pass
                 return promoted
         except Exception:
             try:
