@@ -478,12 +478,36 @@ def can_mutate(record_scope: MemoryScope, actor: ReadContext | None) -> tuple[bo
     """Check whether ``actor`` may correct or archive a record with ``record_scope``."""
     if actor is None or actor.unrestricted:
         return True, ""
-    s = str(record_scope.scope or DEFAULT_SCOPE).strip().lower()
-    if s == "agent" and record_scope.agent_id and actor.agent_id != record_scope.agent_id:
+    if record_scope is None:
         return False, ERR_SCOPE_OWNERSHIP_CONFLICT
-    if s == "project" and record_scope.project_id and actor.project_id and actor.project_id != record_scope.project_id:
+    s = str(record_scope.scope or "").strip().lower()
+    if s == "project":
+        rec_project = str(record_scope.project_id or "").strip()
+        act_project = str(actor.project_id or "").strip()
+        if rec_project and act_project and act_project == rec_project:
+            return True, ""
         return False, ERR_SCOPE_OWNERSHIP_CONFLICT
-    return True, ""
+    if s == "agent":
+        rec_agent = str(record_scope.agent_id or "").strip()
+        act_agent = str(actor.agent_id or "").strip()
+        if rec_agent and act_agent and act_agent == rec_agent:
+            return True, ""
+        return False, ERR_SCOPE_OWNERSHIP_CONFLICT
+    if s == "session":
+        rec_session = str(record_scope.session_id or "").strip()
+        act_session = str(actor.session_id or "").strip()
+        if not (rec_session and act_session and act_session == rec_session):
+            return False, ERR_SCOPE_OWNERSHIP_CONFLICT
+        rec_project = str(record_scope.project_id or "").strip()
+        act_project = str(actor.project_id or "").strip()
+        if rec_project and act_project != rec_project:
+            return False, ERR_SCOPE_OWNERSHIP_CONFLICT
+        rec_agent = str(record_scope.agent_id or "").strip()
+        act_agent = str(actor.agent_id or "").strip()
+        if rec_agent and act_agent != rec_agent:
+            return False, ERR_SCOPE_OWNERSHIP_CONFLICT
+        return True, ""
+    return False, ERR_SCOPE_OWNERSHIP_CONFLICT
 
 
 def filter_items_by_scope(

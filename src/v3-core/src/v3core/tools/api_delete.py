@@ -163,18 +163,31 @@ def handle_v3_delete(args: dict, **kw) -> str:
             ActiveMemoryReader,
         )
 
+        from ..memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ReadContext
+
+        core = kw.get("core")
         cfg = kw.get("effective_config")
+        if cfg is None and core is not None:
+            cfg = getattr(core, "config", None)
         if cfg is None:
             cfg = resolve_config()
         base = cfg.get("basePath", "") or str(Path.home() / ".v3-core" / "profiles" / "default")
         b_dir = Path(base)
+
+        active_sid = str(
+            kw.get("session_id")
+            or (getattr(core, "_active_session_id", "") if core is not None else "")
+            or ""
+        ).strip()
+        configured = ReadContext.from_config(cfg, session_id=active_sid)
+        actor = configured if (configured.project_id or configured.agent_id) else None
 
         # ── Step 1-3: explicit_memories strict lifecycle probe ──
         # archive() reads the row including archived status and reports table
         # availability. Only a confirmed no-row result may use legacy fallback.
         try:
             writer, _reader, _pg_ref = _build_writer_and_pool(kw)
-            archive_result = writer.archive(source_id, hard=hard)
+            archive_result = writer.archive(source_id, hard=hard, actor=actor)
         except Exception as exc:
             logger.warning("v3_delete: explicit_memories probe failed: %s", exc)
             return json.dumps({
@@ -195,6 +208,16 @@ def handle_v3_delete(args: dict, **kw) -> str:
             }, ensure_ascii=False)
 
         if archive_result.found:
+            if archive_result.error == ERR_SCOPE_OWNERSHIP_CONFLICT:
+                return json.dumps({
+                    "success": False,
+                    "mode": "scope_ownership_conflict",
+                    "source_id": source_id,
+                    "durable_store": "explicit_memories",
+                    "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                    "code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                    "error": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                }, ensure_ascii=False)
             if archive_result.hard_rejected:
                 return json.dumps({
                     "success": False,

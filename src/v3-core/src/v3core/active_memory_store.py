@@ -118,7 +118,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ._deadline import DeadlinePoolView, PrefetchDeadlineExceeded
-from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, MemoryScope
+from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, MemoryScope, ReadContext
 from .pg_pool import DEFAULT_LEASE_TIMEOUT, PgPool
 
 logger = logging.getLogger("v3core.active_memory_store")
@@ -1270,11 +1270,30 @@ class ActiveMemoryWriter:
     def write(self, *args: Any, **kwargs: Any) -> MemoryWriteResult:
         return self.create(*args, **kwargs)
 
+    def _resolve_actor_context(
+        self,
+        *,
+        actor: ReadContext | None = None,
+        actor_agent_id: Optional[str] = None,
+        actor_project_id: Optional[str] = None,
+    ) -> ReadContext | None:
+        """Resolve effective mutation actor: explicit ReadContext, legacy kwargs, or scoped config."""
+        if actor is not None:
+            return actor
+        if actor_agent_id is not None or actor_project_id is not None:
+            return ReadContext(
+                agent_id=str(actor_agent_id or "").strip(),
+                project_id=str(actor_project_id or "").strip(),
+            )
+        cfg_actor = ReadContext.from_config(self._config)
+        return cfg_actor if (cfg_actor.project_id or cfg_actor.agent_id) else None
+
     def archive(
         self,
         memory_id: str,
         hard: bool = False,
         *,
+        actor: ReadContext | None = None,
         actor_agent_id: Optional[str] = None,
         actor_project_id: Optional[str] = None,
     ) -> MemoryArchiveResult:
@@ -1330,12 +1349,25 @@ class ActiveMemoryWriter:
 
         current_status = row[1] if len(row) > 1 else ""
         target_prov = row[2] if len(row) > 2 else {}
+        if isinstance(target_prov, str):
+            try:
+                target_prov = json.loads(target_prov)
+            except ValueError:
+                target_prov = {}
 
-        if actor_agent_id is not None or actor_project_id is not None:
-            from .memory_scope import MemoryScope, ReadContext, can_mutate
+        eff_actor = self._resolve_actor_context(
+            actor=actor,
+            actor_agent_id=actor_agent_id,
+            actor_project_id=actor_project_id,
+        )
+        if eff_actor is not None:
+            from .memory_scope import MemoryScope, can_mutate
             allowed, err_code = can_mutate(
-                MemoryScope.from_mapping(target_prov if isinstance(target_prov, dict) else {}),
-                ReadContext(agent_id=actor_agent_id or "", project_id=actor_project_id or ""),
+                MemoryScope.from_mapping(
+                    target_prov if isinstance(target_prov, dict) else {},
+                    default_scope="",
+                ),
+                eff_actor,
             )
             if not allowed:
                 return MemoryArchiveResult(
@@ -1405,6 +1437,7 @@ class ActiveMemoryWriter:
         authority: Optional[str] = None,
         source_conversation_stream_id: Optional[str] = None,
         source_qa_id: Optional[str] = None,
+        actor: ReadContext | None = None,
         actor_agent_id: Optional[str] = None,
         actor_project_id: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -1544,17 +1577,22 @@ class ActiveMemoryWriter:
                         conn.rollback()
                         return _correction_not_found(target)
 
-                    if actor_agent_id is not None or actor_project_id is not None:
-                        from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, MemoryScope, ReadContext, can_mutate
+                    eff_actor = self._resolve_actor_context(
+                        actor=actor,
+                        actor_agent_id=actor_agent_id,
+                        actor_project_id=actor_project_id,
+                    )
+                    if eff_actor is not None:
+                        from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, MemoryScope, can_mutate
                         target_dict = _row_to_dict(target_row)
-                        allowed, _ = can_mutate(
-                            MemoryScope.from_mapping(target_dict.get("provenance")),
-                            ReadContext(agent_id=actor_agent_id or "", project_id=actor_project_id or ""),
+                        allowed, err_code = can_mutate(
+                            MemoryScope.from_mapping(target_dict.get("provenance"), default_scope=""),
+                            eff_actor,
                         )
                         if not allowed:
                             conn.rollback()
                             return _correction_error(
-                                ERR_SCOPE_OWNERSHIP_CONFLICT,
+                                err_code or ERR_SCOPE_OWNERSHIP_CONFLICT,
                                 "跨 body 写保护：当前 actor 无权更正该作用域记忆",
                             )
 
