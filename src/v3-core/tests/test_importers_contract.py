@@ -633,7 +633,7 @@ def test_raw_and_qa_sql_templates_have_no_bare_percent_tokens(importer_module):
         ("_RAW_DEDUPE_SQL_F2", importer_module._RAW_DEDUPE_SQL_F2, 19),
         ("_RAW_DEDUPE_SQL", importer_module._RAW_DEDUPE_SQL, 11),
         ("_RAW_DEDUPE_SQL_NO_TS", importer_module._RAW_DEDUPE_SQL_NO_TS, 7),
-        ("_QA_INSERT_SQL", qa_pairing._QA_INSERT_SQL, 9),
+        ("_QA_INSERT_SQL", qa_pairing._QA_INSERT_SQL, 10),
     ]
     for name, sql, expected_arity in templates:
         # Strip escaped %% and valid %s tokens; no stray % may remain (even in comments).

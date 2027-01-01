@@ -862,3 +862,52 @@ def test_pg16_invalidation_and_evidence_resolver_ok_and_legacy_ambiguous(pg_cano
         assert len(res_ok.sources) == 1
         assert res_ok.sources[0].stream_id == stream_ok_id
         assert res_amb.source_status == er.SOURCE_AMBIGUOUS
+
+
+def test_resolve_stream_identity_falls_back_on_42703_missing_canonical_columns():
+    """Pre-upgrade DBs lacking source_host/source_event_id fall back cleanly to source_id = ANY(%s)."""
+    from v3core import derived_invalidation as di
+
+    calls: list[tuple[str, tuple]] = []
+    rollbacks = 0
+
+    class _Conn:
+        autocommit = False
+
+        def rollback(self):
+            nonlocal rollbacks
+            rollbacks += 1
+
+    class _Cur:
+        connection = _Conn()
+
+        def __init__(self):
+            self._one = None
+            self._many = []
+
+        def execute(self, sql: str, params=()):
+            calls.append((sql, tuple(params)))
+            if "FROM public.conversation_stream" in sql:
+                self._one = ("user", "pi", "s1", "e1")
+                self._many = []
+                return
+            if "source_host" in sql:
+                err = RuntimeError('column "source_host" does not exist')
+                err.pgcode = "42703"  # type: ignore[attr-defined]
+                raise err
+            if "WHERE source_id = ANY(%s)" in sql:
+                self._many = [(42,)]
+                return
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return list(self._many)
+
+    qa_ids, status = di._resolve_stream_identity(_Cur(), "7")
+    assert status == di.RESOLVE_OK
+    assert qa_ids == [42]
+    assert rollbacks == 1
+    assert any("WHERE source_id = ANY(%s)" in sql for sql, _ in calls)
