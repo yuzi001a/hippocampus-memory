@@ -564,7 +564,6 @@ jobs:
           verify_report(Path("/tmp/pg-integration-junit.xml"), tagged_modules("pg_integration"), "pg_integration")
           verify_report(Path("/tmp/pg-schema-upgrade-junit.xml"), tagged_modules("pg_schema_upgrade"), "pg_schema_upgrade")
           PY
->>>>>>> origin/main
 
   cross-platform-packaging:
     name: packaging-smoke (ubuntu-latest)
