@@ -287,9 +287,11 @@ def test_sync_turn_returns_failed_receipt_when_context_is_none():
 def test_receipt_to_bridge_ack_and_serve_wrapper_parity():
     handler_cls = build_handler(SimpleNamespace())
 
-    # Legacy core returning None stays accepted
-    assert _persistence_ack.event_status_from_receipt(None, "e1") == "accepted"
-    assert handler_cls._event_status_from_receipt(None, "e1") == "accepted"
+    # Non-dict / missing event_id receipts fail closed
+    assert _persistence_ack.event_status_from_receipt(None, "e1") == "failed"
+    assert handler_cls._event_status_from_receipt(None, "e1") == "failed"
+    assert _persistence_ack.event_status_from_receipt({"ok": True, "events": {}}, "e1") == "failed"
+    assert handler_cls._event_status_from_receipt({"ok": True, "events": {}}, "e1") == "failed"
     assert _persistence_ack.source_id_from_receipt(None, "e1") is None
     assert handler_cls._source_id_from_receipt(None, "e1") is None
 

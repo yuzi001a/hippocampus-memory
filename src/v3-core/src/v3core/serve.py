@@ -314,7 +314,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _event_status_from_receipt(receipt, event_id: str) -> str:
-        """Per-event status from a sync_turn receipt (legacy cores → accepted)."""
+        """Per-event status from a sync_turn receipt (fail closed on missing event)."""
         from . import _persistence_ack
 
         return _persistence_ack.event_status_from_receipt(receipt, event_id)
