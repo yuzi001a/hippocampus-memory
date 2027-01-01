@@ -29,6 +29,14 @@ SCOPED_TOOL_NAMES: tuple[str, ...] = (
     "hm_write",
     "v3_search",
     "v3_get",
+    "v3_get_message_context",
+    "v3_moc_overview",
+    "v3_moc_get",
+    "hm_get",
+    "hm_handbook_get",
+    "hm_handbook_list",
+    "hm_handbook_set",
+    "hm_handbook_del",
     "v3_update",
     "v3_delete",
     "v3_topic_correct",
@@ -280,6 +288,7 @@ def enforce_read_scope(
     cfg: Any,
     *,
     session_id: str = "",
+    active_session_id: str = "",
     project_id: str = "",
     agent_id: str = "",
     include_scopes: Any = None,
@@ -294,7 +303,10 @@ def enforce_read_scope(
     trusted profile. Unscoped profiles keep working normally when no boundary
     is configured.
     """
-    configured = ReadContext.from_config(cfg, session_id=session_id)
+    req_sid = str(session_id or "").strip()
+    trusted_sid = str(active_session_id or "").strip()
+    eff_sid = trusted_sid or req_sid
+    configured = ReadContext.from_config(cfg, session_id=eff_sid)
     profile_scoped = bool(configured.project_id or configured.agent_id)
     req_project = str(project_id or "").strip()
     req_agent = str(agent_id or "").strip()
@@ -313,8 +325,10 @@ def enforce_read_scope(
         normalized_inc = tuple(include_scopes)
 
     if profile_scoped:
-        if (req_project and req_project != configured.project_id) or (
-            req_agent and req_agent != configured.agent_id
+        if (
+            (req_project and req_project != configured.project_id)
+            or (req_agent and req_agent != configured.agent_id)
+            or (trusted_sid and req_sid and req_sid != trusted_sid)
         ):
             raise ScopeEnforcementError(
                 "scope conflicts with the bridge profile",
@@ -396,8 +410,6 @@ def enforce_tool_scope(
     eff_sid = str(session_id or patched.get("session_id") or "").strip()
     configured = ReadContext.from_config(cfg, session_id=eff_sid)
     if not (configured.project_id or configured.agent_id):
-        return patched
-    if tool_name not in SCOPED_TOOL_NAMES:
         return patched
 
     req_project = str(patched.get("project_id") or "").strip()
@@ -514,18 +526,44 @@ def filter_items_by_scope(
     items: Sequence[dict[str, Any]],
     reader: ReadContext | None,
 ) -> list[dict[str, Any]]:
-    """Filter recalled items according to ``reader`` scope boundaries."""
+    """Filter recalled items according to ``reader`` scope boundaries.
+
+    When ``reader`` is ``None``, keep only ``global`` and legacy unscoped
+    (missing/empty scope) items, filtering out ``project``, ``agent``, and
+    ``session`` items. When ``reader`` is scoped, require an explicit valid
+    scope on each item and reject legacy unscoped items instead of defaulting
+    to ``"global"``.
+    """
     if reader is None:
+        kept: list[dict[str, Any]] = []
+        for item in items or ():
+            if not isinstance(item, dict):
+                kept.append(item)
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+            merged: dict[str, Any] = dict(meta)
+            merged.update(item)
+            rec_scope = MemoryScope.from_mapping(merged, default_scope="")
+            if rec_scope.scope in ("", "global"):
+                kept.append(dict(item))
+        return kept
+    if reader.unrestricted and reader.include_scopes is None:
         return [dict(it) if isinstance(it, dict) else it for it in (items or ())]
-    kept: list[dict[str, Any]] = []
+    kept = []
     for item in items or ():
         if not isinstance(item, dict):
             kept.append(item)
             continue
         meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
-        merged: dict[str, Any] = dict(meta)
+        merged = dict(meta)
         merged.update(item)
-        rec_scope = MemoryScope.from_mapping(merged, default_scope=DEFAULT_SCOPE)
+        rec_scope = MemoryScope.from_mapping(merged, default_scope="")
+        if not rec_scope.scope:
+            continue
+        try:
+            rec_scope.validate()
+        except ValueError:
+            continue
         if is_visible(rec_scope, reader):
             kept.append(item)
     return kept

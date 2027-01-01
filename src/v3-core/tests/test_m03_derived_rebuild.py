@@ -118,6 +118,8 @@ class _FakeCursor:
             return s
         if s.startswith("BEGIN"):
             return "BEGIN"
+        if s.startswith(("SAVEPOINT ", "ROLLBACK TO SAVEPOINT ", "RELEASE SAVEPOINT ")):
+            return "SAVEPOINT"
         if "INSERT INTO PUBLIC.TOPICS" in s:
             return "insert_topic"
         if "UPDATE PUBLIC.DERIVED_MEMORY_INVALIDATIONS" in s:
@@ -155,6 +157,8 @@ class _FakeCursor:
         if op in ("BEGIN", "COMMIT", "ROLLBACK"):
             self._conn._txn(op)
             return
+        if op == "SAVEPOINT":
+            return
         if self._conn._txn_open:
             self._conn._txn_has_query = True
         self._dispatch(op)
@@ -165,7 +169,10 @@ class _FakeCursor:
         if op == "read_memory":
             row = conn.memories.get(p[0])
             if row is not None:
-                self._one = tuple(row.get(c) for c in MEMORY_COLS)
+                if "SELECT STATUS FROM" in s:
+                    self._one = (row.get("status"),)
+                else:
+                    self._one = tuple(row.get(c) for c in MEMORY_COLS)
         elif op == "read_relation_edge":
             if "CORRECTION_ID = %S" in s:
                 row = None
@@ -180,10 +187,13 @@ class _FakeCursor:
             else:
                 row = None
             if row is not None:
-                self._one = (
-                    row["relation_id"], row["relation_type"],
-                    row["from_memory_id"], row["to_memory_id"],
-                )
+                if "SELECT 1 FROM" in s:
+                    self._one = (1,)
+                else:
+                    self._one = (
+                        row["relation_id"], row["relation_type"],
+                        row["from_memory_id"], row["to_memory_id"],
+                    )
         elif op == "read_relation_full":
             row = None
             if "FROM_MEMORY_ID = %S" in s:
@@ -193,6 +203,11 @@ class _FakeCursor:
             if row is not None:
                 self._one = tuple(row.get(c) for c in RELATION_COLS)
         elif op == "read_invalidations":
+            if "FOR UPDATE" in s and "INVALIDATION_ID = %S" in s:
+                row = conn.invalidations.get(p[0])
+                if row is not None:
+                    self._one = (row.get("state"), row.get("replacement_derived_id"))
+                return
             rows = list(conn.invalidations.values())
             if "INVALIDATION_ID = %S" in s and "CORRECTION_ID = %S" in s:
                 rows = [r for r in rows
@@ -226,7 +241,12 @@ class _FakeCursor:
             self._one = (tid,)
             self.rowcount = 1
         elif op == "update_invalidation":
-            iid = p[2]
+            has_rebuilt_from = "REBUILT_FROM_MEMORY_ID" in s
+            if has_rebuilt_from and conn.missing_rebuilt_from_column:
+                err = RuntimeError('column "rebuilt_from_memory_id" does not exist')
+                err.pgcode = "42703"  # type: ignore[attr-defined]
+                raise err
+            iid = p[3] if has_rebuilt_from else p[2]
             row = conn.invalidations.get(iid)
             if row is None:
                 self.rowcount = 0
@@ -235,6 +255,8 @@ class _FakeCursor:
             row["state"] = p[0]
             row["resolved_at"] = _T1
             row["replacement_derived_id"] = p[1]
+            if has_rebuilt_from:
+                row["rebuilt_from_memory_id"] = p[2]
             self.rowcount = 1
         else:  # pragma: no cover
             raise AssertionError(op)
@@ -361,6 +383,10 @@ class _FakeConn:
         return self._db.missing_invalidations
 
     @property
+    def missing_rebuilt_from_column(self) -> bool:
+        return self._db.missing_rebuilt_from_column
+
+    @property
     def fail_on(self) -> set:
         return self._db.fail_on
 
@@ -390,6 +416,7 @@ class _FakeDb:
         self.topics: dict = {}
         self.invalidations: dict = {}
         self.missing_invalidations = missing_invalidations
+        self.missing_rebuilt_from_column: bool = False
         self.autocommit = autocommit
         self.fail_on: set = set()
         self.statements: list = []
@@ -1138,3 +1165,157 @@ def test_M03_v3_update_schema_exposes_the_rebuild_action_and_params():
     assert "invalidation_id" in props
     assert "rebuild_dry_run" in props
     assert props["rebuild_dry_run"]["default"] is False
+
+
+# ──────────── canonical guard, commit lock, and delayed lineage ───────────
+
+
+def test_M03_rebuild_archived_replacement_returns_no_replacement_without_provider():
+    """When replacement memory B is archived, canonical read_version returns
+    current_memory_id=None. Rebuild must NOT fall back to row['replacement_memory_id']
+    and must return REBUILD_NO_REPLACEMENT with zero provider calls and zero new topics."""
+    db, _seed = _ab_db()
+    db.memories[REPLACEMENT_MEMORY]["status"] = "archived"
+    provider = _StubProvider()
+    sidecar_before = deepcopy(
+        db.invalidations[_sidecar_id(CORRECTION_ID, "topic", OLD_TOPIC)]
+    )
+
+    receipt = _rebuild(db, correction_id=CORRECTION_ID, provider=provider)
+
+    assert receipt["status"] == "REBUILD_NO_REPLACEMENT", receipt
+    assert receipt["success"] is False
+    assert receipt["rebuild_state"] == "pending"
+    assert receipt["new_derived_id"] is None
+    assert provider.calls == [], "archived replacement must never invoke provider"
+    assert list(db.topics) == [OLD_TOPIC], "no new topic row may be written"
+    assert db.invalidations[_sidecar_id(CORRECTION_ID, "topic", OLD_TOPIC)] == sidecar_before
+
+
+def test_M03_rebuild_withdrawn_replacement_returns_no_replacement_without_provider():
+    """When replacement memory B is subsequently withdrawn, rebuild of cor_ab
+    must return REBUILD_NO_REPLACEMENT with zero provider calls."""
+    db, seed = _ab_db()
+    db.memories[REPLACEMENT_MEMORY]["status"] = "archived"
+    seed.edge(
+        REPLACEMENT_MEMORY, None,
+        correction_id="cor_b_wd", relation_id="rel_b_wd", relation_type="withdraws",
+    )
+    provider = _StubProvider()
+
+    receipt = _rebuild(db, correction_id=CORRECTION_ID, provider=provider)
+
+    assert receipt["status"] == "REBUILD_NO_REPLACEMENT", receipt
+    assert receipt["success"] is False
+    assert receipt["new_derived_id"] is None
+    assert provider.calls == []
+    assert list(db.topics) == [OLD_TOPIC]
+
+
+def test_M03_delayed_abc_rebuild_preserves_replacement_memory_id_and_records_rebuilt_from():
+    """A delayed rebuild on cor_ab after B->C commits builds T2 from C,
+    keeps replacement_memory_id = B, and stores rebuilt_from_memory_id = C."""
+    db, seed = _ab_db()
+    db.memories[REPLACEMENT_MEMORY]["status"] = "archived"
+    seed.memory("mem_c", "C content: the deploy window is Wednesday.", status="active", title="C title")
+    seed.edge(
+        REPLACEMENT_MEMORY, "mem_c",
+        correction_id="cor_bc", relation_id="rel_bc", relation_type="supersedes",
+    )
+    provider = _StubProvider()
+
+    receipt = _rebuild(db, correction_id=CORRECTION_ID, provider=provider)
+
+    assert receipt["status"] == "REBUILD_APPLIED", receipt
+    assert receipt["success"] is True
+    assert len(provider.calls) == 1
+    assert provider.calls[0]["replacement_memory"]["memory_id"] == "mem_c"
+
+    sidecar = db.invalidations[_sidecar_id(CORRECTION_ID, "topic", OLD_TOPIC)]
+    assert sidecar["state"] == "rebuilt"
+    assert sidecar["replacement_memory_id"] == REPLACEMENT_MEMORY
+    assert sidecar["rebuilt_from_memory_id"] == "mem_c"
+    assert sidecar["replacement_derived_id"] == receipt["new_derived_id"]
+
+
+def test_M03_concurrent_bc_correction_during_provider_aborts_commit_under_lock():
+    """If B->C commits while _invoke_provider is running outside the transaction,
+    _write_rebuilt must detect stale B under FOR UPDATE, roll back without
+    inserting T2, leave the sidecar un-applied, and keep B->C intact."""
+    db, seed = _ab_db()
+    sidecar_before = deepcopy(
+        db.invalidations[_sidecar_id(CORRECTION_ID, "topic", OLD_TOPIC)]
+    )
+
+    def _racy_provider(ctx: dict) -> dict:
+        assert ctx["replacement_memory"]["memory_id"] == REPLACEMENT_MEMORY
+        # Simulate concurrent B -> C committing while LLM generation runs.
+        db.memories[REPLACEMENT_MEMORY]["status"] = "archived"
+        seed.memory("mem_c", "C content", status="active", title="C title")
+        seed.edge(
+            REPLACEMENT_MEMORY, "mem_c",
+            correction_id="cor_bc", relation_id="rel_bc", relation_type="supersedes",
+        )
+        return {
+            "title": "Stale T2 from B",
+            "summary": "Stale summary",
+            "body": "Stale body from B",
+            "keywords": ["stale"],
+        }
+
+    receipt = _rebuild(db, correction_id=CORRECTION_ID, provider=_racy_provider)
+
+    assert receipt["status"] == "REBUILD_FAILED", receipt
+    assert receipt["success"] is False
+    assert receipt["rebuild_state"] == "pending"
+    assert receipt["new_derived_id"] is None
+    assert list(db.topics) == [OLD_TOPIC], "stale T2 must not be committed"
+    assert db.invalidations[_sidecar_id(CORRECTION_ID, "topic", OLD_TOPIC)] == sidecar_before
+    assert db.rollbacks >= 1
+    assert db.memories["mem_c"]["status"] == "active"
+    assert db.edges[("from", REPLACEMENT_MEMORY)]["to_memory_id"] == "mem_c"
+
+
+def test_M03_concurrent_archive_during_provider_aborts_commit_under_lock():
+    """If B is archived while _invoke_provider is running, _write_rebuilt must
+    detect status != 'active' under FOR UPDATE and roll back cleanly."""
+    db, _seed = _ab_db()
+    sidecar_before = deepcopy(
+        db.invalidations[_sidecar_id(CORRECTION_ID, "topic", OLD_TOPIC)]
+    )
+
+    def _racy_provider(_ctx: dict) -> dict:
+        db.memories[REPLACEMENT_MEMORY]["status"] = "archived"
+        return {
+            "title": "Stale T2",
+            "summary": "Stale summary",
+            "body": "Stale body",
+            "keywords": ["stale"],
+        }
+
+    receipt = _rebuild(db, correction_id=CORRECTION_ID, provider=_racy_provider)
+
+    assert receipt["status"] == "REBUILD_FAILED", receipt
+    assert receipt["success"] is False
+    assert receipt["new_derived_id"] is None
+    assert list(db.topics) == [OLD_TOPIC]
+    assert db.invalidations[_sidecar_id(CORRECTION_ID, "topic", OLD_TOPIC)] == sidecar_before
+    assert db.rollbacks >= 1
+
+
+def test_M03_write_rebuilt_falls_back_on_42703_missing_rebuilt_from_memory_id():
+    """On a pre-migration DB lacking rebuilt_from_memory_id, _write_rebuilt
+    catches 42703 via SAVEPOINT and commits the rebuild without crashing."""
+    db, _seed = _ab_db()
+    db.missing_rebuilt_from_column = True
+
+    receipt = _rebuild(db, correction_id=CORRECTION_ID, provider=_StubProvider())
+
+    assert receipt["status"] == "REBUILD_APPLIED", receipt
+    assert receipt["success"] is True
+    sidecar = db.invalidations[_sidecar_id(CORRECTION_ID, "topic", OLD_TOPIC)]
+    assert sidecar["state"] == "rebuilt"
+    assert sidecar["replacement_derived_id"] == receipt["new_derived_id"]
+    assert sidecar["replacement_memory_id"] == REPLACEMENT_MEMORY
+    assert "rebuilt_from_memory_id" not in sidecar
+

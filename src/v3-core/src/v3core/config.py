@@ -16,7 +16,7 @@ import re
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .config_model import V3Config, format_status, validate_config, from_legacy_dict
 
@@ -27,6 +27,7 @@ DEFAULT_LLM_BASE_URL = "https://api.minimaxi.com/v1"
 __all__ = [
     "V3Config",
     "resolve_config",
+    "resolve_config_for_profile_dir",
     "format_status",
     "validate_config",
     "from_legacy_dict",
@@ -450,13 +451,14 @@ _LEGACY_DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
-def _resolve_env(obj: Any) -> Any:
+def _resolve_env(obj: Any, env: Mapping[str, str] | None = None) -> Any:
+    lookup = os.environ if env is None else env
     if isinstance(obj, str):
-        return _ENV_RE.sub(lambda m: os.environ.get(m.group(1), ""), obj)
+        return _ENV_RE.sub(lambda m: lookup.get(m.group(1), ""), obj)
     if isinstance(obj, list):
-        return [_resolve_env(v) for v in obj]
+        return [_resolve_env(v, lookup) for v in obj]
     if isinstance(obj, dict):
-        return {k: _resolve_env(v) for k, v in obj.items()}
+        return {k: _resolve_env(v, lookup) for k, v in obj.items()}
     return obj
 
 
@@ -670,12 +672,15 @@ def _load_legacy_dict(profile: str = "default", hermes_home: str = "") -> dict[s
 PG_PASSWORD_ENV_VAR = "V3CORE_PG_PASSWORD"
 
 
-def _apply_pg_password_env(cfg: dict[str, Any]) -> dict[str, Any]:
+def _apply_pg_password_env(
+    cfg: dict[str, Any],
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """Explicit-env mapping for the documented public-install contract.
 
     Behaviour (smallest change that satisfies the contract):
 
-      * Read ``os.environ[PG_PASSWORD_ENV_VAR]``.
+      * Read ``env[PG_PASSWORD_ENV_VAR]`` (defaults to ``os.environ``).
       * If the var is **absent** or **empty string** → return cfg unchanged
         (the existing fail-fast in ``resolve_config`` still triggers when the
         effective password is empty; this preserves current behaviour).
@@ -692,7 +697,8 @@ def _apply_pg_password_env(cfg: dict[str, Any]) -> dict[str, Any]:
         — only the env var name appears in any log line. Tests assert this
         via caplog.
     """
-    env_val = os.environ.get(PG_PASSWORD_ENV_VAR, "")
+    lookup = os.environ if env is None else env
+    env_val = lookup.get(PG_PASSWORD_ENV_VAR, "")
     if not env_val:
         # Absent / empty env: do not touch cfg — existing fail-fast in
         # resolve_config() will raise if the effective password is empty.
@@ -770,3 +776,100 @@ def resolve_config(profile: str | None = None,
             "Set environment variable V3CORE_PG_PASSWORD before starting."
         )
     return cfg
+
+
+_ISOLATED_PG_ENV_VARS = frozenset({PG_PASSWORD_ENV_VAR, "PGPASSWORD"})
+
+
+def resolve_config_for_profile_dir(profile_dir: str | os.PathLike[str]) -> V3Config:
+    """Fail-closed config loader for an explicit ``--profile-dir`` target.
+
+    Loads ``<profile_dir>/config.yaml`` and ``<profile_dir>/.env`` directly
+    into a typed :class:`V3Config` without mutating ``os.environ``, without
+    reading global ``.env`` files (``~/.v3-core/.env``, ``~/.hermes/.env``),
+    without allowing ambient ``V3CORE_PG_PASSWORD`` / ``PGPASSWORD`` to
+    override or fill credentials, and without falling back to
+    ``_LEGACY_DEFAULT_CONFIG``.
+    """
+    if profile_dir is None or not str(profile_dir).strip():
+        raise ValueError("profile_dir must be a non-empty path")
+
+    resolved_dir = Path(profile_dir).expanduser().resolve()
+    config_path = resolved_dir / "config.yaml"
+
+    if _test_mode_requested():
+        test_cfg_path = _test_config_path()
+        _test_base_path(test_cfg_path)
+        if config_path.resolve() != test_cfg_path.resolve():
+            raise _refuse(
+                f"explicit profile_dir {resolved_dir} conflicts with "
+                f"V3CORE_CONFIG {test_cfg_path}. Refusing to cross profile boundaries."
+            )
+
+    if not resolved_dir.exists() or not resolved_dir.is_dir():
+        raise FileNotFoundError(f"profile directory does not exist: {resolved_dir}")
+    if not config_path.exists():
+        raise FileNotFoundError(f"profile config.yaml not found: {config_path}")
+    if not config_path.is_file():
+        raise RuntimeError(f"profile config.yaml is not a readable file: {config_path}")
+
+    try:
+        import yaml
+    except ImportError as exc:  # pragma: no cover - PyYAML is a hard dependency
+        raise RuntimeError(f"PyYAML unavailable, cannot read {config_path}: {exc}") from None
+
+    try:
+        with open(config_path, encoding="utf-8-sig") as handle:
+            yaml_cfg = yaml.safe_load(handle)
+    except OSError as exc:
+        raise RuntimeError(
+            f"profile config.yaml could not be read: {config_path} ({exc.strerror or exc})"
+        ) from None
+    except yaml.YAMLError as exc:
+        raise ValueError(f"profile config.yaml is not valid YAML: {config_path} ({exc})") from None
+
+    if yaml_cfg is None or not isinstance(yaml_cfg, dict):
+        raise ValueError(
+            f"profile config.yaml must be a YAML mapping, got "
+            f"{type(yaml_cfg).__name__}: {config_path}"
+        )
+
+    raw_storage = yaml_cfg.get("storage")
+    if not isinstance(raw_storage, dict):
+        raise ValueError(f"profile config.yaml is missing a valid 'storage.pg' block: {config_path}")
+    raw_pg = raw_storage.get("pg")
+    if not isinstance(raw_pg, dict) or not raw_pg:
+        raise ValueError(f"profile config.yaml is missing a valid 'storage.pg' block: {config_path}")
+
+    cfg = _deep_copy_dict(_LEGACY_DEFAULT_CONFIG)
+    _deep_merge(cfg, yaml_cfg)
+    if not cfg.get("basePath") and not cfg.get("base_path"):
+        cfg["basePath"] = str(resolved_dir)
+
+    profile_env_path = resolved_dir / ".env"
+    profile_env: dict[str, str] = (
+        _load_env_file(profile_env_path) if profile_env_path.is_file() else {}
+    )
+
+    # Isolate PG credentials to <profile_dir>/.env (never ambient V3CORE_PG_PASSWORD / PGPASSWORD).
+    isolated_env: dict[str, str] = {
+        k: v for k, v in os.environ.items() if k not in _ISOLATED_PG_ENV_VARS
+    }
+    isolated_env.update(profile_env)
+
+    cfg = _apply_pg_password_env(cfg, env=profile_env)
+    cfg = _resolve_env(cfg, env=isolated_env)
+
+    bp = cfg.get("basePath", "")
+    if isinstance(bp, str):
+        cfg["basePath"] = _normalize_base_path(bp)
+
+    typed_cfg = from_legacy_dict(cfg)
+    if typed_cfg.pg is None:
+        raise ValueError(f"profile config.yaml is missing a valid 'storage.pg' block: {config_path}")
+    if not typed_cfg.pg.password:
+        raise RuntimeError(
+            f"{PG_PASSWORD_ENV_VAR} not configured for profile {resolved_dir}. "
+            f"Set {PG_PASSWORD_ENV_VAR} in {profile_env_path} or storage.pg.password in {config_path}."
+        )
+    return typed_cfg

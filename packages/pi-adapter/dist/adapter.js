@@ -11,7 +11,7 @@ const TEXT_ONLY_NOTE = "[hippocampus memory — recalled context, not a new user
 const MAX_SEEN = 10000;
 const MAX_SESSIONS = 256;
 const DEFAULT_HANDSHAKE_RETRY_MS = 5000;
-const PERMANENT_REJECT_STATUSES = new Set([400, 403, 409]);
+const PERMANENT_REJECT_STATUSES = new Set([400, 409]);
 
 // Only these two roles are recordable; custom/system/toolResult entries and
 // compaction/branch summaries are structurally not messages we own.
@@ -90,6 +90,7 @@ export class MemoryAdapter {
     this.handshake = null;
     this._nextRetryAt = 0;
     this._handshakeWarned = false;
+    this._scopesUnsupportedWarned = false;
     this._lastWarnAt = new Map();
     this.seen = new Set();          // `${sessionId}::${entryId}` — native identity only
     this.cursors = new Map();       // sessionId -> { index, lastId } incremental anchor
@@ -168,6 +169,7 @@ export class MemoryAdapter {
       }
       this._nextRetryAt = 0;
       this._handshakeWarned = false;
+      if (this.handshake.capabilities?.scopes) this._scopesUnsupportedWarned = false;
       this.client = client;
       return this.client;
     })();
@@ -204,14 +206,19 @@ export class MemoryAdapter {
     return run;
   }
 
+  #resolveScope() {
+    const projectId = typeof this.config?.projectId === "string" ? this.config.projectId.trim() : "";
+    const agentId = typeof this.config?.agentId === "string" ? this.config.agentId.trim() : "";
+    return { projectId, agentId };
+  }
+
   // Synchronous snapshot, taken BEFORE any await. The SDK sessionManager is a
   // LIVE object: a session switch that lands while this drain waits for
   // readiness would otherwise attribute the old entries to the new session.
   #capture(ctx) {
     const sessionId = this.#sessionId(ctx);
     if (!sessionId) return null;
-    const projectId = this.config?.projectId || (typeof ctx?.cwd === "string" ? ctx.cwd : "");
-    const agentId = this.config?.agentId || "";
+    const { projectId, agentId } = this.#resolveScope();
     let entries;
     try { entries = ctx?.sessionManager?.getEntries?.(); } catch { return null; }
     if (!Array.isArray(entries)) return null;
@@ -254,6 +261,11 @@ export class MemoryAdapter {
         if (!this.seen.has(key)) {
           const ack = await client.sendEvent(event);
           if (!ack.ok) {
+            if (ack.httpStatus === 403) {
+              this.#warnThrottled("scope-conflict", "hippocampus: event rejected due to scope conflict; paused");
+              this.#tripBackoff();
+              return;
+            }
             if (PERMANENT_REJECT_STATUSES.has(ack.httpStatus)) {
               this.#warnThrottled("permanent-reject", "hippocampus: event rejected by memory backend; skipped");
               this.#rememberCursor(sessionId, i + 1, event.event_id);
@@ -299,14 +311,24 @@ export class MemoryAdapter {
       const client = await this.#ensureClient();
       if (!client) return undefined;
       const caps = this.handshake?.capabilities || {};
+      const { projectId, agentId } = this.#resolveScope();
+      const hasScope = Boolean(projectId || agentId);
+      if (hasScope && !caps.scopes) {
+        if (!this._scopesUnsupportedWarned) {
+          this._scopesUnsupportedWarned = true;
+          this.warn("hippocampus: memory backend does not support scoped recall; skipping memory injection");
+        }
+        this.lastRecallDiagnostics = null;
+        return undefined;
+      }
       const includeDiagnostics = Boolean(caps.prefetch_diagnostics);
-      const sendScope = Boolean(caps.scopes) && Boolean(this.config?.projectId || this.config?.agentId);
+      const sendScope = Boolean(caps.scopes) && hasScope;
       const result = (includeDiagnostics || sendScope)
         ? await client.prefetch(query, sessionId, {
             includeDiagnostics,
             sendScope,
-            projectId: this.config?.projectId,
-            agentId: this.config?.agentId,
+            projectId,
+            agentId,
           })
         : await client.prefetch(query, sessionId);
       this.lastRecallDiagnostics = result.diagnostics || null;
@@ -338,19 +360,24 @@ export class MemoryAdapter {
     if (!this.handshake?.capabilities?.task_handoff) {
       return { ok: false, reason: "unsupported", handoff: null, block: "" };
     }
+    const { projectId, agentId } = this.#resolveScope();
     return client.getHandoff({
       taskId,
       sessionId,
       parentSessionId,
-      projectId: this.config?.projectId || "",
-      agentId: this.config?.agentId || "",
+      projectId,
+      agentId,
     });
   }
 
   async readSource(sourceId) {
     const client = await this.#ensureClient();
     if (!client) return { ok: false, reason: "unavailable", found: false, text: "" };
-    const response = await client.tool("v3_get", { target: "message", source_id: sourceId });
+    const { projectId, agentId } = this.#resolveScope();
+    const toolArgs = { target: "message", source_id: sourceId };
+    if (projectId) toolArgs.project_id = projectId;
+    if (agentId) toolArgs.agent_id = agentId;
+    const response = await client.tool("v3_get", toolArgs);
     if (!response.ok) return { ok: false, reason: "failed", found: false, text: "" };
     let found = true;
     if (typeof response.result === "string") {

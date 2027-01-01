@@ -823,6 +823,33 @@ test("concurrent readSource and drain in owned mode spawn only one child process
   await adapter.shutdown();
 });
 
+test("readSource forwards configured project_id and agent_id to v3_get and omits them when unconfigured", async () => {
+  const routes = {
+    "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL } },
+    "/tool": { payload: { ok: true, result: JSON.stringify({ success: true, content: "ok" }) } },
+  };
+  const scoped = makeAdapter(routes, {
+    config: { ...config, projectId: "proj-alpha", agentId: "pi-1" },
+  });
+  const resScoped = await scoped.adapter.readSource("qa_42");
+  assert.equal(resScoped.ok, true);
+  assert.equal(resScoped.found, true);
+  const scopedToolCall = scoped.fetchImpl.calls.find((c) => c.path === "/tool");
+  assert.deepEqual(scopedToolCall.body, {
+    name: "v3_get",
+    args: { target: "message", source_id: "qa_42", project_id: "proj-alpha", agent_id: "pi-1" },
+  });
+
+  const unscoped = makeAdapter(routes);
+  const resUnscoped = await unscoped.adapter.readSource("qa_42");
+  assert.equal(resUnscoped.ok, true);
+  const unscopedToolCall = unscoped.fetchImpl.calls.find((c) => c.path === "/tool");
+  assert.deepEqual(unscopedToolCall.body, {
+    name: "v3_get",
+    args: { target: "message", source_id: "qa_42" },
+  });
+});
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 10. HARDENING REGRESSIONS: backoff, child exit recovery, 4xx, SIGKILL
 // ═══════════════════════════════════════════════════════════════════════════
@@ -913,11 +940,10 @@ test("crashed owned child is detected on next #ensureClient and respawned after 
   await adapter.shutdown();
 });
 
-test("permanent 400, 403, and 409 rejections advance cursor with throttled warning without blocking later events", async () => {
+test("permanent 400 and 409 rejections advance cursor with throttled warning without blocking later events", async () => {
   let clock = 1000;
   const statusByEvent = new Map([
     ["u-400", 400],
-    ["u-403", 403],
     ["u-409", 409],
   ]);
   const { adapter, fetchImpl, warnings } = makeAdapter({
@@ -931,17 +957,15 @@ test("permanent 400, 403, and 409 rejections advance cursor with throttled warni
 
   const entries = [
     userEntry("u-400", null, "bad request"),
-    userEntry("u-403", "u-400", "forbidden"),
-    userEntry("u-409", "u-403", "conflict"),
+    userEntry("u-409", "u-400", "conflict"),
     userEntry("u-ok", "u-409", "good turn"),
   ];
   await adapter.drain(ctxFor(entries));
 
   const sentIds = fetchImpl.calls.filter((c) => c.path === "/events").map((c) => c.body.event_id);
-  assert.deepEqual(sentIds, ["u-400", "u-403", "u-409", "u-ok"],
-    "permanent 4xx rejections do not block later events in the same session");
+  assert.deepEqual(sentIds, ["u-400", "u-409", "u-ok"],
+    "permanent 400 and 409 rejections do not block later events in the same session");
   assert.equal(adapter.seen.has("sess-1::u-400"), false, "rejected event is never marked as stored/seen");
-  assert.equal(adapter.seen.has("sess-1::u-403"), false);
   assert.equal(adapter.seen.has("sess-1::u-409"), false);
   assert.equal(adapter.seen.has("sess-1::u-ok"), true);
   assert.equal(warnings.length, 1, "multiple permanent rejections within throttle window emit one warning");
@@ -951,7 +975,141 @@ test("permanent 400, 403, and 409 rejections advance cursor with throttled warni
   entries.push(userEntry("u-next", "u-ok", "later turn"));
   await adapter.drain(ctxFor(entries));
   const afterIds = fetchImpl.calls.filter((c) => c.path === "/events").map((c) => c.body.event_id);
-  assert.deepEqual(afterIds, ["u-400", "u-403", "u-409", "u-ok", "u-next"]);
+  assert.deepEqual(afterIds, ["u-400", "u-409", "u-ok", "u-next"]);
+});
+
+test("HTTP 403 scope conflict pauses drain without advancing cursor and retries after backoff", async () => {
+  let clock = 1000;
+  let reject403 = true;
+  const { adapter, fetchImpl, warnings } = makeAdapter({
+    "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL } },
+    "/events": (body) => {
+      if (body.event_id === "u-403" && reject403) {
+        return { status: 403, payload: { ok: false, status: "rejected", error: "scope conflicts with /secret/path" } };
+      }
+      return OK;
+    },
+  }, { handshakeRetryMs: 5000, now: () => clock });
+
+  const entries = [
+    userEntry("u-first", null, "before conflict"),
+    userEntry("u-403", "u-first", "forbidden turn"),
+    userEntry("u-after", "u-403", "after conflict"),
+  ];
+  await adapter.drain(ctxFor(entries));
+
+  const firstPassIds = fetchImpl.calls.filter((c) => c.path === "/events").map((c) => c.body.event_id);
+  assert.deepEqual(firstPassIds, ["u-first", "u-403"],
+    "HTTP 403 pauses drain immediately without sending subsequent events");
+  assert.equal(adapter.seen.has("sess-1::u-first"), true);
+  assert.equal(adapter.seen.has("sess-1::u-403"), false, "403 event is not marked seen");
+  assert.equal(adapter.seen.has("sess-1::u-after"), false);
+  assert.deepEqual(adapter.cursors.get("sess-1"), { index: 1, lastId: "u-first" },
+    "cursor stays at last accepted event and does not advance past HTTP 403");
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0], /secret|\/secret\/path|forbidden turn/, "zero-PII generic warning");
+
+  // Inside backoff window: drain fast-fails with no additional network calls or warnings.
+  clock += 2000;
+  await adapter.drain(ctxFor(entries));
+  assert.equal(fetchImpl.calls.filter((c) => c.path === "/events").length, 2);
+  assert.equal(warnings.length, 1);
+
+  // After backoff expires, still 403: replays u-403, stays paused, and emits one new warning after throttle window.
+  clock += 3000;
+  await adapter.drain(ctxFor(entries));
+  const secondPassIds = fetchImpl.calls.filter((c) => c.path === "/events").map((c) => c.body.event_id);
+  assert.deepEqual(secondPassIds, ["u-first", "u-403", "u-403"]);
+  assert.deepEqual(adapter.cursors.get("sess-1"), { index: 1, lastId: "u-first" });
+  assert.equal(warnings.length, 2);
+
+  // Once scope matches and backend accepts, drain replays u-403 and continues to u-after.
+  reject403 = false;
+  clock += 5000;
+  await adapter.drain(ctxFor(entries));
+  const finalIds = fetchImpl.calls.filter((c) => c.path === "/events").map((c) => c.body.event_id);
+  assert.deepEqual(finalIds, ["u-first", "u-403", "u-403", "u-403", "u-after"]);
+  assert.equal(adapter.seen.has("sess-1::u-403"), true);
+  assert.equal(adapter.seen.has("sess-1::u-after"), true);
+  assert.deepEqual(adapter.cursors.get("sess-1"), { index: 3, lastId: "u-after" });
+});
+
+test("read and write paths omit project_id when config.projectId is unset even if ctx.cwd is set", async () => {
+  const routes = {
+    "/health": {
+      payload: {
+        ok: true,
+        bridge_protocol_version: REQUIRED_PROTOCOL,
+        capabilities: { events: "v1", prefetch: "v1", scopes: "v1", task_handoff: "v1" },
+      },
+    },
+    "/events": OK,
+    "/prefetch": { payload: { ok: true, block: "RECALLED" } },
+    "/handoff?task_id=task%3A1&session_id=sess-1": {
+      payload: { ok: true, handoff: { task_id: "task:1" }, block: "HANDOFF" },
+    },
+    "/tool": { payload: { ok: true, result: JSON.stringify({ success: true, content: "src" }) } },
+  };
+  const { adapter, fetchImpl } = makeAdapter(routes);
+  const ctx = ctxFor([userEntry("u1", null, "hello")], { sessionId: "sess-1", cwd: "/workspace/my-repo" });
+
+  adapter.recallArmed = true;
+  await adapter.onBeforeAgentStart({ prompt: "hello" }, ctx);
+  const handoff = await adapter.getHandoff({ taskId: "task:1", sessionId: "sess-1" });
+  const source = await adapter.readSource("qa_1");
+
+  assert.equal(handoff.ok, true);
+  assert.equal(source.ok, true);
+
+  const eventCall = fetchImpl.calls.find((c) => c.path === "/events");
+  const prefetchCall = fetchImpl.calls.find((c) => c.path === "/prefetch");
+  const handoffCall = fetchImpl.calls.find((c) => c.path.startsWith("/handoff"));
+  const toolCall = fetchImpl.calls.find((c) => c.path === "/tool");
+
+  assert.equal("project_id" in eventCall.body, false, "POST /events omits project_id when config.projectId is unset");
+  assert.equal("project_id" in prefetchCall.body, false, "POST /prefetch omits project_id when config.projectId is unset");
+  assert.equal(new URL(handoffCall.url).searchParams.has("project_id"), false, "GET /handoff omits project_id");
+  assert.equal("project_id" in toolCall.body.args, false, "POST /tool v3_get omits project_id");
+});
+
+test("read and write paths send configured config.projectId consistently and ignore ctx.cwd", async () => {
+  const routes = {
+    "/health": {
+      payload: {
+        ok: true,
+        bridge_protocol_version: REQUIRED_PROTOCOL,
+        capabilities: { events: "v1", prefetch: "v1", scopes: "v1", task_handoff: "v1" },
+      },
+    },
+    "/events": OK,
+    "/prefetch": { payload: { ok: true, block: "RECALLED" } },
+    "/handoff?task_id=task%3A1&session_id=sess-1&project_id=proj-alpha": {
+      payload: { ok: true, handoff: { task_id: "task:1", project_id: "proj-alpha" }, block: "HANDOFF" },
+    },
+    "/tool": { payload: { ok: true, result: JSON.stringify({ success: true, content: "src" }) } },
+  };
+  const { adapter, fetchImpl } = makeAdapter(routes, {
+    config: { ...config, projectId: "proj-alpha" },
+  });
+  const ctx = ctxFor([userEntry("u1", null, "hello")], { sessionId: "sess-1", cwd: "/workspace/other-cwd" });
+
+  adapter.recallArmed = true;
+  await adapter.onBeforeAgentStart({ prompt: "hello" }, ctx);
+  const handoff = await adapter.getHandoff({ taskId: "task:1", sessionId: "sess-1" });
+  const source = await adapter.readSource("qa_1");
+
+  assert.equal(handoff.ok, true);
+  assert.equal(source.ok, true);
+
+  const eventCall = fetchImpl.calls.find((c) => c.path === "/events");
+  const prefetchCall = fetchImpl.calls.find((c) => c.path === "/prefetch");
+  const handoffCall = fetchImpl.calls.find((c) => c.path.startsWith("/handoff"));
+  const toolCall = fetchImpl.calls.find((c) => c.path === "/tool");
+
+  assert.equal(eventCall.body.project_id, "proj-alpha");
+  assert.equal(prefetchCall.body.project_id, "proj-alpha");
+  assert.equal(new URL(handoffCall.url).searchParams.get("project_id"), "proj-alpha");
+  assert.equal(toolCall.body.args.project_id, "proj-alpha");
 });
 
 test("OwnedBackend.close escalates from SIGTERM to SIGKILL when child ignores SIGTERM", async () => {
