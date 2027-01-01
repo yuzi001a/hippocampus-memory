@@ -301,13 +301,26 @@ class _FakeCursor:
             elif "DERIVED_KIND = %S" in s:
                 rows = [r for r in rows if r["derived_kind"] == p[0]]
             if "REPLACEMENT_DERIVED_ID IS NOT NULL" in s:
+                if "REBUILT_FROM_MEMORY_ID" in s and conn.missing_rebuilt_from_column:
+                    err = RuntimeError('column "rebuilt_from_memory_id" does not exist')
+                    err.pgcode = "42703"  # type: ignore[attr-defined]
+                    raise err
                 rows = [r for r in rows if r.get("replacement_derived_id") is not None]
                 if "DERIVED_ID = %S" in s:
                     rows = [r for r in rows if r["derived_id"] == p[1]]
-                if "REPLACEMENT_MEMORY_ID = %S" in s:
-                    rows = [r for r in rows if r.get("replacement_memory_id") == p[1]]
-                if "CORRECTION_ID <> %S" in s:
-                    rows = [r for r in rows if r["correction_id"] != p[2]]
+                if "REPLACEMENT_MEMORY_ID = %S OR REBUILT_FROM_MEMORY_ID = %S" in s:
+                    rows = [
+                        r for r in rows
+                        if r.get("replacement_memory_id") == p[1]
+                        or r.get("rebuilt_from_memory_id") == p[2]
+                    ]
+                    if "CORRECTION_ID <> %S" in s:
+                        rows = [r for r in rows if r["correction_id"] != p[3]]
+                else:
+                    if "REPLACEMENT_MEMORY_ID = %S" in s:
+                        rows = [r for r in rows if r.get("replacement_memory_id") == p[1]]
+                    if "CORRECTION_ID <> %S" in s:
+                        rows = [r for r in rows if r["correction_id"] != p[2]]
                 ordered = sorted(
                     rows,
                     key=lambda r: (str(r.get("created_at")), str(r["invalidation_id"])),
@@ -481,6 +494,10 @@ class _FakeConn:
         return self._db.missing_invalidations
 
     @property
+    def missing_rebuilt_from_column(self) -> bool:
+        return self._db.missing_rebuilt_from_column
+
+    @property
     def fail_on(self) -> set:
         return self._db.fail_on
 
@@ -517,6 +534,7 @@ class _FakeDb:
         self.yin: dict = {}
         self.invalidations: dict = {}
         self.missing_invalidations = missing_invalidations
+        self.missing_rebuilt_from_column: bool = False
         self.autocommit = autocommit
         self.fail_on: set = set()
         self.statements: list = []
@@ -1618,6 +1636,59 @@ def test_M03_archive_sidecar_failure_leaves_memory_archived_and_reports_pending(
     assert result.derived_receipt is not None
     assert result.derived_receipt["status"] == mod.PROPAGATION_FAILED
     assert result.derived_receipt["success"] is False
+
+
+def test_M03_delayed_abc_rebuild_lineage_discovered_on_archive_and_correction_of_C():
+    """After a delayed A->B->C rebuild, replacement_memory_id stays B while
+    rebuilt_from_memory_id records C. Archiving or correcting C must discover
+    and invalidate the rebuilt topic T2."""
+    mod = _mod()
+    db, seed = _ab_db()
+    seed.topic_entry("t_d1", 42)
+    _propagate(db, correction_id="cor_ab")
+
+    # B -> C committed before rebuild ran; rebuild built t_d2 from C.
+    db.memories["mem_b"]["status"] = "archived"
+    seed.memory("mem_c", "C content", status="active", provenance={"corrected_from": "mem_b"})
+    seed.edge("mem_b", "mem_c", correction_id="cor_bc", relation_id="rel_bc", relation_type="supersedes")
+
+    d1_iid = mod.invalidation_id("cor_ab", "topic", "t_d1")
+    db.invalidations[d1_iid]["state"] = "rebuilt"
+    db.invalidations[d1_iid]["replacement_derived_id"] = "t_d2"
+    db.invalidations[d1_iid]["rebuilt_from_memory_id"] = "mem_c"
+    assert db.invalidations[d1_iid]["replacement_memory_id"] == "mem_b"
+
+    # Archiving C must discover t_d2 through rebuilt_from_memory_id = mem_c.
+    arch = mod.propagate_archive(db, memory_id="mem_c")
+    assert arch["success"] is True, arch
+    assert arch["status"] == "PROPAGATION_APPLIED", arch
+    assert arch["derived"]["topic"] == ["t_d2"]
+    assert "t_d2" in mod.invalidated_ids(db, "topic")
+
+
+def test_M03_discover_falls_back_on_42703_missing_rebuilt_from_memory_id():
+    """Pre-migration databases without rebuilt_from_memory_id raise 42703 and
+    must fall back cleanly to matching replacement_memory_id alone."""
+    mod = _mod()
+    db, seed = _ab_db()
+    db.missing_rebuilt_from_column = True
+    seed.topic_entry("t_d1", 42)
+    _propagate(db, correction_id="cor_ab")
+
+    d1_iid = mod.invalidation_id("cor_ab", "topic", "t_d1")
+    db.invalidations[d1_iid]["state"] = "rebuilt"
+    db.invalidations[d1_iid]["replacement_derived_id"] = "t_d2"
+
+    db.memories["mem_b"]["status"] = "archived"
+    db.memories["mem_b"]["provenance"] = {"corrected_from": "mem_a"}
+    seed.memory("mem_c", "C content", status="active")
+    seed.edge("mem_b", "mem_c", correction_id="cor_bc", relation_id="rel_bc", relation_type="supersedes")
+
+    receipt = _propagate(db, correction_id="cor_bc")
+    assert receipt["success"] is True, receipt
+    assert receipt["status"] == "PROPAGATION_APPLIED", receipt
+    assert receipt["derived"]["topic"] == ["t_d2"]
+    assert "t_d2" in mod.invalidated_ids(db, "topic")
 
 
 def test_M03_archive_retry_on_already_archived_replays_pending_invalidation_and_deduplicates(

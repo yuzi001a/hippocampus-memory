@@ -580,15 +580,42 @@ def _discover(
                 f"SELECT DISTINCT replacement_derived_id "
                 f"FROM {_INVALIDATION_TABLE} "
                 f"WHERE derived_kind = %s "
-                f"AND replacement_memory_id = %s "
+                f"AND (replacement_memory_id = %s OR rebuilt_from_memory_id = %s) "
                 f"AND replacement_derived_id IS NOT NULL"
             )
-            params: list = [DERIVED_KIND_TOPIC, src_mem]
+            params: list = [DERIVED_KIND_TOPIC, src_mem, src_mem]
             if correction_id is not None:
                 sql += " AND correction_id <> %s"
                 params.append(correction_id)
-            cur.execute(sql, tuple(params))
-            for row in cur.fetchall():
+            try:
+                cur.execute(sql, tuple(params))
+                lineage_rows = cur.fetchall()
+            except Exception as exc:
+                if getattr(exc, "pgcode", None) == "42703" or (
+                    "rebuilt_from_memory_id" in str(exc).lower()
+                    and "does not exist" in str(exc).lower()
+                ):
+                    if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    fallback_sql = (
+                        f"SELECT DISTINCT replacement_derived_id "
+                        f"FROM {_INVALIDATION_TABLE} "
+                        f"WHERE derived_kind = %s "
+                        f"AND replacement_memory_id = %s "
+                        f"AND replacement_derived_id IS NOT NULL"
+                    )
+                    fallback_params: list = [DERIVED_KIND_TOPIC, src_mem]
+                    if correction_id is not None:
+                        fallback_sql += " AND correction_id <> %s"
+                        fallback_params.append(correction_id)
+                    cur.execute(fallback_sql, tuple(fallback_params))
+                    lineage_rows = cur.fetchall()
+                else:
+                    raise
+            for row in lineage_rows:
                 if row and row[0] is not None:
                     topic_ids_raw.add(str(row[0]))
 
