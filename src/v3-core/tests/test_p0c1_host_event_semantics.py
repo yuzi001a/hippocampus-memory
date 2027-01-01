@@ -98,7 +98,7 @@ except Exception as _exc:  # pragma: no cover - RED path while impl absent
     HOST_EVENT_NORMAL_TOOL = "NORMAL_TOOL"
 
     def classify_host_event(*, role, content, display_kind=None,
-                            session_source=None):  # type: ignore[misc]
+                            session_source=None, host=None):  # type: ignore[misc]
         raise AssertionError(
             "v3core.host_events.classify_host_event is not implemented "
             f"(import error: {_HOST_EVENTS_IMPORT_ERROR})"
@@ -583,7 +583,7 @@ def ctx(tmp_path, monkeypatch):
         c.close()
 
 
-HOST = "dsh"
+HOST = "hermes"
 
 
 def _m(mid, role, content, ts, turn="T1", display_kind=None, session_source=None):
@@ -1593,3 +1593,136 @@ def test_c2_live_replay_preserves_authoritative_content_for_same_event_id(ctx):
     assert len(extended) == 1, extended
     assert extended[0]["event_ids"] == ["a1", "a2"], extended
     assert extended[0]["content"] == "A1 full durable source text\nA2 newly durable", extended
+
+
+# ────────────────────────────────────────────────────────────────
+# Host-scoped classification + LiveBuffer boundary persistence
+# ────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("non_hermes_host", ["pi", "dsh"])
+@pytest.mark.parametrize("content", [
+    "[IMPORTANT: note] please keep this",
+    "Operation interrupted while saving the draft",
+    "[This response was interrupted by a user correction.]",
+    "[System: reminder about release notes]",
+    "[CONTEXT COMPACTION — REFERENCE ONLY] user pasted log",
+    "[ASYNC DELEGATION BATCH COMPLETE — pasted text]",
+    "【IMPORTANT】用户直接发送的标题",
+    "### Task:\nSuggest 3-5 relevant follow-up questions",
+])
+def test_non_hermes_user_turns_with_hermes_prefixes_classify_as_real_user(
+    non_hermes_host, content,
+):
+    """Hermes text-prefix rules must not misclassify pi/DSH user turns."""
+    assert classify_host_event(
+        role="user", content=content, host=non_hermes_host,
+    ) == HOST_EVENT_REAL_USER
+    assert AD.classify_source_row("user", content, host=non_hermes_host) == HOST_EVENT_REAL_USER
+
+
+@pytest.mark.parametrize("host_name", ["pi", "dsh", "hermes", None])
+def test_structured_field_checks_apply_uniformly_across_all_hosts(host_name):
+    """Structured role, display_kind, and session_source rules work for every host."""
+    assert classify_host_event(
+        role="user", content="", display_kind="async_delegation_complete", host=host_name,
+    ) == HOST_EVENT_ASYNC_BOUNDARY
+    assert classify_host_event(
+        role="user", content="", display_kind="process_complete", host=host_name,
+    ) == HOST_EVENT_ASYNC_BOUNDARY
+    assert classify_host_event(
+        role="assistant", content="ignored", display_kind="failed_turn", host=host_name,
+    ) == HOST_EVENT_TERMINAL
+    assert classify_host_event(
+        role="user", content="steer message", display_kind="steer", host=host_name,
+    ) == HOST_EVENT_REAL_USER
+    assert classify_host_event(
+        role="user", content="scheduled run", session_source="cron", host=host_name,
+    ) == HOST_EVENT_NEW_ROOT
+    assert classify_host_event(
+        role="tool", content="tool output", host=host_name,
+    ) == HOST_EVENT_NORMAL_TOOL
+
+
+@pytest.mark.parametrize("non_hermes_host,content", [
+    ("pi", "[IMPORTANT: note] check prod metrics"),
+    ("dsh", "Operation interrupted — please retry"),
+])
+def test_non_hermes_sync_turn_persists_hermes_prefix_user_turns(
+    ctx, non_hermes_host, content,
+):
+    """pi/DSH user turns with Hermes prefixes persist in sync_turn with accepted receipts."""
+    s = f"sess-host-scoped-{non_hermes_host}"
+    u_msg = {"id": "u-prefix", "role": "user", "content": content,
+             "timestamp": TS[0], "turn_id": "T1", "host": non_hermes_host}
+    a_msg = {"id": "a-reply", "role": "assistant", "content": "Understood.",
+             "timestamp": TS[1], "turn_id": "T1", "host": non_hermes_host}
+    receipt = ctx.core.sync_turn(s, [u_msg, a_msg], host=non_hermes_host)
+    flush(ctx)
+
+    assert receipt["ok"] is True
+    assert receipt["events"].get("u-prefix") == "accepted", receipt
+    assert receipt["events"].get("a-reply") == "accepted", receipt
+
+    records = _outbox_records(ctx)
+    assert any(
+        r.get("msg_id") == "u-prefix" and r.get("role") == "user" and r.get("content") == content
+        for r in records
+    ), records
+    rows = qa_rows(ctx.db, s)
+    assert len(rows) == 1 and rows[0]["question"] == content
+
+
+def test_live_buffer_flush_and_fallback_persist_empty_boundary_before_ack(tmp_path):
+    """LiveBuffer._flush must insert empty-body boundary rows before _ack_live_item."""
+    cfg = {"basePath": str(tmp_path)}
+    events_order: list[tuple[str, str, str]] = []
+
+    class _RecordingPg:
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            events_order.append(("insert", source_id, str((metadata or {}).get("role", ""))))
+            assert content == ""
+            assert embedding is None
+            return True
+
+    buf = LiveBuffer(pg=_RecordingPg(), config=cfg)
+    buf._start_writer = lambda: None
+    orig_ack = buf._ack_live_item
+
+    def _recording_ack(item):
+        events_order.append(("ack", f"live/{item[0]}/{item[1]}", str(item[3])))
+        return orig_ack(item)
+
+    buf._ack_live_item = _recording_ack
+    try:
+        boundary_item = (
+            "sess-empty-bnd", "bnd-1", "", "host_event:ASYNC_BOUNDARY",
+            "1", TS[0], [], [], "hermes", "", "", ("", "", ""),
+        )
+        plain_empty_item = (
+            "sess-empty-bnd", "empty-u1", "", "user",
+            "1", TS[1], [], [], "hermes", "", "", ("", "", ""),
+        )
+        buf._flush(batch_size=2, items=[boundary_item, plain_empty_item])
+
+        # Plain empty user row is acked without insert; empty boundary row is inserted BEFORE ack.
+        assert ("insert", "live/sess-empty-bnd/bnd-1", "host_event:ASYNC_BOUNDARY") in events_order
+        assert ("ack", "live/sess-empty-bnd/bnd-1", "host_event:ASYNC_BOUNDARY") in events_order
+        assert events_order.index(
+            ("insert", "live/sess-empty-bnd/bnd-1", "host_event:ASYNC_BOUNDARY")
+        ) < events_order.index(
+            ("ack", "live/sess-empty-bnd/bnd-1", "host_event:ASYNC_BOUNDARY")
+        )
+        assert not any(
+            op == "insert" and sid == "live/sess-empty-bnd/empty-u1"
+            for op, sid, _ in events_order
+        )
+
+        # _write_fallback must also preserve empty-body boundary rows while skipping empty user rows.
+        buf._write_fallback([boundary_item, plain_empty_item])
+        fallback_path = tmp_path / "j" / "_lost" / "sess-empty-bnd" / "turns.md"
+        assert fallback_path.is_file()
+        fb_text = fallback_path.read_text(encoding="utf-8")
+        assert "## host_event:ASYNC_BOUNDARY (bnd-1)" in fb_text
+        assert "empty-u1" not in fb_text
+    finally:
+        buf.shutdown(timeout=0.2)

@@ -22,7 +22,7 @@ def test_classify_explicit_scope_cases():
 
     legacy_unscoped = er.classify_explicit_scope({"host": "pi"})
     assert legacy_unscoped.status == er.SCOPE_LEGACY_UNSCOPED
-    assert legacy_unscoped.scope == "global"
+    assert legacy_unscoped.scope == ""
 
     legacy_corr = er.classify_explicit_scope({"corrected_from": "mem_old"})
     assert legacy_corr.status == er.SCOPE_MISSING
@@ -163,6 +163,34 @@ def test_resolve_batch_preserves_order_and_handles_explicit_memory_conflicts():
     assert p_res.egress_allowed is False
     assert p_res.source_status == er.RESOLVE_OK
     assert p_res.sources[0].stream_id == 99
+
+
+def test_resolve_explicit_memories_legacy_unscoped_vs_verified_global():
+    now = datetime(2026, 12, 13, 0, 0, tzinfo=timezone.utc)
+
+    def handler(sql, params):
+        if "SELECT to_regclass" in sql:
+            return [(params[0],)]
+        if "FROM pg_attribute" in sql:
+            return [(True,)]
+        if "FROM public.explicit_memories" in sql:
+            return [
+                ("mem_legacy", {"host": "pi"}, "active", now, now),
+                ("mem_global", {"scope": "global"}, "active", now, now),
+            ]
+        return []
+
+    out = er.resolve_batch(_FakeCur(handler), ["mem_legacy", "mem_global"])
+    legacy_res, global_res = out
+    assert legacy_res.scope.status == er.SCOPE_LEGACY_UNSCOPED
+    assert legacy_res.scope.scope == ""
+    assert legacy_res.scoped_read_allowed is False
+    assert legacy_res.egress_allowed is False
+
+    assert global_res.scope.status == er.SCOPE_VERIFIED
+    assert global_res.scope.scope == "global"
+    assert global_res.scoped_read_allowed is True
+    assert global_res.egress_allowed is True
 
 
 def test_m1_audit_script_operational_safety(monkeypatch, capsys):

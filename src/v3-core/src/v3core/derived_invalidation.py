@@ -175,6 +175,7 @@ PROV_KEY_QA_ID = "source_qa_id"
 
 _INVALIDATION_TABLE = "public.derived_memory_invalidations"
 _RELATION_TABLE = "public.memory_relations"
+_EXPLICIT_MEMORIES_TABLE = "public.explicit_memories"
 _STREAM_TABLE = "public.conversation_stream"
 _QA_TABLE = "public.qa_pairs"
 _TOPIC_ENTRIES_TABLE = "public.topic_entries"
@@ -211,6 +212,16 @@ class _MissingInvalidationTable(RuntimeError):
 # ── public identity ───────────────────────────────────────────────────────
 
 
+ARCHIVE_CORRECTION_PREFIX = "arc_"
+
+
+def is_archive_correction_id(correction_id: Any) -> bool:
+    """True when ``correction_id`` is a synthetic archive invalidation ID."""
+    return isinstance(correction_id, str) and correction_id.strip().startswith(
+        ARCHIVE_CORRECTION_PREFIX
+    )
+
+
 def archive_correction_id(memory_id: str) -> str:
     """``'arc_' + sha256('archive|{memory_id}')``.
 
@@ -218,7 +229,9 @@ def archive_correction_id(memory_id: str) -> str:
     archive. Replaying archive propagation yields the same ``correction_id``
     and therefore the same ``invalidation_id`` per derived artifact.
     """
-    return "arc_" + hashlib.sha256(f"archive|{memory_id}".encode("utf-8")).hexdigest()
+    return ARCHIVE_CORRECTION_PREFIX + hashlib.sha256(
+        f"archive|{memory_id}".encode("utf-8")
+    ).hexdigest()
 
 
 def invalidation_id(correction_id: str, derived_kind: str, derived_id: str) -> str:
@@ -572,15 +585,42 @@ def _discover(
                 f"SELECT DISTINCT replacement_derived_id "
                 f"FROM {_INVALIDATION_TABLE} "
                 f"WHERE derived_kind = %s "
-                f"AND replacement_memory_id = %s "
+                f"AND (replacement_memory_id = %s OR rebuilt_from_memory_id = %s) "
                 f"AND replacement_derived_id IS NOT NULL"
             )
-            params: list = [DERIVED_KIND_TOPIC, src_mem]
+            params: list = [DERIVED_KIND_TOPIC, src_mem, src_mem]
             if correction_id is not None:
                 sql += " AND correction_id <> %s"
                 params.append(correction_id)
-            cur.execute(sql, tuple(params))
-            for row in cur.fetchall():
+            try:
+                cur.execute(sql, tuple(params))
+                lineage_rows = cur.fetchall()
+            except Exception as exc:
+                if getattr(exc, "pgcode", None) == "42703" or (
+                    "rebuilt_from_memory_id" in str(exc).lower()
+                    and "does not exist" in str(exc).lower()
+                ):
+                    if getattr(conn, "autocommit", None) is not True and callable(getattr(conn, "rollback", None)):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    fallback_sql = (
+                        f"SELECT DISTINCT replacement_derived_id "
+                        f"FROM {_INVALIDATION_TABLE} "
+                        f"WHERE derived_kind = %s "
+                        f"AND replacement_memory_id = %s "
+                        f"AND replacement_derived_id IS NOT NULL"
+                    )
+                    fallback_params: list = [DERIVED_KIND_TOPIC, src_mem]
+                    if correction_id is not None:
+                        fallback_sql += " AND correction_id <> %s"
+                        fallback_params.append(correction_id)
+                    cur.execute(fallback_sql, tuple(fallback_params))
+                    lineage_rows = cur.fetchall()
+                else:
+                    raise
+            for row in lineage_rows:
                 if row and row[0] is not None:
                     topic_ids_raw.add(str(row[0]))
 
@@ -785,7 +825,11 @@ def _receipt(
 
 
 def propagate_correction(
-    pg: Any, *, correction_id: str, dry_run: bool = False
+    pg: Any,
+    *,
+    correction_id: str,
+    memory_id: Optional[str] = None,
+    dry_run: bool = False,
 ) -> dict:
     """Deterministically invalidate the derived artifacts of one correction.
 
@@ -794,6 +838,10 @@ def propagate_correction(
     artifacts and writes the idempotent invalidation sidecar. The correction
     itself is never touched; a failure here leaves it durable and reports
     ``derived_propagation = pending``.
+
+    Synthetic ``arc_``-prefixed archive IDs are delegated to
+    :func:`propagate_archive_by_correction_id` so failed archive invalidations
+    can be replayed through the same maintenance entry point.
 
     The source-resolution status (``SOURCE_NOT_MAPPED`` / ``SOURCE_AMBIGUOUS`` /
     ``SOURCE_IDENTITY_CONFLICT`` / ``NO_SOURCE``) is surfaced verbatim in both
@@ -806,6 +854,14 @@ def propagate_correction(
             status=PROPAGATION_FAILED, success=False, correction_id="",
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
             error="correction_id 必须为非空字符串",
+        )
+    cid_stripped = cid.strip()
+    if is_archive_correction_id(cid_stripped):
+        return propagate_archive_by_correction_id(
+            pg,
+            correction_id=cid_stripped,
+            memory_id=memory_id,
+            dry_run=dry_run,
         )
 
     # 1) the committed correction edge
@@ -1025,6 +1081,181 @@ def propagate_correction(
             else DERIVED_PROPAGATION_DEDUPLICATED
         ),
         dry_run=False, error=None,
+    )
+
+
+def _lookup_archive_source_memory_ids_in_invalidations(
+    pg: Any, correction_id: str
+) -> list[str]:
+    """Return distinct ``source_memory_id`` values already recorded for ``correction_id``."""
+    with _lease(pg) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT DISTINCT source_memory_id "
+                f"FROM {_INVALIDATION_TABLE} "
+                f"WHERE correction_id = %s "
+                f"  AND source_memory_id IS NOT NULL "
+                f"ORDER BY source_memory_id ASC",
+                (correction_id,),
+            )
+            return [
+                str(r[0]) for r in cur.fetchall()
+                if r and r[0] is not None and str(r[0]).strip()
+            ]
+
+
+def _lookup_archived_memory_id_by_archive_correction_id(
+    pg: Any, correction_id: str
+) -> Optional[str]:
+    """Scan archived rows in ``explicit_memories`` to match ``archive_correction_id``."""
+    with _lease(pg) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT memory_id "
+                f"FROM {_EXPLICIT_MEMORIES_TABLE} "
+                f"WHERE status = 'archived' "
+                f"ORDER BY updated_at DESC, memory_id ASC",
+            )
+            for row in cur.fetchall():
+                cand = row[0] if row else None
+                if isinstance(cand, str) and cand and archive_correction_id(cand) == correction_id:
+                    return cand
+    return None
+
+
+def propagate_archive_by_correction_id(
+    pg: Any,
+    *,
+    correction_id: str,
+    memory_id: Optional[str] = None,
+    dry_run: bool = False,
+) -> dict:
+    """Resolve an ``arc_`` synthetic ``correction_id`` and replay :func:`propagate_archive`.
+
+    Resolution runs without DDL in three deterministic steps:
+      1. Explicit ``memory_id`` (if supplied): must satisfy
+         ``archive_correction_id(memory_id) == correction_id`` and point to an
+         ``explicit_memories`` row with ``status = 'archived'``. Mismatched,
+         missing, or non-archived targets fail closed with ``PROPAGATION_FAILED``.
+      2. ``derived_memory_invalidations`` lookup by ``correction_id``.
+      3. ``explicit_memories`` scan over rows with ``status = 'archived'``.
+
+    Unresolved ``arc_`` IDs return ``status = PROPAGATION_FAILED``,
+    ``success = False``, and ``derived_propagation = 'pending'`` (never a false
+    ``PROPAGATION_NO_LINEAGE``).
+    """
+    cid = correction_id.strip() if isinstance(correction_id, str) else ""
+    if not cid or not is_archive_correction_id(cid):
+        return _receipt(
+            status=PROPAGATION_FAILED, success=False, correction_id=cid,
+            derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+            error="archive correction_id 必须以 arc_ 开头且非空",
+        )
+
+    explicit_mid = memory_id.strip() if isinstance(memory_id, str) else ""
+    from .reliability.redaction import sanitize_text
+    reader = _canonical.ActiveMemoryReader(*_canonical._lease_slots(pg))
+
+    if explicit_mid:
+        if archive_correction_id(explicit_mid) != cid:
+            return _receipt(
+                status=PROPAGATION_FAILED, success=False, correction_id=cid,
+                source_memory_id=explicit_mid,
+                derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+                error=f"memory_id {explicit_mid} 与 archive correction_id {cid} 不匹配",
+            )
+        try:
+            record = reader.get_by_memory_id(explicit_mid)
+        except Exception as exc:
+            return _receipt(
+                status=_classify_db_error(exc), success=False, correction_id=cid,
+                source_memory_id=explicit_mid,
+                derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+                error=f"读取 {explicit_mid} 失败: {sanitize_text(f'{type(exc).__name__}: {exc}', max_len=160)}",
+            )
+        if record is None:
+            return _receipt(
+                status=PROPAGATION_FAILED, success=False, correction_id=cid,
+                source_memory_id=explicit_mid,
+                derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+                error=f"归档源记忆 {explicit_mid} 不存在",
+            )
+        if record.get("status") != "archived":
+            return _receipt(
+                status=PROPAGATION_FAILED, success=False, correction_id=cid,
+                source_memory_id=explicit_mid,
+                derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+                error=f"源记忆 {explicit_mid} 当前状态为 {record.get('status')!r}，并非 archived",
+            )
+        return propagate_archive(
+            pg,
+            memory_id=explicit_mid,
+            provenance=record.get("provenance") or {},
+            dry_run=dry_run,
+        )
+
+    # 1) Check existing sidecar rows first (fast path for already-propagated archives).
+    try:
+        sidecar_mids = _lookup_archive_source_memory_ids_in_invalidations(pg, cid)
+    except Exception as exc:
+        return _receipt(
+            status=_classify_db_error(exc), success=False, correction_id=cid,
+            derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+            error=f"读取 {_INVALIDATION_TABLE} 失败: {sanitize_text(f'{type(exc).__name__}: {exc}', max_len=160)}",
+        )
+
+    for cand_mid in sidecar_mids:
+        if archive_correction_id(cand_mid) != cid:
+            continue
+        try:
+            record = reader.get_by_memory_id(cand_mid)
+        except Exception as exc:
+            return _receipt(
+                status=_classify_db_error(exc), success=False, correction_id=cid,
+                source_memory_id=cand_mid,
+                derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+                error=f"读取 {cand_mid} 失败: {sanitize_text(f'{type(exc).__name__}: {exc}', max_len=160)}",
+            )
+        if record is not None and record.get("status") == "archived":
+            return propagate_archive(
+                pg,
+                memory_id=cand_mid,
+                provenance=record.get("provenance") or {},
+                dry_run=dry_run,
+            )
+
+    # 2) Scan archived explicit_memories rows (recovery path when initial sidecar write failed).
+    try:
+        resolved_mid = _lookup_archived_memory_id_by_archive_correction_id(pg, cid)
+    except Exception as exc:
+        return _receipt(
+            status=_classify_db_error(exc), success=False, correction_id=cid,
+            derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+            error=f"读取 {_EXPLICIT_MEMORIES_TABLE} 失败: {sanitize_text(f'{type(exc).__name__}: {exc}', max_len=160)}",
+        )
+
+    if resolved_mid:
+        try:
+            record = reader.get_by_memory_id(resolved_mid)
+        except Exception as exc:
+            return _receipt(
+                status=_classify_db_error(exc), success=False, correction_id=cid,
+                source_memory_id=resolved_mid,
+                derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+                error=f"读取 {resolved_mid} 失败: {sanitize_text(f'{type(exc).__name__}: {exc}', max_len=160)}",
+            )
+        if record is not None and record.get("status") == "archived":
+            return propagate_archive(
+                pg,
+                memory_id=resolved_mid,
+                provenance=record.get("provenance") or {},
+                dry_run=dry_run,
+            )
+
+    return _receipt(
+        status=PROPAGATION_FAILED, success=False, correction_id=cid,
+        derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
+        error=f"无法将 archive correction_id {cid} 解析到已归档记忆",
     )
 
 
@@ -1392,6 +1623,7 @@ def invalidated_ids(pg: Any, derived_kind: str) -> set:
     """
     if derived_kind not in DERIVED_KINDS:
         return set()
+    from ._deadline import PrefetchDeadlineExceeded
     try:
         with _lease(pg) as conn:
             cur = conn.cursor()
@@ -1401,6 +1633,8 @@ def invalidated_ids(pg: Any, derived_kind: str) -> set:
                 (derived_kind,),
             )
             rows = cur.fetchall()
+    except PrefetchDeadlineExceeded:
+        raise
     except Exception as exc:
         logger.warning("invalidated_ids(%s) 读取失败: %r", derived_kind, exc)
         return set()

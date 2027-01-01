@@ -62,6 +62,14 @@ def handle_v3_propagate(args: dict, **kw) -> str:
             INVALID_REQUEST,
             "correction_id is required and must be a non-empty string",
         )
+    raw_memory_id = args.get("memory_id")
+    if raw_memory_id is not None and not isinstance(raw_memory_id, str):
+        return _fail(
+            INVALID_REQUEST,
+            "memory_id must be a string when provided",
+            correction_id=correction_id,
+        )
+    memory_id = raw_memory_id.strip() if isinstance(raw_memory_id, str) else ""
     dry_run = bool(args.get("dry_run", False))
 
     try:
@@ -79,16 +87,27 @@ def handle_v3_propagate(args: dict, **kw) -> str:
     from .. import derived_invalidation as _di
 
     target = pool if pool is not None else pg
+    cid = correction_id.strip()
     try:
-        receipt = _di.propagate_correction(
-            target, correction_id=correction_id, dry_run=dry_run
-        )
+        if _di.is_archive_correction_id(cid):
+            receipt = _di.propagate_archive_by_correction_id(
+                target,
+                correction_id=cid,
+                memory_id=memory_id or None,
+                dry_run=dry_run,
+            )
+        else:
+            receipt = _di.propagate_correction(
+                target, correction_id=correction_id, dry_run=dry_run
+            )
     except Exception as exc:  # noqa: BLE001
         logger.exception("v3_update(propagate) 未捕获异常")
         return _fail(
             _di.PROPAGATION_FAILED,
             f"derived propagation raised: {_safe_err(exc)}",
             correction_id=correction_id,
+            status=_di.PROPAGATION_FAILED,
+            derived_propagation=_di.DERIVED_PROPAGATION_PENDING,
         )
 
     if not isinstance(receipt, dict):
@@ -96,6 +115,8 @@ def handle_v3_propagate(args: dict, **kw) -> str:
             _di.PROPAGATION_FAILED,
             "derived propagation returned an unusable receipt",
             correction_id=correction_id,
+            status=_di.PROPAGATION_FAILED,
+            derived_propagation=_di.DERIVED_PROPAGATION_PENDING,
         )
 
     # The receipt's own truthful verdict is the answer — its status, counts and

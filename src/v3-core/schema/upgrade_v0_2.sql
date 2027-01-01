@@ -313,6 +313,12 @@ CREATE TABLE IF NOT EXISTS public.yin_history (
 CREATE INDEX IF NOT EXISTS yin_history_version_idx ON public.yin_history (version);
 CREATE INDEX IF NOT EXISTS yin_history_is_current_idx ON public.yin_history (id DESC) WHERE is_current = TRUE;
 
+ALTER TABLE public.derived_memory_invalidations
+    ADD COLUMN IF NOT EXISTS rebuilt_from_memory_id TEXT;
+CREATE INDEX IF NOT EXISTS derived_memory_invalidations_rebuilt_from_memory_id_idx
+    ON public.derived_memory_invalidations (rebuilt_from_memory_id)
+    WHERE rebuilt_from_memory_id IS NOT NULL;
+
 COMMIT;
 
 -- =============================================================================
