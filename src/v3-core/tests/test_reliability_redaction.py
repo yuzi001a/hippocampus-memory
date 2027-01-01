@@ -19,7 +19,9 @@ from v3core.reliability.redaction import (
     PROD_PORT,
     is_production_target,
     path_label,
+    query_fingerprint,
     sanitize_text,
+    sanitize_url,
 )
 
 
@@ -103,6 +105,61 @@ def test_sanitize_text_handles_none():
 def test_sanitize_text_does_not_touch_unrelated_content():
     text = "everything is fine, just a normal log line"
     assert sanitize_text(text) == text
+
+
+def test_sanitize_text_scrubs_json_quoted_secrets():
+    payload = (
+        '{"apiKey": "sk-live-9999", "password": "SuperSecretPassword!", '
+        '"token": "tok_abc123", "secret": "my_client_secret", "ok": "visible"}'
+    )
+    out = sanitize_text(payload, max_len=500)
+    for leaked in ("sk-live-9999", "SuperSecretPassword!", "tok_abc123", "my_client_secret"):
+        assert leaked not in out, f"leaked {leaked!r} in {out!r}"
+    assert '"ok": "visible"' in out
+
+
+def test_sanitize_text_scrubs_partial_dsn_and_preserves_host_port_and_ipv6():
+    partial = "failed connecting to postgresql://admin:SuperSecretPass"
+    out = sanitize_text(partial)
+    assert "SuperSecret" not in out
+    assert "admin" not in out
+    assert "postgresql://***" in out
+
+    # Must preserve ordinary host:port and IPv6 bracketed host:port
+    safe_urls = "embed=http://localhost:8080/v1 ipv6=http://[::1]:11434/api"
+    assert sanitize_text(safe_urls) == safe_urls
+
+
+def test_sanitize_text_scrubs_before_truncation():
+    prefix = "A" * 175
+    text = f"{prefix} postgresql://admin:SuperSecretPassword@db.internal:5432/prod"
+    out = sanitize_text(text, max_len=200)
+    assert len(out) <= 200
+    assert "Super" not in out
+    assert "Secret" not in out
+    assert "admin" not in out
+
+
+def test_sanitize_url_strips_userinfo_query_and_fragment():
+    assert (
+        sanitize_url("https://user:pass@api.example.com:8443/v1/embed?api_key=sk-123&x=1#frag")
+        == "https://api.example.com:8443/v1/embed"
+    )
+    assert (
+        sanitize_url("http://[::1]:8080/v1/embed?token=secret")
+        == "http://[::1]:8080/v1/embed"
+    )
+    assert sanitize_url("postgresql://admin:SuperSecret") == "postgresql://***"
+    assert sanitize_url("") == ""
+    assert sanitize_url(None) == ""
+
+
+def test_query_fingerprint_hides_raw_query():
+    fp = query_fingerprint("My secret SSN is 123-45-6789")
+    assert "123-45-6789" not in fp
+    assert "SSN" not in fp
+    assert fp.startswith("len=28 sha256=")
+    assert len(fp.split("sha256=")[1]) == 8
 
 
 # ── is_production_target — cross-module equivalence ──

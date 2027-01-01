@@ -33,6 +33,14 @@ from urllib.parse import unquote, urlparse
 
 import pytest
 
+from _pg_dsn import (
+    LOOPBACK_HOSTS as LOOPBACK,
+    parse_pg_dsn as _parse_pg_dsn,
+    validate_disposable_pg_dsn,
+)
+
+pytestmark = pytest.mark.pg_schema_upgrade
+
 # Captured at import time: tests/conftest.py replaces psycopg2.connect with a
 # guard for the whole session, so the real symbol must be kept before that.
 try:
@@ -45,38 +53,34 @@ if getattr(_ORIGINAL_CONNECT, "__name__", "") == "_blocked":
     _ORIGINAL_CONNECT = None
 
 DSN_ENV = "SCHEMA_CONTRACT_PG_DSN"
-DSN = os.environ.get(DSN_ENV, "")
+DSN = os.environ.get(DSN_ENV, "").strip()
 
-LOOPBACK = {"127.0.0.1", "::1", "localhost", "localhost.localdomain"}
 PRODUCTION_PORT = 5433
 DB_PREFIX = "hpmig"
 
 
 def _parse(dsn: str) -> dict:
-    u = urlparse(dsn)
+    parsed = _parse_pg_dsn(dsn)
+    port_raw = parsed.get("port", "")
     return {
-        "host": u.hostname or "",
-        "port": u.port or 0,
-        "database": (u.path or "").lstrip("/"),
-        "user": unquote(u.username or ""),
-        "password": unquote(u.password or ""),
+        "host": parsed.get("host", ""),
+        "port": int(port_raw) if str(port_raw).isdigit() else 0,
+        "database": parsed.get("dbname", parsed.get("database", "")),
+        "user": parsed.get("user", ""),
+        "password": parsed.get("password", ""),
     }
 
 
 def _rejection(dsn: str) -> str:
     if not dsn:
         return "not set"
-    parsed = _parse(dsn)
-    if parsed["host"].lower() not in LOOPBACK:
-        return f"host {parsed['host']!r} is not loopback"
-    if parsed["port"] == PRODUCTION_PORT:
-        return "port 5433 is the production PG port"
-    if not parsed["database"].startswith(DB_PREFIX):
-        return (
-            f"database {parsed['database']!r} does not start with "
-            f"{DB_PREFIX!r} — this fixture DROPS the public schema"
-        )
-    return ""
+    ok, reason, _ = validate_disposable_pg_dsn(
+        dsn,
+        env_label=DSN_ENV,
+        forbid_production_db=True,
+        required_db_prefix=DB_PREFIX,
+    )
+    return "" if ok else reason
 
 
 _REJECTION = _rejection(DSN)
@@ -91,7 +95,11 @@ def _real_connect(**kwargs):
         return _c_connect(**kwargs)
     except ImportError:
         from psycopg2._psycopg import _connect as _c_connect  # type: ignore
-        return _c_connect(kwargs)
+        from psycopg2.extensions import make_dsn
+        dsn_kwargs = dict(kwargs)
+        if "database" in dsn_kwargs and "dbname" not in dsn_kwargs:
+            dsn_kwargs["dbname"] = dsn_kwargs.pop("database")
+        return _c_connect(make_dsn(**dsn_kwargs))
 
 
 @pytest.fixture()

@@ -11,47 +11,14 @@ from pathlib import Path
 
 import pytest
 
-_TEST_DSN = os.environ.get("HIPPOCAMPUS_TOPIC_V2_TEST_DSN", "").strip()
-if not _TEST_DSN:
-    pytest.skip(
-        "HIPPOCAMPUS_TOPIC_V2_TEST_DSN not set — opt-in isolated-PG rebuild/archive invalidation tests skipped",
-        allow_module_level=True,
-    )
+from _pg_dsn import require_pg_test_dsn
 
+pytestmark = pytest.mark.pg_integration
 
-def _parse_dsn(dsn: str) -> dict[str, str]:
-    try:
-        from psycopg2.extensions import parse_dsn as _pg_parse_dsn
-
-        parsed = _pg_parse_dsn(dsn)
-        if isinstance(parsed, dict):
-            return {str(k): str(v) for k, v in parsed.items() if v is not None}
-    except Exception:
-        pass
-    out: dict[str, str] = {}
-    for tok in dsn.split():
-        if "=" in tok:
-            k, _, v = tok.partition("=")
-            out[k.strip()] = v.strip()
-    return out
-
-
-_DSN_PARTS = _parse_dsn(_TEST_DSN)
-_DSN_PORT = _DSN_PARTS.get("port", "")
-_DSN_HOST = _DSN_PARTS.get("host", "")
-_DSN_DB = _DSN_PARTS.get("dbname", _DSN_PARTS.get("database", ""))
-_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "localhost.localdomain"}
-
-if _DSN_PORT == "5433" or _DSN_DB == "v3embeddings":
-    pytest.skip(
-        "HIPPOCAMPUS_TOPIC_V2_TEST_DSN targets production (port 5433 / v3embeddings); refusing to run.",
-        allow_module_level=True,
-    )
-if _DSN_HOST and _DSN_HOST.lower() not in _LOOPBACK_HOSTS:
-    pytest.skip(
-        f"HIPPOCAMPUS_TOPIC_V2_TEST_DSN host={_DSN_HOST!r} is not loopback; refusing to run.",
-        allow_module_level=True,
-    )
+_TEST_DSN, _DSN_PARTS = require_pg_test_dsn(
+    "HIPPOCAMPUS_TOPIC_V2_TEST_DSN",
+    skip_context="opt-in isolated-PG rebuild/archive invalidation tests",
+)
 
 REPO_SRC = Path(__file__).resolve().parents[1] / "src"
 if str(REPO_SRC) not in sys.path:

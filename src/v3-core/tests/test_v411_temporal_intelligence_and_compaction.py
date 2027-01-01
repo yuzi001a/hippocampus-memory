@@ -126,7 +126,8 @@ def test_prefetch_self_check_reports_sampled_probe_and_lease_ok(monkeypatch):
     assert seen_queries == ["Hippocampus"]
     assert out["working"] is True
     assert out["hit_count"] == 1
-    assert out["probe_query"] == "Hippocampus"
+    assert out["probe_query"] == "<redacted>"
+    assert "Hippocampus" not in json.dumps(out, ensure_ascii=False)
     assert out["probe_source"] == "topics"
     assert out["lease_probe_ok"] is True
     assert "lease_probe" not in out

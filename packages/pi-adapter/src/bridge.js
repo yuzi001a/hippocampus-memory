@@ -77,12 +77,19 @@ export class BridgeClient {
   }
 
   async #request(path, body) {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method: body === undefined ? "GET" : "POST",
-      headers: { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    let response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch {
+      const err = new Error("transport-error");
+      err.transportError = true;
+      throw err;
+    }
     const payload = await response.json().catch(() => null);
     if (!payload || typeof payload !== "object") throw new Error("malformed-response");
     return { status: response.status, payload };
@@ -115,8 +122,10 @@ export class BridgeClient {
         if (typeof payload.error === "string" && payload.error.trim()) out.error = payload.error.trim().slice(0, 120);
       }
       return out;
-    } catch {
-      return { ok: false, status: "failed" };
+    } catch (err) {
+      return err?.transportError
+        ? { ok: false, status: "failed", transportError: true }
+        : { ok: false, status: "failed" };
     }
   }
 
@@ -134,8 +143,10 @@ export class BridgeClient {
       if (Array.isArray(payload.references)) out.references = payload.references;
       if (payload.diagnostics && typeof payload.diagnostics === "object") out.diagnostics = payload.diagnostics;
       return out;
-    } catch {
-      return { ok: false, block: "" };
+    } catch (err) {
+      return err?.transportError
+        ? { ok: false, block: "", transportError: true }
+        : { ok: false, block: "" };
     }
   }
 
@@ -171,14 +182,17 @@ export class BridgeClient {
 // Lazily launched, bounded readiness, released only when this object owns it.
 export class OwnedBackend {
   constructor({ pythonExecutable, coreConfig, profile, spawnImpl = nodeSpawn,
-    env = process.env, readyTimeoutMs = READY_TIMEOUT_MS, closeTimeoutMs = CLOSE_TIMEOUT_MS } = {}) {
+    env = process.env, readyTimeoutMs = READY_TIMEOUT_MS, closeTimeoutMs = CLOSE_TIMEOUT_MS,
+    killGraceMs = undefined } = {}) {
     this.spec = { pythonExecutable, coreConfig, profile };
     this.spawnImpl = spawnImpl;
     this.env = env;
     this.readyTimeoutMs = readyTimeoutMs;
     this.closeTimeoutMs = closeTimeoutMs;
+    this.killGraceMs = killGraceMs;
     this.child = null;
     this.closePromise = null;
+    this.exited = false;
   }
 
   async start() {
@@ -273,21 +287,32 @@ export class OwnedBackend {
     if (child.exitCode !== null || child._exited) return Promise.resolve(true);
     return new Promise((resolve) => {
       let settled = false;
+      let graceTimer = null;
+      let killTimer = null;
       const finish = (value) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (graceTimer) clearTimeout(graceTimer);
+        if (killTimer) clearTimeout(killTimer);
         child.off("exit", onExit);
         child.off("error", onError);
         resolve(value);
       };
       const onExit = () => finish(true);
       const onError = () => finish(true);     // spawn/handle errors mean it is gone
-      const timer = setTimeout(() => finish(false), this.closeTimeoutMs);
+      const graceMs = Number.isInteger(this.killGraceMs) && this.killGraceMs > 0 && this.killGraceMs < this.closeTimeoutMs
+        ? this.killGraceMs
+        : Math.max(1, Math.floor(this.closeTimeoutMs * 0.6));
+      const killWaitMs = Math.max(1, this.closeTimeoutMs - graceMs);
+      graceTimer = setTimeout(() => {
+        if (settled) return;
+        try { if (child.exitCode === null) child.kill("SIGKILL"); } catch { /* already gone */ }
+        killTimer = setTimeout(() => finish(false), killWaitMs);
+      }, graceMs);
       child.on("exit", onExit);
       child.on("error", onError);
       try { child.stdin?.end?.(); } catch { /* already gone */ }
-      try { if (child.exitCode === null && !child.killed) child.kill(); } catch { /* already gone */ }
+      try { if (child.exitCode === null && !child.killed) child.kill("SIGTERM"); } catch { /* already gone */ }
     });
   }
 }

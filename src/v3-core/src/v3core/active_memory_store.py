@@ -1448,9 +1448,12 @@ class ActiveMemoryWriter:
                 pg, memory_id=memory_id, provenance=source_provenance,
             )
         except Exception as exc:  # noqa: BLE001 - derived fault, archive stays
+            from .reliability.redaction import sanitize_text
+
+            safe_exc = sanitize_text(repr(exc), max_len=200)
             logger.warning(
-                "M03 archive derived propagation failed for %s (archive stays durable): %r",
-                memory_id, exc,
+                "M03 archive derived propagation failed for %s (archive stays durable): %s",
+                memory_id, safe_exc,
             )
             return _di.DERIVED_PROPAGATION_PENDING, {
                 "status": _di.PROPAGATION_FAILED,
@@ -1458,7 +1461,7 @@ class ActiveMemoryWriter:
                 "correction_id": _di.archive_correction_id(memory_id),
                 "source_memory_id": memory_id,
                 "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
-                "error": f"archive derived propagation raised: {exc!r}",
+                "error": f"archive derived propagation raised: {safe_exc}",
             }
         if not isinstance(receipt, dict):
             return _di.DERIVED_PROPAGATION_PENDING, {

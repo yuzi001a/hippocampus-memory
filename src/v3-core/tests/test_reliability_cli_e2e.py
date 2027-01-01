@@ -35,78 +35,66 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
+
+from _pg_dsn import require_pg_test_dsn
+
+pytestmark = pytest.mark.pg_integration
 
 
 # ─────────────────────────────────────────────────────────────────────
 # Gate — same pattern as the PG-integration suite.
 # ─────────────────────────────────────────────────────────────────────
 
-_TEST_DSN = os.environ.get("HIPPOCAMPUS_RELIABILITY_TEST_DSN")
-if not _TEST_DSN:
-    pytest.skip(
-        "HIPPOCAMPUS_RELIABILITY_TEST_DSN not set — opt-in disposable-PG "
-        "CLI e2e test is skipped in CI",
-        allow_module_level=True,
-    )
-
-# Safety refusal — same rules as the integration test.  We do the
-# check here so a misconfigured CI cannot accidentally run against
-# production through this path either.
-def _parse_dsn_safely(dsn: str) -> dict[str, str]:
-    try:
-        from psycopg2.extensions import parse_dsn as _psycopg_parse_dsn
-        parsed = _psycopg_parse_dsn(dsn)
-        if isinstance(parsed, dict):
-            return {str(k): str(v) for k, v in parsed.items() if v is not None}
-    except Exception:
-        pass
-    out: dict[str, str] = {}
-    for token in dsn.split():
-        if "=" not in token:
-            continue
-        k, _, v = token.partition("=")
-        out[k.strip()] = v.strip()
-    return out
-
-
-_PARSED = _parse_dsn_safely(_TEST_DSN)
-_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "localhost.localdomain"}
-if _PARSED.get("port") == "5433":
-    pytest.skip(
-        "HIPPOCAMPUS_RELIABILITY_TEST_DSN targets port 5433 (production). "
-        "Refusing to run.",
-        allow_module_level=True,
-    )
-if _PARSED.get("host", "").lower() not in _LOOPBACK_HOSTS:
-    pytest.skip(
-        f"HIPPOCAMPUS_RELIABILITY_TEST_DSN host={_PARSED.get('host')!r} "
-        f"is not loopback. Refusing to run.",
-        allow_module_level=True,
-    )
+_TEST_DSN, _PARSED = require_pg_test_dsn(
+    "HIPPOCAMPUS_RELIABILITY_TEST_DSN",
+    skip_context="opt-in disposable-PG CLI e2e test",
+)
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Resolve the CLI executable and lab config path.  Both must exist
-# before the test runs.
+# Resolve the CLI executable and config path.  Prefer the Windows lab
+# artifacts when present; otherwise run via the current Python interpreter
+# and a generated temp config pointing at the validated disposable DSN.
 # ─────────────────────────────────────────────────────────────────────
 
 REPO_ROOT = Path(__file__).resolve().parents[3]  # tests -> v3-core -> src -> repo
 CLI_EXE = REPO_ROOT / ".venv" / "Scripts" / "hippocampus.exe"
 LAB_CONFIG = Path(r"C:/Users/servi/.v3-core-lab/profiles/default/config.yaml")
 
-if not CLI_EXE.exists():
-    pytest.skip(
-        f"hippocampus CLI not found at {CLI_EXE} — cannot run e2e",
-        allow_module_level=True,
-    )
-if not LAB_CONFIG.exists():
-    pytest.skip(
-        f"lab config not found at {LAB_CONFIG} — cannot run e2e",
-        allow_module_level=True,
-    )
+_CLI_CMD = [str(CLI_EXE)] if CLI_EXE.exists() else [sys.executable, "-m", "v3core.distribution_cli"]
+
+_TEMP_CONFIG_DIR: tempfile.TemporaryDirectory[str] | None = None
+
+
+def _effective_config_path() -> Path:
+    global _TEMP_CONFIG_DIR
+    if LAB_CONFIG.exists():
+        return LAB_CONFIG
+    if _TEMP_CONFIG_DIR is None:
+        _TEMP_CONFIG_DIR = tempfile.TemporaryDirectory(prefix="v3-rel-cli-e2e-")
+        base = Path(_TEMP_CONFIG_DIR.name)
+        cfg_path = base / "config.yaml"
+        host = _PARSED.get("host", "127.0.0.1")
+        port = int(_PARSED.get("port") or 5432)
+        dbname = _PARSED.get("dbname", _PARSED.get("database", ""))
+        user = _PARSED.get("user", "postgres")
+        password = _PARSED.get("password", "")
+        cfg_path.write_text(
+            f"basePath: {str(base).replace(chr(92), '/')}\n"
+            "storage:\n"
+            "  pg:\n"
+            f"    host: {host}\n"
+            f"    port: {port}\n"
+            f"    database: {dbname}\n"
+            f"    user: {user}\n"
+            f"    password: {password}\n",
+            encoding="utf-8",
+        )
+    return Path(_TEMP_CONFIG_DIR.name) / "config.yaml"
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -114,18 +102,24 @@ if not LAB_CONFIG.exists():
 # ─────────────────────────────────────────────────────────────────────
 
 def _run_cli(*args: str, timeout: float = 30.0):
-    """Run the hippocampus CLI with the lab config wired through env.
+    """Run the hippocampus CLI with the lab/CI config wired through env.
 
     Returns ``(returncode, stdout, stderr)``.  ``--allow-production-read``
     is always passed because the CLI uses it to opt into PG reads; the
-    lab PG is non-production so this is exactly what the contract asks
+    lab/CI PG is non-production so this is exactly what the contract asks
     for.
     """
     env = os.environ.copy()
-    env["V3CORE_CONFIG"] = str(LAB_CONFIG)
+    # Clear empty ambient PG overrides from CI so the config file is authoritative.
+    for var in ("V3CORE_PG_HOST", "V3CORE_PG_PORT", "V3CORE_PG_DB", "V3CORE_PG_USER", "V3CORE_PG_PASSWORD"):
+        if not env.get(var):
+            env.pop(var, None)
+    if _PARSED.get("password"):
+        env["V3CORE_PG_PASSWORD"] = _PARSED["password"]
+    env["V3CORE_CONFIG"] = str(_effective_config_path())
     # Pass the DSN through too — some build paths read it directly.
     env["HIPPOCAMPUS_RELIABILITY_TEST_DSN"] = _TEST_DSN
-    full = [str(CLI_EXE), *args, "--allow-production-read"]
+    full = [*_CLI_CMD, *args, "--allow-production-read"]
     proc = subprocess.run(
         full,
         capture_output=True,
@@ -250,9 +244,13 @@ def test_cli_repair_apply_refused():
 #    placeholder string from the config.
 # ─────────────────────────────────────────────────────────────────────
 
-_FORBIDDEN_TOKENS = (
-    "lab-local-only",
-    "lab-placeholder-not-a-secret",
+_FORBIDDEN_TOKENS = tuple(
+    tok for tok in (
+        "lab-local-only",
+        "lab-placeholder-not-a-secret",
+        _PARSED.get("password", ""),
+    )
+    if tok
 )
 
 

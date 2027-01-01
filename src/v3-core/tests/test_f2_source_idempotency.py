@@ -22,6 +22,12 @@ from pathlib import Path
 
 import pytest
 
+from _pg_dsn import (
+    LOOPBACK_HOSTS as _F2_LOOPBACK,
+    parse_pg_dsn as _parse_pg_dsn_shared,
+    resolve_pg_test_dsn,
+)
+
 # Repo root is derived from __file__, never hardcoded: this file lives at
 # <repo>/src/v3-core/tests/, so parents[3] is <repo>. A hardcoded absolute
 # path made the matrix unrunnable on any other clone/CI checkout.
@@ -29,7 +35,17 @@ REPO = Path(__file__).resolve().parents[3]
 PKG_SCHEMA = REPO / "src" / "v3-core" / "src" / "v3core" / "schema"
 ROOT_SCHEMA = REPO / "src" / "v3-core" / "schema"
 
-F2_PG_DSN = os.environ.get("F2_PG_DSN", "")
+# Database-name whitelist. These real-PG tests issue DELETE against
+# conversation_stream, so a mistyped F2_PG_DSN must refuse to run rather
+# than clean rows out of some unrelated local database. Only disposable
+# F2 experiment databases are admissible; the production database
+# (v3embeddings) and any hand-named dev DB are rejected outright.
+_F2_ALLOWED_DATABASES = frozenset({"f2src", "f2e2e"})
+
+F2_PG_DSN, _F2_DSN_SOURCE, _F2_DSN_REJECTION, _F2_PARSED_RAW = resolve_pg_test_dsn(
+    "F2_PG_DSN",
+    allowed_databases=_F2_ALLOWED_DATABASES,
+)
 
 IDENTITY_INDEX = "conversation_stream_host_session_event_uniq"
 
@@ -192,38 +208,19 @@ def test_f2_insert_without_identity_keeps_legacy_shape(monkeypatch):
 # test_recall_v2_pg_integration.py. Without F2_PG_DSN they skip; the same
 # matrix additionally runs over real HTTP in scripts/f2_source_idempotency_e2e.py.
 def _parse_f2_dsn(dsn: str) -> dict:
-    from urllib.parse import urlparse, unquote
-    u = urlparse(dsn)
-    return {"host": u.hostname or "", "port": u.port or 0,
-            "database": u.path.lstrip("/"), "user": unquote(u.username or ""),
-            "password": unquote(u.password or "")}
+    parsed = _parse_pg_dsn_shared(dsn)
+    port_raw = parsed.get("port", "")
+    return {
+        "host": parsed.get("host", ""),
+        "port": int(port_raw) if str(port_raw).isdigit() else 0,
+        "database": parsed.get("dbname", parsed.get("database", "")),
+        "user": parsed.get("user", ""),
+        "password": parsed.get("password", ""),
+    }
 
 
 _F2_DSN = _parse_f2_dsn(F2_PG_DSN) if F2_PG_DSN else {}
-_F2_LOOPBACK = {"127.0.0.1", "::1", "localhost", "localhost.localdomain"}
-# Database-name whitelist. These four real-PG tests issue DELETE against
-# conversation_stream, so a mistyped F2_PG_DSN must refuse to run rather
-# than clean rows out of some unrelated local database. Only disposable
-# F2 experiment databases are admissible; the production database
-# (v3embeddings) and any hand-named dev DB are rejected outright.
-_F2_ALLOWED_DATABASES = frozenset({"f2src", "f2e2e"})
-_F2_DSN_REJECTION = ""
-_F2_DSN_OK = False
-if F2_PG_DSN:
-    _host = _F2_DSN.get("host", "").lower()
-    _port = _F2_DSN.get("port")
-    _db = _F2_DSN.get("database", "")
-    if _host not in _F2_LOOPBACK:
-        _F2_DSN_REJECTION = f"host {_host!r} is not loopback"
-    elif _port == 5433:
-        _F2_DSN_REJECTION = "port 5433 is the production PG port — refused"
-    elif _db not in _F2_ALLOWED_DATABASES:
-        _F2_DSN_REJECTION = (
-            f"database {_db!r} is not an allowed F2 experiment database "
-            f"{sorted(_F2_ALLOWED_DATABASES)} — refused (these tests DELETE)"
-        )
-    else:
-        _F2_DSN_OK = True
+_F2_DSN_OK = bool(F2_PG_DSN) and not _F2_DSN_REJECTION
 
 
 def _real_connect_factory():
@@ -327,6 +324,7 @@ def test_f2_repo_root_is_derived_from_test_file():
     assert REPO.name and (REPO / "src" / "v3-core" / "tests").is_dir()
 
 
+@pytest.mark.pg_integration
 @needs_f2_pg
 def test_f2_realpg_retry_same_identity_is_one_row(f2_real_pg):
     from v3core.pg_store import PgEmbedStore
@@ -347,6 +345,7 @@ def test_f2_realpg_retry_same_identity_is_one_row(f2_real_pg):
         c.close()
 
 
+@pytest.mark.pg_integration
 @needs_f2_pg
 def test_f2_realpg_two_hosts_same_ids_make_two_rows(f2_real_pg):
     from v3core.pg_store import PgEmbedStore
@@ -367,6 +366,7 @@ def test_f2_realpg_two_hosts_same_ids_make_two_rows(f2_real_pg):
         c.close()
 
 
+@pytest.mark.pg_integration
 @needs_f2_pg
 def test_f2_realpg_concurrent_same_identity_is_one_row(f2_real_pg):
     import threading
@@ -401,6 +401,7 @@ def test_f2_realpg_concurrent_same_identity_is_one_row(f2_real_pg):
         c.close()
 
 
+@pytest.mark.pg_integration
 @needs_f2_pg
 def test_f2_realpg_legacy_null_rows_preserved(f2_real_pg):
     _cfg, d = f2_real_pg
@@ -721,6 +722,7 @@ def test_f2_fresh_identity_insert_returns_true_without_fallback(monkeypatch):
     assert len(cur.statements) == 1
 
 
+@pytest.mark.pg_integration
 @needs_f2_pg
 def test_f2_realpg_old_schema_preserves_source_row(f2_real_pg):
     """Real PG, real pre-F2 table: the source row must still land.

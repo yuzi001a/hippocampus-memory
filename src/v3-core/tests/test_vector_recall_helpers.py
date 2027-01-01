@@ -139,6 +139,7 @@ def test_empty_ann_retries_in_owned_transaction_and_warns_with_context(caplog):
         "BEGIN",
         sql,
         "SET LOCAL enable_indexscan = off",
+        "SET LOCAL enable_seqscan = on",
         sql,
         "SELECT EXISTS (SELECT 1 FROM yin_paragraphs)",
         "COMMIT",

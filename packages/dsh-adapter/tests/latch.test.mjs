@@ -216,3 +216,23 @@ test("a latch that failed still consumes its turn: no retry storm inside one tur
   assert.equal(client.calls.length, 1);
   assert.equal(warnings.length, 1);
 });
+
+test("RecallLatch.latched enforces FIFO size cap while preserving recent turn deduplication", async () => {
+  const latch = new RecallLatch({ maxLatched: 3 });
+  const client = fakeClient();
+
+  for (const turn of [1, 2, 3, 4, 5]) {
+    const msg = await latch.recallFor({
+      sessionId: "sess-fifo", turn, messages: claimed(`q-${turn}`), client, memoryBudgetChars: 8000,
+    });
+    assert.ok(msg);
+  }
+  assert.equal(latch.latched.size, 3, "latched set stays bounded by maxLatched");
+
+  // Recent turn 5 is still latched (deduplicated).
+  const dup = await latch.recallFor({
+    sessionId: "sess-fifo", turn: 5, messages: claimed("q-5"), client, memoryBudgetChars: 8000,
+  });
+  assert.equal(dup, undefined);
+  assert.equal(client.calls.length, 5);
+});

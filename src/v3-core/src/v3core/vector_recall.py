@@ -402,6 +402,7 @@ def query_with_exact_fallback(
         used_fallback = not rows
         if used_fallback:
             cur.execute("SET LOCAL enable_indexscan = off")
+            cur.execute("SET LOCAL enable_seqscan = on")
             cur.execute(sql, params)
             rows = cur.fetchall()
             cur.execute(f"SELECT EXISTS (SELECT 1 FROM {table})")
