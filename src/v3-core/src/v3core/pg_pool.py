@@ -26,6 +26,7 @@ close / context manager, 无任何 GC 参与。
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -44,10 +45,16 @@ logger = logging.getLogger(__name__)
 # intentionally non-blocking must opt into ``timeout=None`` explicitly.
 DEFAULT_LEASE_TIMEOUT = 5.0
 DEFAULT_MAX_IDLE_AGE = 300.0
+# Coalesce redundant SET statement_timeout round-trips when the remaining
+# deadline budget has drifted by at most this many milliseconds since the
+# last server-side timeout update (clamped to half the remaining budget for
+# tight deadlines).
+DEFAULT_STATEMENT_TIMEOUT_COALESCE_MS = 100
 
 __all__ = [
     "DEFAULT_LEASE_TIMEOUT",
     "DEFAULT_MAX_IDLE_AGE",
+    "DEFAULT_STATEMENT_TIMEOUT_COALESCE_MS",
     "PgPool",
     "PgLease",
     "PoolTimeout",
@@ -258,8 +265,30 @@ def _rollback_quietly(conn: Any) -> None:
         logger.debug("pg_pool: rollback failed after statement timeout", exc_info=True)
 
 
+# Single-statement lightweight transaction-control SQL that does not require a
+# separate SET statement_timeout round-trip when a valid server timeout is
+# already active on the lease.  Multi-statement strings containing another
+# command after a semicolon are intentionally excluded.
+_LIGHTWEIGHT_TXN_CONTROL_RE = re.compile(
+    r"^\s*(?:"
+    r"BEGIN(?:\s+(?:WORK|TRANSACTION|READ\s+ONLY|READ\s+WRITE|ISOLATION\s+LEVEL\b[^;]*))?|"
+    r"COMMIT(?:\s+(?:WORK|TRANSACTION))?|"
+    r"ROLLBACK(?:\s+(?:WORK|TRANSACTION|TO(?:\s+SAVEPOINT)?\s+\w+))?|"
+    r"SET\s+LOCAL\s+[^;]+"
+    r")\s*;?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_lightweight_txn_control_sql(operation: Any) -> bool:
+    """Return True for single-statement BEGIN / COMMIT / ROLLBACK / SET LOCAL."""
+    if not isinstance(operation, str):
+        return False
+    return _LIGHTWEIGHT_TXN_CONTROL_RE.match(operation) is not None
+
+
 class _DeadlineCursor:
-    """Cursor facade that refreshes the absolute deadline before each SQL."""
+    """Cursor facade that enforces the absolute deadline before each SQL."""
 
     __slots__ = ("_lease", "_cursor")
 
@@ -267,11 +296,16 @@ class _DeadlineCursor:
         self._lease = lease
         self._cursor = cursor
 
-    def _before_sql(self) -> None:
+    def _before_sql(self, operation: Any = None) -> None:
         deadline = self._lease._deadline
         if deadline is None:
             return
         deadline.check(context="SQL")
+        if (
+            _is_lightweight_txn_control_sql(operation)
+            and self._lease._has_active_statement_timeout()
+        ):
+            return
         self._lease.refresh_statement_timeout()
 
     def _after_error(self, exc: BaseException) -> None:
@@ -287,7 +321,7 @@ class _DeadlineCursor:
             ) from exc
 
     def execute(self, operation: Any, params: Any = None) -> Any:
-        self._before_sql()
+        self._before_sql(operation)
         try:
             if params is None:
                 return self._cursor.execute(operation)
@@ -299,7 +333,7 @@ class _DeadlineCursor:
             raise
 
     def executemany(self, operation: Any, seq_of_params: Any) -> Any:
-        self._before_sql()
+        self._before_sql(operation)
         try:
             return self._cursor.executemany(operation, seq_of_params)
         except PrefetchDeadlineExceeded:
@@ -458,6 +492,7 @@ class PgLease:
         "_closed",
         "_deadline",
         "_statement_timeout_ms",
+        "_statement_timeout_applied_at",
         "_deadline_connection",
     )
 
@@ -473,10 +508,29 @@ class PgLease:
         self._closed = False
         self._deadline = deadline
         # Initial application is the pool's job (so failure can
-        # fail-closed before delivery). Lease stores the value for
-        # refresh on demand.
+        # fail-closed before delivery). Lease stores the value and
+        # application timestamp so subsequent refreshes can coalesce
+        # redundant SET statement_timeout round-trips.
         self._statement_timeout_ms: Optional[int] = _compute_statement_timeout_ms(deadline)
+        self._statement_timeout_applied_at: Optional[float] = None
         self._deadline_connection = _DeadlineConnection(self) if deadline is not None else None
+
+    def _mark_statement_timeout_applied(
+        self,
+        timeout_ms: int,
+        applied_at: Optional[float] = None,
+    ) -> None:
+        self._statement_timeout_ms = int(timeout_ms)
+        self._statement_timeout_applied_at = (
+            time.monotonic() if applied_at is None else float(applied_at)
+        )
+
+    def _has_active_statement_timeout(self) -> bool:
+        return (
+            self._statement_timeout_applied_at is not None
+            and self._statement_timeout_ms is not None
+            and self._statement_timeout_ms > 0
+        )
 
     @property
     def connection(self) -> Any:
@@ -495,6 +549,13 @@ class PgLease:
         """
         return self._statement_timeout_ms
 
+    @property
+    def statement_timeout_applied_at(self) -> Optional[float]:
+        """Monotonic timestamp when ``statement_timeout_ms`` was last applied
+        to the underlying connection, or None if not yet applied.
+        """
+        return self._statement_timeout_applied_at
+
     def set_statement_timeout(self, milliseconds: int) -> None:
         """Apply one validated session-level statement timeout to this lease."""
         if self._deadline is not None:
@@ -502,30 +563,33 @@ class PgLease:
         timeout_ms = int(milliseconds)
         if timeout_ms <= 0:
             raise ValueError("statement_timeout must be a positive integer")
+        applied_at = time.monotonic()
         _apply_statement_timeout(self._connection, timeout_ms)
-        self._statement_timeout_ms = timeout_ms
+        self._mark_statement_timeout_applied(timeout_ms, applied_at)
 
-    def refresh_statement_timeout(self) -> Optional[int]:
+    def refresh_statement_timeout(self, *, force: bool = False) -> Optional[int]:
         """Recompute and re-apply ``SET statement_timeout`` based on the
-        lease's remaining deadline budget.
+        lease's remaining deadline budget, coalescing redundant updates when
+        remaining budget drift stays within ``DEFAULT_STATEMENT_TIMEOUT_COALESCE_MS``.
 
-        Returns the new ms value (or None when no deadline is bound).
-        Cheap to call: a single short ``SET statement_timeout`` round
-        trip on the pinned connection.
-
-        Call this BEFORE each new SQL step that may take significant
-        wall-clock time (especially anything between blocking reads,
-        not just the first SQL on the lease).
+        Returns the active server timeout in ms (or None when no deadline is bound).
+        Client-side deadline checks always run even when the server refresh is skipped.
         """
         if self._deadline is None:
             return None
-        # This is an absolute deadline: never retain the timeout calculated
-        # when the lease was acquired.  Recompute and apply before every SQL.
         self._deadline.check(context="statement_timeout refresh")
         ms = _compute_statement_timeout_ms(self._deadline)
         if ms is None:
             self._deadline.check(context="statement_timeout refresh")
             return None
+        if not force and self._has_active_statement_timeout():
+            assert self._statement_timeout_ms is not None
+            assert self._statement_timeout_applied_at is not None
+            threshold_ms = min(DEFAULT_STATEMENT_TIMEOUT_COALESCE_MS, max(1, ms // 2))
+            drift_ms = self._statement_timeout_ms - ms
+            elapsed_ms = (time.monotonic() - self._statement_timeout_applied_at) * 1000.0
+            if 0 <= drift_ms <= threshold_ms and elapsed_ms <= threshold_ms:
+                return self._statement_timeout_ms
         try:
             self.set_statement_timeout(ms)
         except PrefetchDeadlineExceeded:
@@ -816,7 +880,9 @@ class PgPool:
                 if ms is not None:
                     try:
                         deadline.check(context="lease statement_timeout")
+                        applied_at = time.monotonic()
                         _apply_statement_timeout(conn, ms, **({'foreground': True} if deadline.foreground else {}))
+                        lease._mark_statement_timeout_applied(ms, applied_at)
                     except BaseException as exc:
                         self._discard_unready_lease(lease)
                         if deadline is not None and (
@@ -916,7 +982,9 @@ class PgPool:
             if ms is not None:
                 try:
                     deadline.check(context="lease statement_timeout")
+                    applied_at = time.monotonic()
                     _apply_statement_timeout(conn, ms, **({'foreground': True} if deadline.foreground else {}))
+                    lease._mark_statement_timeout_applied(ms, applied_at)
                 except BaseException as exc:
                     self._discard_unready_lease(lease)
                     if deadline is not None and (

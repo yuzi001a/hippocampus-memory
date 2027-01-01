@@ -205,6 +205,96 @@ def test_handle_v3_search_scoped_skips_unscoped_topic_recall(monkeypatch):
     assert called_unscoped == ["hello"]
 
 
+def test_handle_v3_get_search_forwards_scope_and_preserves_unscoped(monkeypatch):
+    import v3core.tools.search as search_mod
+    import v3core.topic_recall as tr_mod
+
+    forwarded_args: list[dict] = []
+    real_handle_v3_search = search_mod.handle_v3_search
+
+    def _spy_handle_v3_search(args: dict, **kw) -> str:
+        forwarded_args.append(dict(args))
+        return real_handle_v3_search(args, **kw)
+
+    monkeypatch.setattr(search_mod, "handle_v3_search", _spy_handle_v3_search)
+    monkeypatch.setattr(
+        tr_mod,
+        "TopicRecall",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("unscoped TopicRecall called")),
+    )
+
+    seen_calls: list[tuple] = []
+
+    class _ScopedCore:
+        def search_cards(self, query, category=None, limit=10, *, read_context=None):
+            seen_calls.append((query, category, limit, read_context))
+            return [{"source_id": "mem_scoped", "title": "Scoped"}]
+
+    cfg_scoped = from_legacy_dict({"body": {"project_id": "proj-a", "agent_id": "ag-1"}})
+    res_scoped = json.loads(handle_v3_get(
+        {
+            "target": "search",
+            "query": "hello",
+            "category": "decision",
+            "limit": 4,
+            "project_id": "proj-a",
+            "agent_id": "ag-1",
+            "session_id": "sess-99",
+            "include_scopes": ["project", "session"],
+        },
+        effective_config=cfg_scoped,
+        core=_ScopedCore(),
+    ))
+    assert res_scoped["success"] is True
+    assert res_scoped["source"] == "scoped_recall"
+    assert res_scoped["scope_bound"] is True
+    assert forwarded_args[-1] == {
+        "query": "hello",
+        "category": "decision",
+        "limit": 4,
+        "project_id": "proj-a",
+        "agent_id": "ag-1",
+        "session_id": "sess-99",
+        "include_scopes": ["project", "session"],
+    }
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0] == "hello"
+    assert seen_calls[0][1] == "decision"
+    assert seen_calls[0][2] == 4
+    assert seen_calls[0][3].project_id == "proj-a"
+    assert seen_calls[0][3].agent_id == "ag-1"
+    assert seen_calls[0][3].session_id == "sess-99"
+
+    # Unscoped call without scope keys must not inject None scope keys and
+    # must reach the exact same TopicRecall path as direct handle_v3_search.
+    called_unscoped: list[str] = []
+    monkeypatch.setattr(
+        tr_mod,
+        "TopicRecall",
+        lambda *a, **k: SimpleNamespace(
+            match=lambda q, top_k=10: called_unscoped.append(q)
+            or [(0.9, {"id": "t1", "title": "T1", "summary": "S", "body": "B"})]
+        ),
+    )
+    unscoped_cfg = from_legacy_dict(
+        {"storage": {"embed": {"endpoint": "http://127.0.0.1:9999/v1/embeddings", "model": "bge-m3"}}}
+    )
+    res_get_u = json.loads(handle_v3_get(
+        {"target": "search", "query": "hello"},
+        effective_config=unscoped_cfg,
+    ))
+    res_direct_u = json.loads(real_handle_v3_search(
+        {"query": "hello"},
+        effective_config=unscoped_cfg,
+    ))
+    assert forwarded_args[-1] == {"query": "hello", "category": None, "limit": 10}
+    for scope_key in ("project_id", "agent_id", "session_id", "include_scopes"):
+        assert scope_key not in forwarded_args[-1]
+    assert res_get_u == res_direct_u
+    assert res_get_u["success"] is True and res_get_u["source"] == "v2_topic"
+    assert called_unscoped == ["hello", "hello"]
+
+
 def test_v3_get_handoff_target_and_scope_refusal():
     assert "handoff" in V3_GET_SCHEMA["parameters"]["properties"]["target"]["enum"]
     assert V3_GET_SCHEMA["parameters"]["required"] == ["target"]

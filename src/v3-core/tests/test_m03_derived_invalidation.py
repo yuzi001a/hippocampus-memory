@@ -184,9 +184,21 @@ class _FakeCursor:
         conn, p = self._conn, self.params
         s = _norm(self.sql)
         if op == "read_memory":
-            row = conn.memories.get(p[0])
-            if row is not None:
-                self._one = tuple(row.get(c) for c in MEMORY_COLS)
+            if "WHERE STATUS = 'ARCHIVED'" in s:
+                archived = [
+                    r for r in conn.memories.values()
+                    if r.get("status") == "archived"
+                ]
+                archived.sort(
+                    key=lambda r: (str(r.get("updated_at") or ""), str(r.get("memory_id") or "")),
+                    reverse=True,
+                )
+                self._many = [(r["memory_id"],) for r in archived]
+                self._one = self._many[0] if self._many else None
+            else:
+                row = conn.memories.get(p[0])
+                if row is not None:
+                    self._one = tuple(row.get(c) for c in MEMORY_COLS)
         elif op == "read_edge":
             row = None
             if "WHERE CORRECTION_ID = %S" in s:
@@ -289,13 +301,26 @@ class _FakeCursor:
             elif "DERIVED_KIND = %S" in s:
                 rows = [r for r in rows if r["derived_kind"] == p[0]]
             if "REPLACEMENT_DERIVED_ID IS NOT NULL" in s:
+                if "REBUILT_FROM_MEMORY_ID" in s and conn.missing_rebuilt_from_column:
+                    err = RuntimeError('column "rebuilt_from_memory_id" does not exist')
+                    err.pgcode = "42703"  # type: ignore[attr-defined]
+                    raise err
                 rows = [r for r in rows if r.get("replacement_derived_id") is not None]
                 if "DERIVED_ID = %S" in s:
                     rows = [r for r in rows if r["derived_id"] == p[1]]
-                if "REPLACEMENT_MEMORY_ID = %S" in s:
-                    rows = [r for r in rows if r.get("replacement_memory_id") == p[1]]
-                if "CORRECTION_ID <> %S" in s:
-                    rows = [r for r in rows if r["correction_id"] != p[2]]
+                if "REPLACEMENT_MEMORY_ID = %S OR REBUILT_FROM_MEMORY_ID = %S" in s:
+                    rows = [
+                        r for r in rows
+                        if r.get("replacement_memory_id") == p[1]
+                        or r.get("rebuilt_from_memory_id") == p[2]
+                    ]
+                    if "CORRECTION_ID <> %S" in s:
+                        rows = [r for r in rows if r["correction_id"] != p[3]]
+                else:
+                    if "REPLACEMENT_MEMORY_ID = %S" in s:
+                        rows = [r for r in rows if r.get("replacement_memory_id") == p[1]]
+                    if "CORRECTION_ID <> %S" in s:
+                        rows = [r for r in rows if r["correction_id"] != p[2]]
                 ordered = sorted(
                     rows,
                     key=lambda r: (str(r.get("created_at")), str(r["invalidation_id"])),
@@ -308,6 +333,14 @@ class _FakeCursor:
                 wanted = {str(x) for x in (p[0] if p else [])}
                 self._many = [(r["invalidation_id"],) for r in rows
                               if r["invalidation_id"] in wanted]
+                return
+            if "SELECT DISTINCT SOURCE_MEMORY_ID FROM" in s:
+                mids = sorted({
+                    str(r["source_memory_id"])
+                    for r in rows
+                    if r.get("source_memory_id") is not None
+                })
+                self._many = [(m,) for m in mids]
                 return
             if "SELECT DERIVED_ID FROM" in s:
                 # invalidated_ids projects only the derived id
@@ -461,6 +494,10 @@ class _FakeConn:
         return self._db.missing_invalidations
 
     @property
+    def missing_rebuilt_from_column(self) -> bool:
+        return self._db.missing_rebuilt_from_column
+
+    @property
     def fail_on(self) -> set:
         return self._db.fail_on
 
@@ -497,6 +534,7 @@ class _FakeDb:
         self.yin: dict = {}
         self.invalidations: dict = {}
         self.missing_invalidations = missing_invalidations
+        self.missing_rebuilt_from_column: bool = False
         self.autocommit = autocommit
         self.fail_on: set = set()
         self.statements: list = []
@@ -1598,4 +1636,280 @@ def test_M03_archive_sidecar_failure_leaves_memory_archived_and_reports_pending(
     assert result.derived_receipt is not None
     assert result.derived_receipt["status"] == mod.PROPAGATION_FAILED
     assert result.derived_receipt["success"] is False
+
+
+def test_M03_delayed_abc_rebuild_lineage_discovered_on_archive_and_correction_of_C():
+    """After a delayed A->B->C rebuild, replacement_memory_id stays B while
+    rebuilt_from_memory_id records C. Archiving or correcting C must discover
+    and invalidate the rebuilt topic T2."""
+    mod = _mod()
+    db, seed = _ab_db()
+    seed.topic_entry("t_d1", 42)
+    _propagate(db, correction_id="cor_ab")
+
+    # B -> C committed before rebuild ran; rebuild built t_d2 from C.
+    db.memories["mem_b"]["status"] = "archived"
+    seed.memory("mem_c", "C content", status="active", provenance={"corrected_from": "mem_b"})
+    seed.edge("mem_b", "mem_c", correction_id="cor_bc", relation_id="rel_bc", relation_type="supersedes")
+
+    d1_iid = mod.invalidation_id("cor_ab", "topic", "t_d1")
+    db.invalidations[d1_iid]["state"] = "rebuilt"
+    db.invalidations[d1_iid]["replacement_derived_id"] = "t_d2"
+    db.invalidations[d1_iid]["rebuilt_from_memory_id"] = "mem_c"
+    assert db.invalidations[d1_iid]["replacement_memory_id"] == "mem_b"
+
+    # Archiving C must discover t_d2 through rebuilt_from_memory_id = mem_c.
+    arch = mod.propagate_archive(db, memory_id="mem_c")
+    assert arch["success"] is True, arch
+    assert arch["status"] == "PROPAGATION_APPLIED", arch
+    assert arch["derived"]["topic"] == ["t_d2"]
+    assert "t_d2" in mod.invalidated_ids(db, "topic")
+
+
+def test_M03_discover_falls_back_on_42703_missing_rebuilt_from_memory_id():
+    """Pre-migration databases without rebuilt_from_memory_id raise 42703 and
+    must fall back cleanly to matching replacement_memory_id alone."""
+    mod = _mod()
+    db, seed = _ab_db()
+    db.missing_rebuilt_from_column = True
+    seed.topic_entry("t_d1", 42)
+    _propagate(db, correction_id="cor_ab")
+
+    d1_iid = mod.invalidation_id("cor_ab", "topic", "t_d1")
+    db.invalidations[d1_iid]["state"] = "rebuilt"
+    db.invalidations[d1_iid]["replacement_derived_id"] = "t_d2"
+
+    db.memories["mem_b"]["status"] = "archived"
+    db.memories["mem_b"]["provenance"] = {"corrected_from": "mem_a"}
+    seed.memory("mem_c", "C content", status="active")
+    seed.edge("mem_b", "mem_c", correction_id="cor_bc", relation_id="rel_bc", relation_type="supersedes")
+
+    receipt = _propagate(db, correction_id="cor_bc")
+    assert receipt["success"] is True, receipt
+    assert receipt["status"] == "PROPAGATION_APPLIED", receipt
+    assert receipt["derived"]["topic"] == ["t_d2"]
+    assert "t_d2" in mod.invalidated_ids(db, "topic")
+
+
+def test_M03_archive_retry_on_already_archived_replays_pending_invalidation_and_deduplicates(
+    monkeypatch,
+):
+    from contextlib import contextmanager
+    from v3core.active_memory_store import ActiveMemoryWriter
+
+    mod = _mod()
+    db, seed = _ab_db()
+    seed.topic_entry("t_x", 42)
+    db.memories["mem_a"]["status"] = "active"
+
+    class _ArchiveStore:
+        def __init__(self, inner_db) -> None:
+            self._db = inner_db
+            self.updates = 0
+
+        @contextmanager
+        def lease(self, timeout=None):
+            outer = self
+
+            class _Cur:
+                def __init__(self) -> None:
+                    self._one = None
+
+                def execute(self, sql: str, params: Any = ()) -> None:
+                    s = " ".join(sql.split()).upper()
+                    if s.startswith("SELECT MEMORY_ID, STATUS, PROVENANCE"):
+                        row = outer._db.memories.get(params[0])
+                        if row is not None:
+                            self._one = (row["memory_id"], row["status"], row["provenance"])
+                    elif s.startswith("UPDATE PUBLIC.EXPLICIT_MEMORIES"):
+                        row = outer._db.memories.get(params[0])
+                        if row is not None and row["status"] == "active":
+                            row["status"] = "archived"
+                            outer.updates += 1
+
+                def fetchone(self):
+                    return self._one
+
+            class _Conn:
+                def cursor(self):
+                    return _Cur()
+
+                def commit(self):
+                    pass
+
+                def rollback(self):
+                    pass
+
+            yield _Conn()
+
+    store = _ArchiveStore(db)
+    writer = ActiveMemoryWriter(pg=store)
+
+    # 1) First archive fails sidecar propagation -> row stays archived, receipt is pending.
+    real_propagate_archive = mod.propagate_archive
+    monkeypatch.setattr(
+        mod,
+        "propagate_archive",
+        lambda pg, *, memory_id, provenance=None, dry_run=False: (_ for _ in ()).throw(
+            RuntimeError("sidecar temporarily down")
+        ),
+    )
+    first = writer.archive("mem_a")
+    assert first.found is True
+    assert first.archived is True
+    assert first.already_archived is False
+    assert first.derived_propagation == mod.DERIVED_PROPAGATION_PENDING
+    assert first.derived_receipt["status"] == mod.PROPAGATION_FAILED
+    assert first.derived_receipt["success"] is False
+    assert db.memories["mem_a"]["status"] == "archived"
+    assert "t_x" not in mod.invalidated_ids(db, "topic")
+
+    # 2) Sidecar recovers; retry archive() replays invalidation on already_archived row.
+    monkeypatch.setattr(
+        mod,
+        "propagate_archive",
+        lambda pg, *, memory_id, provenance=None, dry_run=False: real_propagate_archive(
+            db, memory_id=memory_id, provenance=provenance, dry_run=dry_run
+        ),
+    )
+    second = writer.archive("mem_a")
+    assert second.found is True
+    assert second.archived is False
+    assert second.already_archived is True
+    assert second.status == "archived"
+    assert second.derived_propagation == mod.DERIVED_PROPAGATION_APPLIED
+    assert second.derived_receipt is not None
+    assert second.derived_receipt["status"] == mod.PROPAGATION_APPLIED
+    assert second.derived_receipt["success"] is True
+    assert second.derived_receipt["counts"]["invalidated"] == 1
+    assert "t_x" in mod.invalidated_ids(db, "topic")
+    assert store.updates == 1
+
+    # 3) Third archive() is idempotent and deduplicated with zero duplicate rows.
+    third = writer.archive("mem_a")
+    assert third.found is True
+    assert third.already_archived is True
+    assert third.derived_propagation == mod.DERIVED_PROPAGATION_DEDUPLICATED
+    assert third.derived_receipt is not None
+    assert third.derived_receipt["status"] == mod.PROPAGATION_DEDUPLICATED
+    assert third.derived_receipt["counts"]["invalidated"] == 0
+    assert len(_rows(db, correction_id=mod.archive_correction_id("mem_a"))) == 1
+
+
+def test_M03_v3_delete_already_archived_exposes_derived_propagation_and_receipt(
+    monkeypatch, tmp_path
+):
+    import json
+    from v3core.active_memory_store import MemoryArchiveResult
+    from v3core.tools import api_delete
+
+    mod = _mod()
+    arc_cid = mod.archive_correction_id("mem_del_1")
+    fake_receipt = {
+        "status": mod.PROPAGATION_APPLIED,
+        "success": True,
+        "correction_id": arc_cid,
+        "source_memory_id": "mem_del_1",
+        "derived_propagation": mod.DERIVED_PROPAGATION_APPLIED,
+        "counts": {"mapped": 1, "invalidated": 1, "unmapped": 0, "pending_rebuild": 0, "rebuilt": 0},
+    }
+
+    class _FakeWriter:
+        def archive(self, source_id, *, hard=False, actor=None):
+            return MemoryArchiveResult(
+                memory_id=source_id,
+                found=True,
+                already_archived=True,
+                status="archived",
+                derived_propagation=mod.DERIVED_PROPAGATION_APPLIED,
+                derived_receipt=fake_receipt,
+            )
+
+    monkeypatch.setattr(
+        api_delete, "_build_writer_and_pool", lambda kw: (_FakeWriter(), None, None)
+    )
+    out = json.loads(
+        api_delete.handle_v3_delete(
+            {"source_id": "mem_del_1", "yes": True},
+            effective_config={"basePath": str(tmp_path)},
+        )
+    )
+    assert out["success"] is True, out
+    assert out["mode"] == "already_archived"
+    assert out["already_archived"] is True
+    assert out["derived_propagation"] == mod.DERIVED_PROPAGATION_APPLIED
+    assert out["derived_receipt"] == fake_receipt
+
+
+def test_M03_propagate_correction_dispatches_arc_id_with_and_without_memory_id():
+    mod = _mod()
+    db, seed = _ab_db()
+    seed.topic_entry("t_x", 42)
+    arc_cid = mod.archive_correction_id("mem_a")
+
+    # Dry-run without memory_id resolves archived mem_a and writes nothing.
+    dry = mod.propagate_correction(db, correction_id=arc_cid, dry_run=True)
+    assert dry["success"] is True, dry
+    assert dry["dry_run"] is True
+    assert dry["status"] == mod.PROPAGATION_APPLIED
+    assert dry["counts"]["would_invalidate"] == 1
+    assert db.invalidations == {}
+
+    # Replay without memory_id resolves archived mem_a from explicit_memories and applies.
+    first = mod.propagate_correction(db, correction_id=arc_cid)
+    assert first["success"] is True, first
+    assert first["status"] == mod.PROPAGATION_APPLIED
+    assert first["derived_propagation"] == mod.DERIVED_PROPAGATION_APPLIED
+    assert first["source_memory_id"] == "mem_a"
+    assert first["counts"]["invalidated"] == 1
+    assert "t_x" in mod.invalidated_ids(db, "topic")
+
+    # Second replay (without memory_id -> hits derived_memory_invalidations) is deduplicated.
+    second = mod.propagate_correction(db, correction_id=arc_cid)
+    assert second["success"] is True, second
+    assert second["status"] == mod.PROPAGATION_DEDUPLICATED
+    assert second["derived_propagation"] == mod.DERIVED_PROPAGATION_DEDUPLICATED
+    assert second["counts"]["invalidated"] == 0
+    assert len(_rows(db, correction_id=arc_cid)) == 1
+
+    # Replay with explicit matching memory_id also deduplicates cleanly.
+    third = mod.propagate_correction(db, correction_id=arc_cid, memory_id="mem_a")
+    assert third["success"] is True, third
+    assert third["status"] == mod.PROPAGATION_DEDUPLICATED
+    assert third["derived_propagation"] == mod.DERIVED_PROPAGATION_DEDUPLICATED
+    assert len(_rows(db, correction_id=arc_cid)) == 1
+
+
+def test_M03_propagate_correction_arc_id_fails_closed_on_unresolved_or_mismatched_memory():
+    mod = _mod()
+    db, seed = _ab_db()
+    seed.topic_entry("t_x", 42)
+    arc_a = mod.archive_correction_id("mem_a")
+    arc_b = mod.archive_correction_id("mem_b")  # mem_b is active, not archived
+    arc_unknown = mod.archive_correction_id("mem_does_not_exist")
+
+    # Unknown arc_ ID must fail closed (never PROPAGATION_NO_LINEAGE / success=True).
+    res_unknown = mod.propagate_correction(db, correction_id=arc_unknown)
+    assert res_unknown["success"] is False, res_unknown
+    assert res_unknown["status"] == mod.PROPAGATION_FAILED
+    assert res_unknown["derived_propagation"] == mod.DERIVED_PROPAGATION_PENDING
+
+    # Mismatched explicit memory_id must fail closed even when arc_a exists.
+    res_mismatch = mod.propagate_correction(db, correction_id=arc_a, memory_id="mem_b")
+    assert res_mismatch["success"] is False, res_mismatch
+    assert res_mismatch["status"] == mod.PROPAGATION_FAILED
+    assert res_mismatch["derived_propagation"] == mod.DERIVED_PROPAGATION_PENDING
+
+    # Non-archived memory_id must fail closed (both with and without explicit memory_id).
+    res_active_explicit = mod.propagate_correction(db, correction_id=arc_b, memory_id="mem_b")
+    assert res_active_explicit["success"] is False, res_active_explicit
+    assert res_active_explicit["status"] == mod.PROPAGATION_FAILED
+    assert res_active_explicit["derived_propagation"] == mod.DERIVED_PROPAGATION_PENDING
+
+    res_active_implicit = mod.propagate_correction(db, correction_id=arc_b)
+    assert res_active_implicit["success"] is False, res_active_implicit
+    assert res_active_implicit["status"] == mod.PROPAGATION_FAILED
+    assert res_active_implicit["derived_propagation"] == mod.DERIVED_PROPAGATION_PENDING
+    assert db.invalidations == {}
+
 

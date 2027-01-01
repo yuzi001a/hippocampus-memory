@@ -175,6 +175,7 @@ _B_STATE = "current"
 
 _TOPICS_TABLE = "public.topics"
 _RELATION_TABLE = "public.memory_relations"
+_EXPLICIT_MEMORIES_TABLE = "public.explicit_memories"
 
 _SIDECAR_COLUMNS = (
     "invalidation_id", "correction_id", "relation_id", "derived_kind",
@@ -211,6 +212,28 @@ class _ProviderUnavailable(RuntimeError):
 
 class _RebuildStateError(RuntimeError):
     """The canonical correction state could not be read truthfully."""
+
+
+class _RebuildStaleVersion(RuntimeError):
+    """The target memory or sidecar row changed concurrently before commit."""
+
+
+class _RebuildAlreadyApplied(RuntimeError):
+    """The sidecar row was already rebuilt by a concurrent worker."""
+
+    def __init__(self, existing_derived_id: Optional[str]) -> None:
+        super().__init__(
+            f"侧车行已由并发重建完成 (replacement_derived_id={existing_derived_id!r})"
+        )
+        self.existing_derived_id = existing_derived_id
+
+
+def _is_undefined_column(exc: BaseException) -> bool:
+    """True when PostgreSQL reports 42703 (undefined_column) for the new column."""
+    if getattr(exc, "pgcode", None) == "42703":
+        return True
+    msg = str(exc).lower()
+    return "rebuilt_from_memory_id" in msg and "does not exist" in msg
 
 
 # ── deterministic identity ────────────────────────────────────────────────
@@ -648,16 +671,68 @@ def _invoke_provider(provider: Any, context: dict) -> tuple:
 # ── writes (ONE own transaction) ──────────────────────────────────────────
 
 
+def _update_sidecar_rebuilt(
+    cur: Any,
+    *,
+    invalidation_id: Any,
+    new_topic_id: str,
+    current_memory_id: str,
+) -> int:
+    """Advance the sidecar row and record ``rebuilt_from_memory_id``.
+
+    Uses a ``SAVEPOINT`` so a pre-migration database lacking
+    ``rebuilt_from_memory_id`` (``pgcode == '42703'``) falls back cleanly
+    without aborting the surrounding commit transaction. Never modifies
+    ``replacement_memory_id``.
+    """
+    def _run(include_rebuilt_from: bool) -> int:
+        if include_rebuilt_from:
+            set_clause = (
+                "state = %s, resolved_at = NOW(), "
+                "replacement_derived_id = %s, rebuilt_from_memory_id = %s"
+            )
+            params = (
+                STATE_REBUILT, new_topic_id, current_memory_id, invalidation_id,
+            )
+        else:
+            set_clause = (
+                "state = %s, resolved_at = NOW(), "
+                "replacement_derived_id = %s"
+            )
+            params = (STATE_REBUILT, new_topic_id, invalidation_id)
+        cur.execute(
+            f"UPDATE {_INVALIDATION_TABLE} SET {set_clause} "
+            f"WHERE invalidation_id = %s",
+            params,
+        )
+        return cur.rowcount or 0
+
+    cur.execute("SAVEPOINT m03_rebuilt_from_sp")
+    try:
+        updated = _run(True)
+    except Exception as exc:
+        if not _is_undefined_column(exc):
+            raise
+        cur.execute("ROLLBACK TO SAVEPOINT m03_rebuilt_from_sp")
+        updated = _run(False)
+    cur.execute("RELEASE SAVEPOINT m03_rebuilt_from_sp")
+    return updated
+
+
 def _write_rebuilt(
     pg: Any, *, row: dict, new_topic_id: str, title: str, summary: str,
     body: str, keywords: list, note_ref: str,
+    current_memory_id: str,
 ) -> tuple:
-    """Insert T2 and advance the sidecar row in ONE own transaction.
+    """Lock rows, re-verify version currency, insert T2 and advance sidecar.
 
-    Returns ``(inserted, sidecar_updated)``. ``ON CONFLICT (topic_id) DO
-    NOTHING`` keeps the artifact write idempotent; the sidecar UPDATE records
-    the replacement and stamps ``resolved_at``. Suppression of ``T`` is
-    unaffected — it is driven by the row's existence, not by ``state``.
+    Returns ``(inserted, sidecar_updated)``. Acquires ``FOR UPDATE`` locks on
+    the target ``derived_memory_invalidations`` row and the source
+    ``current_memory_id`` row in ``explicit_memories``, then verifies that the
+    sidecar row is not already rebuilt, ``current_memory_id`` is still
+    ``active``, and ``current_memory_id`` has no outgoing edge in
+    ``memory_relations``. Any stale/concurrent change aborts and rolls back
+    cleanly without inserting ``T2``.
     """
     lease = _canonical._acquire_lease(*_canonical._lease_slots(pg))
     conn = lease.connection
@@ -673,6 +748,54 @@ def _write_rebuilt(
             cur.execute("BEGIN")
             try:
                 cur.execute(
+                    f"SELECT state, replacement_derived_id "
+                    f"FROM {_INVALIDATION_TABLE} "
+                    f"WHERE invalidation_id = %s FOR UPDATE",
+                    (row.get("invalidation_id"),),
+                )
+                locked_sidecar = cur.fetchone()
+                if locked_sidecar is None:
+                    raise _RebuildStaleVersion(
+                        f"侧车行 {row.get('invalidation_id')!r} 不存在，中止重建提交"
+                    )
+                locked_state = locked_sidecar[0]
+                locked_repl_derived = locked_sidecar[1]
+                if locked_state == STATE_REBUILT or (
+                    isinstance(locked_repl_derived, str)
+                    and locked_repl_derived.strip()
+                ):
+                    existing_id = (
+                        locked_repl_derived
+                        if isinstance(locked_repl_derived, str)
+                        and locked_repl_derived.strip()
+                        else None
+                    )
+                    raise _RebuildAlreadyApplied(existing_id)
+
+                cur.execute(
+                    f"SELECT status FROM {_EXPLICIT_MEMORIES_TABLE} "
+                    f"WHERE memory_id = %s FOR UPDATE",
+                    (current_memory_id,),
+                )
+                locked_mem = cur.fetchone()
+                if locked_mem is None or locked_mem[0] != "active":
+                    raise _RebuildStaleVersion(
+                        f"目标记忆 {current_memory_id} 已不再是 active（status="
+                        f"{locked_mem[0] if locked_mem is not None else None!r}），"
+                        f"中止重建提交"
+                    )
+
+                cur.execute(
+                    f"SELECT 1 FROM {_RELATION_TABLE} "
+                    f"WHERE from_memory_id = %s LIMIT 1",
+                    (current_memory_id,),
+                )
+                if cur.fetchone() is not None:
+                    raise _RebuildStaleVersion(
+                        f"目标记忆 {current_memory_id} 已有后续纠正/撤回关系，中止重建提交"
+                    )
+
+                cur.execute(
                     f"""
                     INSERT INTO {_TOPICS_TABLE}
                         (topic_id, title, summary, body, keywords, note_ref,
@@ -685,17 +808,12 @@ def _write_rebuilt(
                     (new_topic_id, title, summary, body, list(keywords), note_ref),
                 )
                 inserted = cur.fetchone() is not None
-                cur.execute(
-                    f"""
-                    UPDATE {_INVALIDATION_TABLE}
-                       SET state = %s,
-                           resolved_at = NOW(),
-                           replacement_derived_id = %s
-                     WHERE invalidation_id = %s
-                    """,
-                    (STATE_REBUILT, new_topic_id, row.get("invalidation_id")),
+                updated = _update_sidecar_rebuilt(
+                    cur,
+                    invalidation_id=row.get("invalidation_id"),
+                    new_topic_id=new_topic_id,
+                    current_memory_id=current_memory_id,
                 )
-                updated = cur.rowcount or 0
                 conn.commit()
             except Exception:
                 try:
@@ -824,20 +942,18 @@ def _rebuild_one(
     source_item = state.get("source")
     current_item = state.get("current")
     current_id = state.get("current_memory_id")
-    if current_item is None and current_id is None:
-        current_id = row.get("replacement_memory_id")
-        if isinstance(current_id, str) and current_id.strip():
-            try:
-                current_item = _read_memory_row(pg, current_id)
-            except Exception:  # noqa: BLE001
-                current_item = None
-    if not current_id or current_item is None:
-        # A withdrawal (or a chain that now terminates with nothing current):
-        # there is nothing to rebuild FROM and no "not A" text is invented.
+    if (
+        not current_id
+        or current_item is None
+        or current_item.get("status") != "active"
+    ):
+        # A withdrawal, an archived terminal, or a chain that now terminates
+        # with nothing current: there is nothing to rebuild FROM and no
+        # "not A" text is invented.
         return _result(
             status=REBUILD_NO_REPLACEMENT, success=False,
             rebuild_state=REBUILD_STATE_PENDING, row=row,
-            error="没有当前替代版本（撤回链）；无重建输入，绝不编造内容",
+            error="没有当前活跃替代版本（撤回或已归档）；无重建输入，绝不编造内容",
         )
 
     source_view = _memory_view(source_item, source_memory_id, _A_STATE)
@@ -891,10 +1007,23 @@ def _rebuild_one(
         _write_rebuilt(
             pg, row=row, new_topic_id=new_topic_id, title=title,
             summary=summary, body=stored_body, keywords=keywords,
-            note_ref=note_ref,
+            note_ref=note_ref, current_memory_id=str(current_id),
         )
     except _MissingSidecarTable:
         raise
+    except _RebuildAlreadyApplied as exc:
+        if exc.existing_derived_id:
+            return _result(
+                status=REBUILD_DEDUPLICATED, success=True,
+                rebuild_state=REBUILD_STATE_DEDUPLICATED, row=row,
+                new_derived_id=exc.existing_derived_id,
+            )
+        return _result(
+            status=REBUILD_FAILED, success=False,
+            rebuild_state=REBUILD_STATE_PENDING, row=row,
+            generation_context=context, lineage=lineage,
+            error=str(exc),
+        )
     except Exception as exc:  # noqa: BLE001
         return _result(
             status=REBUILD_FAILED, success=False,

@@ -184,34 +184,39 @@ def candidate_roots(
         if cand.is_dir():
             checkouts.append(cand)
 
+    def add_site_packages(env_dir: Path, origin: str, *, always_add_win: bool = False) -> None:
+        win_sp = env_dir / "Lib" / "site-packages"
+        if always_add_win or win_sp.is_dir():
+            add(win_sp, origin)
+        try:
+            for posix_sp in sorted(env_dir.glob("lib/python*/site-packages")):
+                if posix_sp.is_dir():
+                    add(posix_sp, origin)
+        except OSError:
+            pass
+
     for co in checkouts:
-        add(co / "venv" / "Lib" / "site-packages", "venv_site_packages")
+        add_site_packages(co / "venv", "venv_site_packages", always_add_win=True)
         rt_base = co / ".hermes-runtime" / "python"
         if rt_base.is_dir():
             try:
                 for py_dir in sorted(rt_base.glob("cpython-*")):
-                    sp = py_dir / "Lib" / "site-packages"
-                    if sp.is_dir():
-                        add(sp, "hermes_runtime_site_packages")
+                    add_site_packages(py_dir, "hermes_runtime_site_packages")
             except OSError:
                 pass
         # repo source tree shape (editable-source case)
-        for pkg in _PACKAGES:
-            src_candidates = {
-                "v3core": co / "src" / "v3-core" / "src" / "v3core",
-                "v3hermes": co / "src" / "v3-hermes-plugin" / "src" / "v3hermes",
-            }
-            s = src_candidates[pkg]
-            if s.is_dir():
-                add(s, "source_tree")
+        for src_root in (
+            co / "src" / "v3-core" / "src",
+            co / "src" / "v3-hermes-plugin" / "src",
+        ):
+            if src_root.is_dir():
+                add(src_root, "source_tree")
 
     home_rt = Path.home() / ".hermes-runtime" / "python"
     if home_rt.is_dir():
         try:
             for py_dir in sorted(home_rt.glob("cpython-*")):
-                sp = py_dir / "Lib" / "site-packages"
-                if sp.is_dir():
-                    add(sp, "hermes_runtime_site_packages")
+                add_site_packages(py_dir, "hermes_runtime_site_packages")
         except OSError:
             pass
 
