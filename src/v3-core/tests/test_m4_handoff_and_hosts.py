@@ -303,3 +303,234 @@ def test_serve_capability_negotiation_diagnostics_handoff_and_scope_refusal():
         assert st_d403_a == 403 and d_err_a["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
     finally:
         server.shutdown()
+
+
+def test_task_handoff_downgrades_unverified_verified_done_and_preserves_checkpoint_open_items():
+    events = [
+        {
+            "event_id": "te_1",
+            "task_id": "task:verify-guard",
+            "project": "proj-alpha",
+            "event_type": "created",
+            "status": "open",
+            "summary": "发布前验证任务",
+            "source_id": "conv/hermes/s1/e1",
+            "occurred_at": "2026-12-14T10:00:00+00:00",
+            "provenance": {"scope": "project", "project_id": "proj-alpha"},
+        },
+        {
+            "event_id": "te_2",
+            "task_id": "task:verify-guard",
+            "project": "proj-alpha",
+            "event_type": "completed",
+            "status": "verified_done",
+            "summary": "声称已完成但缺少验证凭证",
+            "source_id": "conv/hermes/s1/e2",
+            "occurred_at": "2026-12-14T10:10:00+00:00",
+            "provenance": {"scope": "project", "project_id": "proj-alpha"},
+        },
+        {
+            "event_id": "te_3",
+            "task_id": "task:verify-guard",
+            "project": "proj-alpha",
+            "event_type": "completed",
+            "status": "verified_done",
+            "summary": "空白验证字符串也不能算已验证",
+            "source_id": "conv/hermes/s1/e3",
+            "occurred_at": "2026-12-14T10:15:00+00:00",
+            "provenance": {"scope": "project", "project_id": "proj-alpha", "verification": "   "},
+        },
+    ]
+    cp = SessionCheckpoint(
+        checkpoint_id="cp_verify",
+        session_id="s1",
+        goal="发布前验证任务",
+        open_questions=["是否已通过端到端回归？"],
+        next_steps=["执行发布前最终授权"],
+        created_at="2026-12-14T10:20:00+00:00",
+        project_id="proj-alpha",
+        scope="project",
+    )
+    pkt = assemble_task_handoff(
+        task_id="task:verify-guard",
+        task_events=events,
+        checkpoint=cp,
+        read_context=ReadContext(project_id="proj-alpha"),
+    )
+    assert pkt.latest_status == "claimed_done"
+    assert pkt.latest_status != "verified_done"
+    assert pkt.verified_progress == []
+    assert [u["source_id"] for u in pkt.unverified_claims] == ["conv/hermes/s1/e2", "conv/hermes/s1/e3"]
+    assert any("声称已完成但缺少验证凭证" in item for item in pkt.open_items)
+    assert any("空白验证字符串也不能算已验证" in item for item in pkt.open_items)
+    assert "是否已通过端到端回归？" in pkt.open_items
+    assert any(p["condition"] == "执行发布前最终授权" for p in pkt.next_step_preconditions)
+
+
+def test_task_handoff_isolates_explicit_memory_and_unbound_evidence_from_task_fields():
+    pkt = assemble_task_handoff(
+        task_id="task:iso-1",
+        reliable_evidence=[
+            HandoffEvidence(
+                source_id="mem_bg_1",
+                kind="explicit_memory",
+                summary="项目背景说明",
+                verified=True,
+                scope="project",
+                project_id="proj-a",
+                task_id="task:iso-1",
+                open_items=("背景记忆里的未决项不应混入任务",),
+                preconditions=("背景记忆里的前置条件不应混入任务",),
+            ),
+            HandoffEvidence(
+                source_id="mem_rej_bound",
+                kind="explicit_memory",
+                summary="已否决的旧显式记忆方案",
+                rejected=True,
+                rejection_reason="superseded",
+                scope="project",
+                project_id="proj-a",
+                task_id="task:iso-1",
+                open_items=("已否决显式记忆的未决项不应混入任务",),
+                preconditions=("已否决显式记忆的前置条件不应混入任务",),
+            ),
+            HandoffEvidence(
+                source_id="receipt_unbound",
+                kind="ci_receipt",
+                summary="未绑定任务ID的CI回执",
+                verified=True,
+                scope="project",
+                project_id="proj-a",
+                task_id="",
+                open_items=("未绑定回执的未决项不应混入任务",),
+                preconditions=("未绑定回执的前置条件不应混入任务",),
+            ),
+            HandoffEvidence(
+                source_id="receipt_bound",
+                kind="ci_receipt",
+                summary="绑定当前任务的权威CI回执",
+                verified=True,
+                scope="project",
+                project_id="proj-a",
+                task_id="task:iso-1",
+                open_items=("权威回执跟进项",),
+                preconditions=("权威回执发布授权",),
+            ),
+        ],
+        read_context=ReadContext(project_id="proj-a"),
+    )
+    assert [x["source_id"] for x in pkt.verified_progress] == ["receipt_bound"]
+    assert [x["source_id"] for x in pkt.relevant_background] == ["mem_bg_1", "receipt_unbound"]
+    assert [x["source_id"] for x in pkt.rejected_approaches] == ["mem_rej_bound"]
+    assert pkt.evidence_refs == ["receipt_bound"]
+    assert pkt.open_items == ["权威回执跟进项"]
+    assert [p["condition"] for p in pkt.next_step_preconditions] == ["权威回执发布授权"]
+
+
+def test_build_task_handoff_from_store_loads_invalidated_memories_and_superseded_qas(monkeypatch):
+    import contextlib
+    from types import SimpleNamespace
+    from v3core.task_handoff import build_task_handoff_from_store
+
+    class _FakeCur:
+        def __init__(self, reg_tuple, archived_rows, rel_rows, qa_rows):
+            self._reg = reg_tuple
+            self._archived = archived_rows
+            self._rel = rel_rows
+            self._qa = qa_rows
+            self._last_sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            self._last_sql = str(sql)
+
+        def fetchone(self):
+            if "derived_memory_invalidations" in self._last_sql:
+                return self._reg
+            return (None, None)
+
+        def fetchall(self):
+            if "FROM public.explicit_memories WHERE status = 'archived'" in self._last_sql:
+                return self._archived
+            if "FROM public.memory_relations" in self._last_sql:
+                return self._rel
+            if "FROM public.derived_memory_invalidations" in self._last_sql:
+                return self._qa
+            return []
+
+    class _FakePg:
+        def __init__(self, reg_tuple, archived_rows=(), rel_rows=(), qa_rows=()):
+            self._reg = reg_tuple
+            self._archived = archived_rows
+            self._rel = rel_rows
+            self._qa = qa_rows
+
+        @contextlib.contextmanager
+        def lease(self, timeout=3.0):
+            cur = _FakeCur(self._reg, self._archived, self._rel, self._qa)
+            yield type("_Conn", (), {"cursor": lambda _s: cur})()
+
+    monkeypatch.setattr("v3core.task_handoff.read_suppression", lambda *a, **k: SimpleNamespace(degraded=False, ids=set()))
+    monkeypatch.setattr("v3core.task_handoff._load_scoped_explicit_evidence", lambda pg, read_context=None: [])
+
+    # 1. Checkpoint referencing an archived/superseded memory ID is marked stale
+    cp_mem = SessionCheckpoint(
+        checkpoint_id="cp_mem_stale",
+        session_id="s1",
+        goal="引用已归档记忆的目标",
+        evidence_refs=["mem_superseded_99"],
+        created_at="2026-12-14T11:00:00+00:00",
+        project_id="proj-a",
+        scope="project",
+    )
+    monkeypatch.setattr("v3core.task_handoff.load_latest_checkpoint", lambda *a, **k: cp_mem)
+    pg_full = _FakePg(
+        ("public.explicit_memories", "public.memory_relations", "public.derived_memory_invalidations"),
+        archived_rows=[("mem_archived_1",)],
+        rel_rows=[("mem_superseded_99",)],
+        qa_rows=[(42,)],
+    )
+    pkt_mem = build_task_handoff_from_store(
+        pg_full,
+        session_id="s1",
+        read_context=ReadContext(project_id="proj-a"),
+    )
+    assert pkt_mem.goal == ""
+    assert pkt_mem.superseded_checkpoint_fields[0]["reason"] == "invalidated_artifact_ref"
+    assert "memory:mem_superseded_99" in pkt_mem.superseded_checkpoint_fields[0]["refs"]
+
+    # 2. Checkpoint referencing a superseded canonical QA ID is marked stale
+    cp_qa = SessionCheckpoint(
+        checkpoint_id="cp_qa_stale",
+        session_id="s1",
+        goal="引用已失效QA的目标",
+        evidence_refs=["qa_42"],
+        created_at="2026-12-14T11:00:00+00:00",
+        project_id="proj-a",
+        scope="project",
+    )
+    monkeypatch.setattr("v3core.task_handoff.load_latest_checkpoint", lambda *a, **k: cp_qa)
+    pkt_qa = build_task_handoff_from_store(
+        pg_full,
+        session_id="s1",
+        read_context=ReadContext(project_id="proj-a"),
+    )
+    assert pkt_qa.goal == ""
+    assert pkt_qa.superseded_checkpoint_fields[0]["reason"] == "invalidated_artifact_ref"
+    assert "qa:42" in pkt_qa.superseded_checkpoint_fields[0]["refs"]
+
+    # 3. Missing optional tables fail open cleanly and keep the checkpoint
+    pg_missing = _FakePg((None, None, None))
+    pkt_open = build_task_handoff_from_store(
+        pg_missing,
+        session_id="s1",
+        read_context=ReadContext(project_id="proj-a"),
+    )
+    assert pkt_open.goal == "引用已失效QA的目标"
+    assert pkt_open.superseded_checkpoint_fields == []
+
