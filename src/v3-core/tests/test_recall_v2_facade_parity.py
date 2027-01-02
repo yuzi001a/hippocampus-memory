@@ -1120,15 +1120,16 @@ class TestQueryPlanReality:
                 f"vs expected reason={elp.reason!r}"
             )
 
-        # The keyword/qa lanes must be disabled (because
-        # include_keyword=False); they MUST carry a truthful reason.
+        # The keyword lane must be disabled (because include_keyword=False);
+        # qa and explicit lanes must be disabled (include_keyword=False AND
+        # include_card_vector=False); they MUST carry a truthful reason.
         kw = plan.lane(LANE_KEYWORD)
         assert kw.enabled is False
         assert kw.reason == "include_keyword=False"
 
         qa = plan.lane(LANE_QA)
         assert qa.enabled is False
-        assert qa.reason == "include_keyword=False"
+        assert qa.reason == "include_keyword=False,include_card_vector=False"
 
         # explicit lane must be disabled (include_keyword=False AND
         # include_card_vector=False).

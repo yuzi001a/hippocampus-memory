@@ -551,18 +551,17 @@ class TestRecallPoolDiagnosticProbes:
             assert snap.kind == "qa", (
                 f"{cid}: kind={snap.kind!r}, expected the legacy wire kind 'qa'"
             )
-            # (b) multi-lane evidence: the QA keyword hits are ranked by both
-            #     the keyword lane and the qa lane.
+            # (b) deduplicated lane evidence: QA keyword hits score only in
+            #     qa_kw_rank (qa lane) and are excluded from kw_rank.
             lanes = {ev.lane for ev in snap.lane_evidence if ev.present}
-            assert {"keyword", "qa"} <= lanes, (
-                f"{cid}: lane evidence {sorted(lanes)} missing keyword/qa"
+            assert lanes == {"qa"}, (
+                f"{cid}: lane evidence {sorted(lanes)} expected ['qa'] only"
             )
-            assert len(lanes) >= 2
             paths = {(ev.lane, ev.path) for ev in snap.lane_evidence if ev.present}
-            assert {("keyword", "keyword"), ("qa", "qa_keyword")} <= paths, (
-                f"{cid}: physical RRF paths {sorted(paths)} missing keyword/QA votes"
+            assert paths == {("qa", "qa_keyword")}, (
+                f"{cid}: physical RRF paths {sorted(paths)} expected [('qa', 'qa_keyword')]"
             )
-            assert snap.lane_vote_count >= 2
+            assert snap.lane_vote_count == 1
             assert snap.lane_vote_count == len({
                 ev.lane for ev in snap.lane_evidence
                 if ev.present and ev.rrf_contribution is not None
@@ -575,7 +574,7 @@ class TestRecallPoolDiagnosticProbes:
             )
 
             presence = snap.lane_presence()
-            assert presence["keyword"] is True and presence["qa"] is True
+            assert presence["qa"] is True and presence["keyword"] is False
             assert presence["topic"] is False, (
                 f"{cid}: topic lane must be reported absent (admission miss)"
             )

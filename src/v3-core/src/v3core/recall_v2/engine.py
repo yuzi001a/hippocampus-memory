@@ -353,6 +353,9 @@ class LegacySink:
             existing = bucket.get(cid)
             if existing is None:
                 bucket[cid] = lane
+            elif isinstance(existing, str):
+                if lane != existing:
+                    bucket[cid] = (existing, lane)
             else:
                 # Multi-lane provenance: append.
                 if lane not in existing:

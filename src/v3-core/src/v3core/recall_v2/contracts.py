@@ -390,14 +390,16 @@ def build_effective_query_plan(
 
     The plan must reflect what the legacy ``recall_pool`` will actually
     do on the success path, NOT a hypothetical all-enabled ideal.  The
-    legacy keyword block owns BOTH the QA keyword/snapshot path AND the
-    QA vector path — so the ``qa`` lane is enabled iff ``include_keyword``
-    is set.  The legacy vector family (topic, yin, notes, message
-    vector, effective, card vector) all live behind the ``vector`` lane
-    for the purpose of plan enablement; ``explicit`` is the active-memory
-    seam, which lives inside the keyword block AND the vector block, so
-    it is enabled iff EITHER ``include_keyword`` OR ``include_card_vector``
-    is set (those are the two seams that call ``_active_memory_reader_for``).
+    legacy keyword block owns the QA keyword/snapshot path while the
+    vector block owns the QA vector path (``include_card_vector``) — so
+    the ``qa`` lane is enabled iff EITHER ``include_keyword`` OR
+    ``include_card_vector`` is set.  The legacy vector family (topic, yin,
+    notes, message vector, effective, card vector) all live behind the
+    ``vector`` lane for the purpose of plan enablement; ``explicit`` is
+    the active-memory seam, which lives inside the keyword block AND the
+    vector block, so it is enabled iff EITHER ``include_keyword`` OR
+    ``include_card_vector`` is set (those are the two seams that call
+    ``_active_memory_reader_for``).
 
     A disabled lane carries a truthful ``reason`` (e.g.
     ``"include_keyword=False"``) so the trace can never claim a lane is
@@ -447,7 +449,7 @@ def build_effective_query_plan(
         or include_topic or include_yin or include_notes
     )
     topic_enabled = bool(include_topic)
-    qa_enabled = bool(include_keyword)
+    qa_enabled = bool(include_keyword or include_card_vector)
     explicit_enabled = bool(include_keyword or include_card_vector)
 
     # G6B effective-plan rerank gating.  Mirror the legacy
@@ -490,7 +492,10 @@ def build_effective_query_plan(
             LanePlan(
                 LANE_QA, qa_enabled, qa_slice, context.deadline_monotonic,
                 max(30, final_limit * 8),
-                reason="" if qa_enabled else "include_keyword=False",
+                reason=(
+                    "" if qa_enabled
+                    else "include_keyword=False,include_card_vector=False"
+                ),
             ),
             LanePlan(
                 LANE_EXPLICIT, explicit_enabled,
