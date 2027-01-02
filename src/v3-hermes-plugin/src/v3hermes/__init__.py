@@ -672,6 +672,62 @@ class V3HermesProvider(MemoryProvider):
                 return json.dumps(exc.to_tool_payload(), ensure_ascii=False)
             except Exception as e:
                 return json.dumps({"success": False, "error": _safe_err(e)})
+        # Anti-echo guard for explicit memory write / correction / checkpoint tools
+        from v3core.anti_echo import (
+            ERR_ECHO_RECAPTURE_REJECTED,
+            contains_anti_echo_in_value,
+            sanitize_checkpoint_fields,
+        )
+
+        if name in ("v3_store", "v3_add", "hm_write", "hm_handbook_set"):
+            write_probe = {
+                k: args.get(k)
+                for k in ("category", "title", "content", "tags", "why", "provenance", "handbook_key", "value")
+                if k in args
+            }
+            if contains_anti_echo_in_value(write_probe):
+                return json.dumps(
+                    {
+                        "success": False,
+                        "durable": False,
+                        "status": "DURABLE_FAILED",
+                        "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                        "error": "refusing to write text containing a Hippocampus recalled-memory anti-echo envelope or adapter banner",
+                    },
+                    ensure_ascii=False,
+                )
+        elif name == "v3_update" and str(args.get("action") or "").strip().lower() == "correct":
+            corr_probe = {
+                k: args.get(k)
+                for k in ("replacement_content", "replacement_title", "replacement_tags", "correction_reason")
+                if k in args
+            }
+            if contains_anti_echo_in_value(corr_probe):
+                return json.dumps(
+                    {
+                        "success": False,
+                        "durable": False,
+                        "status": "DURABLE_FAILED",
+                        "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                        "error": "refusing to write correction containing a Hippocampus recalled-memory anti-echo envelope or adapter banner",
+                    },
+                    ensure_ascii=False,
+                )
+        elif name == "v3_manage" and str(args.get("action") or "").strip().lower() == "checkpoint":
+            cleaned_args, had_cp_echo, cp_provided, cp_remaining = sanitize_checkpoint_fields(args)
+            if had_cp_echo and cp_provided > 0 and not cp_remaining:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "durable": False,
+                        "status": "DURABLE_FAILED",
+                        "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                        "error": "checkpoint save contained only recalled-memory anti-echo envelope or adapter banner text",
+                    },
+                    ensure_ascii=False,
+                )
+            args = cleaned_args
+
         # 其余工具也必须复用当前 Runtime-backed Core/Pool；不能让
         # handler 内部再无参构造 V3Core 或重新 resolve 生产配置。
         return _handle_tool(
@@ -755,7 +811,26 @@ class V3HermesProvider(MemoryProvider):
                     query_fingerprint(query),
                     session_id,
                 )
-            return block
+                return ""
+            from v3core.anti_echo import wrap_anti_echo_envelope
+
+            cfg = getattr(core, "config", None)
+            body_id = ""
+            project_id = ""
+            if isinstance(cfg, dict):
+                body_cfg = cfg.get("body") or cfg.get("scope") or {}
+                if isinstance(body_cfg, dict):
+                    body_id = str(body_cfg.get("body_id") or body_cfg.get("agent_id") or "")
+                    project_id = str(body_cfg.get("project_id") or "")
+            else:
+                body_cfg = getattr(cfg, "body", None) or getattr(cfg, "scope", None)
+                if isinstance(body_cfg, dict):
+                    body_id = str(body_cfg.get("body_id") or body_cfg.get("agent_id") or "")
+                    project_id = str(body_cfg.get("project_id") or "")
+                elif body_cfg is not None:
+                    body_id = str(getattr(body_cfg, "body_id", "") or getattr(body_cfg, "agent_id", "") or "")
+                    project_id = str(getattr(body_cfg, "project_id", "") or "")
+            return wrap_anti_echo_envelope(block, body_id=body_id, project_id=project_id)
         except PrefetchDeadlineExceeded as exc:
             logger.warning(
                 "prefetch internal deadline exceeded elapsed=%.3fs budget=%.3fs query_len=%d session_id=%s context=%s",

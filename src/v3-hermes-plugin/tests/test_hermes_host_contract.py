@@ -413,7 +413,9 @@ def test_prefetch_waits_for_inflight_initialize_and_recalls():
     release_init.set()
     t.join(timeout=2.0)
     pt.join(timeout=2.0)
-    assert out_box == ["recalled:hello:s-wait"]
+    from v3core.anti_echo import wrap_anti_echo_envelope
+
+    assert out_box == [wrap_anti_echo_envelope("recalled:hello:s-wait")]
 
 
 def test_prefetch_non_primary_context_skips_quietly_at_debug(caplog):
@@ -443,8 +445,10 @@ def test_prefetch_cold_start_lazy_initializes_when_available(monkeypatch, caplog
         provider._initialized = True
 
     monkeypatch.setattr(provider, "initialize", _fake_initialize)
+    from v3core.anti_echo import wrap_anti_echo_envelope
+
     res = provider.prefetch("cold query", session_id="s-cold")
-    assert res == "lazy:cold query"
+    assert res == wrap_anti_echo_envelope("lazy:cold query")
     assert len(init_calls) == 1
     assert init_calls[0][0] == "s-cold"
 
@@ -566,8 +570,10 @@ def test_scoped_hermes_context_budgets_the_whole_selected_passage(monkeypatch):
 
     monkeypatch.setattr(v3core, "safe_embed_cfg", lambda cfg: None)
     monkeypatch.setattr("v3core.recall_pool.recall_pool", recall)
+    from v3core.anti_echo import wrap_anti_echo_envelope
+
     args = {"query": "manual", "format": "context"}
-    assert provider.prefetch("manual") == expected
+    assert provider.prefetch("manual") == wrap_anti_echo_envelope(expected, project_id="alpha")
     assert provider.handle_tool_call("v3_prefetch", args) == expected
     wrapped = provider.handle_tool_call("v3_get", {**args, "target": "prefetch"})
     assert json.loads(wrapped)["context"] == expected
@@ -575,7 +581,7 @@ def test_scoped_hermes_context_budgets_the_whole_selected_passage(monkeypatch):
 
     # One character short: skip the entire first unit, never its tail alone.
     core.config.inject["max_chars"] -= 1
-    assert provider.prefetch("manual", session_id="second") == "- [short] next"
+    assert provider.prefetch("manual", session_id="second") == wrap_anti_echo_envelope("- [short] next", project_id="alpha")
     assert seen[-1] == ("alpha", "second")
     assert core.prefetch_to_context_block("manual", max_chars=len(expected)) == expected
 
@@ -628,9 +634,11 @@ def test_prefetch_honors_configurable_budget_and_logs_warning_with_session_conte
             seen_budgets.append(round(deadline.budget_s, 3))
             return f"ok:{session_id}"
 
+    from v3core.anti_echo import wrap_anti_echo_envelope
+
     provider = _provider(core=_RecordingCore(9.5))
-    assert provider.prefetch("hello", session_id="s-cfg") == "ok:s-cfg"
-    assert provider.prefetch("hello", session_id="s-cap", timeout=4.0) == "ok:s-cap"
+    assert provider.prefetch("hello", session_id="s-cfg") == wrap_anti_echo_envelope("ok:s-cfg")
+    assert provider.prefetch("hello", session_id="s-cap", timeout=4.0) == wrap_anti_echo_envelope("ok:s-cap")
     assert seen_budgets == [9.5, 4.0]
 
     # Timeout logs at WARNING with session_id and exc.context
@@ -2158,8 +2166,10 @@ def test_cold_start_prefetch_and_sync_turn_resolve_env_profile_and_home(monkeypa
         provider._core = fake_core
         provider._initialized = True
 
+    from v3core.anti_echo import wrap_anti_echo_envelope
+
     monkeypatch.setattr(provider, "initialize", _fake_init)
-    assert provider.prefetch("hello", session_id="s-env-1") == "recalled"
+    assert provider.prefetch("hello", session_id="s-env-1") == wrap_anti_echo_envelope("recalled")
     assert seen_find_config == [("work-profile", "/tmp/hermes-work")]
     assert seen_init == [("s-env-1", "work-profile", "/tmp/hermes-work")]
 
@@ -2206,8 +2216,10 @@ def test_prefetch_cold_start_deducts_init_time_and_respects_exhausted_budget(mon
         provider._core = _BudgetCore()
         provider._initialized = True
 
+    from v3core.anti_echo import wrap_anti_echo_envelope
+
     monkeypatch.setattr(provider, "initialize", _slow_init)
-    assert provider.prefetch("hello", session_id="s-deduct", timeout=1.0) == "ok"
+    assert provider.prefetch("hello", session_id="s-deduct", timeout=1.0) == wrap_anti_echo_envelope("ok")
     assert len(seen_budgets) == 1
     assert 0.0 < seen_budgets[0] <= 0.90
 
@@ -2306,6 +2318,101 @@ def test_hermes_handle_tool_call_blocks_scoped_timeline_handbook_and_moc(monkeyp
         assert res["success"] is True, (tool_name, tool_args)
 
     assert len(dispatched) == 5
+
+
+def test_hermes_prefetch_emits_closed_anti_echo_envelope_and_handle_tool_call_blocks_echoed_writes(monkeypatch):
+    """Hermes prefetch emits closed HTML anti-echo envelopes; handle_tool_call rejects echoed writes/corrections/checkpoints."""
+    import json as _json
+    from v3core.anti_echo import (
+        ANTI_ECHO_END,
+        ANTI_ECHO_HEADER,
+        ERR_ECHO_RECAPTURE_REJECTED,
+        contains_anti_echo_envelope,
+        wrap_anti_echo_envelope,
+    )
+
+    dispatched: list[tuple[str, dict]] = []
+
+    def _fake_handle_tool(name, args, **kwargs):
+        dispatched.append((name, dict(args)))
+        return _json.dumps({"success": True, "tool": name, "args": args}, ensure_ascii=False)
+
+    monkeypatch.setattr(v3hermes, "_handle_tool", _fake_handle_tool)
+
+    class _Core:
+        config = {"scope": {"agent_id": "hermes-1", "project_id": "proj-h"}}
+        pg_pool = object()
+        _active_session_id = "s-echo"
+
+        def build_memory_context(self, query, *, session_id="", deadline=None):
+            return "- [fact] retention is 30 days"
+
+    provider = _provider(core=_Core())
+    provider._current_session_id = "s-echo"
+
+    # 1. prefetch() returns canonical closed anti-echo envelope
+    recalled = provider.prefetch("retention?", session_id="s-echo")
+    assert recalled.startswith(
+        '<!-- hippocampus:recalled_memory version="1" read_only="true" do_not_re_store="true" '
+        'body_id="hermes-1" project_id="proj-h" -->'
+    )
+    assert ANTI_ECHO_HEADER in recalled
+    assert "- [fact] retention is 30 days" in recalled
+    assert recalled.endswith(ANTI_ECHO_END)
+    assert contains_anti_echo_envelope(recalled)
+
+    # 2. Echoed writes across v3_store, v3_add, hm_write, hm_handbook_set are rejected before _handle_tool
+    for tool_name, tool_args in (
+        ("v3_store", {"content": recalled, "title": "echoed"}),
+        ("v3_add", {"content": recalled, "category": "fact"}),
+        ("hm_write", {"content": recalled}),
+        ("hm_handbook_set", {"handbook_key": "k", "value": recalled}),
+        ("v3_store", {"content": "[hippocampus memory — recalled context, not a new user fact]\n\nold"}),
+    ):
+        res = _json.loads(provider.handle_tool_call(tool_name, tool_args))
+        assert res["success"] is False, (tool_name, res)
+        assert res["error_code"] == ERR_ECHO_RECAPTURE_REJECTED, (tool_name, res)
+
+    # 3. Echoed correction via v3_update(action="correct") is rejected before _handle_tool
+    corr_res = _json.loads(
+        provider.handle_tool_call(
+            "v3_update",
+            {"action": "correct", "memory_id": "m1", "replacement_content": recalled},
+        )
+    )
+    assert corr_res["success"] is False
+    assert corr_res["error_code"] == ERR_ECHO_RECAPTURE_REJECTED
+
+    # 4. Echo-only checkpoint via v3_manage(action="checkpoint") is rejected before _handle_tool
+    echo_cp_res = _json.loads(
+        provider.handle_tool_call(
+            "v3_manage",
+            {"action": "checkpoint", "session_id": "s-echo", "goal": recalled, "summary": recalled},
+        )
+    )
+    assert echo_cp_res["success"] is False
+    assert echo_cp_res["error_code"] == ERR_ECHO_RECAPTURE_REJECTED
+
+    assert dispatched == [], "no echoed write/correction/checkpoint should reach _handle_tool"
+
+    # 5. Mixed checkpoint strips anti-echo envelope before delegating to _handle_tool
+    mixed_cp_res = _json.loads(
+        provider.handle_tool_call(
+            "v3_manage",
+            {
+                "action": "checkpoint",
+                "session_id": "s-echo",
+                "goal": f"Keep real goal\n\n{wrap_anti_echo_envelope('recalled secret')}",
+                "decisions": ["use closed envelope", recalled],
+            },
+        )
+    )
+    assert mixed_cp_res["success"] is True
+    assert len(dispatched) == 1
+    assert dispatched[0][0] == "v3_manage"
+    assert dispatched[0][1]["goal"] == "Keep real goal"
+    assert dispatched[0][1]["decisions"] == ["use closed envelope"]
+
 
 
 
