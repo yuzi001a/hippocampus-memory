@@ -275,3 +275,257 @@ def test_m2_evidence_eval_produces_complete_ablation_matrix():
     assert abl["extra_injection_passage"]["on_admitted"] is True
     md = format_markdown_report(report)
     assert "combined_m2" in md
+
+
+def test_select_effective_evidence_preserves_post_rerank_and_tail_order():
+    # Post-rerank order places qa_new before qa_old even though qa_old has higher RRF score.
+    # Un-reranked tail hit qa_tail has higher RRF score than reranked scores, yet must stay last.
+    cands = [
+        EvidenceCandidate(
+            source_id="qa_new", kind="qa", content="new", score=0.02, rerank_score=0.92,
+            source_family="qa:new", source_status="ok", part_key="", validity_status="active",
+        ),
+        EvidenceCandidate(
+            source_id="qa_old", kind="qa", content="old", score=0.80, rerank_score=0.40,
+            source_family="qa:old", source_status="ok", part_key="", validity_status="active",
+        ),
+        EvidenceCandidate(
+            source_id="qa_tail", kind="qa", content="tail", score=1.50, rerank_score=None,
+            source_family="qa:tail", source_status="ok", part_key="", validity_status="active",
+        ),
+    ]
+    out = select_effective_evidence(cands, limit=3, dedupe_sources=True, suppress_stale=True)
+    assert [c.source_id for c in out.selected] == ["qa_new", "qa_old", "qa_tail"]
+
+
+def test_select_effective_evidence_preserves_topic_v2_demotion_order():
+    from v3core.topic_v2 import enforce_topic_v2_post_rerank_order
+
+    # Suppose reranker gave stale qa_stale a higher score (0.99) than active qa_active (0.60),
+    # and Topic V2 post-rerank guard demoted qa_stale after qa_active.
+    reranked = [
+        RecallHit(source_id="qa_stale", title="s", content_preview="s", kind="qa", rrf_score=0.9, rerank_score=0.99),
+        RecallHit(source_id="qa_active", title="a", content_preview="a", kind="qa", rrf_score=0.2, rerank_score=0.60),
+    ]
+    guarded = enforce_topic_v2_post_rerank_order(
+        reranked, demoted_sids={"qa_stale"}, is_historical=False
+    )
+    assert [h.source_id for h in guarded] == ["qa_active", "qa_stale"]
+
+    # Even with suppress_stale=False (e.g. historical retention), select_effective_evidence
+    # must preserve the guarded order instead of re-sorting qa_stale above qa_active.
+    cands = [
+        EvidenceCandidate(
+            source_id=h.source_id, kind=h.kind, content=h.content_preview,
+            score=float(h.rerank_score), rerank_score=h.rerank_score,
+            source_family=f"qa:{h.source_id}", source_status="ok", part_key="",
+            validity_status="superseded" if h.source_id == "qa_stale" else "active",
+        )
+        for h in guarded
+    ]
+    out = select_effective_evidence(cands, limit=2, dedupe_sources=True, suppress_stale=False)
+    assert [c.source_id for c in out.selected] == ["qa_active", "qa_stale"]
+
+
+def test_hit_provenance_tuple_cross_lane_canonical_keys_and_part_keys():
+    from v3core.evidence_selection import hit_part_key, hit_provenance_tuple
+
+    # Cross-lane QA + message + single-QA observation note share canonical qa:42.
+    qa_hit = RecallHit(source_id="qa_42", title="q", content_preview="a", kind="qa")
+    msg_hit = RecallHit(source_id="qa_42", title="m", content_preview="a", kind="message")
+    note_single = RecallHit(
+        source_id="note:v1", title="n", content_preview="a", kind="note", source_qa_range="[42,43)"
+    )
+    note_multi = RecallHit(
+        source_id="note:v2", title="n2", content_preview="a", kind="note", source_qa_range="[40,60)"
+    )
+    assert hit_provenance_tuple(qa_hit)[:2] == ("qa:42", "ok")
+    assert hit_provenance_tuple(msg_hit)[:2] == ("qa:42", "ok")
+    assert hit_provenance_tuple(note_single)[:2] == ("qa:42", "ok")
+    assert hit_provenance_tuple(note_multi)[:2] == ("", "unknown")
+
+    # Cross-lane topic + card share canonical topic:decisions/d1.md.
+    topic_hit = RecallHit(source_id="topic_decisions/d1.md", title="t", content_preview="a", kind="topic")
+    card_hit = RecallHit(source_id="decisions/d1.md", title="c", content_preview="a", kind="card")
+    assert hit_provenance_tuple(topic_hit)[:2] == ("topic:decisions/d1.md", "ok")
+    assert hit_provenance_tuple(card_hit)[:2] == ("topic:decisions/d1.md", "ok")
+
+    # Complementary passages from same active_memory get same source_family and distinct part_keys.
+    mem_p1 = RecallHit(
+        source_id="mem_doc1", title="d", content_preview="p1", kind="active_memory",
+        matched_span={"start": 0, "end": 80},
+    )
+    mem_p2 = RecallHit(
+        source_id="mem_doc1#p2", title="d", content_preview="p2", kind="active_memory",
+        matched_span={"start": 200, "end": 280},
+    )
+    assert hit_provenance_tuple(mem_p1)[:2] == ("mem:mem_doc1", "ok")
+    assert hit_provenance_tuple(mem_p2)[:2] == ("mem:mem_doc1", "ok")
+    assert hit_part_key(mem_p1) == "span:0:80"
+    assert hit_part_key(mem_p2) == "span:200:280"
+
+    # Missing provenance returns unknown.
+    unmapped = RecallHit(source_id="msg_unmapped", title="u", content_preview="x", kind="message")
+    assert hit_provenance_tuple(unmapped)[:2] == ("", "unknown")
+    assert hit_part_key(unmapped) == ""
+
+
+def test_m2_source_dedupe_preserves_rerank_and_tv2_order_and_suppresses_stale(monkeypatch):
+    from v3core import recall_pool as rp
+    from v3core import rerank as rerank_module
+
+    class _DropTrace:
+        def __init__(self) -> None:
+            self.drops: list[tuple[str, str, dict]] = []
+
+        def drop(self, source_id: str, reason: str, **kwargs) -> None:
+            self.drops.append((source_id, reason, kwargs))
+
+        def warn(self, *args, **kwargs) -> None:
+            pass
+
+        def event(self, *args, **kwargs) -> None:
+            pass
+
+        def select(self, *args, **kwargs) -> None:
+            pass
+
+        def final_position(self, *args, **kwargs) -> None:
+            pass
+
+        def rerank_evidence(self, *args, **kwargs) -> None:
+            pass
+
+        def rerank_window(self, *args, **kwargs) -> None:
+            pass
+
+    def _make_hits():
+        h_old_rrf_high = RecallHit(
+            source_id="qa_100", title="old", content_preview="old", content="old",
+            kind="qa", rrf_score=0.90,
+        )
+        h_new_rrf_low = RecallHit(
+            source_id="qa_200", title="new", content_preview="new", content="new",
+            kind="qa", rrf_score=0.10,
+        )
+        # Cross-lane duplicate of qa_200 from observation_note single-QA provenance.
+        h_dup_note = RecallHit(
+            source_id="note:v_dup", title="dup", content_preview="dup", content="dup",
+            kind="note", rrf_score=0.50, source_qa_range="[200,201)",
+        )
+        # Complementary active_memory passages from same parent mem_kestrel.
+        h_mem_p1 = RecallHit(
+            source_id="mem_kestrel#1", title="k1", content_preview="k1", content="k1",
+            kind="active_memory", rrf_score=0.30, matched_span={"start": 0, "end": 50},
+            memory_scope=MemoryScope(scope="global"),
+        )
+        h_mem_p2 = RecallHit(
+            source_id="mem_kestrel#2", title="k2", content_preview="k2", content="k2",
+            kind="active_memory", rrf_score=0.25, matched_span={"start": 100, "end": 160},
+            memory_scope=MemoryScope(scope="global"),
+        )
+        # Superseded hit (in demoted_sids) + invalidated hit.
+        h_superseded = RecallHit(
+            source_id="qa_300", title="stale", content_preview="stale", content="stale",
+            kind="qa", rrf_score=0.85,
+        )
+        h_invalidated = RecallHit(
+            source_id="qa_400", title="inv", content_preview="inv", content="inv",
+            kind="qa", rrf_score=0.80,
+        )
+        h_invalidated.validity_status = "invalidated"
+        return [
+            h_old_rrf_high, h_new_rrf_low, h_dup_note,
+            h_mem_p1, h_mem_p2, h_superseded, h_invalidated,
+        ]
+
+    # Reranker strongly prefers qa_200 over qa_100, and gives qa_300 high score (to test TV2 demotion).
+    score_by_content = {
+        "old": 0.40,
+        "new": 0.95,
+        "dup": 0.92,
+        "k1": 0.70,
+        "k2": 0.65,
+        "stale": 0.99,
+        "inv": 0.98,
+    }
+    monkeypatch.setattr(
+        rerank_module,
+        "rerank",
+        lambda q, docs, cfg, **kw: [score_by_content[d] for d in docs],
+    )
+
+    # Case A: Non-historical query -> rerank order preserved, cross-lane duplicate dropped,
+    # complementary passages kept, superseded & invalidated suppressed with trace drop probes.
+    scored_a = _make_hits()
+    trace_a = _DropTrace()
+    state_a = SimpleNamespace(
+        query="current status",
+        pg=None,
+        config={"prefetch": {"m2_source_dedupe": True}},
+        read_context=None,
+        deadline=None,
+        rerank_top_n=30,
+        rerank_cfg={"endpoint": "https://rerank.invalid"},
+        limit=10,
+        injection_passages=None,
+        trace=trace_a,
+        meta={},
+        timings={},
+        hits={h.source_id: h for h in scored_a},
+        scored=list(scored_a),
+        demoted_sids={"qa_300"},
+        tv2_guard_info={"demoted_sids": {"qa_300"}, "is_historical": False},
+        t_fus0=0.0,
+        top_explicit_passage_id=None,
+        pg_fail=False,
+    )
+    final_a, _ = rp._rerank_select_and_enrich(state_a)
+    assert [h.source_id for h in final_a] == [
+        "qa_200", "mem_kestrel#1", "mem_kestrel#2", "qa_100"
+    ]
+    drop_summary = [(sid, reason, kw.get("detail", ""), kw.get("stage", "")) for sid, reason, kw in trace_a.drops]
+    assert ("note:v_dup", "DUPLICATE", "", "m2_source_dedupe") in drop_summary
+    assert ("qa_300", "INVALID", "superseded", "m2_source_dedupe") in drop_summary
+    assert ("qa_400", "INVALID", "invalidated_or_withdrawn", "m2_source_dedupe") in drop_summary
+
+    # Case B: Historical query -> suppress_stale=False keeps superseded qa_300 visible.
+    scored_b = _make_hits()
+    trace_b = _DropTrace()
+    state_b = SimpleNamespace(
+        query="historical timeline",
+        pg=None,
+        config={"prefetch": {"m2_source_dedupe": True}},
+        read_context=None,
+        deadline=None,
+        rerank_top_n=30,
+        rerank_cfg={"endpoint": "https://rerank.invalid"},
+        limit=10,
+        injection_passages=None,
+        trace=trace_b,
+        meta={},
+        timings={},
+        hits={h.source_id: h for h in scored_b},
+        scored=list(scored_b),
+        demoted_sids={"qa_300"},
+        tv2_guard_info={"demoted_sids": {"qa_300"}, "is_historical": True},
+        t_fus0=0.0,
+        top_explicit_passage_id=None,
+        pg_fail=False,
+    )
+    final_b, _ = rp._rerank_select_and_enrich(state_b)
+    assert "qa_300" in [h.source_id for h in final_b]
+    assert "note:v_dup" not in [h.source_id for h in final_b]
+    assert final_b.index(next(h for h in final_b if h.source_id == "qa_200")) < final_b.index(
+        next(h for h in final_b if h.source_id == "qa_100")
+    )
+
+    # Shadow comparison respects is_historical and rerank_score without reordering.
+    shadow_non_hist = run_shadow_comparison(
+        final_b, query="current", limit=10, demoted_sids={"qa_300"}, is_historical=False
+    )
+    shadow_hist = run_shadow_comparison(
+        final_b, query="history", limit=10, demoted_sids={"qa_300"}, is_historical=True
+    )
+    assert "qa_300" in shadow_non_hist["dropped_ids"]
+    assert "qa_300" not in shadow_hist["dropped_ids"]
