@@ -32,6 +32,11 @@ from .topic_store import TopicStore
 from .config import resolve_config, _resolve_data_dir
 from .pg_pool import DEFAULT_LEASE_TIMEOUT
 from ._deadline import PrefetchDeadlineExceeded, coerce_deadline
+from .memory_scope import (
+    _is_real_pg_cursor,
+    has_table_scope_columns,
+    qa_scope_sql_filter,
+)
 
 
 try:
@@ -1134,12 +1139,25 @@ class TopicRecall:
             inv_qa_ids: Optional[frozenset[int]] = None
             inv_qa_list: list[int] = []
             inv_qa_checked = False
+            qa_scope_sql, qa_scope_params = qa_scope_sql_filter(None, alias="qp")
+            qa_scope_checked = False
+            qa_scope_unavailable = False
             for tid in topic_ids:
                 entries_data = []
                 # PG 相关性路径: source_qa_id JOIN qa_pairs 原文 + cosine 排序
                 try:
                     with self.lease() as _pg:
                         if _pg:
+                            if not qa_scope_checked:
+                                qa_scope_checked = True
+                                with _pg.cursor() as _sc_cur:
+                                    if _is_real_pg_cursor(_sc_cur) and not has_table_scope_columns(_sc_cur, "qa_pairs"):
+                                        qa_scope_unavailable = True
+                                        logger.warning(
+                                            "chain_recall: qa_pairs scope columns missing on PostgreSQL; failing closed"
+                                        )
+                            if qa_scope_unavailable:
+                                break
                             if not inv_qa_checked:
                                 inv_qa_checked = True
                                 inv_qa_ids, inv_err = self._read_invalidated_qa_ids(_pg)
@@ -1164,11 +1182,12 @@ class TopicRecall:
                                                 "te.source_qa_id, qp.question, qp.answer, "
                                                 "1 - (te.embedding <=> %s::vector) AS cosine "
                                                 "FROM topic_entries te "
-                                                "LEFT JOIN qa_pairs qp ON qp.id = te.source_qa_id "
+                                                f"LEFT JOIN qa_pairs qp ON qp.id = te.source_qa_id AND {qa_scope_sql} "
                                                 "WHERE te.topic_id=%s AND te.embedding IS NOT NULL "
+                                                "AND (te.source_qa_id IS NULL OR qp.id IS NOT NULL) "
                                                 "AND (te.source_qa_id IS NULL OR NOT (te.source_qa_id = ANY(%s))) "
                                                 "ORDER BY cosine DESC LIMIT 5",
-                                                (emb_str, tid, inv_qa_list),
+                                                (emb_str, *qa_scope_params, tid, inv_qa_list),
                                             )
                                         else:
                                             _cur.execute(
@@ -1176,16 +1195,19 @@ class TopicRecall:
                                                 "te.source_qa_id, qp.question, qp.answer, "
                                                 "1 - (te.embedding <=> %s::vector) AS cosine "
                                                 "FROM topic_entries te "
-                                                "LEFT JOIN qa_pairs qp ON qp.id = te.source_qa_id "
+                                                f"LEFT JOIN qa_pairs qp ON qp.id = te.source_qa_id AND {qa_scope_sql} "
                                                 "WHERE te.topic_id=%s AND te.embedding IS NOT NULL "
+                                                "AND (te.source_qa_id IS NULL OR qp.id IS NOT NULL) "
                                                 "ORDER BY cosine DESC LIMIT 5",
-                                                (emb_str, tid),
+                                                (emb_str, *qa_scope_params, tid),
                                             )
                                         for r in _cur.fetchall():
                                             seq_v, q_trunc, a_trunc, sqaid, q_full, a_full, _cos = r
                                             if sqaid is not None and int(sqaid) in inv_qa_set:
                                                 continue
-                                            if sqaid and q_full is not None:
+                                            if sqaid is not None:
+                                                if q_full is None:
+                                                    continue
                                                 entries_data.append({
                                                     'seq': seq_v,
                                                     'q': q_full or '',
@@ -1202,13 +1224,24 @@ class TopicRecall:
                                 except PrefetchDeadlineExceeded:
                                     raise
                                 except Exception as e_col:
-                                    if 'source_qa_id' not in str(e_col).lower() \
-                                       and 'does not exist' not in str(e_col).lower():
+                                    err_low = str(e_col).lower()
+                                    if (
+                                        any(col in err_low for col in ('scope', 'project_id', 'agent_id'))
+                                        and 'does not exist' in err_low
+                                    ):
+                                        _pg.rollback()
+                                        qa_scope_unavailable = True
+                                        entries_data = []
+                                        logger.warning(
+                                            "chain_recall: qa_pairs scope column missing; failing closed"
+                                        )
+                                    elif 'source_qa_id' in err_low or 'does not exist' in err_low:
+                                        _pg.rollback()
+                                        has_source_qa_col = False
+                                        entries_data = []  # 列缺失 → 走旧 SQL
+                                    else:
                                         raise
-                                    _pg.rollback()
-                                    has_source_qa_col = False
-                                    entries_data = []  # 列缺失 → 走旧 SQL
-                            if not entries_data:
+                            if not entries_data and not qa_scope_unavailable:
                                 # 最新 5 条兜底 (无向量 / 无 source_qa_id 列): seq DESC LIMIT 5
                                 seq_rows = None
                                 if has_source_qa_col:
@@ -1216,28 +1249,45 @@ class TopicRecall:
                                         with _pg.cursor() as _cur:
                                             if inv_qa_list:
                                                 _cur.execute(
-                                                    "SELECT seq, question, answer, timestamp, source_qa_id "
-                                                    "FROM topic_entries WHERE topic_id=%s "
-                                                    "AND (source_qa_id IS NULL OR NOT (source_qa_id = ANY(%s))) "
-                                                    "ORDER BY seq DESC LIMIT 5",
-                                                    (tid, inv_qa_list),
+                                                    "SELECT te.seq, te.question, te.answer, te.timestamp, te.source_qa_id "
+                                                    "FROM topic_entries te WHERE te.topic_id=%s "
+                                                    "AND (te.source_qa_id IS NULL OR EXISTS ("
+                                                    f"SELECT 1 FROM qa_pairs qp WHERE qp.id = te.source_qa_id AND {qa_scope_sql})) "
+                                                    "AND (te.source_qa_id IS NULL OR NOT (te.source_qa_id = ANY(%s))) "
+                                                    "ORDER BY te.seq DESC LIMIT 5",
+                                                    (tid, *qa_scope_params, inv_qa_list),
                                                 )
                                             else:
                                                 _cur.execute(
-                                                    "SELECT seq, question, answer, timestamp, source_qa_id "
-                                                    "FROM topic_entries WHERE topic_id=%s "
-                                                    "ORDER BY seq DESC LIMIT 5",
-                                                    (tid,),
+                                                    "SELECT te.seq, te.question, te.answer, te.timestamp, te.source_qa_id "
+                                                    "FROM topic_entries te WHERE te.topic_id=%s "
+                                                    "AND (te.source_qa_id IS NULL OR EXISTS ("
+                                                    f"SELECT 1 FROM qa_pairs qp WHERE qp.id = te.source_qa_id AND {qa_scope_sql})) "
+                                                    "ORDER BY te.seq DESC LIMIT 5",
+                                                    (tid, *qa_scope_params),
                                                 )
                                             seq_rows = _cur.fetchall()
                                     except PrefetchDeadlineExceeded:
                                         raise
                                     except Exception as e_col:
-                                        if 'source_qa_id' not in str(e_col).lower() \
-                                           and 'does not exist' not in str(e_col).lower():
+                                        err_low = str(e_col).lower()
+                                        if (
+                                            any(col in err_low for col in ('scope', 'project_id', 'agent_id'))
+                                            and 'does not exist' in err_low
+                                        ):
+                                            _pg.rollback()
+                                            qa_scope_unavailable = True
+                                            seq_rows = None
+                                            logger.warning(
+                                                "chain_recall: qa_pairs scope column missing; failing closed"
+                                            )
+                                        elif 'source_qa_id' in err_low or 'does not exist' in err_low:
+                                            _pg.rollback()
+                                            seq_rows = None
+                                        else:
                                             raise
-                                        _pg.rollback()
-                                        seq_rows = None
+                                if qa_scope_unavailable:
+                                    break
                                 if seq_rows is not None:
                                     for r in seq_rows:
                                         sqaid = r[4] if len(r) > 4 else None
@@ -1264,7 +1314,7 @@ class TopicRecall:
                 except Exception as e:
                     logger.debug("chain_recall PG entries 失败: %s", _safe_err(e)[:100])
                 # SQLite 兜底（仅当 PG 没数据且 self._store 可用）
-                if not entries_data and self._store:
+                if not entries_data and not qa_scope_unavailable and self._store:
                     try:
                         rows = self._store.conn.execute(
                             'SELECT seq, question, answer, timestamp '

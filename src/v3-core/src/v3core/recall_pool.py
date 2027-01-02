@@ -2291,11 +2291,18 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                             if _combined_qa_rows is None and _total_qa_ok:
                                 try:
                                     _patterns = [f'%{_t}%' for _t in _terms]
-                                    _fb_cur.execute(
-                                        "SELECT p, COUNT(*) FROM qa_pairs, unnest(%s::text[]) AS p "
-                                        "WHERE question ILIKE p OR answer ILIKE p GROUP BY p",
-                                        (_patterns,),
-                                    )
+                                    if _unscoped_qa_clause:
+                                        _fb_cur.execute(
+                                            "SELECT p, COUNT(*) FROM qa_pairs, unnest(%s::text[]) AS p "
+                                            f"WHERE ({_unscoped_qa_clause}) AND (question ILIKE p OR answer ILIKE p) GROUP BY p",
+                                            (_patterns, *_unscoped_qa_params),
+                                        )
+                                    else:
+                                        _fb_cur.execute(
+                                            "SELECT p, COUNT(*) FROM qa_pairs, unnest(%s::text[]) AS p "
+                                            "WHERE question ILIKE p OR answer ILIKE p GROUP BY p",
+                                            (_patterns,),
+                                        )
                                     for _pat, _cnt in _fb_cur.fetchall():
                                         _term_freq[_pat.strip("%")] = int(_cnt or 0)
                                 except PrefetchDeadlineExceeded:
