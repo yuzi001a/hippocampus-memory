@@ -697,7 +697,7 @@ def test_serve_prefetch_deadline_exceeded_fails_open_http_200(caplog):
     thread.start()
     try:
         with caplog.at_level(logging.WARNING, logger="v3core.serve"):
-            body_plain = json.dumps({"query": "PRIVATE_SECRET_QUERY_TOKEN", "sessionId": "s1"}).encode("utf-8")
+            body_plain = json.dumps({"query": "PRIVATE_SECRET_QUERY_TOKEN", "session_id": "s1"}).encode("utf-8")
             with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
                 sock.sendall(
                     f"POST /prefetch HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
@@ -710,7 +710,7 @@ def test_serve_prefetch_deadline_exceeded_fails_open_http_200(caplog):
             assert data == {"ok": True, "block": ""}
 
             body_diag = json.dumps(
-                {"query": "PRIVATE_SECRET_QUERY_TOKEN", "sessionId": "s1", "includeDiagnostics": True}
+                {"query": "PRIVATE_SECRET_QUERY_TOKEN", "session_id": "s1", "include_diagnostics": True}
             ).encode("utf-8")
             with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
                 sock.sendall(
