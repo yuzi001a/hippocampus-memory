@@ -106,7 +106,12 @@ export class RecallLatch {
     }
     const block = typeof result.block === "string" ? result.block : "";
     if (!block.trim()) {
-      this.#warnThrottled("no-block", "hippocampus: no memory to recall for this turn");
+      const abstained =
+        this.lastDiagnostics?.empty_reason === "confidence_abstained" ||
+        this.lastDiagnostics?.abstention?.abstained === true;
+      if (!abstained) {
+        this.#warnThrottled("no-block", "hippocampus: no memory to recall for this turn");
+      }
       return undefined;
     }
 

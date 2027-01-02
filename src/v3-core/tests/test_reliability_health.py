@@ -108,6 +108,9 @@ class FakeCursor:
             return
         # pg_indexes — ST05.
         if "from pg_indexes" in s:
+            if "indexname" in s and not params:
+                self._rows = [(idx,) for idx in sorted(self.pg.indexes)]
+                return
             if params and params[0] in self.pg.indexes:
                 self._result = (1,)
             else:
@@ -287,11 +290,7 @@ def _full_pg() -> FakePg:
         for table, columns in contract.required_columns().items()
         for column in columns
     }
-    pg.indexes = {
-        "explicit_memories_embedding_ivfflat", "explicit_memories_status_active_idx",
-        "explicit_memories_created_at_idx", "explicit_memories_tags_gin",
-        "qa_embedding_chunks_qa_id_idx", "qa_embedding_chunks_embedding_ivfflat",
-    }
+    pg.indexes = set(contract.required_indexes())
     pg.schema_versions = set(contract.ledger_versions)
     return pg
 

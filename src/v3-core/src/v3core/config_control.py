@@ -1463,7 +1463,7 @@ class ConfigControlService:
         if isinstance(tkg, Mapping) and "enabled" in tkg:
             toggles["tkg.enabled"] = bool(tkg.get("enabled"))
         if isinstance(prefetch, Mapping):
-            for k in ("enabled", "dual_path", "include_message_vector", "topic_v2_mode"):
+            for k in PREFETCH_TOGGLE_KEYS:
                 if k in prefetch:
                     toggles[f"prefetch.{k}"] = bool(prefetch.get(k))
 
@@ -1875,7 +1875,12 @@ class ConfigControlService:
 
         Supported: ``e1.enabled``, ``tkg.enabled``, ``prefetch.enabled``,
         ``prefetch.dual_path``, ``prefetch.include_message_vector``,
-        ``prefetch.topic_v2_mode``.
+        ``prefetch.topic_v2_mode``, ``prefetch.abstention_enabled``,
+        ``prefetch.m2_shadow_mode``, ``prefetch.m2_rerank_window``,
+        ``prefetch.m2_source_dedupe``, ``prefetch.m2_bounded_complement``,
+        ``prefetch.m2_last_slot_rerank``,
+        ``prefetch.m2_extra_injection_passage``,
+        ``prefetch.m2_qa_tail_reclaim``.
         """
         if not isinstance(value, bool):
             raise ConfigValidationError([ConfigIssue(
@@ -1917,38 +1922,52 @@ def _reject_inline_unsupported(
     _resolve_block(_tokenise_yaml_lines(text), parent, require=False)
 
 
+PREFETCH_TOGGLE_KEYS: tuple[str, ...] = (
+    "enabled",
+    "dual_path",
+    "include_message_vector",
+    "topic_v2_mode",
+    "abstention_enabled",
+    "m2_shadow_mode",
+    "m2_rerank_window",
+    "m2_source_dedupe",
+    "m2_bounded_complement",
+    "m2_last_slot_rerank",
+    "m2_extra_injection_passage",
+    "m2_qa_tail_reclaim",
+)
+
+SUPPORTED_TOGGLE_PATHS: tuple[str, ...] = (
+    "e1.enabled",
+    "tkg.enabled",
+    *(f"prefetch.{k}" for k in PREFETCH_TOGGLE_KEYS),
+)
+
+_SUPPORTED_TOGGLE_SPECS: frozenset[tuple[tuple[str, ...], str]] = frozenset({
+    (("e1",), "enabled"),
+    (("tkg",), "enabled"),
+    *((("prefetch",), k) for k in PREFETCH_TOGGLE_KEYS),
+})
+
+
 def _parse_toggle_path(name: str) -> tuple[tuple[str, ...], str]:
+    supported_csv = ", ".join(SUPPORTED_TOGGLE_PATHS)
     parts = name.split(".")
     if len(parts) != 2 or not all(parts):
         raise ConfigValidationError([ConfigIssue(
             field=name,
             severity="error",
             code="UNKNOWN_TOGGLE",
-            message=(
-                f"unknown toggle {name!r}; supported: e1.enabled, "
-                "tkg.enabled, prefetch.enabled, prefetch.dual_path, "
-                "prefetch.include_message_vector, prefetch.topic_v2_mode"
-            ),
+            message=f"unknown toggle {name!r}; supported: {supported_csv}",
         )])
     parent = (parts[0],)
     field = parts[1]
-    if (parent, field) not in {
-        (("e1",), "enabled"),
-        (("tkg",), "enabled"),
-        (("prefetch",), "enabled"),
-        (("prefetch",), "dual_path"),
-        (("prefetch",), "include_message_vector"),
-        (("prefetch",), "topic_v2_mode"),
-    }:
+    if (parent, field) not in _SUPPORTED_TOGGLE_SPECS:
         raise ConfigValidationError([ConfigIssue(
             field=name,
             severity="error",
             code="UNKNOWN_TOGGLE",
-            message=(
-                f"unknown toggle {name!r}; supported: e1.enabled, "
-                "tkg.enabled, prefetch.enabled, prefetch.dual_path, "
-                "prefetch.include_message_vector, prefetch.topic_v2_mode"
-            ),
+            message=f"unknown toggle {name!r}; supported: {supported_csv}",
         )])
     return parent, field
 

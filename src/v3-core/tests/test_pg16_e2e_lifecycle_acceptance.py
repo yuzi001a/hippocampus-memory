@@ -948,3 +948,848 @@ def test_pg16_six_stage_memory_lifecycle_acceptance(tmp_path: Path, monkeypatch)
 
         # Verify cleanup left 0 leaked rows
         _assert_zero_leaked_rows(conn, tracker)
+
+
+# ---------------------------------------------------------------------------
+# Additional PG16 acceptance gates:
+#   - Upgrade-in-the-loop + pg_index.indisvalid + unified doctor
+#   - Scoped multi-project & multi-agent isolation across all 5 read surfaces
+#   - Confidence-gated abstention + temporal freshness ranking
+# ---------------------------------------------------------------------------
+
+_REQUIRED_OK_DOCTOR_CHECKS: tuple[str, ...] = (
+    "db_reachable",
+    "pg_version",
+    "pgvector_available",
+    "schema_tables",
+    "schema_columns_and_ledger",
+    "db_backlogs",
+)
+
+# The 19 v0.2 base-table indexes intentionally omitted by _OLD_INSTALL_SQL.
+_V0_2_OMITTED_BASE_INDEXES: frozenset[str] = frozenset({
+    "conversation_stream_embedding_ivfflat",
+    "conversation_stream_session_role_ts_idx",
+    "conversation_stream_session_ts_idx",
+    "observation_notes_created_at_idx",
+    "observation_notes_embedding_ivfflat",
+    "observation_notes_version_idx",
+    "qa_pairs_embedding_ivfflat",
+    "qa_pairs_session_ts_idx",
+    "qa_pairs_timestamp_idx",
+    "topic_entries_embedding_ivfflat",
+    "topic_entries_source_qa_id_idx",
+    "topic_entries_topic_idx",
+    "topic_entries_topic_seq_idx",
+    "topics_embedding_ivfflat",
+    "topics_keywords_gin",
+    "topics_status_active_idx",
+    "topics_updated_at_idx",
+    "yin_paragraphs_embedding_ivfflat",
+    "yin_paragraphs_yin_version_idx",
+})
+
+# Explicit allowlist for environment-only optional adapters/config warnings,
+# baseline scope_tables alignment warning, and pg_indexes_valid when only
+# v0.2 base-table indexes omitted by _OLD_INSTALL_SQL are absent.
+_ALLOWED_DOCTOR_WARNS: frozenset[str] = frozenset({
+    "scope_tables",
+    "pg_indexes_valid",
+    "mcp_http_auth",
+    "host_adapters",
+    "hermes_adapter",
+    "runtime_integrity",
+    "providers_config",
+})
+
+
+def _make_pg_url(parts: dict[str, Any], dbname: str) -> str:
+    """Build a postgresql:// URL for a disposable database on the test PG16 server."""
+    from urllib.parse import quote
+
+    user = quote(str(parts.get("user") or ""), safe="")
+    password = quote(str(parts.get("password") or ""), safe="")
+    host = str(parts.get("host") or "127.0.0.1")
+    port = int(parts.get("port") or 5432)
+    auth = f"{user}:{password}@" if password else (f"{user}@" if user else "")
+    return f"postgresql://{auth}{host}:{port}/{dbname}"
+
+
+def _assert_all_public_indexes_valid(conn) -> None:
+    """Assert every index in public schema has pg_index.indisvalid = true and indisready = true."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.relname, i.indisvalid, i.indisready
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+            ORDER BY c.relname
+            """
+        )
+        rows = cur.fetchall()
+    assert rows, "expected at least one public index after upgrade"
+    invalid = [name for name, is_valid, _ in rows if not is_valid]
+    not_ready = [name for name, _, is_ready in rows if not is_ready]
+    assert not invalid, f"invalid public indexes after upgrade: {invalid}"
+    assert not not_ready, f"not-ready public indexes after upgrade: {not_ready}"
+
+
+def _assert_unified_doctor_healthy(dsn: str) -> dict[str, Any]:
+    """Run read-only run_unified_doctor and assert zero fails and zero unallowlisted warns."""
+    from v3core.doctor_registry import run_unified_doctor
+
+    report = run_unified_doctor(dsn=dsn)
+    assert report.get("command") == "doctor", report
+    assert report.get("mode") == "unified", report
+
+    checks = report.get("checks") or []
+    by_id = {c["id"]: c for c in checks}
+    for cid in _REQUIRED_OK_DOCTOR_CHECKS:
+        assert cid in by_id, f"missing required unified doctor check: {cid}"
+        assert by_id[cid]["status"] == "ok", (
+            f"unified doctor check {cid} expected ok, got {by_id[cid]}"
+        )
+
+    assert "pg_indexes_valid" in by_id, "missing required unified doctor check: pg_indexes_valid"
+    pg_idx = by_id["pg_indexes_valid"]
+    assert pg_idx["status"] in ("ok", "warn"), pg_idx
+    pg_ev = pg_idx.get("evidence") or {}
+    assert pg_ev.get("invalid_indexes") == [], pg_idx
+    assert pg_ev.get("not_ready_indexes") == [], pg_idx
+    assert pg_ev.get("invalid_pgvector_indexes") == [], pg_idx
+    if pg_idx["status"] == "warn":
+        assert set(pg_ev.get("missing_canonical") or ()) <= _V0_2_OMITTED_BASE_INDEXES, pg_idx
+
+    fails = [c for c in checks if c.get("status") == "fail"]
+    skips = [c for c in checks if c.get("status") == "skip"]
+    unexpected_warns = [
+        c for c in checks
+        if c.get("status") == "warn" and c.get("id") not in _ALLOWED_DOCTOR_WARNS
+    ]
+    assert report.get("summary", {}).get("fail", -1) == 0 and not fails, (
+        f"run_unified_doctor reported fail checks: {fails}"
+    )
+    assert not skips, f"run_unified_doctor reported unexpected skip checks: {skips}"
+    assert not unexpected_warns, (
+        f"run_unified_doctor reported unallowlisted warn checks: {unexpected_warns}"
+    )
+    return report
+
+
+def test_pg16_upgrade_in_the_loop_recall_and_unified_doctor(tmp_path: Path, monkeypatch):
+    """Upgrade-in-the-loop PG16 acceptance stage.
+
+    Starts from the historical pre-upgrade schema snapshot in a disposable DB,
+    applies the formal CLI upgrade path (--dry-run -> --apply), verifies
+    pg_index.indisvalid and read-only run_unified_doctor health, and confirms
+    preserved pre-upgrade memories are recalled accurately after upgrade.
+    """
+    import io
+    import uuid
+    from contextlib import redirect_stdout
+    from test_schema_old_install_upgrade import _OLD_INSTALL_SQL
+    from v3core import distribution_cli as dc
+    from v3core import schema_contract as sc
+
+    cache_dir = tmp_path / "upgrade_topic_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _install_deterministic_embeddings(monkeypatch, cache_dir)
+    # Allow formal CLI upgrade and read-only unified doctor to connect to the disposable DB.
+    monkeypatch.setattr(psycopg2, "connect", _REAL_CONNECT)
+
+    temp_db = f"hpmig_e2e_{uuid.uuid4().hex[:8]}"
+    upgrade_dsn = _make_pg_url(_DSN_PARTS, temp_db)
+
+    admin_conn = _REAL_CONNECT(_TEST_DSN)
+    admin_conn.autocommit = True
+    upg_conn = None
+    pool: PgPool | None = None
+    core: V3Core | None = None
+
+    anchor = "zephyr_pg16_upgrade_checkpoint"
+    preserved_q = f"What replication protocol does {anchor} use?"
+    preserved_a = f"{anchor} uses synchronous_quorum_wal_v4 replication."
+    preserved_topic_title = f"{_PREFIX}{anchor}_topic"
+    preserved_topic_summary = f"Historical architecture summary: {preserved_a}"
+    preserved_topic_body = f"Pre-upgrade verified architecture note: {preserved_a}"
+
+    cfg = {
+        "basePath": str(tmp_path / "upgrade_core_base"),
+        "storage": {
+            "embed": {
+                "endpoint": "http://127.0.0.1:0/v1/embeddings",
+                "model": "deterministic-local-e2e-1024",
+                "dim": _EMBED_DIM,
+            }
+        },
+    }
+    embed_cfg = build_embed_cfg(cfg)
+
+    try:
+        with admin_conn.cursor() as cur:
+            cur.execute(f'CREATE DATABASE "{temp_db}"')
+
+        upg_conn = _REAL_CONNECT(upgrade_dsn)
+        upg_conn.autocommit = True
+        with upg_conn.cursor() as cur:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            for stmt in _OLD_INSTALL_SQL:
+                cur.execute(stmt)
+            for artifact in ("explicit_memories.sql", "qa_embedding_chunks.sql"):
+                cur.execute(dc._package_sql(artifact))
+            cur.execute(
+                "INSERT INTO public.schema_versions (version, description, applied_at) "
+                "VALUES ('v0.2', 'historical pre-upgrade install', '2026-09-18T15:38:36+00:00')"
+            )
+            qa_vec = call_embedding(f"{preserved_q} {preserved_a}", embed_cfg, cache=False)
+            topic_vec = call_embedding(
+                f"{preserved_topic_title} {preserved_topic_summary} {preserved_topic_body}",
+                embed_cfg,
+                cache=False,
+            )
+            cur.execute(
+                "INSERT INTO public.qa_pairs (session_id, question, answer, embedding) "
+                "VALUES (%s, %s, %s, %s::vector)",
+                (f"{_PREFIX}upg_sess", preserved_q, preserved_a, _vec_literal(qa_vec)),
+            )
+            cur.execute(
+                "INSERT INTO public.topics (topic_id, title, summary, body, keywords, status, embedding) "
+                "VALUES (%s, %s, %s, %s, ARRAY[%s], 'active', %s::vector)",
+                (
+                    f"{_PREFIX}t_pre_upg",
+                    preserved_topic_title,
+                    preserved_topic_summary,
+                    preserved_topic_body,
+                    anchor,
+                    _vec_literal(topic_vec),
+                ),
+            )
+
+        # Pre-upgrade database must not be ready.
+        pre_status = sc.probe(upg_conn)
+        assert not pre_status.ready
+        assert pre_status.write_blocked
+
+        # Run the formal upgrade CLI path: --dry-run -> --apply.
+        def _run_cli(argv: list[str]) -> tuple[int, dict[str, Any]]:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dc.main(argv)
+            return rc, json.loads(buf.getvalue())
+
+        rc_plan, plan = _run_cli(["upgrade", "--target", upgrade_dsn, "--dry-run"])
+        assert rc_plan in (0, 1), plan
+        sha = plan["plan_sha256"]
+
+        rc_apply, applied = _run_cli(
+            [
+                "upgrade", "--target", upgrade_dsn, "--apply",
+                "--allow-production-write", "--confirm-plan-sha", sha,
+            ]
+        )
+        assert rc_apply == 0, applied
+        assert applied["result"]["applied"] is True, applied
+
+        # Post-upgrade schema contract, index validity, and unified doctor health.
+        post_status = sc.probe(upg_conn)
+        assert post_status.ready, post_status.summary()
+        assert not post_status.write_blocked
+        assert post_status.missing_ledger_versions == ()
+        _assert_all_public_indexes_valid(upg_conn)
+        _assert_unified_doctor_healthy(upgrade_dsn)
+
+        # Recall preserved pre-upgrade data over a fresh PgPool + V3Core on the upgraded DB.
+        def _open_upg_side_conn():
+            c = _REAL_CONNECT(upgrade_dsn)
+            c.autocommit = True
+            return c
+
+        pool = PgPool(
+            connect=lambda: _REAL_CONNECT(upgrade_dsn),
+            min_connections=1,
+            max_connections=4,
+        )
+        store = PgEmbedStore(cfg, pool=pool)
+        monkeypatch.setattr(store, "open_side_connection", _open_upg_side_conn)
+        core = V3Core(effective_config=cfg, pg_pool=pool)
+        core._pg = store
+
+        query_text = f"{anchor} replication protocol"
+        prefetch_hits = core.prefetch(query_text, limit=5)
+        search_res = json.loads(
+            handle_v3_search({"query": query_text, "limit": 5}, pool=pool, effective_config=cfg, core=core)
+        )
+        get_search_res = json.loads(
+            handle_v3_get(
+                {"target": "search", "query": query_text, "limit": 5},
+                pool=pool,
+                effective_config=cfg,
+                core=core,
+            )
+        )
+        v3_prefetch_hits = json.loads(
+            _dispatch_tool(core, "v3_prefetch", {"query": query_text, "limit": 5, "format": "json"})
+        )
+
+        assert prefetch_hits, "prefetch must recall preserved pre-upgrade data"
+        assert search_res["success"] is True and search_res["results"], search_res
+        assert get_search_res["success"] is True and get_search_res["results"], get_search_res
+        assert isinstance(v3_prefetch_hits, list) and v3_prefetch_hits, v3_prefetch_hits
+
+        for surface_name, payload in (
+            ("prefetch", prefetch_hits),
+            ("v3_search", search_res["results"]),
+            ("v3_get(target='search')", get_search_res["results"]),
+            ("serve:v3_prefetch", v3_prefetch_hits),
+        ):
+            blob = _collect_text_blobs(payload)
+            assert "synchronous_quorum_wal_v4" in blob, (
+                f"{surface_name} missing preserved pre-upgrade fact after upgrade; got: {blob[:400]}"
+            )
+    finally:
+        emb_mod._EMBED_CACHE.clear()
+        if core is not None:
+            if hasattr(core, "_stop_topic_v2_worker"):
+                core._stop_topic_v2_worker(timeout=1.0)
+            if core._qa_flush_timer is not None:
+                core._qa_flush_timer.cancel()
+        if pool is not None:
+            pool.shutdown()
+        if upg_conn is not None:
+            try:
+                upg_conn.close()
+            except Exception:
+                pass
+        try:
+            with admin_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = %s AND pid <> pg_backend_pid()",
+                    (temp_db,),
+                )
+                cur.execute(f'DROP DATABASE IF EXISTS "{temp_db}"')
+        finally:
+            admin_conn.close()
+
+
+def test_pg16_scoped_multi_project_and_multi_agent_isolation(tmp_path: Path, monkeypatch):
+    """Strict multi-project and multi-agent isolation across all 5 read surfaces on live PG16.
+
+    Runs strictly scoped (allow_unscoped=False) and proves that project A and
+    agent A memories never leak to project B or agent B across prefetch,
+    v3_search, v3_get(target='search'), MCP memory_recall, and serve v3_prefetch,
+    while preserving read_only=True, do_not_re_store=True, and anti-echo rejection.
+    """
+    from v3core.anti_echo import ERR_ECHO_RECAPTURE_REJECTED
+    from v3core.memory_scope import ReadContext
+
+    cache_dir = tmp_path / "scoped_topic_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _install_deterministic_embeddings(monkeypatch, cache_dir)
+
+    proj_a = f"{_PREFIX}proj_alpha"
+    proj_b = f"{_PREFIX}proj_beta"
+    agent_a = f"{_PREFIX}agent_one"
+    agent_b = f"{_PREFIX}agent_two"
+
+    shared_anchor = "obsidian_vault_mesh_routing"
+    fact_proj_a = f"{shared_anchor} project_alpha_secret_token_x91"
+    fact_agent_a = f"{shared_anchor} agent_one_private_token_a77"
+    fact_proj_b = f"{shared_anchor} project_beta_secret_token_y42"
+    fact_agent_b = f"{shared_anchor} agent_two_private_token_b88"
+    fact_proj_a_agent_b = f"{shared_anchor} agent_two_in_alpha_token_c55"
+
+    mem_proj_a = f"{_PREFIX}mem_proj_a"
+    mem_agent_a = f"{_PREFIX}mem_agent_a"
+    mem_proj_b = f"{_PREFIX}mem_proj_b"
+    mem_agent_b = f"{_PREFIX}mem_agent_b"
+    mem_proj_a_agent_b = f"{_PREFIX}mem_proj_a_agent_b"
+    sess_a = f"{_PREFIX}sess_proj_a"
+    sess_b = f"{_PREFIX}sess_proj_b"
+
+    tracker = _LifecycleTracker(
+        session_ids={sess_a, sess_b},
+        memory_ids={mem_proj_a, mem_agent_a, mem_proj_b, mem_agent_b, mem_proj_a_agent_b},
+    )
+
+    def _make_scoped_cfg(project_id: str, agent_id: str) -> dict[str, Any]:
+        return {
+            "basePath": str(tmp_path / f"core_{project_id}_{agent_id}"),
+            "body": {
+                "project_id": project_id,
+                "agent_id": agent_id,
+                "default_scope": "project",
+            },
+            "prefetch": {
+                "scoped_qa_recall": True,
+            },
+            "storage": {
+                "embed": {
+                    "endpoint": "http://127.0.0.1:0/v1/embeddings",
+                    "model": "deterministic-local-e2e-1024",
+                    "dim": _EMBED_DIM,
+                }
+            },
+        }
+
+    base_cfg = _make_scoped_cfg(proj_a, agent_a)
+    embed_cfg = build_embed_cfg(base_cfg)
+
+    def _open_side_conn():
+        c = _REAL_CONNECT(_TEST_DSN)
+        c.autocommit = True
+        return c
+
+    pool: PgPool | None = None
+    cores: list[V3Core] = []
+
+    with closing(_REAL_CONNECT(_TEST_DSN)) as conn:
+        _cleanup_tracked(conn, tracker)
+        try:
+            pool = PgPool(
+                connect=lambda: _REAL_CONNECT(_TEST_DSN),
+                min_connections=1,
+                max_connections=4,
+            )
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=embed_cfg)
+
+            for mid, title_suffix, content, prov in (
+                (
+                    mem_proj_a,
+                    "proj_a_fact",
+                    fact_proj_a,
+                    {"scope": "project", "project_id": proj_a, "agent_id": agent_a, "test_prefix": _PREFIX},
+                ),
+                (
+                    mem_agent_a,
+                    "agent_a_fact",
+                    fact_agent_a,
+                    {"scope": "agent", "project_id": proj_a, "agent_id": agent_a, "test_prefix": _PREFIX},
+                ),
+                (
+                    mem_proj_b,
+                    "proj_b_fact",
+                    fact_proj_b,
+                    {"scope": "project", "project_id": proj_b, "agent_id": agent_b, "test_prefix": _PREFIX},
+                ),
+                (
+                    mem_agent_b,
+                    "agent_b_fact",
+                    fact_agent_b,
+                    {"scope": "agent", "project_id": proj_b, "agent_id": agent_b, "test_prefix": _PREFIX},
+                ),
+                (
+                    mem_proj_a_agent_b,
+                    "proj_a_agent_b_fact",
+                    fact_proj_a_agent_b,
+                    {"scope": "agent", "project_id": proj_a, "agent_id": agent_b, "test_prefix": _PREFIX},
+                ),
+            ):
+                res = writer.create(
+                    category="facts",
+                    title=f"{_PREFIX}{shared_anchor}_{title_suffix}",
+                    content=content,
+                    memory_id=mid,
+                    provenance=prov,
+                )
+                assert res.success is True, res
+
+            # Also seed scoped qa_pairs rows for Project A and Project B to exercise scoped QA recall.
+            qa_a_text = f"{shared_anchor} qa_alpha_only_secret_q11"
+            qa_b_text = f"{shared_anchor} qa_beta_only_secret_q22"
+            qa_a_vec = call_embedding(qa_a_text, embed_cfg, cache=False)
+            qa_b_vec = call_embedding(qa_b_text, embed_cfg, cache=False)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO public.qa_pairs "
+                    "(source_id, session_id, question, answer, embedding, scope, project_id, agent_id) "
+                    "VALUES (%s, %s, %s, %s, %s::vector, 'project', %s, %s) RETURNING id",
+                    (
+                        f"qa_sync/e2e/{sess_a}/ev1",
+                        sess_a,
+                        f"What is {shared_anchor}?",
+                        qa_a_text,
+                        _vec_literal(qa_a_vec),
+                        proj_a,
+                        agent_a,
+                    ),
+                )
+                tracker.qa_ids.add(int(cur.fetchone()[0]))
+                cur.execute(
+                    "INSERT INTO public.qa_pairs "
+                    "(source_id, session_id, question, answer, embedding, scope, project_id, agent_id) "
+                    "VALUES (%s, %s, %s, %s, %s::vector, 'project', %s, %s) RETURNING id",
+                    (
+                        f"qa_sync/e2e/{sess_b}/ev1",
+                        sess_b,
+                        f"What is {shared_anchor}?",
+                        qa_b_text,
+                        _vec_literal(qa_b_vec),
+                        proj_b,
+                        agent_b,
+                    ),
+                )
+                tracker.qa_ids.add(int(cur.fetchone()[0]))
+            conn.commit()
+
+            def _build_scoped_core(project_id: str, agent_id: str) -> tuple[dict[str, Any], V3Core]:
+                scfg = _make_scoped_cfg(project_id, agent_id)
+                store = PgEmbedStore(scfg, pool=pool)
+                monkeypatch.setattr(store, "open_side_connection", _open_side_conn)
+                c = V3Core(effective_config=scfg, pg_pool=pool)
+                c._pg = store
+                cores.append(c)
+                return scfg, c
+
+            query_text = shared_anchor
+            scenarios = [
+                (
+                    "proj_a/agent_a",
+                    proj_a,
+                    agent_a,
+                    [fact_proj_a, fact_agent_a],
+                    [fact_proj_b, fact_agent_b, fact_proj_a_agent_b, qa_b_text],
+                ),
+                (
+                    "proj_b/agent_b",
+                    proj_b,
+                    agent_b,
+                    [fact_proj_b, fact_agent_b],
+                    [fact_proj_a, fact_agent_a, qa_a_text],
+                ),
+                (
+                    "proj_a/agent_b",
+                    proj_a,
+                    agent_b,
+                    [fact_proj_a, fact_proj_a_agent_b],
+                    [fact_agent_a, fact_proj_b, qa_b_text],
+                ),
+            ]
+
+            for label, pid, aid, must_include, must_exclude in scenarios:
+                scfg, score = _build_scoped_core(pid, aid)
+                rctx = ReadContext(project_id=pid, agent_id=aid)
+
+                # 1. core.prefetch
+                prefetch_hits = score.prefetch(query_text, limit=10, read_context=rctx)
+                # 2. handle_v3_search
+                search_res = json.loads(
+                    handle_v3_search(
+                        {"query": query_text, "limit": 10, "project_id": pid, "agent_id": aid},
+                        pool=pool,
+                        effective_config=scfg,
+                        core=score,
+                    )
+                )
+                # 3. handle_v3_get(target='search')
+                get_search_res = json.loads(
+                    handle_v3_get(
+                        {
+                            "target": "search",
+                            "query": query_text,
+                            "limit": 10,
+                            "project_id": pid,
+                            "agent_id": aid,
+                        },
+                        pool=pool,
+                        effective_config=scfg,
+                        core=score,
+                    )
+                )
+                # 4. MCP memory_recall via MCPGateway (strictly scoped: allow_unscoped=False)
+                mcp_identity = MCPCallerIdentity(
+                    harness="mcp-e2e-scoped",
+                    machine_id="pg16-ci",
+                    project_id=pid,
+                    agent_id=aid,
+                    permission_tier="scoped_write",
+                    allow_unscoped=False,
+                )
+                assert mcp_identity.is_unscoped is False
+                mcp_gateway = MCPGateway(score, mcp_identity)
+                mcp_recall_res = json.loads(
+                    mcp_gateway.call_tool(
+                        "memory_recall",
+                        {"query": query_text, "limit": 10, "format": "envelope"},
+                    )
+                )
+                # 5. serve._dispatch_tool('v3_prefetch')
+                v3_prefetch_hits = json.loads(
+                    _dispatch_tool(score, "v3_prefetch", {"query": query_text, "limit": 10, "format": "json"})
+                )
+
+                assert search_res["success"] is True and search_res.get("scope_bound") is True, search_res
+                assert get_search_res["success"] is True and get_search_res.get("scope_bound") is True, get_search_res
+                assert mcp_recall_res["success"] is True, mcp_recall_res
+                assert mcp_recall_res["read_only"] is True
+                assert mcp_recall_res["do_not_re_store"] is True
+                assert mcp_recall_res["hit_count"] >= 1, mcp_recall_res
+                assert isinstance(v3_prefetch_hits, list) and v3_prefetch_hits, v3_prefetch_hits
+
+                # Anti-echo guard: attempting to re-store the recalled envelope must be rejected.
+                echo_res = json.loads(
+                    mcp_gateway.call_tool(
+                        "memory_remember",
+                        {
+                            "category": "facts",
+                            "title": f"{_PREFIX}echo_attempt",
+                            "content": mcp_recall_res["envelope_text"],
+                            "scope": "project",
+                        },
+                    )
+                )
+                assert echo_res["success"] is False
+                assert echo_res.get("error_code") == ERR_ECHO_RECAPTURE_REJECTED, echo_res
+
+                surfaces = (
+                    ("prefetch", prefetch_hits),
+                    ("v3_search", search_res["results"]),
+                    ("v3_get(target='search')", get_search_res["results"]),
+                    (
+                        "mcp:memory_recall",
+                        {"items": mcp_recall_res["items"], "envelope_text": mcp_recall_res["envelope_text"]},
+                    ),
+                    ("serve:v3_prefetch", v3_prefetch_hits),
+                )
+                for sname, payload in surfaces:
+                    blob = _collect_text_blobs(payload)
+                    for expected_fact in must_include:
+                        assert expected_fact in blob, (
+                            f"[{label}] {sname} missing expected scoped fact {expected_fact!r}; got: {blob[:500]}"
+                        )
+                    for forbidden_fact in must_exclude:
+                        assert forbidden_fact not in blob, (
+                            f"[{label}] {sname} LEAKED cross-scope fact {forbidden_fact!r}; got: {blob[:500]}"
+                        )
+        finally:
+            emb_mod._EMBED_CACHE.clear()
+            for c in cores:
+                if hasattr(c, "_stop_topic_v2_worker"):
+                    c._stop_topic_v2_worker(timeout=1.0)
+                if c._qa_flush_timer is not None:
+                    c._qa_flush_timer.cancel()
+            if pool is not None:
+                pool.shutdown()
+            _cleanup_tracked(conn, tracker)
+
+        _assert_zero_leaked_rows(conn, tracker)
+
+
+def test_pg16_confidence_gated_abstention_and_temporal_freshness(tmp_path: Path, monkeypatch):
+    """Live PG16 assertions for confidence-gated abstention and temporal freshness ranking.
+
+    1. Verifies resolve_abstention_config thresholds drop unrelated low-confidence
+       candidates (abstaining with 0 hits) while admitting high-confidence matches.
+    2. Verifies temporal freshness half-life decay ranks a recent active memory
+       strictly ahead of an otherwise equivalent stale memory (180 days old).
+    """
+    from v3core.config_model import resolve_abstention_config
+    from v3core.memory_scope import ReadContext
+
+    cache_dir = tmp_path / "abs_fresh_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _install_deterministic_embeddings(monkeypatch, cache_dir)
+
+    scope_proj = f"{_PREFIX}abs_fresh_proj"
+    scope_agent = f"{_PREFIX}abs_fresh_agent"
+
+    cfg = {
+        "basePath": str(tmp_path / "abs_fresh_core"),
+        "half_life": 30,
+        "body": {
+            "project_id": scope_proj,
+            "agent_id": scope_agent,
+            "default_scope": "project",
+        },
+        "prefetch": {
+            "scoped_qa_recall": True,
+            "abstention_enabled": True,
+            "min_rerank_score": 0.15,
+            "min_rrf_score": 0.005,
+            "min_vector_cosine": 0.30,
+            "min_claim_lex_score": 0.05,
+        },
+        "storage": {
+            "embed": {
+                "endpoint": "http://127.0.0.1:0/v1/embeddings",
+                "model": "deterministic-local-e2e-1024",
+                "dim": _EMBED_DIM,
+            }
+        },
+    }
+
+    abs_cfg = resolve_abstention_config(cfg)
+    assert abs_cfg == {
+        "abstention_enabled": True,
+        "min_rerank_score": pytest.approx(0.15),
+        "min_rrf_score": pytest.approx(0.005),
+        "min_vector_cosine": pytest.approx(0.30),
+        "min_keyword_score": pytest.approx(0.60),
+        "min_claim_lex_score": pytest.approx(0.05),
+        "rerank_single_candidate": False,
+    }
+
+    embed_cfg = build_embed_cfg(cfg)
+
+    freshness_anchor = "cobalt_scheduler_heartbeat_interval"
+    stale_mem_id = f"{_PREFIX}mem_stale_10d"
+    ancient_mem_id = f"{_PREFIX}mem_ancient_180d"
+    fresh_mem_id = f"{_PREFIX}mem_fresh_1h"
+    stale_content = f"{freshness_anchor} legacy_interval_300s"
+    ancient_content = f"{freshness_anchor} ancient_interval_900s"
+    fresh_content = f"{freshness_anchor} current_interval_15s"
+
+    tracker = _LifecycleTracker(memory_ids={stale_mem_id, ancient_mem_id, fresh_mem_id})
+
+    def _open_side_conn():
+        c = _REAL_CONNECT(_TEST_DSN)
+        c.autocommit = True
+        return c
+
+    pool: PgPool | None = None
+    core: V3Core | None = None
+    core_no_abs: V3Core | None = None
+
+    with closing(_REAL_CONNECT(_TEST_DSN)) as conn:
+        _cleanup_tracked(conn, tracker)
+        try:
+            pool = PgPool(
+                connect=lambda: _REAL_CONNECT(_TEST_DSN),
+                min_connections=1,
+                max_connections=4,
+            )
+            store = PgEmbedStore(cfg, pool=pool)
+            monkeypatch.setattr(store, "open_side_connection", _open_side_conn)
+            core = V3Core(effective_config=cfg, pg_pool=pool)
+            core._pg = store
+
+            writer = ActiveMemoryWriter(pool=pool, embed_cfg=embed_cfg)
+            prov = {
+                "scope": "project",
+                "project_id": scope_proj,
+                "agent_id": scope_agent,
+                "test_prefix": _PREFIX,
+            }
+            for mid, content in (
+                (stale_mem_id, stale_content),
+                (ancient_mem_id, ancient_content),
+                (fresh_mem_id, fresh_content),
+            ):
+                res = writer.create(
+                    category="facts",
+                    title=f"{_PREFIX}{freshness_anchor}_record",
+                    content=content,
+                    memory_id=mid,
+                    provenance=prov,
+                )
+                assert res.success is True, res
+
+            # Set distinct ages: 180d (decays below min_rrf_score=0.005), 10d (stale but above threshold), 1h (fresh).
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE public.explicit_memories "
+                    "SET created_at = NOW() - INTERVAL '180 days', "
+                    "    updated_at = NOW() - INTERVAL '180 days' "
+                    "WHERE memory_id = %s",
+                    (ancient_mem_id,),
+                )
+                cur.execute(
+                    "UPDATE public.explicit_memories "
+                    "SET created_at = NOW() - INTERVAL '10 days', "
+                    "    updated_at = NOW() - INTERVAL '10 days' "
+                    "WHERE memory_id = %s",
+                    (stale_mem_id,),
+                )
+                cur.execute(
+                    "UPDATE public.explicit_memories "
+                    "SET created_at = NOW() - INTERVAL '1 hour', "
+                    "    updated_at = NOW() - INTERVAL '1 hour' "
+                    "WHERE memory_id = %s",
+                    (fresh_mem_id,),
+                )
+            conn.commit()
+
+            rctx = ReadContext(project_id=scope_proj, agent_id=scope_agent)
+
+            # 1. Temporal freshness: recent (1h) memory must rank strictly ahead of stale (10d) memory.
+            fresh_hits = core.prefetch(freshness_anchor, limit=5, read_context=rctx)
+            assert len(fresh_hits) >= 2, fresh_hits
+            hit_by_mid = {}
+            rank_by_mid = {}
+            for idx, h in enumerate(fresh_hits):
+                sid = str(h.get("source_id") or "")
+                text = json.dumps(h, ensure_ascii=False)
+                if fresh_mem_id in sid or fresh_content in text:
+                    hit_by_mid[fresh_mem_id] = h
+                    rank_by_mid[fresh_mem_id] = idx
+                elif stale_mem_id in sid or stale_content in text:
+                    hit_by_mid[stale_mem_id] = h
+                    rank_by_mid[stale_mem_id] = idx
+                elif ancient_mem_id in sid or ancient_content in text:
+                    hit_by_mid[ancient_mem_id] = h
+                    rank_by_mid[ancient_mem_id] = idx
+
+            assert fresh_mem_id in rank_by_mid and stale_mem_id in rank_by_mid, fresh_hits
+            assert rank_by_mid[fresh_mem_id] < rank_by_mid[stale_mem_id], (
+                f"expected fresh memory ({fresh_mem_id}) to outrank stale memory ({stale_mem_id}); "
+                f"hits={fresh_hits}"
+            )
+            fresh_score = float(hit_by_mid[fresh_mem_id].get("score", hit_by_mid[fresh_mem_id].get("rrf_score", 0.0)))
+            stale_score = float(hit_by_mid[stale_mem_id].get("score", hit_by_mid[stale_mem_id].get("rrf_score", 0.0)))
+            assert fresh_score > stale_score, (
+                f"expected fresh score > stale score; fresh={hit_by_mid[fresh_mem_id]}, "
+                f"stale={hit_by_mid[stale_mem_id]}"
+            )
+
+            # 2. Confidence-gated abstention (#274 decoupled pre-decay confidence from post-decay ranking):
+            #    (a) The genuinely matching 180d ancient memory decays below min_rrf_score=0.005 post-decay,
+            #        yet remains admitted behind fresh (1h) and stale (10d) memories because its pre-decay
+            #        confidence passed.
+            assert ancient_mem_id in rank_by_mid, (
+                f"expected pre-decay confidence (#274) to keep matching ancient memory "
+                f"({ancient_mem_id}); hits={fresh_hits}"
+            )
+            assert rank_by_mid[fresh_mem_id] < rank_by_mid[stale_mem_id] < rank_by_mid[ancient_mem_id], (
+                f"expected strict recency ordering fresh < stale < ancient; hits={fresh_hits}"
+            )
+            ancient_score = float(hit_by_mid[ancient_mem_id].get("score", hit_by_mid[ancient_mem_id].get("rrf_score", 0.0)))
+            assert fresh_score > stale_score > ancient_score and ancient_score < 0.005, (
+                f"expected fresh > stale > ancient (<0.005); scores={(fresh_score, stale_score, ancient_score)}"
+            )
+            cfg_no_abs = {
+                **cfg,
+                "prefetch": {**cfg["prefetch"], "abstention_enabled": False},
+            }
+            assert resolve_abstention_config(cfg_no_abs)["abstention_enabled"] is False
+            store_no_abs = PgEmbedStore(cfg_no_abs, pool=pool)
+            monkeypatch.setattr(store_no_abs, "open_side_connection", _open_side_conn)
+            core_no_abs = V3Core(effective_config=cfg_no_abs, pg_pool=pool)
+            core_no_abs._pg = store_no_abs
+            unfiltered_hits = core_no_abs.prefetch(freshness_anchor, limit=5, read_context=rctx)
+            unfiltered_ids = _collect_source_ids(unfiltered_hits)
+            assert ancient_mem_id in unfiltered_ids, (
+                f"expected ancient memory ({ancient_mem_id}) when abstention_enabled=False; got {unfiltered_hits}"
+            )
+
+            #    (b) Completely unrelated query must abstain with 0 hits.
+            unrelated_query = "xylophone_maritime_botanical_origami_constellation"
+            abstain_hits = core.prefetch(unrelated_query, limit=5, read_context=rctx)
+            assert abstain_hits == [], (
+                f"expected confidence-gated abstention (0 hits) for unrelated query, got: {abstain_hits}"
+            )
+        finally:
+            emb_mod._EMBED_CACHE.clear()
+            for c in (core, core_no_abs):
+                if c is not None:
+                    if hasattr(c, "_stop_topic_v2_worker"):
+                        c._stop_topic_v2_worker(timeout=1.0)
+                    if c._qa_flush_timer is not None:
+                        c._qa_flush_timer.cancel()
+            if pool is not None:
+                pool.shutdown()
+            _cleanup_tracked(conn, tracker)
+
+        _assert_zero_leaked_rows(conn, tracker)
+

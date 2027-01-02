@@ -160,8 +160,8 @@ def test_doctor_migration_state_fails_on_a_v0_2_only_ledger(patch_connect):
     result = doctor_full._check_migration_state(DSN, 2.0)
 
     assert result["status"] == "fail", result
-    assert "v0.4" in result["detail"]
-    assert result["evidence"]["missing"] == ["v0.3", "v0.4"]
+    assert sc.CONTRACT_VERSION in result["detail"]
+    assert result["evidence"]["missing"] == ["v0.3", "v0.4", "v0.5"]
 
 
 def test_doctor_migration_state_passes_at_the_contract_version(patch_connect):
@@ -245,7 +245,7 @@ def test_flush_is_blocked_and_the_marker_is_kept(tmp_path, monkeypatch):
         write_blocked=True,
         blocked_write_columns={"qa_pairs": ("merged_event_ids",)},
         ledger_versions=("v0.2",),
-        missing_ledger_versions=("v0.3", "v0.4"),
+        missing_ledger_versions=("v0.3", "v0.4", "v0.5"),
         ledger_table_present=True,
     )
     monkeypatch.setattr(core, "_schema_readiness", lambda conn, **kw: blocked)
@@ -300,7 +300,7 @@ def test_gate_caches_a_healthy_verdict_and_reprobes_a_blocked_one(monkeypatch):
         missing_columns={"qa_pairs": ("merged_event_ids",)},
         write_blocked=True,
         blocked_write_columns={"qa_pairs": ("merged_event_ids",)},
-        ledger_versions=("v0.2",), missing_ledger_versions=("v0.3", "v0.4"),
+        ledger_versions=("v0.2",), missing_ledger_versions=("v0.3", "v0.4", "v0.5"),
         ledger_table_present=True,
     )
 
@@ -330,7 +330,7 @@ def _blocked_status() -> "sc.SchemaStatus":
         missing_columns={"qa_pairs": ("merged_event_ids",)},
         write_blocked=True,
         blocked_write_columns={"qa_pairs": ("merged_event_ids",)},
-        ledger_versions=("v0.2",), missing_ledger_versions=("v0.3", "v0.4"),
+        ledger_versions=("v0.2",), missing_ledger_versions=("v0.3", "v0.4", "v0.5"),
         ledger_table_present=True,
     )
 

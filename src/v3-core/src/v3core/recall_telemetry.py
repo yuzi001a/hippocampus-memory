@@ -40,6 +40,8 @@ class RecallTimingRecord:
     hit_count: int = 0
     timed_out: bool = False
     rerank_skipped: bool = False
+    abstained: bool = False
+    abstention_dropped_count: int = 0
     source: str = "recall_pool"
     recorded_at: float = field(default_factory=time.time)
 
@@ -57,6 +59,8 @@ class RecallTimingRecord:
             "hit_count": int(self.hit_count),
             "timed_out": bool(self.timed_out),
             "rerank_skipped": bool(self.rerank_skipped),
+            "abstained": bool(self.abstained),
+            "abstention_dropped_count": max(0, int(self.abstention_dropped_count or 0)),
             "source": str(self.source or "recall_pool"),
             "recorded_at": round(float(self.recorded_at), 3),
         }
@@ -104,6 +108,9 @@ class RecallLatencyTracker:
                 "fast_lane_count": 0,
                 "timeout_count": 0,
                 "rerank_skipped_count": 0,
+                "abstention_count": 0,
+                "abstention_dropped_total": 0,
+                "abstention_rate": 0.0,
                 "stages": {},
                 "recent": [],
             }
@@ -118,11 +125,19 @@ class RecallLatencyTracker:
                 "max_ms": round(vals[-1], 2),
             }
 
+        abstention_count = sum(1 for it in items if it.abstained)
+        abstention_dropped_total = sum(
+            max(0, int(getattr(it, "abstention_dropped_count", 0) or 0))
+            for it in items
+        )
         return {
             "sample_count": count,
             "fast_lane_count": sum(1 for it in items if it.fast_lane),
             "timeout_count": sum(1 for it in items if it.timed_out),
             "rerank_skipped_count": sum(1 for it in items if it.rerank_skipped),
+            "abstention_count": abstention_count,
+            "abstention_dropped_total": abstention_dropped_total,
+            "abstention_rate": round(abstention_count / count, 4),
             "stages": stages,
             "recent": [it.to_compact_dict() for it in items[-5:]],
         }

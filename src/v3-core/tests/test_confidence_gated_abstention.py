@@ -801,7 +801,10 @@ def test_recall_hit_pre_decay_fields_non_comparing_and_to_dict_unchanged():
         admitted_lanes=frozenset({"keyword", "vector"}),
     )
     assert base == annotated
-    assert base.to_dict() == annotated.to_dict()
+    # #250 serializes pre_rerank_cosine when non-None; pre-decay fields stay excluded.
+    expected_dict = dict(base.to_dict())
+    expected_dict["pre_rerank_cosine"] = 0.5
+    assert annotated.to_dict() == expected_dict
     assert "pre_fusion_lex_score" not in annotated.to_dict()
     assert "pre_decay_rrf_score" not in annotated.to_dict()
     assert "admitted_lanes" not in annotated.to_dict()

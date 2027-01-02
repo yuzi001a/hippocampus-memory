@@ -1853,6 +1853,7 @@ def recall_pool(
     injection_passages: list[RecallHit] | None = None,
     q_emb_future: Optional[AsyncQueryEmbed] = None,
     embed_ms: Optional[float] = None,
+    recall_meta: Optional[dict[str, Any]] = None,
 ):
     """Multi-path recall + RRF + optional rerank + facts enrichment.
 
@@ -1864,11 +1865,11 @@ def recall_pool(
     _timings: dict[str, float] = stage_timings if stage_timings is not None else {}
     if embed_ms is not None:
         _timings["embed_ms"] = round(float(embed_ms), 2)
-    _meta: dict[str, Any] = {
-        "hit_count": 0,
-        "rerank_skipped": False,
-        "timed_out": False,
-    }
+    _meta: dict[str, Any] = recall_meta if recall_meta is not None else {}
+    _meta["hit_count"] = 0
+    _meta["rerank_skipped"] = False
+    _meta["timed_out"] = False
+    _meta.setdefault("temporal_mode", "normal")
     eff_yin = False if fast_lane else include_yin
     eff_notes = False if fast_lane else include_notes
     eff_rerank_top_n = None if fast_lane else rerank_top_n
@@ -1908,10 +1909,20 @@ def recall_pool(
         raise
     finally:
         _timings["total_ms"] = round((time.perf_counter() - _t0) * 1000.0, 2)
+        if recall_meta is not None:
+            try:
+                recall_meta.update(_meta)
+            except Exception:
+                pass
         if telemetry_source:
             try:
                 from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
 
+                _abs_meta = (
+                    _meta.get("abstention")
+                    if isinstance(_meta.get("abstention"), dict)
+                    else {}
+                )
                 get_recall_telemetry().record(
                     RecallTimingRecord(
                         total_ms=float(_timings.get("total_ms", 0.0)),
@@ -1926,6 +1937,10 @@ def recall_pool(
                         hit_count=int(_meta.get("hit_count", 0)),
                         timed_out=bool(_meta.get("timed_out", False)),
                         rerank_skipped=bool(_meta.get("rerank_skipped", False)),
+                        abstained=bool(_abs_meta.get("abstained", False)),
+                        abstention_dropped_count=max(
+                            0, int(_abs_meta.get("dropped_count", 0) or 0)
+                        ),
                         source=str(telemetry_source),
                     )
                 )
@@ -4307,6 +4322,26 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
     # 用户明确要找的原文 (charity race) 必须排前面, 不能淹没在语义路径里
     paths_count = sum(bool(x) for x in (kw_ids, vec_ids, msg_ids, eff_ids, topic_ids, yin_ids, notes_ids))
     if paths_count == 0:
+        _empty_temporal_mode = "normal"
+        try:
+            from .claim_recall import classify_temporal_intent as _classify_temporal_intent
+            _empty_temporal_mode = _classify_temporal_intent(query).mode
+        except Exception:
+            _empty_temporal_mode = "normal"
+        if state.meta is not None:
+            state.meta["temporal_mode"] = _empty_temporal_mode
+            if "abstention" not in state.meta:
+                try:
+                    _empty_abs_enabled = bool(resolve_abstention_config(config)["abstention_enabled"])
+                except Exception:
+                    _empty_abs_enabled = False
+                state.meta["abstention"] = {
+                    "enabled": _empty_abs_enabled,
+                    "dropped_count": 0,
+                    "surviving_count": 0,
+                    "abstained": False,
+                    "rerank_ran": False,
+                }
         return False
 
     try:
@@ -4507,6 +4542,8 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
             pass
 
     # Reuse the single temporal intent classification computed before RRF fusion.
+    if state.meta is not None:
+        state.meta["temporal_mode"] = _temporal_mode
 
     _now_utc = datetime.now(timezone.utc)
     scored = []
