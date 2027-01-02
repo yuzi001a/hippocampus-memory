@@ -867,6 +867,32 @@ def _pg_correct_claim(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, em
         }
 
 
+ERR_SOURCE_TOPIC_INVALIDATED = "SOURCE_TOPIC_INVALIDATED"
+ERR_INVALIDATION_CHECK_FAILED = "INVALIDATION_CHECK_FAILED"
+
+
+class _SourceTopicInvalidated(RuntimeError):
+    """Raised inside a merge transaction when the source topic is invalidated."""
+
+
+def _source_topic_is_invalidated(cur, source_topic_id: str) -> bool:
+    """Return True if ``source_topic_id`` has any ``derived_kind = 'topic'``
+    row in ``public.derived_memory_invalidations``.
+
+    Returns False only when the table is positively absent (legacy schema) or
+    positively queried with zero matching rows. Any SQL or inspection error
+    propagates so the caller fails closed.
+    """
+    if not _pg_table_exists(cur, "public.derived_memory_invalidations"):
+        return False
+    cur.execute(
+        "SELECT 1 FROM public.derived_memory_invalidations "
+        "WHERE derived_kind = 'topic' AND derived_id = %s LIMIT 1",
+        (source_topic_id,),
+    )
+    return cur.fetchone() is not None
+
+
 def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_model: str = "") -> dict:
     from ..topic_v2 import (
         _topic_write_guard,
@@ -889,6 +915,30 @@ def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mode
             return {"success": False, "error": f"目标主题 {target} 不存在"}
         if not s_row:
             return {"success": False, "error": f"源主题 {source} 不存在"}
+
+        try:
+            source_invalidated = _pg_tx_exec(
+                pg, lambda cur: _source_topic_is_invalidated(cur, source)
+            )
+        except Exception as exc:
+            return {
+                "success": False,
+                "error_code": ERR_INVALIDATION_CHECK_FAILED,
+                "source_topic_id": source,
+                "target_topic_id": target,
+                "error": f"无法校验源主题 {source} 的失效状态，已拒绝合并: {_safe_err(exc)}",
+            }
+        if source_invalidated:
+            return {
+                "success": False,
+                "error_code": ERR_SOURCE_TOPIC_INVALIDATED,
+                "source_topic_id": source,
+                "target_topic_id": target,
+                "error": (
+                    f"源主题 {source} 已被标记为失效（derived_memory_invalidations），"
+                    "拒绝合并到活跃主题；请先重建或删除该失效源主题"
+                ),
+            }
 
         t_dossier, s_dossier = by_id.get(target), by_id.get(source)
         t_title = str(t_row[1] or "")
@@ -930,6 +980,8 @@ def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mode
             t_dossier.embed_model = fp
 
         def _commit_merge(cur):
+            if _source_topic_is_invalidated(cur, source):
+                raise _SourceTopicInvalidated(source)
             if _pg_table_exists(cur, "public.topic_entries"):
                 cur.execute("UPDATE public.topic_entries SET topic_id = %s WHERE topic_id = %s", (target, source))
                 cur.execute("SELECT COUNT(*) FROM public.topic_entries WHERE topic_id = %s", (target,))
@@ -967,7 +1019,19 @@ def _pg_merge(args: dict, *, pg, state_dir, embed_cfg, embed_fn=None, embed_mode
             record_changes(cur, [source, target])
             return entry_cnt
 
-        total_entries = _pg_tx_exec(pg, _commit_merge)
+        try:
+            total_entries = _pg_tx_exec(pg, _commit_merge)
+        except _SourceTopicInvalidated:
+            return {
+                "success": False,
+                "error_code": ERR_SOURCE_TOPIC_INVALIDATED,
+                "source_topic_id": source,
+                "target_topic_id": target,
+                "error": (
+                    f"源主题 {source} 已被标记为失效（derived_memory_invalidations），"
+                    "拒绝合并到活跃主题；请先重建或删除该失效源主题"
+                ),
+            }
         if legacy is not None:
             save_dossiers(dossiers_path, [d for d in legacy if d.topic_id != source])
 
@@ -1285,6 +1349,15 @@ def handle_v3_topic_correct(args: dict, **kw) -> str:
             result = handler(args)
             if result.get("success"):
                 _notify_recall_invalidation(core)
+                try:
+                    from ..revision_guard import invalidate_recall_caches
+
+                    invalidate_recall_caches(pg)
+                except Exception as exc:
+                    logger.warning(
+                        "topic_correct invalidate_recall_caches 失败 (非阻塞): %s",
+                        _safe_err(exc)[:120],
+                    )
                 if action in ("correct_claim", "delete", "merge") and core is not None:
                     req_rebuild = getattr(core, "_request_derived_rebuild_async", None)
                     if callable(req_rebuild):

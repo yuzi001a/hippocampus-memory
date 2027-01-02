@@ -1091,6 +1091,26 @@ class MCPGateway:
             res.setdefault("code", code)
             res.setdefault("durable", False)
             return json.dumps(res, ensure_ascii=False)
+
+        if self.core is not None:
+            notify = getattr(self.core, "_notify_topic_recall_invalidation", None)
+            if callable(notify):
+                try:
+                    notify()
+                except Exception:
+                    pass
+            if not res.get("deduplicated") or res.get("derived_propagation") == "applied":
+                req_rebuild = getattr(self.core, "_request_derived_rebuild_async", None)
+                if callable(req_rebuild):
+                    try:
+                        req_rebuild(
+                            reason=f"memory_correct:{corr_mode}",
+                            coalesce=True,
+                            wake_pending=True,
+                        )
+                    except Exception:
+                        pass
+
         return json.dumps({"success": True, "body_id": self.identity.body_id, **res}, ensure_ascii=False)
 
     # ── Tool 4: memory_checkpoint ────────────────────────────────────────────
