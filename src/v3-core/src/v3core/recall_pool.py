@@ -26,7 +26,7 @@ from .memory_scope import (
     read_context_cache_key,
     recall_read_context,
 )
-from .config_model import resolve_m2_option, resolve_scoped_qa_recall
+from .config_model import resolve_abstention_config, resolve_m2_option, resolve_scoped_qa_recall
 from .evidence_selection import (
     EvidenceCandidate,
     PgBoundedComplementProvider,
@@ -528,6 +528,8 @@ def _rerank(
             return hits
         for h, s in zip(shortlist, scores):
             try:
+                if getattr(h, "pre_rerank_cosine", None) is None:
+                    h.pre_rerank_cosine = float(h.cosine or 0.0)
                 h.cosine = h.rerank_score = float(s)
             except (TypeError, ValueError):
                 pass
@@ -4689,6 +4691,24 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
         except Exception:
             pass
 
+    # Capture pre-rerank vector cosine for every candidate before _rerank can overwrite h.cosine.
+    for _h in ranked:
+        if getattr(_h, "pre_rerank_cosine", None) is None:
+            try:
+                _h.pre_rerank_cosine = float(_h.cosine or 0.0)
+            except (TypeError, ValueError):
+                _h.pre_rerank_cosine = 0.0
+
+    _abs_cfg = resolve_abstention_config(config)
+    _abs_enabled = bool(_abs_cfg["abstention_enabled"])
+    _min_rerank = float(_abs_cfg["min_rerank_score"])
+    _min_rrf = float(_abs_cfg["min_rrf_score"])
+    _min_vec_cos = float(_abs_cfg["min_vector_cosine"])
+    _min_claim_lex = float(_abs_cfg["min_claim_lex_score"]) if _abs_enabled else 0.0
+
+    _rerank_ran = any(getattr(_h, "rerank_score", None) is not None for _h in ranked)
+    _abs_dropped_count = 0
+
     if resolve_m2_option(config, "m2_source_dedupe", False) and ranked:
         try:
             _ev_cands = []
@@ -4714,25 +4734,84 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                     )
                 )
             _sel_out = select_effective_evidence(
-                _ev_cands, limit=len(_ev_cands), dedupe_sources=True, suppress_stale=False
+                _ev_cands,
+                limit=len(_ev_cands),
+                dedupe_sources=True,
+                suppress_stale=False,
+                abstention_enabled=_abs_enabled,
+                min_rerank_score=_min_rerank,
             )
             for _dropped_cand, _drop_reason in _sel_out.dropped:
                 if _drop_reason == "same_source_duplicate":
                     _probe(trace, "drop", _dropped_cand.source_id, "DUPLICATE", stage="m2_source_dedupe")
+                elif _drop_reason == "below_threshold":
+                    _abs_dropped_count += 1
+                    _probe(trace, "drop", _dropped_cand.source_id, "BELOW_THRESHOLD", stage="selection")
             ranked = [c.payload for c in _sel_out.selected if c.payload is not None]
         except Exception:
             pass
 
-    final = ranked[:limit]
-    if resolve_m2_option(config, "m2_bounded_complement", False) and pg is not None and final:
+    if _abs_enabled and ranked:
+        _surviving: list[RecallHit] = []
+        for _h in ranked:
+            _rr = getattr(_h, "rerank_score", None)
+            _rrf = float(getattr(_h, "rrf_score", 0.0) or 0.0)
+            _pre_cos_raw = getattr(_h, "pre_rerank_cosine", None)
+            _pre_cos = float(_pre_cos_raw if _pre_cos_raw is not None else (getattr(_h, "cosine", 0.0) or 0.0))
+            _drop_below = False
+            if _rerank_ran and _rr is not None:
+                if float(_rr) < _min_rerank:
+                    _drop_below = True
+            else:
+                if _rrf < _min_rrf and _pre_cos < _min_vec_cos:
+                    _drop_below = True
+            if _drop_below:
+                _abs_dropped_count += 1
+                _probe(trace, "drop", _h.source_id, "BELOW_THRESHOLD", stage="selection")
+                continue
+            _surviving.append(_h)
+        ranked = _surviving
+
+    _abstained = bool(_abs_enabled and _abs_dropped_count > 0 and not ranked)
+    if _meta is not None:
+        _meta["abstention"] = {
+            "enabled": _abs_enabled,
+            "dropped_count": _abs_dropped_count,
+            "surviving_count": len(ranked),
+            "abstained": _abstained,
+            "rerank_ran": _rerank_ran,
+        }
+    _probe(
+        trace,
+        "abstention",
+        enabled=_abs_enabled,
+        dropped_count=_abs_dropped_count,
+        surviving_count=len(ranked),
+        abstained=_abstained,
+        rerank_ran=_rerank_ran,
+    )
+
+    cap = max(int(limit or 0), 0)
+    final = ranked[:cap]
+    if not final and injection_passages is not None:
+        injection_passages.clear()
+
+    if (
+        resolve_m2_option(config, "m2_bounded_complement", False)
+        and pg is not None
+        and final
+        and len(final) < cap
+    ):
         try:
             _comp_cands, _ = fetch_bounded_complements(
                 final,
                 reader=read_context,
                 provider=PgBoundedComplementProvider(pg, read_context),
                 max_hops=1,
-                max_complements=2,
+                max_complements=min(2, cap - len(final)),
             )
+            _comp_hits: list[RecallHit] = []
+            _comp_meta_by_sid: dict[str, Any] = {}
             for _cc in _comp_cands:
                 _comp_hit = RecallHit(
                     source_id=_cc.source_id,
@@ -4745,18 +4824,98 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                     kind=_cc.kind,
                     memory_scope=_cc.memory_scope,
                 )
-                final.append(_comp_hit)
-                _probe(
-                    trace,
-                    "candidate_status",
-                    _comp_hit.source_id,
-                    source_family=_cc.source_family,
-                    source_status="ok",
-                    validity_status=_cc.validity_status,
-                    scope_status="verified" if _cc.memory_scope is not None else "unscoped",
-                )
+                _comp_hits.append(_comp_hit)
+                _comp_meta_by_sid[_cc.source_id] = _cc
+
+            if _comp_hits:
+                if (
+                    _rerank_ran
+                    and rerank_cfg
+                    and _rerank_allowed(_comp_hits, rerank_cfg, read_context)
+                ):
+                    try:
+                        _comp_hits = _rerank(
+                            query,
+                            _comp_hits,
+                            top_n=len(_comp_hits),
+                            rerank_cfg=rerank_cfg,
+                            deadline=deadline,
+                        )
+                    except PrefetchDeadlineExceeded:
+                        raise
+                    except Exception:
+                        pass
+
+                from .tokenizer import build_query_tokens
+
+                _raw_q_tokens = [t.lower() for t in build_query_tokens(str(query or "")) if t]
+                _q_tokens = [t for t in _raw_q_tokens if any(ch.isalnum() for ch in t)]
+                _ascii_token_res = {
+                    t: re.compile(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])")
+                    for t in _q_tokens
+                    if t.isascii() and t.isalnum()
+                }
+                _q_bigrams = {
+                    s[i : i + 2]
+                    for s in re.findall(r"[\u4e00-\u9fff]{2,}", str(query or ""))
+                    for i in range(len(s) - 1)
+                }
+                _accepted_comps: list[RecallHit] = []
+                for _ch in _comp_hits:
+                    _ch_rr = getattr(_ch, "rerank_score", None)
+                    if _ch_rr is not None:
+                        _ch_ok = (not _abs_enabled) or (float(_ch_rr) >= _min_rerank)
+                    else:
+                        _ch_text = f"{_ch.title or ''} {_ch.content or ''}".lower()
+                        _thits = 0
+                        for _tok in _q_tokens:
+                            _rx = _ascii_token_res.get(_tok)
+                            if _rx is not None:
+                                if _rx.search(_ch_text):
+                                    _thits += 1
+                            elif _tok in _ch_text:
+                                _thits += 1
+                        _lex = (
+                            _thits / max(1, len(_q_tokens))
+                            if _q_tokens
+                            else 0.0
+                        )
+                        if _q_bigrams:
+                            _c_bi = {
+                                s[i : i + 2]
+                                for s in re.findall(r"[\u4e00-\u9fff]{2,}", _ch_text)
+                                for i in range(len(s) - 1)
+                            }
+                            if _c_bi:
+                                _lex = max(_lex, len(_q_bigrams & _c_bi) / max(1, len(_q_bigrams)))
+                        _ch.rrf_score = round(float(_lex), 6)
+                        _ch_ok = (not _abs_enabled) or (
+                            _lex > 0.0 and _lex >= _min_claim_lex
+                        )
+                    if not _ch_ok:
+                        _probe(trace, "drop", _ch.source_id, "BELOW_THRESHOLD", stage="selection")
+                        continue
+                    _accepted_comps.append(_ch)
+
+                _remaining_slots = max(0, cap - len(final))
+                for _comp_hit in _accepted_comps[:_remaining_slots]:
+                    final.append(_comp_hit)
+                    _cc = _comp_meta_by_sid.get(_comp_hit.source_id)
+                    if _cc is not None:
+                        _probe(
+                            trace,
+                            "candidate_status",
+                            _comp_hit.source_id,
+                            source_family=_cc.source_family,
+                            source_status="ok",
+                            validity_status=_cc.validity_status,
+                            scope_status="verified" if _cc.memory_scope is not None else "unscoped",
+                        )
+        except PrefetchDeadlineExceeded:
+            raise
         except Exception:
             pass
+    final = final[:cap]
     if _timings is not None:
         _timings["rerank_ms"] = (
             round((time.perf_counter() - _t_rr0) * 1000.0, 2)
@@ -4808,7 +4967,12 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
             from .claim_recall import enrich_topic_hits_with_claims
 
             enrich_topic_hits_with_claims(
-                query, final, pg, deadline=deadline, read_context=read_context
+                query,
+                final,
+                pg,
+                deadline=deadline,
+                read_context=read_context,
+                min_lex_score=_min_claim_lex,
             )
         except PrefetchDeadlineExceeded:
             raise

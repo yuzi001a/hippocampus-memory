@@ -636,6 +636,17 @@ def prefetch_to_context_block(query: str, limit: int = 5, config: dict | None = 
         except Exception:
             pass
 
+    if not selected_units:
+        tail_lines: list[str] = []
+        try:
+            _append_tail_qas(tail_lines, pg=pg, is_new_session=is_new_session, deadline=deadline)
+        except PrefetchDeadlineExceeded:
+            raise
+        except Exception:
+            tail_lines = []
+        joined_tail = "\n".join(tail_lines)
+        return joined_tail if (tail_lines and len(joined_tail) <= max_chars) else ""
+
     lines = _compose_units(selected_units)
 
     # tail 是完整块；能放下就追加，放不下整体跳过。

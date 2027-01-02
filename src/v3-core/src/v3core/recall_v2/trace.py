@@ -315,6 +315,7 @@ class RecallTrace:
         self.drop_events: list[DropEvent] = []
         self.injection_layout: list[dict[str, Any]] = []
         self.shadow_diffs: dict[str, dict[str, Any]] = {}
+        self.abstention_metadata: dict[str, Any] = {}
         # G6B CHAR_BUDGET dedupe set: tracks distinct
         # ``(candidate_id, code, stage)`` triples so ``record_drop`` does
         # not double-count duplicate CHAR_BUDGET probes.  Lives on the
@@ -822,6 +823,28 @@ class RecallTrace:
         with self._lock:
             self.shadow_diffs[str(name)] = safe_metadata(summary, include_content=False)
 
+    def record_abstention(
+        self,
+        *,
+        enabled: bool,
+        dropped_count: int = 0,
+        surviving_count: int = 0,
+        abstained: bool = False,
+        rerank_ran: bool = False,
+    ) -> None:
+        """Record privacy-safe confidence-gated abstention counts in trace metadata."""
+        with self._lock:
+            self.abstention_metadata = safe_metadata(
+                {
+                    "enabled": bool(enabled),
+                    "dropped_count": max(0, int(dropped_count)),
+                    "surviving_count": max(0, int(surviving_count)),
+                    "abstained": bool(abstained),
+                    "rerank_ran": bool(rerank_ran),
+                },
+                include_content=False,
+            )
+
     def record_event(self, kind: str, note: str = "") -> None:
         if not kind:
             return
@@ -912,6 +935,7 @@ class RecallTrace:
                 ),
                 "injection_layout": [dict(item) for item in self.injection_layout],
                 "shadow_diffs": {k: dict(v) for k, v in self.shadow_diffs.items()},
+                "abstention_metadata": dict(self.abstention_metadata),
                 "warnings": list(self.warnings),
                 "errors": list(self.errors),
                 "timed_out": self.timed_out,

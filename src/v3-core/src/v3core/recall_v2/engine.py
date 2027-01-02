@@ -827,6 +827,29 @@ class LegacySink:
             return
         self._safe(fn, name, summary)
 
+    def abstention(
+        self,
+        *,
+        enabled: bool,
+        dropped_count: int = 0,
+        surviving_count: int = 0,
+        abstained: bool = False,
+        rerank_ran: bool = False,
+    ) -> None:
+        if self._trace is None:
+            return
+        fn = getattr(self._trace, "record_abstention", None)
+        if fn is None:
+            return
+        self._safe(
+            fn,
+            enabled=enabled,
+            dropped_count=dropped_count,
+            surviving_count=surviving_count,
+            abstained=abstained,
+            rerank_ran=rerank_ran,
+        )
+
     def warn(self, text: str) -> None:
         if self._trace is None or not text:
             return
