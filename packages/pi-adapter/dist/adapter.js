@@ -361,13 +361,15 @@ export class MemoryAdapter {
       return { ok: false, reason: "unsupported", handoff: null, block: "" };
     }
     const { projectId, agentId } = this.#resolveScope();
-    return client.getHandoff({
+    const result = await client.getHandoff({
       taskId,
       sessionId,
       parentSessionId,
       projectId,
       agentId,
     });
+    if (!result?.ok && result?.transportError) this.#tripBackoff();
+    return result;
   }
 
   async readSource(sourceId) {
@@ -378,7 +380,10 @@ export class MemoryAdapter {
     if (projectId) toolArgs.project_id = projectId;
     if (agentId) toolArgs.agent_id = agentId;
     const response = await client.tool("v3_get", toolArgs);
-    if (!response.ok) return { ok: false, reason: "failed", found: false, text: "" };
+    if (!response.ok) {
+      if (response.transportError) this.#tripBackoff();
+      return { ok: false, reason: "failed", found: false, text: "" };
+    }
     let found = true;
     if (typeof response.result === "string") {
       try {

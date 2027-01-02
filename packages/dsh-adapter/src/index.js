@@ -222,13 +222,15 @@ export function createMemoryRuntime({
     if (!handshake?.capabilities?.task_handoff) {
       return { ok: false, reason: "unsupported", handoff: null, block: "" };
     }
-    return readyClient.getHandoff({
+    const result = await readyClient.getHandoff({
       taskId,
       sessionId,
       parentSessionId,
       projectId: config?.projectId || "",
       agentId: config?.agentId || "",
     });
+    if (!result?.ok && result?.transportError) invalidateHandshake();
+    return result;
   }
 
   // Observable idle point for tests; also what a host shutdown would await.

@@ -1146,3 +1146,232 @@ test("OwnedBackend.close escalates from SIGTERM to SIGKILL when child ignores SI
   assert.equal(result.ok, true);
   assert.equal(result.reason, "exited");
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 11. BODY TIMEOUTS, 5XX TRANSPORT ERRORS, AND 4XX PRESERVATION
+// ═══════════════════════════════════════════════════════════════════════════
+
+function makeBodyFailureResponse(kind) {
+  if (kind === "body-abort") {
+    return {
+      status: 200,
+      json: async () => {
+        const err = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+        throw err;
+      },
+    };
+  }
+  if (kind === "non-json-502") {
+    return {
+      status: 502,
+      json: async () => {
+        throw new SyntaxError("Unexpected token '<', \"<html>502\" is not valid JSON");
+      },
+    };
+  }
+  if (kind === "non-json-503") {
+    return {
+      status: 503,
+      json: async () => {
+        throw new SyntaxError("Unexpected token '<', \"<html>503\" is not valid JSON");
+      },
+    };
+  }
+  if (kind === "json-500") {
+    return {
+      status: 500,
+      json: async () => ({ ok: false, status: "retryable", error: "internal db error" }),
+    };
+  }
+  if (kind === "json-503") {
+    return {
+      status: 503,
+      json: async () => ({ ok: false, status: "retryable", error: "service overloaded" }),
+    };
+  }
+  throw new Error(`unknown failure kind: ${kind}`);
+}
+
+test("pi BridgeClient classifies body aborts, non-JSON 502/503, and JSON 500/503 as transportError across all RPC methods", async () => {
+  const failureKinds = ["body-abort", "non-json-502", "non-json-503", "json-500", "json-503"];
+  for (const kind of failureKinds) {
+    const client = new BridgeClient({
+      baseUrl: "http://127.0.0.1:9",
+      fetchImpl: async () => makeBodyFailureResponse(kind),
+    });
+
+    const ev = await client.sendEvent({ host: "pi", session_id: "s", event_id: "e1", role: "user", content: "hi" });
+    assert.equal(ev.ok, false, `${kind}: sendEvent ok`);
+    assert.equal(ev.transportError, true, `${kind}: sendEvent transportError`);
+    if (kind === "json-500") {
+      assert.equal(ev.httpStatus, 500);
+      assert.equal(ev.error, "internal db error");
+    }
+    if (kind === "json-503") {
+      assert.equal(ev.httpStatus, 503);
+      assert.equal(ev.error, "service overloaded");
+    }
+
+    const pf = await client.prefetch("q", "s");
+    assert.equal(pf.ok, false, `${kind}: prefetch ok`);
+    assert.equal(pf.block, "");
+    assert.equal(pf.transportError, true, `${kind}: prefetch transportError`);
+
+    const ho = await client.getHandoff({ taskId: "task:1", sessionId: "s" });
+    assert.equal(ho.ok, false, `${kind}: getHandoff ok`);
+    assert.equal(ho.transportError, true, `${kind}: getHandoff transportError`);
+    assert.equal(ho.reason, kind.startsWith("json-") ? "failed" : "unreachable");
+
+    const tl = await client.tool("v3_get", { source_id: "m1" });
+    assert.equal(tl.ok, false, `${kind}: tool ok`);
+    assert.equal(tl.transportError, true, `${kind}: tool transportError`);
+  }
+});
+
+test("pi MemoryAdapter trips backoff on body aborts, non-JSON 502/503, and JSON 500/503 across drain, onBeforeAgentStart, getHandoff, and readSource", async () => {
+  const HEALTH_FULL = {
+    ok: true,
+    bridge_protocol_version: REQUIRED_PROTOCOL,
+    capabilities: { events: "v1", prefetch: "v1", task_handoff: "v1" },
+  };
+  const failureKinds = ["body-abort", "non-json-502", "non-json-503", "json-500", "json-503"];
+  const callers = ["drain", "onBeforeAgentStart", "getHandoff", "readSource"];
+
+  for (const caller of callers) {
+    for (const kind of failureKinds) {
+      let clock = 1000;
+      let fail = false;
+      let healthCalls = 0;
+      let rpcCalls = 0;
+      const warnings = [];
+      const fetchImpl = async (url) => {
+        const path = String(url).replace(/^https?:\/\/[^/]+/, "").split("?")[0];
+        if (path === "/health") {
+          healthCalls += 1;
+          return { status: 200, json: async () => HEALTH_FULL };
+        }
+        rpcCalls += 1;
+        if (fail) return makeBodyFailureResponse(kind);
+        if (path === "/events") return { status: 200, json: async () => OK.payload };
+        if (path === "/prefetch") return { status: 200, json: async () => ({ ok: true, block: "MEM-BLOCK" }) };
+        if (path === "/handoff") return { status: 200, json: async () => ({ ok: true, handoff: { task_id: "t1" }, block: "H" }) };
+        if (path === "/tool") return { status: 200, json: async () => ({ ok: true, result: "source text" }) };
+        return { status: 404, json: async () => ({ ok: false }) };
+      };
+
+      const adapter = new MemoryAdapter({
+        config,
+        fetchImpl,
+        handshakeRetryMs: 5000,
+        now: () => clock,
+        warn: (m) => warnings.push(m),
+      });
+
+      // Establish healthy client first.
+      const entries = [userEntry("u-init", null, "init")];
+      await adapter.drain(ctxFor(entries));
+      assert.equal(healthCalls, 1);
+      assert.equal(rpcCalls, 1);
+      assert.ok(adapter.client, "client established");
+
+      // Trigger failure via the caller under test.
+      fail = true;
+      if (caller === "drain") {
+        entries.push(userEntry("u-fail", "u-init", "fail"));
+        await adapter.drain(ctxFor(entries));
+      } else if (caller === "onBeforeAgentStart") {
+        adapter.recallArmed = true;
+        const msg = await adapter.onBeforeAgentStart({ prompt: "recall?" }, ctxFor(entries));
+        assert.equal(msg, undefined);
+      } else if (caller === "getHandoff") {
+        const ho = await adapter.getHandoff({ taskId: "t1", sessionId: "sess-1" });
+        assert.equal(ho.ok, false);
+        assert.equal(ho.transportError, true);
+      } else {
+        const src = await adapter.readSource("v3_1");
+        assert.deepEqual(src, { ok: false, reason: "failed", found: false, text: "" });
+      }
+      assert.equal(rpcCalls, 2, `${caller}/${kind}: failing RPC ran once`);
+      assert.equal(adapter.client, null, `${caller}/${kind}: backoff cleared cached client`);
+
+      // Inside backoff window: subsequent calls fast-fail without network calls.
+      clock += 1000;
+      adapter.recallArmed = true;
+      const skipMsg = await adapter.onBeforeAgentStart({ prompt: "skip?" }, ctxFor(entries));
+      assert.equal(skipMsg, undefined);
+      const skipHandoff = await adapter.getHandoff({ taskId: "t1", sessionId: "sess-1" });
+      assert.equal(skipHandoff.ok, false);
+      assert.equal(skipHandoff.reason, "unavailable");
+      const skipSource = await adapter.readSource("v3_1");
+      assert.deepEqual(skipSource, { ok: false, reason: "unavailable", found: false, text: "" });
+      assert.equal(rpcCalls, 2, `${caller}/${kind}: zero RPCs during backoff window`);
+      assert.equal(healthCalls, 1, `${caller}/${kind}: zero /health calls during backoff window`);
+
+      // After backoff expires and bridge recovers: reconnects and succeeds.
+      fail = false;
+      clock += 4000;
+      const recovered = await adapter.readSource("v3_1");
+      assert.equal(recovered.ok, true, `${caller}/${kind}: recovered after backoff`);
+      assert.equal(healthCalls, 2);
+      for (const w of warnings) {
+        assert.doesNotMatch(w, /internal db error|service overloaded|<html>|127\.0\.0\.1/);
+      }
+    }
+  }
+});
+
+test("pi preserves JSON 400, 403, and 409 responses without false transportError classification", async () => {
+  const HEALTH_FULL = {
+    ok: true,
+    bridge_protocol_version: REQUIRED_PROTOCOL,
+    capabilities: { events: "v1", prefetch: "v1", task_handoff: "v1" },
+  };
+  for (const status of [400, 403, 409]) {
+    const client = new BridgeClient({
+      baseUrl: "http://127.0.0.1:9",
+      fetchImpl: async () => ({
+        status,
+        json: async () => ({ ok: false, status: "rejected", error: `client-${status}` }),
+      }),
+    });
+    const ev = await client.sendEvent({ host: "pi", session_id: "s", event_id: "e1", role: "user", content: "hi" });
+    assert.equal(ev.ok, false);
+    assert.equal(ev.httpStatus, status);
+    assert.equal(ev.error, `client-${status}`);
+    assert.equal(ev.transportError, undefined, `HTTP ${status} sendEvent must not set transportError`);
+
+    const pf = await client.prefetch("q", "s");
+    assert.equal(pf.ok, false);
+    assert.equal(pf.transportError, undefined, `HTTP ${status} prefetch must not set transportError`);
+
+    const ho = await client.getHandoff({ taskId: "t1", sessionId: "s" });
+    assert.equal(ho.ok, false);
+    assert.equal(ho.reason, status === 403 ? "scope-conflict" : "failed");
+    assert.equal(ho.transportError, undefined, `HTTP ${status} getHandoff must not set transportError`);
+
+    const tl = await client.tool("v3_get", { source_id: "m1" });
+    assert.equal(tl.ok, false);
+    assert.equal(tl.transportError, undefined, `HTTP ${status} tool must not set transportError`);
+
+    // Adapter keeps client active on JSON 4xx for onBeforeAgentStart, getHandoff, and readSource.
+    const { adapter } = makeAdapter({
+      "/health": { payload: HEALTH_FULL },
+      "/prefetch": { status, payload: { ok: false, error: `client-${status}` } },
+      "/handoff?task_id=t1&session_id=sess-1": { status, payload: { ok: false, error: `client-${status}` } },
+      "/tool": { status, payload: { ok: false, error: `client-${status}` } },
+    });
+    adapter.recallArmed = true;
+    const recalled = await adapter.onBeforeAgentStart({ prompt: "q?" }, ctxFor([]));
+    assert.equal(recalled, undefined);
+    assert.ok(adapter.client, `HTTP ${status} onBeforeAgentStart keeps client active`);
+
+    const handoff = await adapter.getHandoff({ taskId: "t1", sessionId: "sess-1" });
+    assert.equal(handoff.ok, false);
+    assert.equal(handoff.reason, status === 403 ? "scope-conflict" : "failed");
+    assert.ok(adapter.client, `HTTP ${status} getHandoff keeps client active`);
+
+    const source = await adapter.readSource("v3_1");
+    assert.deepEqual(source, { ok: false, reason: "failed", found: false, text: "" });
+    assert.ok(adapter.client, `HTTP ${status} readSource keeps client active`);
+  }
+});
