@@ -832,7 +832,11 @@ class MCPGateway:
         cp_dict: dict[str, Any] | None = None
         cp_block = ""
         if include_checkpoint and (eff_sid or self.identity.project_id):
-            cp_dict = self._get_scoped_checkpoint(session_id=eff_sid)
+            try:
+                cp_dict = self._get_scoped_checkpoint(session_id=eff_sid)
+            except Exception as exc:
+                logger.warning("memory_recall checkpoint lookup failed: %s", _safe_err(exc))
+                cp_dict = None
             if cp_dict is not None:
                 try:
                     from .session_checkpoint import SessionCheckpoint
@@ -1322,7 +1326,10 @@ class MCPGateway:
             return json.dumps(out, ensure_ascii=False)
 
         if act == "get":
-            cp_dict = self._get_scoped_checkpoint(session_id=eff_sid, parent_session_id=eff_parent)
+            try:
+                cp_dict = self._get_scoped_checkpoint(session_id=eff_sid, parent_session_id=eff_parent)
+            except Exception as exc:
+                return _json_err(ERR_INTERNAL, f"checkpoint get failed: {_safe_err(exc)}")
             envelope_block = ""
             if cp_dict is not None:
                 try:

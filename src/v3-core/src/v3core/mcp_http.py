@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -55,11 +56,17 @@ SUPPORTED_MCP_PROTOCOL_VERSIONS: tuple[str, ...] = (
 DEFAULT_MCP_PROTOCOL_VERSION: str = "2025-03-26"
 DEFAULT_MCP_HTTP_HOST: str = "127.0.0.1"
 DEFAULT_MCP_HTTP_PORT: int = 39091
+DEFAULT_MCP_HTTP_TIMEOUT_S: float = 30.0
+DEFAULT_MCP_HTTP_MAX_WORKERS: int = 32
 MAX_HTTP_BODY_BYTES: int = 4 * 1024 * 1024
 MAX_HTTP_SESSIONS: int = 256
 MAX_HTTP_SESSIONS_PER_TOKEN: int = 32
 MAX_JSONRPC_BATCH_SIZE: int = 32
 SESSION_IDLE_TTL_S: float = 6 * 3600.0
+_BODY_READ_CHUNK_BYTES: int = 65536
+_MAX_CHUNK_HEADER_LINE_BYTES: int = 8192
+_MAX_CHUNK_TRAILER_LINES: int = 64
+_STDLIB_THREADING_HTTP_SERVER = ThreadingHTTPServer
 
 _READ_ONLY_DISABLED_TOOLS: frozenset[str] = frozenset({
     "memory_remember",
@@ -598,6 +605,87 @@ class MCPStreamableHTTPDispatcher:
 
 # ── HTTP Server & Handler ────────────────────────────────────────────────────
 
+_SERVICE_UNAVAILABLE_BODY: bytes = json.dumps(
+    {"ok": False, "error": "server busy: max concurrent requests reached"},
+    ensure_ascii=False,
+).encode("utf-8")
+_SERVICE_UNAVAILABLE_RESPONSE: bytes = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: application/json; charset=utf-8\r\n"
+    b"Content-Length: "
+    + str(len(_SERVICE_UNAVAILABLE_BODY)).encode("ascii")
+    + b"\r\n"
+    b"Cache-Control: no-store\r\n"
+    b"Connection: close\r\n"
+    b"\r\n"
+    + _SERVICE_UNAVAILABLE_BODY
+)
+
+
+class _HTTPBodyError(Exception):
+    """Structured HTTP body read/framing error with status code."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = int(status)
+        self.message = str(message)
+
+
+class BoundedMCPHTTPServer(ThreadingHTTPServer):
+    """Stdlib ThreadingHTTPServer with bounded daemon workers and 503 shedding."""
+
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        *,
+        max_workers: int = DEFAULT_MCP_HTTP_MAX_WORKERS,
+        bind_and_activate: bool = True,
+    ) -> None:
+        workers = int(max_workers)
+        if workers < 1:
+            raise ValueError("max_workers must be >= 1")
+        self.max_workers = workers
+        self._worker_sem = threading.Semaphore(workers)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def _reject_saturated(self, request: Any) -> None:
+        try:
+            request.settimeout(1.0)
+            request.sendall(_SERVICE_UNAVAILABLE_RESPONSE)
+        except Exception:
+            pass
+        finally:
+            try:
+                self.shutdown_request(request)
+            except Exception:
+                pass
+
+    def _process_request_bounded(self, request: Any, client_address: Any) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self._worker_sem.release()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._worker_sem.acquire(blocking=False):
+            self._reject_saturated(request)
+            return
+        try:
+            t = threading.Thread(
+                target=self._process_request_bounded,
+                args=(request, client_address),
+                daemon=True,
+            )
+            t.start()
+        except Exception:
+            self._worker_sem.release()
+            self.shutdown_request(request)
+            raise
+
 
 class _MCPHTTPHandler(BaseHTTPRequestHandler):
     core: Any = None
@@ -605,6 +693,7 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
     dispatcher: MCPStreamableHTTPDispatcher | None = None
     bind_host: str = DEFAULT_MCP_HTTP_HOST
     allowed_origins: tuple[str, ...] = ()
+    timeout: float = DEFAULT_MCP_HTTP_TIMEOUT_S
     server_version: str = "v3core-mcp-http/1.0"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -728,6 +817,114 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_internal_error("GET", exc)
 
+    def _set_socket_timeout(self, timeout_s: float | None) -> None:
+        conn = getattr(self, "connection", None)
+        if conn is None:
+            return
+        try:
+            conn.settimeout(timeout_s)
+        except OSError:
+            pass
+
+    def _read_exact_with_deadline(self, length: int, deadline: float) -> bytes:
+        buf = bytearray()
+        read_fn = getattr(self.rfile, "read1", self.rfile.read)
+        while len(buf) < length:
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                raise TimeoutError("request body read timed out")
+            self._set_socket_timeout(remaining_s)
+            to_read = min(length - len(buf), _BODY_READ_CHUNK_BYTES)
+            chunk = read_fn(to_read)
+            if not chunk:
+                raise _HTTPBodyError(400, "incomplete request body")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _readline_with_deadline(self, deadline: float, *, max_len: int = _MAX_CHUNK_HEADER_LINE_BYTES) -> bytes:
+        remaining_s = deadline - time.monotonic()
+        if remaining_s <= 0:
+            raise TimeoutError("request body read timed out")
+        self._set_socket_timeout(remaining_s)
+        line = self.rfile.readline(max_len + 1)
+        if len(line) > max_len:
+            raise _HTTPBodyError(400, "chunked header line too long")
+        return line
+
+    def _read_chunked_body(self, deadline: float, *, max_bytes: int = MAX_HTTP_BODY_BYTES) -> bytes:
+        chunks: list[bytes] = []
+        total_bytes = 0
+        while True:
+            line = self._readline_with_deadline(deadline)
+            if not line or not line.endswith(b"\r\n"):
+                raise _HTTPBodyError(400, "malformed chunked encoding")
+            size_part = line[:-2].split(b";", 1)[0].strip()
+            if not size_part or not all(c in b"0123456789abcdefABCDEF" for c in size_part):
+                raise _HTTPBodyError(400, "invalid chunk size")
+            chunk_size = int(size_part, 16)
+            if chunk_size == 0:
+                trailer_lines = 0
+                while True:
+                    tline = self._readline_with_deadline(deadline)
+                    if tline == b"\r\n":
+                        break
+                    if not tline or not tline.endswith(b"\r\n"):
+                        raise _HTTPBodyError(400, "malformed chunked trailer")
+                    trailer_lines += 1
+                    if trailer_lines > _MAX_CHUNK_TRAILER_LINES:
+                        raise _HTTPBodyError(400, "too many chunked trailer headers")
+                break
+            if total_bytes + chunk_size > max_bytes:
+                raise _HTTPBodyError(413, "request body exceeds 4MB limit")
+            data = self._read_exact_with_deadline(chunk_size, deadline)
+            crlf = self._read_exact_with_deadline(2, deadline)
+            if crlf != b"\r\n":
+                raise _HTTPBodyError(400, "malformed chunk terminator")
+            chunks.append(data)
+            total_bytes += chunk_size
+        raw = b"".join(chunks)
+        if not raw:
+            raise _HTTPBodyError(400, "non-empty JSON body required")
+        return raw
+
+    def _read_request_body(self) -> bytes:
+        te_values = _get_header_values(self.headers, "Transfer-Encoding")
+        cl_values = _get_header_values(self.headers, "Content-Length")
+
+        if te_values and cl_values:
+            raise _HTTPBodyError(400, "conflicting Transfer-Encoding and Content-Length headers")
+        if len(cl_values) > 1:
+            raise _HTTPBodyError(400, "duplicate Content-Length header")
+
+        body_timeout = float(self.timeout) if self.timeout is not None else DEFAULT_MCP_HTTP_TIMEOUT_S
+        deadline = time.monotonic() + max(0.001, body_timeout)
+        try:
+            if te_values:
+                codings = [
+                    part.strip().lower()
+                    for val in te_values
+                    for part in val.split(",")
+                    if part.strip()
+                ]
+                if codings != ["chunked"]:
+                    raise _HTTPBodyError(400, "unsupported Transfer-Encoding; only chunked is supported")
+                return self._read_chunked_body(deadline, max_bytes=MAX_HTTP_BODY_BYTES)
+
+            if not cl_values:
+                raise _HTTPBodyError(400, "non-empty JSON body required")
+            raw_cl = cl_values[0].strip()
+            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                raise _HTTPBodyError(400, "non-empty JSON body required")
+            length = int(raw_cl)
+            if length <= 0:
+                raise _HTTPBodyError(400, "non-empty JSON body required")
+            if length > MAX_HTTP_BODY_BYTES:
+                raise _HTTPBodyError(413, "request body exceeds 4MB limit")
+            return self._read_exact_with_deadline(length, deadline)
+        finally:
+            if self.timeout is not None:
+                self._set_socket_timeout(float(self.timeout))
+
     def _handle_post(self) -> None:
         if not self._check_transport_guards():
             return
@@ -751,18 +948,27 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except (TypeError, ValueError):
-            length = -1
-        if length <= 0:
-            self._send_json(400, {"ok": False, "error": "non-empty JSON body required"})
+            raw = self._read_request_body()
+        except _HTTPBodyError as exc:
+            self.close_connection = True
+            self._send_json(
+                exc.status,
+                {"ok": False, "error": exc.message},
+                extra_headers={"Connection": "close"},
+            )
             return
-        if length > MAX_HTTP_BODY_BYTES:
-            self._send_json(413, {"ok": False, "error": "request body exceeds 4MB limit"})
+        except (TimeoutError, socket.timeout):
+            body_timeout = float(self.timeout) if self.timeout is not None else DEFAULT_MCP_HTTP_TIMEOUT_S
+            self._set_socket_timeout(min(2.0, max(0.1, body_timeout)))
+            self.close_connection = True
+            self._send_json(
+                408,
+                {"ok": False, "error": "request body read timed out"},
+                extra_headers={"Connection": "close"},
+            )
             return
 
         try:
-            raw = self.rfile.read(length)
             payload = json.loads(raw.decode("utf-8"))
         except Exception as exc:
             self._send_json(400, {"ok": False, "error": f"invalid JSON: {_safe_err(exc)}"})
@@ -825,8 +1031,12 @@ def build_mcp_http_handler(
     bind_host: str = DEFAULT_MCP_HTTP_HOST,
     allowed_origins: Sequence[str] = (),
     dispatcher: MCPStreamableHTTPDispatcher | None = None,
+    timeout: float = DEFAULT_MCP_HTTP_TIMEOUT_S,
 ):
     """Build a bound ``BaseHTTPRequestHandler`` subclass for Streamable HTTP MCP."""
+    timeout_val = float(timeout)
+    if timeout_val <= 0:
+        raise ValueError("timeout must be > 0")
     disp = dispatcher or MCPStreamableHTTPDispatcher(core)
 
     class BoundMCPHTTPHandler(_MCPHTTPHandler):
@@ -837,6 +1047,7 @@ def build_mcp_http_handler(
     BoundMCPHTTPHandler.dispatcher = disp
     BoundMCPHTTPHandler.bind_host = str(bind_host or DEFAULT_MCP_HTTP_HOST)
     BoundMCPHTTPHandler.allowed_origins = tuple(allowed_origins or ())
+    BoundMCPHTTPHandler.timeout = timeout_val
     return BoundMCPHTTPHandler
 
 
@@ -856,6 +1067,8 @@ def run_mcp_http(
     allow_unscoped: bool = False,
     allowed_origins: Sequence[str] = (),
     ready_json: bool = False,
+    timeout: float = DEFAULT_MCP_HTTP_TIMEOUT_S,
+    max_workers: int = DEFAULT_MCP_HTTP_MAX_WORKERS,
 ) -> None:
     """Initialize V3Core and serve the Streamable HTTP MCP gateway until interrupted."""
     logging.basicConfig(
@@ -915,9 +1128,13 @@ def run_mcp_http(
         registry,
         bind_host=host,
         allowed_origins=allowed_origins,
+        timeout=timeout,
     )
     try:
-        server = ThreadingHTTPServer((host, int(port)), handler_cls)
+        if ThreadingHTTPServer is not _STDLIB_THREADING_HTTP_SERVER:
+            server = ThreadingHTTPServer((host, int(port)), handler_cls)
+        else:
+            server = BoundedMCPHTTPServer((host, int(port)), handler_cls, max_workers=max_workers)
     except OSError as exc:
         logger.error("bind %s:%s failed: %s", host, port, _safe_err(exc))
         try:
