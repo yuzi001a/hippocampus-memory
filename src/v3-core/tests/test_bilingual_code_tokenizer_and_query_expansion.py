@@ -402,3 +402,66 @@ def test_select_historical_superseded_claims_uses_word_boundaries_and_cjk_matchi
     ]
     selected_cjk = cr.select_historical_superseded_claims("之前的缓存部署方案是什么", cjk_claims, max_claims=2)
     assert selected_cjk[0]["claim_id"] == "h_cjk_hit"
+
+
+def test_topic_v2_ranking_guard_demotes_boosted_superseded_qa_below_active_note():
+    """Superseded QAs boosted by 2-char CJK exact_qa_boost must still sort below active notes."""
+    from v3core.recall_pool import RecallHit
+    from v3core.topic_v2 import apply_topic_v2_ranking_guard
+
+    scored = [
+        RecallHit(
+            source_id="topic_tv2_q1",
+            title="定时任务",
+            content_preview="",
+            content='<!-- topic_v2:{"v":2,"active_qas":[2],"superseded_qas":[1],"last_at":"2026-11-21T12:00:00+00:00"} -->\nEvent-Scheduler-V2',
+            category="topic",
+            tags=[],
+            rrf_score=0.057117,
+            kind="topic",
+            created_at="2026-11-21T12:00:00+00:00",
+        ),
+        RecallHit(
+            source_id="qa_1",
+            title="old",
+            content_preview="",
+            content="早期暂定使用 Cron-Worker-V1",
+            category="qa",
+            tags=[],
+            rrf_score=0.620984,
+            kind="qa",
+            created_at="2026-11-21T09:00:00+00:00",
+        ),
+        RecallHit(
+            source_id="qa_2",
+            title="new",
+            content_preview="",
+            content="全面升级为 Event-Scheduler-V2",
+            category="qa",
+            tags=[],
+            rrf_score=0.620323,
+            kind="qa",
+            created_at="2026-11-21T12:00:00+00:00",
+        ),
+        RecallHit(
+            source_id="note:v1",
+            title="observation",
+            content_preview="",
+            content="定时任务架构升级为 Event-Scheduler-V2",
+            category="note",
+            tags=[],
+            rrf_score=0.016393,
+            kind="note",
+            created_at="2026-11-21T12:05:00+00:00",
+        ),
+    ]
+
+    info = apply_topic_v2_ranking_guard(scored, query="现在定时任务是用什么方案？")
+    assert info["demoted_sids"] == ["qa_1"]
+
+    scored.sort(key=lambda h: -h.rrf_score)
+    ranked_ids = [h.source_id for h in scored]
+    assert ranked_ids.index("qa_2") < ranked_ids.index("qa_1")
+    assert ranked_ids.index("topic_tv2_q1") < ranked_ids.index("qa_1")
+    assert ranked_ids.index("note:v1") < ranked_ids.index("qa_1")
+
