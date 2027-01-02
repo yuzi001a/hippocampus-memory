@@ -704,8 +704,7 @@ class _GraphFakePg:
                         and "n2.node_id = e2.to_node" in q
                     )
                     node_by_id = {n["node_id"]: n for n in db.nodes}
-                    out = []
-                    seen = set()
+                    co_nodes: dict[tuple[str, str], set[Any]] = {}
                     for e1 in db.edges:
                         if e1["edge_type"] != e1_type or e1["to_node"] not in in_nodes:
                             continue
@@ -722,17 +721,22 @@ class _GraphFakePg:
                                 n2 = node_by_id.get(e2["from_node"])
                             if not n2 or n2["source_table"] != "topics":
                                 continue
-                            if n2["source_id"] in excl_tids or n2["source_id"] in seen:
+                            if n2["source_id"] in excl_tids:
                                 continue
-                            seen.add(n2["source_id"])
-                            out.append((n2["source_id"], n2["title"]))
-                    self._rows = out[:lim]
+                            co_nodes.setdefault((n2["source_id"], n2["title"]), set()).add(e1["from_node"])
+                    grouped = [
+                        (sid, title, len(from_nodes))
+                        for (sid, title), from_nodes in co_nodes.items()
+                    ]
+                    grouped.sort(key=lambda r: (-r[2], str(r[0])))
+                    self._rows = grouped[:lim]
                     return
 
-                if "select topic_id, title from topics" in q:
+                if "from topics" in q and "topic_id = any" in q:
                     rel_ids = set(params[0] or [])
+                    include_updated = "updated_at" in q
                     self._rows = [
-                        (tid, title)
+                        (tid, title, None) if include_updated else (tid, title)
                         for tid, title in db.active_topics.items()
                         if tid in rel_ids
                     ]

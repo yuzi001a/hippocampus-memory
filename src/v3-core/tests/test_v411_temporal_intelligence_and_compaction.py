@@ -275,6 +275,9 @@ def test_explicit_passage_can_use_the_last_rerank_slot(monkeypatch, case):
         "Find the relevant passage",
         core=core,
         q_emb=[1.0],
+        # Disable abstention here so un-reranked tail candidates remain in the returned list
+        # when verifying last-slot swap and evicted-item tail placement.
+        config={"prefetch": {"abstention_enabled": False}},
         include_keyword=False,
         include_card_vector=True,
         include_yin=False,

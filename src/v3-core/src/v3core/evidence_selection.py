@@ -26,6 +26,7 @@ from .memory_scope import (
     qa_scope_sql_filter,
     resolve_qa_scope_sql_filter,
 )
+from .tokenizer import build_query_tokens, is_stopword
 
 logger = logging.getLogger("v3core.evidence_selection")
 
@@ -33,15 +34,6 @@ ALLOWED_COMPLEMENT_EDGES: frozenset[str] = frozenset(
     {"revision_relation", "authorized_adjacent"}
 )
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*|[\u3400-\u9fff]{2,}")
-_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "the", "and", "for", "with", "that", "this", "from", "what", "when",
-        "where", "which", "who", "why", "how", "are", "was", "were", "can",
-        "could", "should", "would", "not", "yes", "all", "any", "into",
-        "about", "什么", "怎么", "是否", "可以", "能否", "为什么", "哪些", "哪个",
-    }
-)
 _SENTENCE_BREAKS = ("\n", "。", "！", "？", ".", "!", "?", ";", "；")
 
 
@@ -58,24 +50,16 @@ class RerankWindow:
 
 
 def _extract_query_terms(query: str) -> list[str]:
-    """Extract normalized alphanumeric identifiers and CJK terms from query."""
+    """Extract normalized bilingual and code query terms via ``v3core.tokenizer``."""
     seen: set[str] = set()
     terms: list[str] = []
-    for raw in _TOKEN_RE.findall(str(query or "")):
-        low = raw.casefold()
-        if len(low) < 2 or low in _STOPWORDS:
+    for raw in build_query_tokens(str(query or "")):
+        term = raw.strip().casefold()
+        if len(term) < 2 or is_stopword(term):
             continue
-        if low not in seen:
-            seen.add(low)
-            terms.append(low)
-        # Also add 2-char CJK bigrams for long Chinese phrases so partial
-        # matches inside long documents still anchor the window.
-        if len(low) >= 4 and not low.isascii():
-            for i in range(len(low) - 1):
-                bg = low[i : i + 2]
-                if bg not in _STOPWORDS and bg not in seen:
-                    seen.add(bg)
-                    terms.append(bg)
+        if term not in seen:
+            seen.add(term)
+            terms.append(term)
     return terms
 
 
@@ -289,15 +273,18 @@ def select_effective_evidence(
     abstention_enabled: bool = True,
     min_rerank_score: float = 0.15,
     min_score: float | None = None,
+    rerank_ran: bool | None = None,
 ) -> SelectionOutcome:
     """Select effective evidence while deduplicating only provenance-verified duplicates.
 
     - ``invalidated`` and ``withdrawn`` items are always suppressed.
     - ``superseded`` items are suppressed when an active item is available.
-    - When ``abstention_enabled`` is True, candidates with
-      ``rerank_score < min_rerank_score`` (or ``score < min_score`` when
-      ``rerank_score`` is ``None`` and ``min_score`` is provided) are dropped
-      with reason ``"below_threshold"``.
+    - When ``abstention_enabled`` is True and reranking ran (either ``rerank_ran=True``
+      or at least one candidate has a non-``None`` ``rerank_score`` when ``rerank_ran``
+      is ``None``), candidates with ``rerank_score is None`` or
+      ``rerank_score < min_rerank_score`` are dropped with reason ``"below_threshold"``.
+      When reranking did not run, candidates with ``score < min_score`` (when
+      ``min_score`` is provided) are dropped with reason ``"below_threshold"``.
     - Source dedupe activates ONLY when ``source_status == "ok"`` and ``source_family``
       is non-empty. Candidates with distinct ``part_key`` values (complementary
       segments of the same source) are preserved.
@@ -307,6 +294,9 @@ def select_effective_evidence(
     dropped: list[tuple[EvidenceCandidate, str]] = []
     surviving: list[EvidenceCandidate] = []
     below_threshold_count = 0
+
+    any_reranked = any(c.rerank_score is not None for c in candidates)
+    effective_rerank_ran = any_reranked if rerank_ran is None else bool(rerank_ran)
 
     has_active = any(str(c.validity_status or "").lower() == "active" for c in candidates)
     active_families = {
@@ -326,14 +316,16 @@ def select_effective_evidence(
             dropped.append((cand, "superseded"))
             continue
         if abstention_enabled:
-            if cand.rerank_score is not None and float(cand.rerank_score) < float(min_rerank_score):
-                dropped.append((cand, "below_threshold"))
-                below_threshold_count += 1
-                continue
-            if cand.rerank_score is None and min_score is not None and float(cand.score) < float(min_score):
-                dropped.append((cand, "below_threshold"))
-                below_threshold_count += 1
-                continue
+            if effective_rerank_ran:
+                if cand.rerank_score is None or float(cand.rerank_score) < float(min_rerank_score):
+                    dropped.append((cand, "below_threshold"))
+                    below_threshold_count += 1
+                    continue
+            else:
+                if min_score is not None and float(cand.score) < float(min_score):
+                    dropped.append((cand, "below_threshold"))
+                    below_threshold_count += 1
+                    continue
         surviving.append(cand)
 
     deduped_count = 0
@@ -380,7 +372,6 @@ def select_effective_evidence(
     for extra in surviving[cap:]:
         dropped.append((extra, "outside_limit"))
 
-    any_reranked = any(c.rerank_score is not None for c in candidates)
     missing_rerank_ids = (
         [c.source_id for c in selected if c.rerank_score is None]
         if any_reranked
