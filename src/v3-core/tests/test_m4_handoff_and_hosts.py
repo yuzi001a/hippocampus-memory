@@ -118,6 +118,7 @@ def test_task_handoff_assembles_five_sections_and_guards_stale_checkpoint_and_sc
         completed_steps=["旧步骤"],
         open_questions=["确认端口映射"],
         next_steps=["校验能力协商"],
+        evidence_refs=["conv/hermes/s0/old_cp_ref"],
         created_at="2026-12-14T09:50:00+00:00",
         project_id="proj-alpha",
         scope="project",
@@ -154,7 +155,10 @@ def test_task_handoff_assembles_five_sections_and_guards_stale_checkpoint_and_sc
     assert packet.rejected_approaches[0]["reason"] == "超预算且越权"
     assert any("待验证声明完成" in x for x in packet.open_items)
     assert any("阻塞项" in x for x in packet.open_items)
+    assert "确认端口映射" not in packet.open_items
     assert all(p["requires_current_authorization"] is True for p in packet.next_step_preconditions)
+    assert all(p["condition"] != "校验能力协商" for p in packet.next_step_preconditions)
+    assert "conv/hermes/s0/old_cp_ref" not in packet.evidence_refs
     assert packet.candidate_matches == [
         {
             "source_id": "qa_99",
@@ -165,10 +169,28 @@ def test_task_handoff_assembles_five_sections_and_guards_stale_checkpoint_and_sc
     ]
     assert any(f["field"] == "goal" for f in packet.superseded_checkpoint_fields)
     assert any(f["field"] == "decisions" for f in packet.superseded_checkpoint_fields)
+    assert {
+        "field": "open_questions",
+        "value": "确认端口映射",
+        "reason": "older_than_newer_event_or_decision",
+    } in packet.superseded_checkpoint_fields
+    assert {
+        "field": "next_steps",
+        "value": "校验能力协商",
+        "reason": "older_than_newer_event_or_decision",
+    } in packet.superseded_checkpoint_fields
+    assert {
+        "field": "evidence_refs",
+        "value": "conv/hermes/s0/old_cp_ref",
+        "reason": "older_than_newer_event_or_decision",
+    } in packet.superseded_checkpoint_fields
     assert packet.skipped_by_scope == 2
     block = packet.format_handoff_block()
     assert "[任务接手摘要]" in block
     assert "机密隐身项目结论" not in block
+    assert "确认端口映射" not in block
+    assert "校验能力协商" not in block
+    assert "conv/hermes/s0/old_cp_ref" not in block
 
     # Checkpoint referencing an invalidated topic must be rejected cleanly
     invalid_cp = SessionCheckpoint(
@@ -533,4 +555,140 @@ def test_build_task_handoff_from_store_loads_invalidated_memories_and_superseded
     )
     assert pkt_open.goal == "引用已失效QA的目标"
     assert pkt_open.superseded_checkpoint_fields == []
+
+
+def test_task_handoff_guards_checkpoint_fields_when_verified_done_or_older():
+    done_events = [
+        {
+            "event_id": "te_1",
+            "task_id": "task:done-guard",
+            "project": "proj-alpha",
+            "event_type": "created",
+            "status": "open",
+            "summary": "完成发布验证",
+            "source_id": "conv/hermes/s1/e1",
+            "occurred_at": "2026-12-14T10:00:00+00:00",
+            "provenance": {"scope": "project", "project_id": "proj-alpha"},
+        },
+        {
+            "event_id": "te_2",
+            "task_id": "task:done-guard",
+            "project": "proj-alpha",
+            "event_type": "completed",
+            "status": "verified_done",
+            "summary": "全部回归已通过",
+            "source_id": "conv/hermes/s1/e2",
+            "occurred_at": "2026-12-14T10:10:00+00:00",
+            "provenance": {
+                "scope": "project",
+                "project_id": "proj-alpha",
+                "verification": "pytest green",
+            },
+        },
+    ]
+
+    # 1. Newer checkpoint on a verified_done task routes open_questions, next_steps, and evidence_refs
+    #    to superseded_checkpoint_fields with reason="task_verified_done".
+    newer_cp = SessionCheckpoint(
+        checkpoint_id="cp_newer_done",
+        session_id="s1",
+        goal="完成发布验证",
+        open_questions=["是否还需要补跑灰度？"],
+        next_steps=["再次检查回滚脚本"],
+        evidence_refs=["conv/hermes/s1/cp_ref_new"],
+        created_at="2026-12-14T10:20:00+00:00",
+        project_id="proj-alpha",
+        scope="project",
+    )
+    pkt_newer = assemble_task_handoff(
+        task_id="task:done-guard",
+        task_events=done_events,
+        checkpoint=newer_cp,
+        read_context=ReadContext(project_id="proj-alpha"),
+    )
+    assert pkt_newer.latest_status == "verified_done"
+    assert pkt_newer.open_items == []
+    assert pkt_newer.next_step_preconditions == []
+    assert "conv/hermes/s1/cp_ref_new" not in pkt_newer.evidence_refs
+    assert pkt_newer.evidence_refs == ["conv/hermes/s1/e1", "conv/hermes/s1/e2"]
+    assert {
+        "field": "open_questions",
+        "value": "是否还需要补跑灰度？",
+        "reason": "task_verified_done",
+    } in pkt_newer.superseded_checkpoint_fields
+    assert {
+        "field": "next_steps",
+        "value": "再次检查回滚脚本",
+        "reason": "task_verified_done",
+    } in pkt_newer.superseded_checkpoint_fields
+    assert {
+        "field": "evidence_refs",
+        "value": "conv/hermes/s1/cp_ref_new",
+        "reason": "task_verified_done",
+    } in pkt_newer.superseded_checkpoint_fields
+
+    # 2. Older checkpoint on a verified_done task evaluates cp_older first so reason matches
+    #    goal/decisions/completed_steps ("older_than_newer_event_or_decision").
+    older_cp = SessionCheckpoint(
+        checkpoint_id="cp_older_done",
+        session_id="s1",
+        goal="旧目标",
+        decisions=["旧决策"],
+        completed_steps=["旧已完成步骤"],
+        open_questions=["旧未决问题"],
+        next_steps=["旧下一步"],
+        evidence_refs=["conv/hermes/s0/cp_ref_old"],
+        created_at="2026-12-14T09:50:00+00:00",
+        project_id="proj-alpha",
+        scope="project",
+    )
+    pkt_older = assemble_task_handoff(
+        task_id="task:done-guard",
+        task_events=done_events,
+        checkpoint=older_cp,
+        read_context=ReadContext(project_id="proj-alpha"),
+    )
+    assert pkt_older.latest_status == "verified_done"
+    assert pkt_older.open_items == []
+    assert pkt_older.next_step_preconditions == []
+    assert "conv/hermes/s0/cp_ref_old" not in pkt_older.evidence_refs
+    for field_name, expected_val in (
+        ("goal", "旧目标"),
+        ("decisions", "旧决策"),
+        ("completed_steps", "旧已完成步骤"),
+        ("open_questions", "旧未决问题"),
+        ("next_steps", "旧下一步"),
+        ("evidence_refs", "conv/hermes/s0/cp_ref_old"),
+    ):
+        assert {
+            "field": field_name,
+            "value": expected_val,
+            "reason": "older_than_newer_event_or_decision",
+        } in pkt_older.superseded_checkpoint_fields
+
+    # 3. Missing/unparseable checkpoint.created_at leaves cp_older=False so active tasks keep directives.
+    active_events = [done_events[0]]
+    undated_cp = {
+        "checkpoint_id": "cp_undated",
+        "session_id": "s1",
+        "goal": "完成发布验证",
+        "open_questions": ["待确认灰度比例"],
+        "next_steps": ["执行发布前检查"],
+        "evidence_refs": ["conv/hermes/s1/cp_ref_undated"],
+        "created_at": "not-a-timestamp",
+        "project_id": "proj-alpha",
+        "scope": "project",
+    }
+    pkt_undated = assemble_task_handoff(
+        task_id="task:done-guard",
+        task_events=active_events,
+        checkpoint=undated_cp,
+        read_context=ReadContext(project_id="proj-alpha"),
+    )
+    assert pkt_undated.latest_status == "open"
+    assert "待确认灰度比例" in pkt_undated.open_items
+    assert any(p["condition"] == "执行发布前检查" for p in pkt_undated.next_step_preconditions)
+    assert "conv/hermes/s1/cp_ref_undated" in pkt_undated.evidence_refs
+    assert pkt_undated.superseded_checkpoint_fields == []
+
 
