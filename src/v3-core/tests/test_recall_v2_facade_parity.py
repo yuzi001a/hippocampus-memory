@@ -807,7 +807,9 @@ class TestCharBudgetTruncation:
             "needle", limit=5, config=cfg, card_index={}, pg=fake_pg,
             q_emb=None, fmt="list",
         )
+        from v3core.evidence_selection import build_rerank_window
         from v3core.prefetch import (
+            MIN_EXCERPT_BODY_CHARS,
             _DEFAULT_RECALL_PREAMBLE,
             _format_unit_lines,
         )
@@ -815,29 +817,41 @@ class TestCharBudgetTruncation:
         if len("\n".join(preamble_lines)) > 400:
             legacy_block = ""
         else:
+            def _compose(units_list: list[list[str]]) -> list[str]:
+                if not units_list:
+                    return list(preamble_lines)
+                composed = list(preamble_lines)
+                for u in units_list:
+                    composed.extend(u)
+                    composed.append("")
+                return composed
+
             selected: list[list[str]] = []
             for r in results:
                 unit_lines = _format_unit_lines(r, expand=False)
-                candidate = preamble_lines + [
-                    ln
-                    for units in selected + [unit_lines]
-                    for ln in units
-                ] + [""]
+                candidate = _compose(selected + [unit_lines])
                 if len("\n".join(candidate)) > 400:
-                    continue  # skip — unit does not fit
+                    full_body = r.get("content", "") or r.get("content_preview", "")
+                    excerpted = False
+                    if full_body and len(unit_lines) >= 2:
+                        header_line = unit_lines[0]
+                        skeleton_len = len(
+                            "\n".join(_compose(selected + [[header_line, "  "]]))
+                        )
+                        remaining_body = 400 - skeleton_len
+                        if remaining_body >= MIN_EXCERPT_BODY_CHARS:
+                            win = build_rerank_window(
+                                full_body, "needle", max_chars=remaining_body
+                            )
+                            if win.text:
+                                excerpt_unit = [header_line, f"  {win.text}"]
+                                if len("\n".join(_compose(selected + [excerpt_unit]))) <= 400:
+                                    unit_lines = excerpt_unit
+                                    excerpted = True
+                    if not excerpted:
+                        continue  # skip — unit does not fit
                 selected.append(unit_lines)
-            # Mirror the facade's ``"\n".join(lines)`` exactly: the
-            # trailing empty line in ``preamble_lines`` is preserved
-            # by the join (it becomes a trailing ``"\n"``).
-            legacy_block = "\n".join(
-                preamble_lines
-                + [
-                    ln
-                    for units in selected
-                    for ln in units
-                ]
-                + [""]
-            )
+            legacy_block = "\n".join(_compose(selected))
 
         assert facade_block == legacy_block, (
             f"char-budget-truncation parity diverged: "
