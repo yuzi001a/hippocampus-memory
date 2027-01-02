@@ -32,6 +32,7 @@ from .memory_scope import (
     limits_recall,
     qa_scope_sql_filter,
 )
+from .reliability.redaction import format_safe_exception
 from .revision_guard import is_misstatement_reason
 from .tokenizer import build_query_tokens, filter_stopwords, has_cjk
 
@@ -553,7 +554,7 @@ def fetch_claims_for_topics(
     except PrefetchDeadlineExceeded:
         raise
     except Exception as exc:
-        logger.debug("claim_recall fetch failed (fail-open): %s", str(exc)[:120])
+        logger.debug("claim_recall fetch failed (fail-open): %s", format_safe_exception(exc, max_len=120))
         return {}
 
     grouped: dict[str, list[dict[str, Any]]] = {}

@@ -27,6 +27,7 @@ import logging
 import re
 import sys
 import traceback
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -103,6 +104,9 @@ _KV_RE = re.compile(
 # HTTP Authorization header style: Bearer <token>
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._\-+/=]+)")
 
+# URL query-string API key parameters (e.g. ?key=AIza... or &x-api-key=...)
+_URL_QUERY_KEY_RE = re.compile(r"(?i)([?&])(key|x-api-key)=([^&\s'\"<>]+)")
+
 # Home-directory path prefixes carrying OS usernames (Unix/macOS and Windows).
 _UNIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^/\s'\"<>:,;)\]]+")
 _WIN_HOME_RE = re.compile(
@@ -123,9 +127,10 @@ def mask_home_paths(text: str | None) -> str:
     return s
 
 
-def sanitize_text(text: str, max_len: int = 240) -> str:
+def sanitize_text(text: str, max_len: int | None = 240) -> str:
     """Scrub DSN userinfo (full or partial), bearer tokens, secret key/value
-    patterns (both unquoted and JSON-quoted), and OS home-directory prefixes.
+    patterns (both unquoted and JSON-quoted), URL query keys, and OS
+    home-directory prefixes.
 
     Always scrubs the full input string before truncating to ``max_len``
     (default 240 chars). Trailing ``...`` sentinel is appended to mark
@@ -138,6 +143,7 @@ def sanitize_text(text: str, max_len: int = 240) -> str:
     s = _DSN_PARTIAL_USERINFO_RE.sub(r"\1***", s)
     s = _JSON_KV_RE.sub(r"\1\2\1: \1<redacted>\1", s)
     s = _BEARER_RE.sub(r"bearer=<redacted>", s)
+    s = _URL_QUERY_KEY_RE.sub(r"\1\2=<redacted>", s)
     s = _KV_RE.sub(r"\1=<redacted>", s)
     s = mask_home_paths(s)
     if max_len is not None and len(s) > max_len:
@@ -146,6 +152,43 @@ def sanitize_text(text: str, max_len: int = 240) -> str:
         else:
             s = s[: max_len - 3] + "..."
     return s
+
+
+def sanitize_nested(
+    value: Any,
+    *,
+    max_len: int | None = None,
+    _depth: int = 0,
+    _max_depth: int = 16,
+) -> Any:
+    """Recursively scrub all string values inside nested dicts, lists, and tuples.
+
+    Preserves dict keys, JSON scalar types (``int``, ``float``, ``bool``,
+    ``None``), and container structure. Fail-open: never raises.
+    """
+    if _depth > _max_depth:
+        return value
+    try:
+        if isinstance(value, str):
+            return sanitize_text(value, max_len=max_len)
+        if isinstance(value, Mapping):
+            return {
+                k: sanitize_nested(v, max_len=max_len, _depth=_depth + 1, _max_depth=_max_depth)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [
+                sanitize_nested(item, max_len=max_len, _depth=_depth + 1, _max_depth=_max_depth)
+                for item in value
+            ]
+        if isinstance(value, tuple):
+            return tuple(
+                sanitize_nested(item, max_len=max_len, _depth=_depth + 1, _max_depth=_max_depth)
+                for item in value
+            )
+        return value
+    except Exception:
+        return value
 
 
 def format_safe_exception(
@@ -378,6 +421,7 @@ __all__ = [
     "mask_home_paths",
     "path_label",
     "query_fingerprint",
+    "sanitize_nested",
     "sanitize_text",
     "sanitize_traceback",
     "sanitize_url",

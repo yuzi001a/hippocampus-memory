@@ -32,6 +32,7 @@ from .topic_store import TopicStore
 from .config import resolve_config, _resolve_data_dir
 from .pg_pool import DEFAULT_LEASE_TIMEOUT
 from ._deadline import PrefetchDeadlineExceeded, coerce_deadline
+from .reliability.redaction import format_safe_exception
 
 
 try:
@@ -735,7 +736,7 @@ class TopicRecall:
                 raise
             except Exception as _e:
                 # 2026-08-01: network/provider failure → return empty without old file scan.
-                logger.warning("topic_recall: query embedding 失败 (%s), 返回空", str(_e)[:60])
+                logger.warning("topic_recall: query embedding 失败 (%s), 返回空", format_safe_exception(_e, max_len=120))
                 return []
         if top_k <= 0:
             return []
@@ -1128,7 +1129,7 @@ class TopicRecall:
                                            timeout=2.5, retries=1)
             except Exception as _e:
                 logger.debug("chain_recall: query embedding 失败, 降级 seq 排序: %s",
-                             str(_e)[:60])
+                             format_safe_exception(_e, max_len=120))
                 q_emb = None
             topic_ids = [t['id'] for _, t in matches[:2]]
             inv_qa_ids: Optional[frozenset[int]] = None
