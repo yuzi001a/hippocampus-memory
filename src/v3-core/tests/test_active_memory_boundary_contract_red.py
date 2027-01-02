@@ -43,12 +43,19 @@ def _funcs(src: str) -> dict[str, ast.FunctionDef]:
     return {n.name: n for n in nodes}
 
 
+def _core_funcs() -> dict[str, ast.FunctionDef]:
+    funcs: dict[str, ast.FunctionDef] = {}
+    for path in [SRC / "__init__.py", *sorted(SRC.glob("_core_*.py"))]:
+        funcs.update(_funcs(path.read_text(encoding="utf-8")))
+    return funcs
+
+
 # ---------- C1: store_card → ActiveMemoryWriter ----------
 
 def test_C1_store_card_drops_legacy_writer_calls_and_topic_sync():
     """store_card must not call legacy writer/sync methods; prose may
     document the retired path without changing runtime ownership."""
-    fn = _funcs(_src("__init__.py"))["store_card"]
+    fn = _core_funcs()["store_card"]
     body = ast.unparse(fn)
     called = {
         (node.func.attr if isinstance(node.func, ast.Attribute)
@@ -79,19 +86,10 @@ def test_C2_extract_uses_store_none_and_does_not_forward_card_source_id():
     """V3Core.extract_from_session must call the underlying extractor with
     store=None and must NOT forward card.get('source_id') as canonical
     source_id (canonical id is derived later from the canonical payload)."""
-    core_src = _src("__init__.py")
-    fn: ast.FunctionDef | None = None
-    for node in ast.parse(core_src).body:
-        if isinstance(node, ast.ClassDef) and node.name == "V3Core":
-            for child in node.body:
-                if (isinstance(child, ast.FunctionDef)
-                        and child.name == "extract_from_session"):
-                    fn = child
-                    break
-            break
+    fn = _core_funcs().get("extract_from_session")
     assert fn is not None, (
         "C2 violation: V3Core.extract_from_session not found in "
-        "v3core/__init__.py"
+        "v3core/__init__.py or v3core/_core_*.py"
     )
     body = ast.unparse(fn)
     assert "store=None" in body or "store = None" in body, (

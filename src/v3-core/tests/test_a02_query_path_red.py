@@ -93,8 +93,8 @@ def test_red2_no_query_bearing_call_site_passes_the_raw_query(captured):
 
     ``call_embedding`` remains legitimate for durable source text.
     """
-    source = (Path(v3core.__file__).parent / "__init__.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
+    pkg_dir = Path(v3core.__file__).parent
+    target_files = [pkg_dir / "__init__.py", *sorted(pkg_dir.glob("_core_*.py"))]
 
     def _is_query_derived(node: ast.AST) -> bool:
         if isinstance(node, ast.Name):
@@ -103,17 +103,19 @@ def test_red2_no_query_bearing_call_site_passes_the_raw_query(captured):
             return _is_query_derived(node.value)
         return False
 
-    offenders: list[int] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not node.args:
-            continue
-        name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-        if name == "call_embedding" and _is_query_derived(node.args[0]):
-            offenders.append(node.lineno)
+    offenders: list[str] = []
+    for path in target_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if name == "call_embedding" and _is_query_derived(node.args[0]):
+                offenders.append(f"{path.name}:{node.lineno}")
 
     assert not offenders, (
         "query text is handed to the provider outside the query seam: "
-        f"v3core/__init__.py lines {sorted(offenders)}. Query embeddings must call "
+        f"{sorted(offenders)}. Query embeddings must call "
         "call_query_embedding (token-safe representation), never call_embedding with a query "
         "argument."
     )
