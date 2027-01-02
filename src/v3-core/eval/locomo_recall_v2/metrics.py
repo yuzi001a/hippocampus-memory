@@ -109,6 +109,13 @@ import dataclasses
 import math
 from typing import Any, Iterable, Optional, Sequence
 
+from eval.unified_metrics import (
+    ndcg_at_k as _unified_ndcg_at_k,
+    p95_latency_ms as _unified_p95_latency_ms,
+    recall_at_k as _unified_recall_at_k,
+    safe_div as _unified_safe_div,
+)
+
 
 __all__ = [
     "CoverageAudit",
@@ -226,6 +233,15 @@ class MetricSnapshot:
     mean_relevant_rank: float
     per_category: tuple[tuple[str, dict[str, float]], ...]
     coverage: CoverageAudit
+    recall_at_5: float = 0.0
+    recall_at_5_status: str = HIT_AT_K_STATUS_OK
+    recall_at_10: float = float("nan")
+    recall_at_10_status: str = HIT_AT_K_STATUS_NA
+    ndcg_at_10: float = float("nan")
+    ndcg_at_10_status: str = HIT_AT_K_STATUS_NA
+    stale_fact_leakage_rate: float = 0.0
+    abstention_precision: float = 0.0
+    p95_latency_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         def _hit_or_none(value: float, status: str) -> float | None:
@@ -237,7 +253,7 @@ class MetricSnapshot:
             match on ``status == "n_a"`` (or the per-slot
             ``hit_at_5_status`` below).
             """
-            if status == HIT_AT_K_STATUS_NA:
+            if status == HIT_AT_K_STATUS_NA or math.isnan(float(value)):
                 return None
             return float(value)
 
@@ -247,13 +263,21 @@ class MetricSnapshot:
         ) -> dict[str, Any]:
             """Convert one per-category dict to its JSON-safe form.
 
-            Per-category Hit@K slots also fail closed (None)
-            when the per-K status is "n_a" so a downstream
+            Per-category Hit@K / Recall@K / NDCG@K slots also fail closed
+            (None) when the per-K status is "n_a" so a downstream
             consumer never sees a non-standard NaN literal.
             """
             out: dict[str, Any] = {"category": cat}
+            _depth_gated = {
+                "hit_at_1",
+                "hit_at_5",
+                "hit_at_k",
+                "recall_at_5",
+                "recall_at_10",
+                "ndcg_at_10",
+            }
             for k, v in vals.items():
-                if k in {"hit_at_1", "hit_at_5", "hit_at_k"}:
+                if k in _depth_gated:
                     status_key = f"{k}_status"
                     status = str(vals.get(status_key) or HIT_AT_K_STATUS_OK)
                     out[k] = _hit_or_none(float(v), status)
@@ -278,10 +302,19 @@ class MetricSnapshot:
             "hit_at_k": _hit_or_none(self.hit_at_k, self.hit_at_k_status),
             "hit_at_k_k": int(self.hit_at_k_k),
             "hit_at_k_status": str(self.hit_at_k_status),
+            "recall_at_5": _hit_or_none(self.recall_at_5, self.recall_at_5_status),
+            "recall_at_5_status": str(self.recall_at_5_status),
+            "recall_at_10": _hit_or_none(self.recall_at_10, self.recall_at_10_status),
+            "recall_at_10_status": str(self.recall_at_10_status),
+            "ndcg_at_10": _hit_or_none(self.ndcg_at_10, self.ndcg_at_10_status),
+            "ndcg_at_10_status": str(self.ndcg_at_10_status),
             "ranking_limit": int(self.ranking_limit),
             "mrr": float(self.mrr),
             "mrr_k": int(self.mrr_k),
             "mean_relevant_rank": float(self.mean_relevant_rank),
+            "stale_fact_leakage_rate": float(self.stale_fact_leakage_rate),
+            "abstention_precision": float(self.abstention_precision),
+            "p95_latency_ms": float(self.p95_latency_ms),
             "per_category": [
                 _per_category_dict(cat, dict(vals))
                 for cat, vals in self.per_category
@@ -427,6 +460,9 @@ def _score_case(
     hit_1 = _hit_at_k(ranked, gold_set, 1) if gold else 0.0
     hit_5 = _hit_at_k(ranked, gold_set, 5) if gold else 0.0
     hit_k = _hit_at_k(ranked, gold_set, observed_k) if gold else 0.0
+    recall_5 = _unified_recall_at_k(ranked, gold_set, 5) if gold else 0.0
+    recall_10 = _unified_recall_at_k(ranked, gold_set, 10) if gold else 0.0
+    ndcg_10 = _unified_ndcg_at_k(ranked, gold_set, 10) if gold else 0.0
     relevant_rank = _first_relevant_rank(ranked, gold_set) if gold else None
     # Per-case MRR — reciprocal of the observed relevant rank,
     # capped at observed_k so a relevant doc that surfaces beyond
@@ -452,11 +488,35 @@ def _score_case(
     retrieved_surfaces = set(ranked) | set(selected) | set(injected)
     gold_retrieved = sum(1 for g in gold if g in retrieved_surfaces)
 
+    stale_ids = set(getattr(case, "stale_source_ids", ()) or ())
+    stale_applicable = bool(stale_ids)
+    stale_leaked = False
+    if stale_applicable:
+        top_obs = ranked[: max(0, int(ranking_limit))]
+        stale_ranks = [i + 1 for i, sid in enumerate(top_obs) if sid in stale_ids]
+        if stale_ranks:
+            first_gold = relevant_rank if relevant_rank is not None else 10**9
+            if min(stale_ranks) < first_gold:
+                stale_leaked = True
+
+    cat_str = str(getattr(case, "category", "") or "")
+    is_abstention = bool(getattr(case, "is_abstention", False)) or (
+        cat_str.lower() in ("5", "abstention", "adversarial") and not gold
+    )
+    abstention_correct = (
+        is_abstention
+        and len(ranked[: max(0, int(ranking_limit))]) == 0
+        and str(getattr(case, "status", "ok") or "ok") == "ok"
+    )
+
     return {
-        "category": str(getattr(case, "category", "") or ""),
+        "category": cat_str,
         "hit_at_1": hit_1,
         "hit_at_5": hit_5,
         "hit_at_k": hit_k,
+        "recall_at_5": recall_5,
+        "recall_at_10": recall_10,
+        "ndcg_at_10": ndcg_10,
         "mrr": per_case_mrr,
         "relevant_rank": relevant_rank,
         "hit_at_k_selected": hit_k_selected,
@@ -468,6 +528,11 @@ def _score_case(
         "selected_count": len(selected),
         "injected_count": len(injected),
         "observed_k": int(observed_k),
+        "elapsed_ms": float(getattr(case, "elapsed_ms", 0.0) or 0.0),
+        "stale_applicable": stale_applicable,
+        "stale_leaked": stale_leaked,
+        "is_abstention": is_abstention,
+        "abstention_correct": abstention_correct,
     }
 
 
@@ -552,6 +617,30 @@ def compute_per_category(
                     HIT_AT_K_STATUS_OK
                     if observed_k > 0 and safe_hit_k_limit <= safe_ranking_limit
                     else HIT_AT_K_STATUS_NA
+                ),
+                "recall_at_5": (
+                    _safe_mean(r["recall_at_5"] for r in rows)
+                    if 5 <= safe_ranking_limit
+                    else float("nan")
+                ),
+                "recall_at_5_status": (
+                    HIT_AT_K_STATUS_OK if 5 <= safe_ranking_limit else HIT_AT_K_STATUS_NA
+                ),
+                "recall_at_10": (
+                    _safe_mean(r["recall_at_10"] for r in rows)
+                    if 10 <= safe_ranking_limit
+                    else float("nan")
+                ),
+                "recall_at_10_status": (
+                    HIT_AT_K_STATUS_OK if 10 <= safe_ranking_limit else HIT_AT_K_STATUS_NA
+                ),
+                "ndcg_at_10": (
+                    _safe_mean(r["ndcg_at_10"] for r in rows)
+                    if 10 <= safe_ranking_limit
+                    else float("nan")
+                ),
+                "ndcg_at_10_status": (
+                    HIT_AT_K_STATUS_OK if 10 <= safe_ranking_limit else HIT_AT_K_STATUS_NA
                 ),
                 "mrr": _safe_mean(r["mrr"] for r in rows),
                 # ``mean_relevant_rank`` only averages ranks that
@@ -750,6 +839,15 @@ def compute_metrics(
     hit_at_5_status = (
         HIT_AT_K_STATUS_OK if 5 <= safe_ranking_limit else HIT_AT_K_STATUS_NA
     )
+    recall_at_5_status = (
+        HIT_AT_K_STATUS_OK if 5 <= safe_ranking_limit else HIT_AT_K_STATUS_NA
+    )
+    recall_at_10_status = (
+        HIT_AT_K_STATUS_OK if 10 <= safe_ranking_limit else HIT_AT_K_STATUS_NA
+    )
+    ndcg_at_10_status = (
+        HIT_AT_K_STATUS_OK if 10 <= safe_ranking_limit else HIT_AT_K_STATUS_NA
+    )
     if safe_hit_k_limit <= safe_ranking_limit:
         hit_at_k_status = HIT_AT_K_STATUS_OK
         observed_k = safe_hit_k_limit
@@ -769,6 +867,28 @@ def compute_metrics(
         if hit_at_5_status == HIT_AT_K_STATUS_OK
         else float("nan")
     )
+    recall_at_5 = (
+        _safe_mean(p["recall_at_5"] for p in scorable)
+        if recall_at_5_status == HIT_AT_K_STATUS_OK
+        else float("nan")
+    )
+    recall_at_10 = (
+        _safe_mean(p["recall_at_10"] for p in scorable)
+        if recall_at_10_status == HIT_AT_K_STATUS_OK
+        else float("nan")
+    )
+    ndcg_at_10 = (
+        _safe_mean(p["ndcg_at_10"] for p in scorable)
+        if ndcg_at_10_status == HIT_AT_K_STATUS_OK
+        else float("nan")
+    )
+    stale_applicable_count = sum(1 for p in per_scores if p["stale_applicable"])
+    stale_leaked_count = sum(1 for p in per_scores if p["stale_leaked"])
+    stale_fact_leakage_rate = _unified_safe_div(stale_leaked_count, stale_applicable_count)
+    abstention_count = sum(1 for p in per_scores if p["is_abstention"])
+    abstention_correct_count = sum(1 for p in per_scores if p["abstention_correct"])
+    abstention_precision = _unified_safe_div(abstention_correct_count, abstention_count)
+    p95_lat = _unified_p95_latency_ms([p["elapsed_ms"] for p in per_scores])
     if hit_at_k_status == HIT_AT_K_STATUS_OK:
         hit_at_k_value: float = _safe_mean(p["hit_at_k"] for p in scorable)
     else:
@@ -828,4 +948,13 @@ def compute_metrics(
         mean_relevant_rank=float(mean_relevant_rank),
         per_category=per_category,
         coverage=audit,
+        recall_at_5=float(recall_at_5),
+        recall_at_5_status=str(recall_at_5_status),
+        recall_at_10=float(recall_at_10),
+        recall_at_10_status=str(recall_at_10_status),
+        ndcg_at_10=float(ndcg_at_10),
+        ndcg_at_10_status=str(ndcg_at_10_status),
+        stale_fact_leakage_rate=float(stale_fact_leakage_rate),
+        abstention_precision=float(abstention_precision),
+        p95_latency_ms=float(p95_lat),
     )

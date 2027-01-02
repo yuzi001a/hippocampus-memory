@@ -303,7 +303,9 @@ jobs:
               -p no:cacheprovider \
               eval/g5b_real_memory_evaluator/tests/test_g5b_evaluator.py \
               eval/g5b_real_memory_evaluator/tests/test_corpus_expansion.py \
-              eval/g5b_real_memory_evaluator/tests/test_compare.py
+              eval/g5b_real_memory_evaluator/tests/test_compare.py \
+              eval/longmemeval/tests/test_longmemeval.py \
+              eval/locomo_recall_v2/tests/test_metrics.py
 
       - name: focused-tests-v3-hermes-plugin
         working-directory: src/v3-hermes-plugin
