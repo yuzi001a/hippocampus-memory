@@ -585,10 +585,8 @@ class MemoryInjector:
                 return "", ""
             if bound is not None:
                 bound.check(context="session checkpoint suppression")
-            from .derived_invalidation import DERIVED_KIND_TOPIC
-            from .derived_suppression import read_suppression
             from .pg_pool import PgPool
-            from .revision_guard import filter_stale_checkpoint
+            from .revision_guard import filter_stale_checkpoint, load_checkpoint_invalidations
             from .session_checkpoint import SessionCheckpoint
 
             pg_store = getattr(self._core, "pg", None) or getattr(self._core, "_pg", None)
@@ -596,11 +594,20 @@ class MemoryInjector:
                 if bound is not None:
                     if isinstance(pg_store, PgPool):
                         pg_store = DeadlinePoolView(pg_store, bound)
-                    else:
+                    elif not isinstance(pg_store, DeadlinePoolView):
                         pg_store = bind_store_deadline(pg_store, bound)
-                sup = read_suppression(pg_store, DERIVED_KIND_TOPIC)
-                if not sup.degraded and sup.ids:
-                    is_stale, _ = filter_stale_checkpoint(raw, invalidated_topic_ids=sup.ids)
+                invalidations = load_checkpoint_invalidations(pg_store, deadline=bound)
+                if (
+                    invalidations.topic_ids
+                    or invalidations.memory_ids
+                    or invalidations.superseded_qa_ids
+                ):
+                    is_stale, _ = filter_stale_checkpoint(
+                        raw,
+                        invalidated_topic_ids=invalidations.topic_ids,
+                        invalidated_memory_ids=invalidations.memory_ids,
+                        superseded_qa_ids=invalidations.superseded_qa_ids,
+                    )
                     if is_stale:
                         return "", ""
 
