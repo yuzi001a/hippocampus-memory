@@ -842,7 +842,13 @@ def _resolve_topic_recall(core, embed_cfg, pg, deadline=None):
         if isinstance(cache, _CacheCls):
             getter = getattr(cache, "get_topic_recall", None)
             if callable(getter):
-                tr = getter()
+                if deadline is None:
+                    tr = getter()
+                else:
+                    try:
+                        tr = getter(deadline=deadline)
+                    except TypeError:
+                        tr = getter()
                 if tr is not None:
                     return _bind_topic_recall_deadline(tr, deadline)
         tr = getattr(core, "_topic_recall", None)
@@ -851,11 +857,18 @@ def _resolve_topic_recall(core, embed_cfg, pg, deadline=None):
             if not getattr(tr, "_topics", None):
                 ensure = getattr(tr, "_ensure_loaded", None)
                 if callable(ensure):
-                    ensure()
+                    if deadline is None:
+                        ensure()
+                    else:
+                        try:
+                            ensure(deadline=deadline)
+                        except TypeError:
+                            ensure()
             return tr
     from .topic_recall import TopicRecall
     pool = getattr(pg, "pool", None) if pg is not None else None
-    return TopicRecall(embed_cfg, pool=pool) if pool is not None else TopicRecall(embed_cfg)
+    tr = TopicRecall(embed_cfg, pool=pool) if pool is not None else TopicRecall(embed_cfg)
+    return _bind_topic_recall_deadline(tr, deadline)
 
 # Re-exported from v3core.recall_snapshots (Stage 2 extraction).
 from .recall_snapshots import (  # noqa: E402,F401
