@@ -531,6 +531,8 @@ class V3HermesProvider(MemoryProvider):
         allow_lazy_init: bool = False,
     ) -> V3Core | None:
         """Return live V3Core, waiting briefly for in-flight initialize() or lazy-initing on cold primary start."""
+        if getattr(self, "_shutdown_deferred", False):
+            return None
         core = self._core
         if core is not None:
             return core

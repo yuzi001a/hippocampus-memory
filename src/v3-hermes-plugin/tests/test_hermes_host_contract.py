@@ -2506,7 +2506,7 @@ def test_sync_turn_post_sync_fail_open_and_on_pre_compress_finally(monkeypatch):
 
 
 def test_summary_completed_jobs_fifo_bounded_and_deferred_read_guard():
-    p = _provider(runtime=_runtime(), core=_FakeCore())
+    p = _provider(runtime=_runtime(), core=SimpleNamespace())
     p._summary_completed_jobs_cap = 3
     for i in range(5):
         p._summary_completed_jobs[f"j{i}"] = None
@@ -2516,4 +2516,6 @@ def test_summary_completed_jobs_fifo_bounded_and_deferred_read_guard():
 
     # While _shutdown_deferred is True, reads must not return the shutting-down core.
     p._shutdown_deferred = True
+    assert p._ensure_core_for_read(allow_lazy_init=True) is None
+    p._core = None
     assert p._ensure_core_for_read(allow_lazy_init=True) is None
