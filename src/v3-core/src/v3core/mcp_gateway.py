@@ -48,6 +48,7 @@ from .anti_echo import (
     wrap_anti_echo_envelope,
 )
 from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ReadContext
+from .reliability.redaction import sanitize_text
 
 logger = logging.getLogger("v3core.mcp_gateway")
 
@@ -438,7 +439,7 @@ def _json_err(error_code: str, error: str, **extra: Any) -> str:
         "success": False,
         "error_code": error_code,
         "code": error_code,
-        "error": error,
+        "error": sanitize_text(error, max_len=None),
     }
     payload.update(extra)
     return json.dumps(payload, ensure_ascii=False)
@@ -891,10 +892,16 @@ class MCPGateway:
             "project_id": self.identity.project_id,
             "agent_id": self.identity.effective_agent_id,
             "body_id": self.identity.body_id,
-            "warnings": list(getattr(res, "warnings", []) or []),
+            "warnings": [
+                sanitize_text(w, max_len=None) if isinstance(w, str) else w
+                for w in (getattr(res, "warnings", []) or [])
+            ],
         }
         if not success:
-            payload["error"] = str(getattr(res, "error", "") or "store_card failed")
+            payload["error"] = sanitize_text(
+                str(getattr(res, "error", "") or "store_card failed"),
+                max_len=None,
+            )
             return json.dumps({"success": False, **payload}, ensure_ascii=False)
         return _json_ok(payload)
 
@@ -1011,6 +1018,13 @@ class MCPGateway:
             res.setdefault("error_code", code)
             res.setdefault("code", code)
             res.setdefault("durable", False)
+            if isinstance(res.get("error"), str):
+                res["error"] = sanitize_text(res["error"], max_len=None)
+            if isinstance(res.get("warnings"), list):
+                res["warnings"] = [
+                    sanitize_text(w, max_len=None) if isinstance(w, str) else w
+                    for w in res["warnings"]
+                ]
             return json.dumps(res, ensure_ascii=False)
 
         if self.core is not None:
@@ -1480,6 +1494,13 @@ class MCPGateway:
             code = str(res.get("error_code") or res.get("code") or ERR_INTERNAL)
             res.setdefault("error_code", code)
             res.setdefault("code", code)
+            if isinstance(res.get("error"), str):
+                res["error"] = sanitize_text(res["error"], max_len=None)
+            if isinstance(res.get("warnings"), list):
+                res["warnings"] = [
+                    sanitize_text(w, max_len=None) if isinstance(w, str) else w
+                    for w in res["warnings"]
+                ]
             return json.dumps(res, ensure_ascii=False)
 
         return _json_ok({

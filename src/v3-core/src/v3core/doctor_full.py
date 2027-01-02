@@ -54,6 +54,7 @@ from typing import Any, Callable
 import requests
 
 from . import schema_contract as _schema_contract
+from .reliability.redaction import format_safe_exception, sanitize_text, sanitize_traceback
 
 logger = logging.getLogger("v3core.doctor_full")
 
@@ -416,7 +417,7 @@ def _check_db_reachable(parsed_dsn: dict[str, Any] | None,
                 "status": "fail",
                 "detail": (
                     "psycopg2 is not importable in this environment: "
-                    f"{type(e).__name__}: {e!s}. The DSN target was "
+                    f"{format_safe_exception(e)}. The DSN target was "
                     f"{parsed_dsn.get('host')}:{parsed_dsn.get('port')}/"
                     f"{parsed_dsn.get('database')}."
                 ),
@@ -443,7 +444,7 @@ def _check_db_reachable(parsed_dsn: dict[str, Any] | None,
                 "id": "db_reachable",
                 "status": "fail",
                 "detail": (
-                    f"psycopg2.connect failed: {type(e).__name__}: {e!s}. "
+                    f"psycopg2.connect failed: {format_safe_exception(e)}. "
                     "Verify the DSN, the DB is up, and the production "
                     "boundary (port 5433 or loopback/v3embeddings) is "
                     "not in use."
@@ -519,7 +520,7 @@ def _check_pgvector_available(parsed_dsn: dict[str, Any] | None,
             return {
                 "id": "pgvector_available",
                 "status": "fail",
-                "detail": f"connect failed before pgvector probe: {type(e).__name__}: {e!s}",
+                "detail": f"connect failed before pgvector probe: {format_safe_exception(e)}",
                 "evidence": {},
             }
         try:
@@ -534,7 +535,7 @@ def _check_pgvector_available(parsed_dsn: dict[str, Any] | None,
                     return {
                         "id": "pgvector_available",
                         "status": "fail",
-                        "detail": f"pg_extension probe failed: {type(e).__name__}: {e!s}",
+                        "detail": f"pg_extension probe failed: {format_safe_exception(e)}",
                         "evidence": {},
                     }
             if row:
@@ -615,7 +616,7 @@ def _check_schema_version(parsed_dsn: dict[str, Any] | None,
             return {
                 "id": "schema_version",
                 "status": "fail",
-                "detail": f"connect failed: {type(e).__name__}: {e!s}",
+                "detail": f"connect failed: {format_safe_exception(e)}",
                 "evidence": {},
             }
         try:
@@ -965,7 +966,7 @@ def _check_migration_state(parsed_dsn: dict[str, Any] | None,
             return {
                 "id": "migration_state",
                 "status": "fail",
-                "detail": f"connect failed: {type(e).__name__}: {e!s}",
+                "detail": f"connect failed: {format_safe_exception(e)}",
                 "evidence": {},
             }
         try:
@@ -1143,7 +1144,7 @@ def _do_auth_check(
             "id": check_id,
             "status": "fail",
             "detail": (
-                f"auth probe request failed: {type(e).__name__}: {e!s}. "
+                f"auth probe request failed: {format_safe_exception(e)}. "
                 "Check network, proxy, and endpoint URL."
             ),
             "evidence": {"endpoint": _redact_query(endpoint), "exception": type(e).__name__},
@@ -1152,7 +1153,7 @@ def _do_auth_check(
         return {
             "id": check_id,
             "status": "fail",
-            "detail": f"auth probe raised: {type(e).__name__}: {e!s}",
+            "detail": f"auth probe raised: {format_safe_exception(e)}",
             "evidence": {"endpoint": _redact_query(endpoint)},
         }
     sc = int(getattr(resp, "status_code", 0) or 0)
@@ -1516,7 +1517,7 @@ def _check_hermes_provider_discovery() -> dict[str, Any]:
                 "status": "fail",
                 "detail": (
                     f"distribution_cli._entry_point_presence unavailable: "
-                    f"{type(e).__name__}: {e!s}"
+                    f"{format_safe_exception(e)}"
                 ),
                 "evidence": {"runtime_provenance": _runtime_provenance()},
             }
@@ -1676,7 +1677,7 @@ def _check_write(profile_dir: Path | None, parsed_dsn: dict[str, Any] | None,
             return {
                 "id": "write",
                 "status": "fail",
-                "detail": f"profile-dir write failed: {type(e).__name__}: {e!s}",
+                "detail": f"profile-dir write failed: {format_safe_exception(e)}",
                 "evidence": evidence,
             }
         # Verify round-trip.
@@ -1686,7 +1687,7 @@ def _check_write(profile_dir: Path | None, parsed_dsn: dict[str, Any] | None,
             return {
                 "id": "write",
                 "status": "fail",
-                "detail": f"profile-dir read-back failed: {type(e).__name__}: {e!s}",
+                "detail": f"profile-dir read-back failed: {format_safe_exception(e)}",
                 "evidence": evidence,
             }
         try:
@@ -1730,7 +1731,7 @@ def _check_read(profile_dir: Path | None, parsed_dsn: dict[str, Any] | None,
             return {
                 "id": "read",
                 "status": "fail",
-                "detail": f"iterdir failed: {type(e).__name__}: {e!s}",
+                "detail": f"iterdir failed: {format_safe_exception(e)}",
                 "evidence": {"path": str(profile_dir)},
             }
         return {
@@ -1789,7 +1790,7 @@ def _check_vector_insert_search(parsed_dsn: dict[str, Any] | None,
             return {
                 "id": "vector_insert_search",
                 "status": "fail",
-                "detail": f"connect failed: {type(e).__name__}: {e!s}",
+                "detail": f"connect failed: {format_safe_exception(e)}",
                 "evidence": {},
             }
         try:
@@ -1813,7 +1814,7 @@ def _check_vector_insert_search(parsed_dsn: dict[str, Any] | None,
                         "status": "fail",
                         "detail": (
                             "INSERT into qa_pairs.embedding failed: "
-                            f"{type(e).__name__}: {e!s}. The dim may be wrong, "
+                            f"{format_safe_exception(e)}. The dim may be wrong, "
                             "or pgvector may be missing."
                         ),
                         "evidence": {"tag": tag},
@@ -1832,7 +1833,7 @@ def _check_vector_insert_search(parsed_dsn: dict[str, Any] | None,
                         "status": "warn",
                         "detail": (
                             "INSERT succeeded but the nearest-neighbor "
-                            f"SELECT failed: {type(e).__name__}: {e!s}. "
+                            f"SELECT failed: {format_safe_exception(e)}. "
                             "The pgvector operator class may be missing."
                         ),
                         "evidence": {"inserted_id": rid[0] if rid else None},
@@ -1903,7 +1904,7 @@ def _check_rerank(cfg_view: dict[str, Any], timeout: float) -> dict[str, Any]:
             return {
                 "id": "rerank",
                 "status": "fail",
-                "detail": f"rerank smoke request failed: {type(e).__name__}: {e!s}",
+                "detail": f"rerank smoke request failed: {format_safe_exception(e)}",
                 "evidence": {"endpoint": _redact_query(endpoint)},
             }
         sc = int(getattr(resp, "status_code", 0) or 0)
@@ -1977,7 +1978,7 @@ def _check_recall(cfg_view: dict[str, Any],
             return {
                 "id": "recall",
                 "status": "fail",
-                "detail": f"recall embed smoke failed: {type(e).__name__}: {e!s}",
+                "detail": f"recall embed smoke failed: {format_safe_exception(e)}",
                 "evidence": {"stage": "embed"},
             }
         sc = int(getattr(emb_resp, "status_code", 0) or 0)
@@ -2006,7 +2007,7 @@ def _check_recall(cfg_view: dict[str, Any],
             return {
                 "id": "recall",
                 "status": "fail",
-                "detail": f"recall rerank smoke failed: {type(e).__name__}: {e!s}",
+                "detail": f"recall rerank smoke failed: {format_safe_exception(e)}",
                 "evidence": {"stage": "rerank"},
             }
         sc2 = int(getattr(rr_resp, "status_code", 0) or 0)
@@ -2092,7 +2093,7 @@ def _check_restart_persistence_hint(profile_dir: Path | None,
             return {
                 "id": "restart_persistence_hint",
                 "status": "fail",
-                "detail": f"connect failed: {type(e).__name__}: {e!s}",
+                "detail": f"connect failed: {format_safe_exception(e)}",
                 "evidence": {"manual": manual},
             }
         try:
@@ -2115,7 +2116,7 @@ def _check_restart_persistence_hint(profile_dir: Path | None,
                         "status": "warn",
                         "detail": (
                             "could not read recent qa_pairs rows: "
-                            f"{type(e).__name__}: {e!s}"
+                            f"{format_safe_exception(e)}"
                         ),
                         "evidence": {"manual": manual},
                     }
@@ -2146,19 +2147,24 @@ def _check_restart_persistence_hint(profile_dir: Path | None,
 def _redact_query(url: str) -> str:
     if not url:
         return url
-    # Strip any ?key=...&api_key=... from the URL so the operator
+    # Strip any userinfo and ?key=...&api_key=... from the URL so the operator
     # never sees credentials in the doctor output.
     try:
         from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
         parts = urlsplit(url)
-        if not parts.query:
-            return url
-        kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-                if k.lower() not in {"key", "api_key", "apikey", "token"}]
-        return urlunsplit((parts.scheme, parts.netloc, parts.path,
-                           urlencode(kept), parts.fragment))
+        netloc = parts.netloc
+        if "@" in netloc:
+            netloc = "***@" + netloc.rsplit("@", 1)[1]
+        if parts.query:
+            kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                    if k.lower() not in {"key", "api_key", "apikey", "token", "x-api-key", "access_token", "password", "secret"}]
+            query = urlencode(kept)
+        else:
+            query = ""
+        cleaned = urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+        return sanitize_text(cleaned, max_len=None)
     except Exception:  # noqa: BLE001
-        return url
+        return sanitize_text(url, max_len=None)
 
 
 def _utc_now() -> str:
