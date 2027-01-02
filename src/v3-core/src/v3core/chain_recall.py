@@ -32,6 +32,7 @@ from ._deadline import (
     bind_store_deadline,
     coerce_deadline,
 )
+from .reliability.redaction import format_safe_exception
 
 logger = logging.getLogger("v3core.recall_pool")
 
@@ -154,7 +155,7 @@ def _read_chain_topic_suppression(pg: Any, *, deadline=None, where: str = "chain
             raise
         except Exception as exc:
             sup = DerivedSuppression(
-                DERIVED_KIND_TOPIC, frozenset(), True, f"{type(exc).__name__}: {exc}"[:200]
+                DERIVED_KIND_TOPIC, frozenset(), True, format_safe_exception(exc, max_len=200)
             )
         else:
             if conn is None:
@@ -207,7 +208,7 @@ def _read_chain_invalidated_qa_ids(pg: Any, *, hooks: Any, deadline=None) -> tup
                 except Exception:
                     pass
                 sup = DerivedSuppression(
-                    "qa_pair", frozenset(), True, f"{type(exc).__name__}: {exc}"[:200]
+                    "qa_pair", frozenset(), True, format_safe_exception(exc, max_len=200)
                 )
                 log_degraded(sup, "chain_recall.traces", logger)
                 return frozenset(), True
@@ -215,7 +216,7 @@ def _read_chain_invalidated_qa_ids(pg: Any, *, hooks: Any, deadline=None) -> tup
         raise
     except Exception as exc:
         sup = DerivedSuppression(
-            "qa_pair", frozenset(), True, f"{type(exc).__name__}: {exc}"[:200]
+            "qa_pair", frozenset(), True, format_safe_exception(exc, max_len=200)
         )
         log_degraded(sup, "chain_recall.traces", logger)
         return frozenset(), True
