@@ -4139,10 +4139,11 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
     # ends in the canonical ``(kind, source_id)`` identity, which decides the
     # order only when the primary score is exactly equal.  All score
     # comparisons, weights and the rank arithmetic are unchanged.
-    kw_rank = {sid: i + 1 for i, sid in enumerate(sorted(kw_ids, key=lambda s: (-hits[s].rrf_score, _stable_sid_key(hits, s))))} if kw_ids else {}
+    kw_rank = {sid: i + 1 for i, sid in enumerate(sorted([s for s in kw_ids if hits[s].kind != 'qa'],
+                                                         key=lambda s: (-hits[s].rrf_score, _stable_sid_key(hits, s))))} if kw_ids else {}
     qa_kw_rank = {sid: i + 1 for i, sid in enumerate(sorted([s for s in kw_ids if hits[s].kind == 'qa'],
                                                            key=lambda s: (-hits[s].rrf_score, _stable_sid_key(hits, s))))} if kw_ids else {}
-    vec_rank = {sid: i + 1 for i, sid in enumerate(sorted([s for s in vec_ids if hits[s].kind != 'qa'],
+    vec_rank = {sid: i + 1 for i, sid in enumerate(sorted([s for s in vec_ids if hits[s].kind != 'qa' and s not in topic_ids],
                                                            key=lambda s: (-hits[s].cosine, _stable_sid_key(hits, s))))} if vec_ids else {}
     # 2026-08-12 A-2: vec_rank 排除 QA — QA 向量命中只走 qa_vec_rank 一条路径, 消除双计分
     # (之前 QA 同时参与 vec_rank(1.0) + qa_vec_rank(1.0) = 无关语义 QA 双倍虚高 0.022-0.025,
