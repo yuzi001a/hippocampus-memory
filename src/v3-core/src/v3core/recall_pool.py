@@ -44,6 +44,7 @@ from ._deadline import (
     coerce_deadline,
 )
 from ._expand_query import _maybe_expand_query
+from .tokenizer import MAX_QUERY_TOKENS, build_query_tokens, is_salient_keyword_token
 from . import config as _config
 from .pg_pool import PgPool
 from .derived_suppression import (
@@ -2227,7 +2228,9 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                                 _kw_topics.append(_r)
 
                             try:
-                                _topic_rare_terms = [t for t in _terms if len(t) > 3]
+                                _topic_rare_terms = [
+                                    t for t in _terms if is_salient_keyword_token(t, min_ascii_len=4)
+                                ]
                                 _topic_rare_batch = None
                                 if _use_combined_qa and _is_real_pg_cursor(_fb_cur):
                                     try:
@@ -2545,7 +2548,12 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                                     _lim = max(_qa_per_term_limit, min(_freq, _qa_freq_limit) if _freq else _qa_per_term_limit)
                                 _qa_terms_in_order.append(_t)
                                 _qa_term_limits.append(_lim)
-                                _qa_rows_per_term.append(_combined_qa_rows[len(_qa_rows_per_term)])
+                                _row_idx = len(_qa_rows_per_term)
+                                _qa_rows_per_term.append(
+                                    _combined_qa_rows[_row_idx]
+                                    if _row_idx < len(_combined_qa_rows)
+                                    else []
+                                )
                                 _qa_is_rare_per_term.append(_is_rare)
 
                         _phase1_seen = 0
@@ -2626,7 +2634,10 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                 _t_score = 0.5
                 try:
                     _t_lower = ((_r[1] or '') + ' ' + (_r[2] or '') + ' ' + (_r[3] or '')).lower()
-                    _t_match = [t for t in _terms if len(t) > 2 and t.lower() in _t_lower]
+                    _t_match = [
+                        t for t in _terms
+                        if is_salient_keyword_token(t) and t.lower() in _t_lower
+                    ]
                     _t_score = 0.5 + 0.15 * len(_t_match)
                 except PrefetchDeadlineExceeded:
                     # A8 (G6B Slice B): record the lane timeout BEFORE
@@ -2655,7 +2666,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
             # 稀有词(charity)命中少但信息量高; 按 query 词在原文的出现数加权,
             # 避免"Melanie"命中 100 条把"charity race"原文挤出 top20
             try:
-                _qa_terms = [t for t in _terms if len(t) > 2]  # 去掉 1-2 字符泛词
+                _qa_terms = [t for t in _terms if is_salient_keyword_token(t)]  # CJK-aware salience (keeps 2-char CJK, drops 1-2 char ASCII & stopwords)
                 # 2026-09-04 P1.3.1 deadline-closure: when the snapshot path
                 # populated ``_qa_matched_terms_by_id`` we reuse it to skip
                 # the second per-candidate ``term in q+a`` substring scan.
@@ -2688,7 +2699,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                         # semantics stay identical to the substring check.
                         _match_terms = [
                             _terms[i] for i in _qa_matched_terms_by_id[_r[0]]
-                            if i < len(_terms) and len(_terms[i]) > 2
+                            if i < len(_terms) and is_salient_keyword_token(_terms[i])
                         ]
                     else:
                         _qa_lower = (_q + ' ' + _a).lower()
@@ -4964,7 +4975,7 @@ def _recall_pool_impl(
             if _pg_pool is not None
             else _maybe_expand_query(query, deadline=deadline)
         )
-    if expanded != query:
+    if expanded and expanded != query:
         from .reliability.redaction import query_fingerprint
 
         logger.info(
@@ -4972,16 +4983,22 @@ def _recall_pool_impl(
             query_fingerprint(query),
             query_fingerprint(expanded),
         )
-        query = expanded
 
-    from .tokenizer import build_query_tokens
     query_terms = build_query_tokens(query)
     if not query_terms:
         query_terms = [t.lower() for t in query.strip().split() if len(t) > 1]
     if not query_terms and query.strip():
         query_terms = [query.strip().lower()]
 
-    cjk_bigrams = _cjk_bigrams(query)
+    if expanded and expanded != query:
+        _seen_qt = {t.lower() for t in query_terms}
+        for _et in build_query_tokens(expanded):
+            if len(query_terms) >= MAX_QUERY_TOKENS:
+                break
+            _et_low = _et.lower()
+            if _et_low not in _seen_qt:
+                _seen_qt.add(_et_low)
+                query_terms.append(_et)
 
     state = RecallRunState(
         query=query,

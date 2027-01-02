@@ -27,7 +27,7 @@ from ._deadline import (
 )
 from .memory_scope import ReadContext, limits_recall
 from .revision_guard import is_misstatement_reason
-from .tokenizer import build_query_tokens
+from .tokenizer import build_query_tokens, filter_stopwords, has_cjk
 
 logger = logging.getLogger("v3core.claim_recall")
 
@@ -254,6 +254,35 @@ def _cjk_bigrams(text: str) -> set[str]:
     return out
 
 
+def _compile_claim_term_matchers(q_terms: Sequence[str]) -> list[tuple[str, re.Pattern[str] | None]]:
+    """Compile CJK substring / ASCII word-boundary matchers for claim lexical scoring."""
+    matchers: list[tuple[str, re.Pattern[str] | None]] = []
+    for raw in q_terms:
+        t = (raw or "").strip().lower()
+        if not t:
+            continue
+        if has_cjk(t):
+            matchers.append((t, None))
+        else:
+            pat = re.compile(r"(?<![a-z0-9_])" + re.escape(t) + r"(?![a-z0-9_])")
+            matchers.append((t, pat))
+    return matchers
+
+
+def _count_claim_term_hits(
+    matchers: Sequence[tuple[str, re.Pattern[str] | None]],
+    low_text: str,
+) -> int:
+    hits = 0
+    for term, pat in matchers:
+        if pat is None:
+            if term in low_text:
+                hits += 1
+        elif pat.search(low_text) is not None:
+            hits += 1
+    return hits
+
+
 def fetch_claims_for_topics(
     pg: Any,
     topic_ids: Sequence[str],
@@ -444,9 +473,10 @@ def select_relevant_claims(
         return []
 
     q_str = str(query or "").strip()
-    q_terms = [t.lower() for t in build_query_tokens(q_str) if t]
+    q_terms = filter_stopwords([t.lower() for t in build_query_tokens(q_str) if t])
     if not q_terms and q_str:
-        q_terms = [t.lower() for t in q_str.split() if len(t) >= 2]
+        q_terms = filter_stopwords([t.lower() for t in q_str.split() if len(t) >= 2])
+    q_matchers = _compile_claim_term_matchers(q_terms)
     q_bigrams = _cjk_bigrams(q_str)
     is_temporal = bool(_TEMPORAL_QUERY_RE.search(q_str))
     intent = temporal_intent or classify_temporal_intent(q_str, now=now)
@@ -476,8 +506,8 @@ def select_relevant_claims(
         if not text:
             continue
         low = text.lower()
-        term_hits = sum(1 for t in q_terms if t in low)
-        lex_score = (term_hits / max(1, len(q_terms))) if q_terms else 0.0
+        term_hits = _count_claim_term_hits(q_matchers, low)
+        lex_score = (term_hits / max(1, len(q_matchers))) if q_matchers else 0.0
         if q_bigrams:
             c_bi = _cjk_bigrams(text)
             if c_bi:
@@ -544,9 +574,10 @@ def select_historical_superseded_claims(
         return []
 
     q_str = str(query or "").strip()
-    q_terms = [t.lower() for t in build_query_tokens(q_str) if t]
+    q_terms = filter_stopwords([t.lower() for t in build_query_tokens(q_str) if t])
     if not q_terms and q_str:
-        q_terms = [t.lower() for t in q_str.split() if len(t) >= 2]
+        q_terms = filter_stopwords([t.lower() for t in q_str.split() if len(t) >= 2])
+    q_matchers = _compile_claim_term_matchers(q_terms)
     q_bigrams = _cjk_bigrams(q_str)
 
     scored: list[tuple[float, str, str, dict[str, Any]]] = []
@@ -556,7 +587,8 @@ def select_historical_superseded_claims(
         if not (text or reason):
             continue
         combined = f"{text} {reason}".lower()
-        lex_score = (sum(1 for t in q_terms if t in combined) / max(1, len(q_terms))) if q_terms else 0.0
+        term_hits = _count_claim_term_hits(q_matchers, combined)
+        lex_score = (term_hits / max(1, len(q_matchers))) if q_matchers else 0.0
         if q_bigrams:
             c_bi = _cjk_bigrams(combined)
             if c_bi:
