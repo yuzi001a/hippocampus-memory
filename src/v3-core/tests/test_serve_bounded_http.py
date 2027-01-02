@@ -93,6 +93,20 @@ def _read_all_until_close(sock: socket.socket, timeout: float = 2.0) -> bytes:
     return b"".join(chunks)
 
 
+def _wait_for_active_empty(server, timeout: float = 2.0) -> tuple[int, int]:
+    """Poll until server worker teardown finishes clearing active tracking sets."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with server._active_lock:
+            n_sockets = len(server._active_sockets)
+            n_threads = len(server._active_threads)
+        if n_sockets == 0 and n_threads == 0:
+            return 0, 0
+        if time.monotonic() >= deadline:
+            return n_sockets, n_threads
+        time.sleep(0.01)
+
+
 def test_default_handler_timeout_and_override():
     core = _StubCore()
     assert serve_mod._Handler.timeout == 10.0
@@ -150,12 +164,11 @@ def test_stalled_post_body_times_out_with_408_and_closes_connection(caplog):
         assert all("super-secret-value" not in rec.getMessage() for rec in caplog.records)
 
         # Worker slot must be released so subsequent requests succeed
+        assert _wait_for_active_empty(server, timeout=2.0) == (0, 0)
         status, health = _http_get(port, "/health")
         assert status == 200
         assert health["ok"] is True
-        with server._active_lock:
-            assert len(server._active_sockets) == 0
-            assert len(server._active_threads) == 0
+        assert _wait_for_active_empty(server, timeout=2.0) == (0, 0)
     finally:
         server.shutdown()
         server.server_close()
@@ -204,6 +217,7 @@ def test_sigterm_shutdown_force_closes_stalled_client_and_runs_core_shutdown(mon
             # Wait briefly until serve_forever is listening
             status, _ = _http_get(port, "/health", timeout=2.0)
             assert status == 200
+            assert _wait_for_active_empty(srv, timeout=2.0) == (0, 0)
 
             # Open stalled mid-body client with long socket_timeout (10s) so only drain can unblock it
             sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
@@ -418,6 +432,7 @@ def test_concurrency_cap_returns_503_when_saturated_and_recovers():
         assert peak_active == 2
         assert len(results) == 2
         assert all(code == 200 and body["ok"] is True for code, body in results)
+        assert _wait_for_active_empty(server, timeout=2.0) == (0, 0)
 
         status_ok, payload_ok = _http_get(port, "/health", timeout=2.0)
         assert status_ok == 200
