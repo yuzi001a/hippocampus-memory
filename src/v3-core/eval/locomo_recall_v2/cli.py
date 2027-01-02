@@ -126,6 +126,7 @@ from . import lab as _lab
 from . import manifest as _manifest
 from . import metrics as _metrics
 from . import runner as _runner
+from ..unified_metrics import ALLOWED_SPLITS, select_split
 from .search_protocol import (
     SEARCH_MODE_ANN,
     SEARCH_MODE_EXACT,
@@ -919,6 +920,7 @@ def _resolve_dataset_and_rows(
     case_limit: int | None,
     sample_filter: Sequence[str] | None,
     case_ids: Sequence[str] | None = None,
+    split: str = "all",
 ):
     """Load the dataset and apply case-limit / sample-filter / case-id.
 
@@ -951,6 +953,20 @@ def _resolve_dataset_and_rows(
     # conv-26 rows", not "the first 8 rows overall, filtered after").
     if allowed is not None:
         eval_rows = tuple(er for er in eval_rows if er.sample_id in allowed)
+    norm_split = str(split or "all").strip().lower()
+    if norm_split not in ALLOWED_SPLITS:
+        raise CLIError(
+            f"invalid --split {split!r}; expected one of {list(ALLOWED_SPLITS)!r}"
+        )
+    if norm_split != "all":
+        eval_rows = tuple(
+            select_split(
+                eval_rows,
+                split=norm_split,
+                id_fn=lambda er: f"{er.sample_id}|{er.query_idx}",
+                stratum_fn=lambda er: str(er.category),
+            )
+        )
     if case_limit is not None:
         if not isinstance(case_limit, int) or case_limit <= 0:
             raise CLIError("case-limit must be a positive integer")
@@ -1099,6 +1115,7 @@ def _coerce_dry_run_kwargs(
             "batch_size", "mode",
             "search_mode", "ivfflat_probes",
             "index_build_phase", "run_analyze",
+            "split", "ranking_limit",
         ) if hasattr(args, k)}
         src.update(overrides)
     elif isinstance(args, Mapping):
@@ -1181,6 +1198,8 @@ def _coerce_dry_run_kwargs(
         "ivfflat_probes": src.get("ivfflat_probes"),
         "index_build_phase": src.get("index_build_phase"),
         "run_analyze": src.get("run_analyze"),
+        "split": str(src.get("split", "all") or "all"),
+        "ranking_limit": int(src.get("ranking_limit") or 5),
     }
 
 
@@ -1298,6 +1317,7 @@ def run_dry_run(
         case_limit=case_limit,
         sample_filter=parsed_filter,
         case_ids=parsed_case_ids,
+        split=str(params.get("split", "all") or "all"),
     )
 
     _dataset.build_evidence_map(data)
@@ -2248,6 +2268,7 @@ def run_semantic(
         case_limit=args.case_limit,
         sample_filter=sample_filter,
         case_ids=case_ids,
+        split=str(getattr(args, "split", "all") or "all"),
     )
 
     # Isolated lab config + a real empty disposable experiment
@@ -2509,10 +2530,14 @@ def run_semantic(
     # for the full facade / repeatability window, then
     # restored.
 
+    ranking_limit = int(getattr(args, "ranking_limit", 5) or 5)
+    if ranking_limit <= 0:
+        raise CLIError(f"cli: invalid --ranking-limit {ranking_limit}; must be positive")
+
     snap = _metrics.compute_metrics(
         records,
-        hit_at_k_limit=5,
-        ranking_limit=5,
+        hit_at_k_limit=ranking_limit,
+        ranking_limit=ranking_limit,
         engine_invocations=len(records),
     )
 
@@ -2744,8 +2769,8 @@ def run_semantic(
         records_repeat = _map_ok_records
         snap_repeat = _metrics.compute_metrics(
             records_repeat,
-            hit_at_k_limit=5,
-            ranking_limit=5,
+            hit_at_k_limit=ranking_limit,
+            ranking_limit=ranking_limit,
             engine_invocations=len(records_repeat),
         )
         repeat_jsonl = os.path.join(
@@ -3171,7 +3196,11 @@ def _resolve_sample_iter(
     return data, ordered
 
 
-def _recompute_metrics(records: Sequence[Any]) -> dict[str, Any]:
+def _recompute_metrics(
+    records: Sequence[Any],
+    *,
+    ranking_limit: int = 5,
+) -> dict[str, Any]:
     """Recompute metrics over ``records`` with the production limits.
 
     This is the orchestrator's independent recomputation: every
@@ -3182,8 +3211,8 @@ def _recompute_metrics(records: Sequence[Any]) -> dict[str, Any]:
 
     snap = _metrics.compute_metrics(
         list(records),
-        hit_at_k_limit=5,
-        ranking_limit=5,
+        hit_at_k_limit=ranking_limit,
+        ranking_limit=ranking_limit,
         engine_invocations=len(records),
     )
     return snap.to_dict()
@@ -3191,12 +3220,14 @@ def _recompute_metrics(records: Sequence[Any]) -> dict[str, Any]:
 
 def _per_sample_metric_summary(
     records: Sequence[Any],
+    *,
+    ranking_limit: int = 5,
 ) -> dict[str, Any]:
     """Per-sample metric block for the ``per-sample-metrics.json``
     aggregate artifact.
     """
 
-    snap_dict = _recompute_metrics(records)
+    snap_dict = _recompute_metrics(records, ranking_limit=ranking_limit)
     candidate_total = 0
     for rec in records:
         try:
@@ -3457,7 +3488,10 @@ def _run_semantic_sample_isolated(args: argparse.Namespace) -> dict[str, Any]:
         }
 
         per_sample_metrics.append(
-            _per_sample_metric_summary(sample_records)
+            _per_sample_metric_summary(
+                sample_records,
+                ranking_limit=int(getattr(args, "ranking_limit", 5) or 5),
+            )
         )
 
     # ---------- Aggregate artifacts ----------
@@ -3482,10 +3516,11 @@ def _run_semantic_sample_isolated(args: argparse.Namespace) -> dict[str, Any]:
         [rec.to_dict() for rec in aggregate_records_sorted],
     )
 
+    agg_ranking_limit = int(getattr(args, "ranking_limit", 5) or 5)
     aggregate_snap = _metrics.compute_metrics(
         aggregate_records_sorted,
-        hit_at_k_limit=5,
-        ranking_limit=5,
+        hit_at_k_limit=agg_ranking_limit,
+        ranking_limit=agg_ranking_limit,
         engine_invocations=len(aggregate_records_sorted),
     )
     aggregate_snap_dict = aggregate_snap.to_dict()
@@ -3932,6 +3967,20 @@ def make_argument_parser() -> argparse.ArgumentParser:
                      help="Enable Topic V2 freshness/supersession recall guard (default: true).")
     run.add_argument("--no-topic-v2-mode", dest="topic_v2_mode", action="store_false",
                      help="Ablation switch: disable the Topic V2 freshness/supersession recall guard.")
+    run.add_argument(
+        "--ranking-limit",
+        dest="ranking_limit",
+        type=int,
+        default=5,
+        help="Maximum ranking depth evaluated for Hit@K / Recall@K / NDCG@10 (default: 5; pass 10 for Recall@10/NDCG@10).",
+    )
+    run.add_argument(
+        "--split",
+        dest="split",
+        choices=ALLOWED_SPLITS,
+        default="all",
+        help="Deterministic hash-based stratified split: all (default), dev (70%%), or heldout (30%%).",
+    )
 
     return p
 

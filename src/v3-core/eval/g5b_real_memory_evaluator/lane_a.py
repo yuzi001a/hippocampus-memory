@@ -80,7 +80,7 @@ def _translate(sql: str) -> str:
     out = _PG_CAST_VECTOR.sub("", out)
     out = _PG_CAST_JSONB.sub("", out)
     out = _PG_CAST_TEXTARRAY.sub("'[]'", out)
-    out = _PG_NOW.sub("datetime('now')", out)
+    out = _PG_NOW.sub("lane_a_now()", out)
     out = _PG_SCHEMA.sub("", out)
     # Convert all pg ``%s`` placeholders to sqlite ``?``. Order matters:
     # we do this AFTER stripping the type-suffix casts so we don't
@@ -208,12 +208,13 @@ class _CursorWrapper:
 
     _INSERT_FINGERPRINT = "INSERT INTO "
 
-    __slots__ = ("_cur", "_is_insert", "_inserted_row")
+    __slots__ = ("_cur", "_is_insert", "_inserted_row", "_vector_rows")
 
     def __init__(self, cur: sqlite3.Cursor) -> None:
         self._cur = cur
         self._is_insert = False
         self._inserted_row = None
+        self._vector_rows: list[tuple] | None = None
 
     @property
     def rowcount(self) -> int:
@@ -223,17 +224,51 @@ class _CursorWrapper:
         translated = _translate(sql)
         upper = translated.lstrip().upper()
         is_insert = upper.startswith("INSERT INTO") and "ON CONFLICT" in translated.upper()
+        self._vector_rows = None
         # Detect the search_vector SELECT (status='active' AND
         # embedding IS NOT NULL). The writer binds (emb, emb, limit)
-        # but our rewrite reduces the SQL to a single ``?`` (the
-        # LIMIT). Trim the first two redundant bindings.
+        # where emb may be a list[float] or pgvector '[...]' literal.
+        # Compute real cosine similarity in Python so Lane A vector
+        # search ranks by deterministic cosine similarity instead of
+        # SQLite insertion order.
         if (
             not is_insert
             and "EMBEDDING IS NOT NULL" in upper
             and isinstance(params, tuple)
             and len(params) >= 3
         ):
-            params = params[-1:]  # keep only the LIMIT
+            raw_q = params[0]
+            try:
+                q_vec = (
+                    json.loads(raw_q)
+                    if isinstance(raw_q, str)
+                    else [float(x) for x in raw_q]
+                )
+            except Exception:
+                q_vec = []
+            limit_val = max(1, int(params[-1]))
+            # Remove trailing LIMIT ? so we can score all candidate rows
+            unbounded_sql = re.sub(r"\s+LIMIT\s+\?\s*$", "", translated, flags=re.IGNORECASE)
+            self._is_insert = False
+            self._cur.execute(unbounded_sql, ())
+            decoded = [_decode_row(r) for r in self._cur.fetchall() if r]
+            if q_vec:
+                import math
+                q_norm = math.sqrt(sum(float(x) * float(x) for x in q_vec)) or 1.0
+                scored: list[tuple[float, str, tuple]] = []
+                for row in decoded:
+                    emb = row[9] if len(row) > 9 else None
+                    if isinstance(emb, list) and emb:
+                        r_norm = math.sqrt(sum(float(x) * float(x) for x in emb)) or 1.0
+                        cos = sum(float(a) * float(b) for a, b in zip(q_vec, emb)) / (q_norm * r_norm)
+                    else:
+                        cos = -1.0
+                    scored.append((cos, str(row[0] if row else ""), row))
+                scored.sort(key=lambda item: (-item[0], item[1]))
+                self._vector_rows = [row for _cos, _mid, row in scored[:limit_val]]
+            else:
+                self._vector_rows = decoded[:limit_val]
+            return self
         if is_insert:
             self._is_insert = True
             if params and isinstance(params, tuple):
@@ -253,12 +288,18 @@ class _CursorWrapper:
         return self
 
     def fetchone(self) -> tuple | None:
+        if self._vector_rows is not None:
+            return self._vector_rows.pop(0) if self._vector_rows else None
         if self._is_insert:
             return self._inserted_row
         r = self._cur.fetchone()
         return _decode_row(r) if r else None
 
     def fetchall(self) -> list[tuple]:
+        if self._vector_rows is not None:
+            rows = list(self._vector_rows)
+            self._vector_rows = []
+            return rows
         rows = self._cur.fetchall()
         return [_decode_row(r) if r else r for r in rows]
 
@@ -324,6 +365,18 @@ class _SqliteFakePool:
     def __init__(self) -> None:
         self._conn = sqlite3.connect(":memory:")
         self._conn.row_factory = sqlite3.Row
+        # Deterministic monotonic clock for NOW() so ORDER BY created_at DESC
+        # never depends on whether a wall-clock second ticks mid-run.
+        self._now_seq = 0
+
+        def _lane_a_now() -> str:
+            self._now_seq += 1
+            secs, micros = divmod(self._now_seq, 1_000_000)
+            hours, rem = divmod(secs, 3600)
+            mins, s = divmod(rem, 60)
+            return f"2026-01-01 {hours:02d}:{mins:02d}:{s:02d}.{micros:06d}"
+
+        self._conn.create_function("lane_a_now", 0, _lane_a_now)
         # JSON1 is enabled by default in modern SQLite.
         self._lock = threading.RLock()
         self._init_schema()
@@ -358,7 +411,157 @@ class _SqliteFakePool:
                 "CREATE INDEX explicit_memories_created_at_idx "
                 "ON explicit_memories (created_at DESC)"
             )
+            cur.execute(
+                """
+                CREATE TABLE conversation_stream (
+                    turn_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    turn_index INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    embedding TEXT
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE topics (
+                    topic_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL DEFAULT '',
+                    keywords TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    embedding TEXT
+                )
+                """
+            )
             self._conn.commit()
+
+    def seed_passive_turn(
+        self,
+        *,
+        turn_id: str,
+        session_id: str,
+        role: str,
+        content: str,
+        turn_index: int = 0,
+        status: str = "active",
+    ) -> None:
+        emb = json.dumps(deterministic_embedder(content, deterministic_embed_cfg()))
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO conversation_stream
+                    (turn_id, session_id, role, content, turn_index, status, embedding)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (turn_id, session_id, role, content, int(turn_index), status, emb),
+            )
+            self._conn.commit()
+
+    def seed_topic(
+        self,
+        *,
+        topic_id: str,
+        title: str,
+        summary: str = "",
+        body: str = "",
+        keywords: list[str] | None = None,
+        status: str = "active",
+    ) -> None:
+        kw_list = list(keywords or [])
+        embed_text = " ".join(x for x in (title, summary, body, " ".join(kw_list)) if x)
+        emb = json.dumps(deterministic_embedder(embed_text, deterministic_embed_cfg()))
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO topics
+                    (topic_id, title, summary, body, keywords, status, embedding)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    topic_id,
+                    title,
+                    summary,
+                    body,
+                    json.dumps(kw_list, ensure_ascii=False),
+                    status,
+                    emb,
+                ),
+            )
+            self._conn.commit()
+
+    def search_passive_and_topics(
+        self,
+        query_text: str,
+        *,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Search active conversation_stream turns and topics by lexical + vector similarity."""
+        q_vec = deterministic_embedder(query_text, deterministic_embed_cfg())
+        q_tokens = set(_extract_query_tokens(query_text))
+        rows: list[dict[str, Any]] = []
+        with self._lock:
+            cur = self._conn.cursor()
+            for r in cur.execute(
+                "SELECT turn_id, session_id, role, content, status, embedding "
+                "FROM conversation_stream WHERE status = 'active'"
+            ).fetchall():
+                raw_emb = r["embedding"]
+                emb = json.loads(raw_emb) if isinstance(raw_emb, str) else raw_emb
+                rows.append(
+                    {
+                        "memory_id": r["turn_id"],
+                        "source_table": "conversation_stream",
+                        "session_id": r["session_id"],
+                        "title": f"{r['session_id']}:{r['role']}",
+                        "content": r["content"],
+                        "status": r["status"],
+                        "embedding": emb,
+                    }
+                )
+            for r in cur.execute(
+                "SELECT topic_id, title, summary, body, keywords, status, embedding "
+                "FROM topics WHERE status = 'active'"
+            ).fetchall():
+                raw_emb = r["embedding"]
+                emb = json.loads(raw_emb) if isinstance(raw_emb, str) else raw_emb
+                rows.append(
+                    {
+                        "memory_id": r["topic_id"],
+                        "source_table": "topics",
+                        "title": r["title"],
+                        "content": " ".join(
+                            x for x in (r["title"], r["summary"], r["body"]) if x
+                        ),
+                        "status": r["status"],
+                        "embedding": emb,
+                    }
+                )
+        if not rows:
+            return []
+        ranked = cosine_topk(q_vec, rows, limit=len(rows))
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for row, cos_sim in ranked:
+            hay_tokens = set(
+                _extract_query_tokens(f"{row.get('title', '')} {row.get('content', '')}")
+            )
+            overlap = (
+                len(q_tokens & hay_tokens) / float(len(q_tokens))
+                if q_tokens
+                else 0.0
+            )
+            combined = 0.65 * float(cos_sim) + 0.35 * overlap
+            if combined > 0.05:
+                scored.append((combined, row))
+        scored.sort(key=lambda item: (-item[0], str(item[1].get("memory_id", ""))))
+        return [row for _score, row in scored[: max(1, int(limit))]]
 
     def lease(self, timeout: float | int | None = None, **_: Any) -> _Lease:
         # SQLite does not honour pool timeouts; we acquire the lock
@@ -374,14 +577,35 @@ class _SqliteFakePool:
 
 
 _EMBED_DIM = 1024
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def _extract_query_tokens(text: str) -> list[str]:
+    """Extract ASCII identifier/word tokens plus CJK unigrams & bigrams.
+
+    For ASCII-only text this returns the exact same token list as
+    ``re.findall(r"[A-Za-z0-9_]+", text.lower())``, preserving bit-for-bit
+    compatibility with existing English-only v1/v2/gold baselines.
+    """
+    low = text.lower()
+    tokens = re.findall(r"[A-Za-z0-9_]+", low)
+    for run in _CJK_RUN_RE.findall(low):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            for ch in run:
+                tokens.append(ch)
+            for i in range(len(run) - 1):
+                tokens.append(run[i : i + 2])
+    return tokens
 
 
 def deterministic_embedder(text: str, embed_cfg: dict[str, Any]) -> list[float]:
     """Deterministic 1024-dim stub embedder.
 
-    Uses a hash-expanded bag-of-tokens; same input → same vector; no
-    network, no external model. The model fingerprint returned in
-    embed_cfg is ``stub-bag-of-tokens-v1``.
+    Uses a hash-expanded bag-of-tokens (ASCII words + CJK unigrams/bigrams);
+    same input → same vector; no network, no external model. The model
+    fingerprint returned in embed_cfg is ``stub-bag-of-tokens-v1``.
     """
     import hashlib
     import math
@@ -389,7 +613,7 @@ def deterministic_embedder(text: str, embed_cfg: dict[str, Any]) -> list[float]:
     if not isinstance(text, str):
         text = str(text)
     vec = [0.0] * _EMBED_DIM
-    tokens = re.findall(r"[A-Za-z0-9_]+", text.lower())
+    tokens = _extract_query_tokens(text)
     if not tokens:
         tokens = [text]
     for tok in tokens:

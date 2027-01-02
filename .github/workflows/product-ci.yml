@@ -303,7 +303,104 @@ jobs:
               -p no:cacheprovider \
               eval/g5b_real_memory_evaluator/tests/test_g5b_evaluator.py \
               eval/g5b_real_memory_evaluator/tests/test_corpus_expansion.py \
-              eval/g5b_real_memory_evaluator/tests/test_compare.py
+              eval/g5b_real_memory_evaluator/tests/test_compare.py \
+              eval/longmemeval/tests/test_longmemeval.py \
+              eval/locomo_recall_v2/tests/test_metrics.py
+
+      - name: focused-tests-locomo-recall-v2
+        working-directory: src/v3-core
+        env:
+          # Hard-empty credential contract — LoCoMo V2 evaluator tests are
+          # strictly secret-free and must never inherit DB or LLM credentials.
+          V3CORE_PG_PASSWORD: ""
+          OPENAI_API_KEY: ""
+          OPENAI_API_BASE: ""
+          V3_LLM_API_KEY: ""
+          V3_LLM_BASE_URL: ""
+          V3CORE_PG_HOST: ""
+          V3CORE_PG_PORT: ""
+          V3CORE_PG_DB: ""
+          V3CORE_PG_USER: ""
+          V3_LLM_PROVIDER: ""
+          V3CORE_TEST_MODE: ""
+          V3CORE_CONFIG: ""
+          HIPPOCAMPUS_CI_PG_DSN: ""
+          HIPPOCAMPUS_TOPIC_V2_TEST_DSN: ""
+          HIPPOCAMPUS_G6B_TEST_DSN: ""
+          HP_FIX_PG_DSN: ""
+          HIPPOCAMPUS_RELIABILITY_TEST_DSN: ""
+          SCHEMA_CONTRACT_PG_DSN: ""
+          F2_PG_DSN: ""
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src \
+            python -m pytest -v --no-header \
+              -p no:cacheprovider \
+              --junitxml=/tmp/locomo-v2-junit.xml \
+              eval/locomo_recall_v2/tests/
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          root = ET.parse(Path("/tmp/locomo-v2-junit.xml")).getroot()
+          total = 0
+          skipped = []
+          for tc in root.iter("testcase"):
+              total += 1
+              sk = tc.find("skipped")
+              if sk is not None:
+                  skipped.append(f"{tc.attrib.get('classname', '')}::{tc.attrib.get('name', '')}")
+          if skipped:
+              raise SystemExit(f"[locomo_recall_v2] Unexpected skips ({len(skipped)}): {skipped[:10]}")
+          if total < 399:
+              raise SystemExit(f"[locomo_recall_v2] Expected at least 399 executed tests, got {total}")
+          print(f"[locomo_recall_v2] OK: {total} tests executed with 0 skips.")
+          PY
+
+      - name: g5b-lane-a-v2-regression-gate
+        working-directory: src/v3-core
+        env:
+          # Hard-empty credential contract — Lane A is deterministic and
+          # strictly in-memory; Lane B stays fail-closed.
+          V3CORE_PG_PASSWORD: ""
+          OPENAI_API_KEY: ""
+          OPENAI_API_BASE: ""
+          V3_LLM_API_KEY: ""
+          V3_LLM_BASE_URL: ""
+          V3CORE_PG_HOST: ""
+          V3CORE_PG_PORT: ""
+          V3CORE_PG_DB: ""
+          V3CORE_PG_USER: ""
+          V3_LLM_PROVIDER: ""
+          G5B_EVAL_LIVE_PG: ""
+          G5B_EVAL_LAB_DSN: ""
+          G5B_EVAL_LAB_DSN_OPT_IN: ""
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/g5b-lane-a-v2-cand /tmp/g5b-lane-a-v2-delta.json
+          PYTHONPATH=src \
+            python -m eval.g5b_real_memory_evaluator.run \
+              --corpus v2 \
+              --lane a \
+              --out-dir /tmp/g5b-lane-a-v2-cand
+          PYTHONPATH=src \
+            python -m eval.g5b_real_memory_evaluator.compare \
+              --base-results eval/g5b_real_memory_evaluator/baselines/lane_a_v2/results.json \
+              --base-summary eval/g5b_real_memory_evaluator/baselines/lane_a_v2/summary.json \
+              --cand-results /tmp/g5b-lane-a-v2-cand/results.json \
+              --cand-summary /tmp/g5b-lane-a-v2-cand/summary.json \
+              --base-label pinned-lane-a-v2 \
+              --cand-label pr-lane-a-v2 \
+              --out-json /tmp/g5b-lane-a-v2-delta.json \
+              --fail-on-regression
+
+      - name: upload-g5b-lane-a-delta-on-failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g5b-lane-a-v2-delta
+          path: /tmp/g5b-lane-a-v2-delta.json
+          if-no-files-found: ignore
 
       - name: focused-tests-v3-hermes-plugin
         working-directory: src/v3-hermes-plugin
@@ -441,6 +538,7 @@ jobs:
           # Provision isolated disposable databases inside the same service container:
           #   - f2src: dedicated database for F2 idempotency tests (which DELETE from conversation_stream)
           #   - hpmig_ci: dedicated database for schema old-install upgrade tests (which DROP/RECREATE public)
+          #   - g5b_eval_ci: dedicated database for G5b Lane B PG16 recall regression gate
           python - <<'PY'
           import psycopg2
 
@@ -450,7 +548,7 @@ jobs:
           conn.autocommit = True
           try:
               with conn.cursor() as cur:
-                  for dbname in ("f2src", "hpmig_ci"):
+                  for dbname in ("f2src", "hpmig_ci", "g5b_eval_ci"):
                       cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
                       if cur.fetchone() is None:
                           cur.execute(f'CREATE DATABASE "{dbname}" OWNER v3test')
@@ -461,6 +559,7 @@ jobs:
               conn.close()
           PY
           python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=f2src user=v3test password=v3test_disposable_ci"
+          python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=g5b_eval_ci user=v3test password=v3test_disposable_ci"
 
       - name: isolated-pg-integration-tests
         working-directory: src/v3-core
@@ -627,6 +726,67 @@ jobs:
           HIPPOCAMPUS_CI_PG_DSN: "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
           V3CORE_PYTHON: "python"
         run: node --test tests/live-pg16.smoke.mjs
+
+      - name: g5b-lane-b-pg16-gold-regression-gate
+        working-directory: src/v3-core
+        env:
+          V3CORE_PG_PASSWORD: ""
+          OPENAI_API_KEY: ""
+          OPENAI_API_BASE: ""
+          V3_LLM_API_KEY: ""
+          V3_LLM_BASE_URL: ""
+          V3CORE_PG_HOST: ""
+          V3CORE_PG_PORT: ""
+          V3CORE_PG_DB: ""
+          V3CORE_PG_USER: ""
+          V3_LLM_PROVIDER: ""
+          V3CORE_TEST_MODE: ""
+          V3CORE_CONFIG: ""
+          PGUSER: ""
+          G5B_EVAL_LIVE_PG: "1"
+          G5B_EVAL_LAB_DSN: ""
+          G5B_EVAL_LAB_DSN_OPT_IN: ""
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/g5b-lane-b-gold-cand /tmp/g5b-lane-b-gold-delta.json
+          PYTHONPATH=src \
+            python -m eval.g5b_real_memory_evaluator.run \
+              --lane b \
+              --live-pg \
+              --corpus gold \
+              --dsn "host=127.0.0.1 port=55432 dbname=g5b_eval_ci user=v3test password=v3test_disposable_ci" \
+              --out-dir /tmp/g5b-lane-b-gold-cand
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          summary = json.loads(Path("/tmp/g5b-lane-b-gold-cand/summary.json").read_text(encoding="utf-8"))
+          metrics = summary.get("metrics") or {}
+          if metrics.get("pipeline_errors", -1) != 0:
+              raise SystemExit(f"[g5b-lane-b] Expected 0 pipeline_errors, got {metrics.get('pipeline_errors')}")
+          print(
+              f"[g5b-lane-b] OK: scenarios={metrics.get('scenario_count')} "
+              f"pass_rate={metrics.get('scenario_pass_rate'):.3f} pipeline_errors=0"
+          )
+          PY
+          PYTHONPATH=src \
+            python -m eval.g5b_real_memory_evaluator.compare \
+              --base-results eval/g5b_real_memory_evaluator/baselines/lane_b_gold/results.json \
+              --base-summary eval/g5b_real_memory_evaluator/baselines/lane_b_gold/summary.json \
+              --cand-results /tmp/g5b-lane-b-gold-cand/results.json \
+              --cand-summary /tmp/g5b-lane-b-gold-cand/summary.json \
+              --base-label pinned-lane-b-gold \
+              --cand-label pr-lane-b-gold \
+              --out-json /tmp/g5b-lane-b-gold-delta.json \
+              --fail-on-regression
+
+      - name: upload-g5b-lane-b-delta-on-failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g5b-lane-b-gold-delta
+          path: /tmp/g5b-lane-b-gold-delta.json
+          if-no-files-found: ignore
 
   cross-platform-packaging:
     name: packaging-smoke (ubuntu-latest)

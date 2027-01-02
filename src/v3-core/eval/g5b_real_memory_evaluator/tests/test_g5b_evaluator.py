@@ -447,6 +447,26 @@ def test_lane_b_successful_setup_does_not_raise(monkeypatch):
     assert conn is not None
 
 
+def test_lane_b_pool_lease_matches_active_memory_contract(monkeypatch):
+    """_LivePool.lease() must expose .connection, .close(), and context-manager
+    protocol without closing the shared lab connection.
+    """
+    monkeypatch.delenv("PGUSER", raising=False)
+    monkeypatch.delenv("G5B_EVAL_LAB_DSN_OPT_IN", raising=False)
+    _install_fake_psycopg2(monkeypatch, mode="ok")
+
+    from eval.g5b_real_memory_evaluator.lane_b import build_lane_b_writer_and_reader
+
+    writer, reader, conn = build_lane_b_writer_and_reader(_SAFE_DSN)
+    pool = writer._pool
+    assert pool is reader._pool
+    with pool.lease(timeout=1.0) as lease:
+        assert lease.connection.cursor() is not None
+        lease.connection.commit()
+    # Closing a lease must not close the shared lab connection.
+    assert conn.closed is False
+
+
 def test_lane_b_run_py_lane_b_generic_exception_uses_type_only(monkeypatch, capsys):
     """The Lane B generic runner exception path in ``run.py`` must print
     only a type-only diagnostic and NO repr/traceback — those would

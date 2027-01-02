@@ -111,6 +111,17 @@ def _read_vector(reader: Any, text: str, limit: int) -> list[dict[str, Any]]:
         return [{"__error__": repr(exc)}]
 
 
+def _read_passive(pool: Any, text: str, limit: int) -> list[dict[str, Any]]:
+    """Run passive conversation_stream + topics lane on pools that support it."""
+    fn = getattr(pool, "search_passive_and_topics", None)
+    if fn is None:
+        return []
+    try:
+        return list(fn(text, limit=limit))
+    except Exception as exc:
+        return [{"__error__": repr(exc)}]
+
+
 def _rank_candidates(
     candidates: list[dict[str, Any]], expected_ids: list[str]
 ) -> list[int]:
@@ -145,6 +156,43 @@ def _seed_fixtures(
         )
         out.append((fx, res))
     return out
+
+
+def _seed_passive_fixtures(pool: Any, scenario: Scenario) -> None:
+    """Seed optional conversation_stream turns and topics into the pool."""
+    seed_turn = getattr(pool, "seed_passive_turn", None)
+    if seed_turn is not None and scenario.sessions:
+        for sess in scenario.sessions:
+            for idx, turn in enumerate(sess.conversation_turns):
+                turn_id = (
+                    str(turn.meta.get("turn_id"))
+                    if isinstance(turn.meta, dict) and turn.meta.get("turn_id")
+                    else f"{scenario.scenario_id}:{sess.session_id}:t{idx}"
+                )
+                status = (
+                    str(turn.meta.get("status"))
+                    if isinstance(turn.meta, dict) and turn.meta.get("status")
+                    else "active"
+                )
+                seed_turn(
+                    turn_id=turn_id,
+                    session_id=sess.session_id,
+                    role=turn.role,
+                    content=turn.content,
+                    turn_index=idx,
+                    status=status,
+                )
+    seed_topic = getattr(pool, "seed_topic", None)
+    if seed_topic is not None and scenario.topics:
+        for tp in scenario.topics:
+            seed_topic(
+                topic_id=tp.topic_id,
+                title=tp.title,
+                summary=tp.summary,
+                body=tp.body,
+                keywords=list(tp.keywords),
+                status=tp.status,
+            )
 
 
 def _all_fixture_ids(scenario: Scenario) -> list[str]:
@@ -312,6 +360,8 @@ def _run_query(
     reader: Any,
     q: Any,
     limit: int,
+    *,
+    pool: Any = None,
 ) -> tuple[QueryResult, list[dict[str, Any]]]:
     start_ms = _now_ms()
     if q.lane == "keyword":
@@ -320,10 +370,24 @@ def _run_query(
     elif q.lane == "vector":
         candidates = _read_vector(reader, q.text, limit)
         actual_lane = "vector"
+    elif q.lane == "passive":
+        candidates = _read_passive(pool, q.text, limit)
+        actual_lane = "passive"
+    elif q.lane == "hybrid":
+        kw = _read_keyword(reader, q.text, limit)
+        vc = _read_vector(reader, q.text, limit)
+        ps = _read_passive(pool, q.text, limit)
+        seen: dict[str, dict[str, Any]] = {}
+        for c in kw + vc + ps:
+            mid = c.get("memory_id")
+            if mid and mid not in seen:
+                seen[mid] = c
+        candidates = list(seen.values())
+        actual_lane = "hybrid"
     else:  # auto: run both; merge by union, prefer keyword then vector
         kw = _read_keyword(reader, q.text, limit)
         vc = _read_vector(reader, q.text, limit)
-        seen: dict[str, dict[str, Any]] = {}
+        seen = {}
         for c in kw + vc:
             mid = c.get("memory_id")
             if mid and mid not in seen:
@@ -387,14 +451,18 @@ def _run_scenario(
     writer: Any,
     reader: Any,
     limit: int,
+    *,
+    pool: Any = None,
 ) -> ScenarioResult:
     start_ms = _now_ms()
     notes = []
-    # 1) seed fixtures
+    # 1) seed fixtures (explicit_memories + optional passive sessions/topics)
     seed_results: list[tuple[Fixture, Any]] = []
     seed_error = ""
     try:
         seed_results = _seed_fixtures(writer, scenario.fixtures)
+        if pool is not None and (scenario.sessions or scenario.topics):
+            _seed_passive_fixtures(pool, scenario)
     except Exception as exc:
         seed_error = repr(exc)
 
@@ -563,7 +631,7 @@ def _run_scenario(
     query_records: list[tuple[Any, QueryResult, list[dict]]] = []
     for q in scenario.queries:
         try:
-            qr, candidates = _run_query(reader, q, limit)
+            qr, candidates = _run_query(reader, q, limit, pool=pool)
         except Exception as exc:
             qr = QueryResult(
                 query_id=q.query_id,
@@ -661,7 +729,7 @@ def run_scenarios(
     if either is missing, ``LaneBDisabled`` is raised.
     """
     if lane == "a":
-        writer, reader, _pool = build_lane_a_writer_and_reader()
+        writer, reader, pool_handle = build_lane_a_writer_and_reader()
     elif lane == "b":
         if not is_lane_b_enabled():
             raise LaneBDisabled(
@@ -672,7 +740,7 @@ def run_scenarios(
         # re-validate it as a disposable lab DSN.
         from .lane_b import resolve_lane_b_dsn
         dsn = resolve_lane_b_dsn(None)
-        writer, reader, _conn = build_lane_b_writer_and_reader(dsn)
+        writer, reader, pool_handle = build_lane_b_writer_and_reader(dsn)
     else:
         raise ValueError(f"unknown lane={lane!r}")
 
@@ -680,7 +748,7 @@ def run_scenarios(
     query_records_by_scenario: dict[str, list[tuple[Any, QueryResult]]] = {}
     for sc in scenarios:
         try:
-            res, qrecs = _run_scenario(sc, writer, reader, limit)
+            res, qrecs = _run_scenario(sc, writer, reader, limit, pool=pool_handle)
             results.append(res)
             query_records_by_scenario[sc.scenario_id] = qrecs
         except Exception as exc:
