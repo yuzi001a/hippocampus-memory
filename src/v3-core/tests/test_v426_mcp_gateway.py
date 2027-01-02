@@ -1454,4 +1454,221 @@ def test_store_query_exceptions_return_sanitized_internal_errors(monkeypatch):
     assert dsn_secret not in raw_tl
 
 
+def test_pinned_session_conflict_checks_across_gateway_and_typed_handlers(monkeypatch):
+    import v3core.session_checkpoint as sc
+
+    core = _FakeCore(hits=[{"source_id": "qa_1", "title": "T", "content": "fact"}])
+    pinned_ident = resolve_caller_identity(
+        {},
+        harness="codex",
+        machine_id="m1",
+        project_id="proj_a",
+        session_id="sess_pinned",
+        permission_tier="scoped_write",
+    )
+    gw = MCPGateway(core, pinned_ident)
+    typed_handlers = {name: fn for name, _, fn in build_typed_tool_handlers(gw)}
+
+    # 1) MCPCallerIdentity.resolve_session_id & to_read_context
+    assert pinned_ident.resolve_session_id("") == "sess_pinned"
+    assert pinned_ident.resolve_session_id("   ") == "sess_pinned"
+    assert pinned_ident.resolve_session_id("sess_pinned") == "sess_pinned"
+    assert pinned_ident.resolve_session_id("  sess_pinned  ") == "sess_pinned"
+    with pytest.raises(ValueError, match="conflicts with server-pinned session_id"):
+        pinned_ident.resolve_session_id("sess_other")
+    with pytest.raises(ValueError, match="conflicts with server-pinned session_id"):
+        pinned_ident.to_read_context(session_id="sess_other")
+    assert pinned_ident.to_read_context(session_id="").session_id == "sess_pinned"
+    assert pinned_ident.to_read_context(session_id="sess_pinned").session_id == "sess_pinned"
+
+    # _get_scoped_checkpoint fails closed on direct conflicting call
+    with pytest.raises(ValueError, match="conflicts with server-pinned session_id"):
+        gw._get_scoped_checkpoint(session_id="sess_other")
+
+    # 2) Conflicting session_id rejected with ERR_SCOPE_OWNERSHIP_CONFLICT across call_tool AND typed handlers
+    for invoke in (
+        lambda tool, kwargs: json.loads(gw.call_tool(tool, kwargs)),
+        lambda tool, kwargs: json.loads(typed_handlers[tool](**kwargs)),
+    ):
+        rec_err = invoke("memory_recall", {"query": "fact", "session_id": "sess_other", "include_checkpoint": False})
+        assert rec_err["success"] is False
+        assert rec_err["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+        rem_err = invoke(
+            "memory_remember",
+            {
+                "category": "facts",
+                "title": "T",
+                "content": "C",
+                "scope": "session",
+                "session_id": "sess_other",
+            },
+        )
+        assert rem_err["success"] is False
+        assert rem_err["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert rem_err["durable"] is False
+
+        for cp_args in (
+            {"action": "get", "session_id": "sess_other"},
+            {"action": "save", "session_id": "sess_other", "goal": "g"},
+            {"action": "list", "session_id": "sess_other"},
+            {"action": "list", "session_id": "*"},
+        ):
+            cp_err = invoke("memory_checkpoint", cp_args)
+            assert cp_err["success"] is False
+            assert cp_err["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+        ho_err = invoke("memory_handoff", {"session_id": "sess_other"})
+        assert ho_err["success"] is False
+        assert ho_err["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    assert core.prefetch_calls == []
+    assert core.store_calls == []
+    assert core.checkpoint_save_calls == []
+
+    # 3) Matching and whitespace-only session_id succeed and resolve to pinned session_id
+    monkeypatch.setattr(sc, "list_checkpoints", lambda *a, **kw: [])
+    for ok_sid in ("", "   ", "sess_pinned", " sess_pinned "):
+        rec_ok = json.loads(gw.call_tool("memory_recall", {"query": "fact", "session_id": ok_sid, "include_checkpoint": False}))
+        assert rec_ok["success"] is True
+        assert core.prefetch_calls[-1][2]["read_context"].session_id == "sess_pinned"
+
+        rem_ok = json.loads(
+            gw.call_tool(
+                "memory_remember",
+                {"category": "facts", "title": "T", "content": "C", "scope": "session", "session_id": ok_sid},
+            )
+        )
+        assert rem_ok["success"] is True
+        assert core.store_calls[-1][3]["provenance"]["session_id"] == "sess_pinned"
+
+        cp_save_ok = json.loads(
+            gw.call_tool("memory_checkpoint", {"action": "save", "session_id": ok_sid, "goal": "g"})
+        )
+        assert cp_save_ok["success"] is True
+        assert core.checkpoint_save_calls[-1][0] == "sess_pinned"
+
+        cp_list_ok = json.loads(gw.call_tool("memory_checkpoint", {"action": "list", "session_id": ok_sid}))
+        assert cp_list_ok["success"] is True
+        assert cp_list_ok["session_id"] == "sess_pinned"
+
+        ho_ok = json.loads(gw.call_tool("memory_handoff", {"session_id": ok_sid}))
+        assert ho_ok["success"] is True
+
+    # 4) Unpinned identity preserves caller session_id and wildcard checkpoint listing
+    unpinned_ident = resolve_caller_identity(
+        {},
+        harness="codex",
+        machine_id="m1",
+        project_id="proj_a",
+        permission_tier="scoped_write",
+    )
+    unpinned_gw = MCPGateway(core, unpinned_ident)
+    assert unpinned_ident.to_read_context(session_id="sess_dyn").session_id == "sess_dyn"
+    cp_wild = json.loads(unpinned_gw.call_tool("memory_checkpoint", {"action": "list", "session_id": "*"}))
+    assert cp_wild["success"] is True
+    assert cp_wild["session_id"] == "*"
+
+
+def test_pinned_session_visibility_and_mutation_isolation(monkeypatch):
+    import v3core.active_memory_store as ams
+    import v3core.session_checkpoint as sc
+    from v3core.mcp_gateway import (
+        _can_mutate_explicit_memory,
+        _is_checkpoint_visible,
+        _is_explicit_memory_visible,
+    )
+
+    pinned_ident = resolve_caller_identity(
+        {},
+        harness="codex",
+        machine_id="m1",
+        project_id="proj_a",
+        session_id="sess_a",
+        permission_tier="scoped_write",
+    )
+    unpinned_ident = resolve_caller_identity(
+        {},
+        harness="codex",
+        machine_id="m1",
+        project_id="proj_a",
+        permission_tier="scoped_write",
+    )
+
+    prov_sess_a = {"scope": "session", "project_id": "proj_a", "agent_id": "codex@m1", "session_id": "sess_a"}
+    prov_sess_b = {"scope": "session", "project_id": "proj_a", "agent_id": "codex@m1", "session_id": "sess_b"}
+    prov_sess_missing = {"scope": "session", "project_id": "proj_a", "agent_id": "codex@m1"}
+
+    # _is_explicit_memory_visible: pinned identity cannot read sess_b even if caller passes session_id="sess_b"
+    assert _is_explicit_memory_visible(prov_sess_a, pinned_ident) is True
+    assert _is_explicit_memory_visible(prov_sess_a, pinned_ident, session_id="sess_a") is True
+    assert _is_explicit_memory_visible(prov_sess_b, pinned_ident) is False
+    assert _is_explicit_memory_visible(prov_sess_b, pinned_ident, session_id="sess_b") is False
+    assert _is_explicit_memory_visible(prov_sess_b, unpinned_ident, session_id="sess_b") is True
+
+    # _can_mutate_explicit_memory: pinned identity cannot mutate another session's session-scoped memory
+    ok_a, _, _ = _can_mutate_explicit_memory(prov_sess_a, pinned_ident)
+    assert ok_a is True
+    ok_b, code_b, _ = _can_mutate_explicit_memory(prov_sess_b, pinned_ident)
+    assert ok_b is False
+    assert code_b == ERR_SCOPE_OWNERSHIP_CONFLICT
+    ok_m, code_m, _ = _can_mutate_explicit_memory(prov_sess_missing, pinned_ident)
+    assert ok_m is False
+    assert code_m == ERR_SCOPE_OWNERSHIP_CONFLICT
+    # Unpinned identity keeps existing project/agent ownership behavior
+    ok_unpinned, _, _ = _can_mutate_explicit_memory(prov_sess_b, unpinned_ident)
+    assert ok_unpinned is True
+
+    # End-to-end memory_correct rejects mutating another session's session-scoped memory
+    fake_rows = {
+        "mem_sess_a": {"memory_id": "mem_sess_a", "provenance": prov_sess_a},
+        "mem_sess_b": {"memory_id": "mem_sess_b", "provenance": prov_sess_b},
+    }
+    writer_calls = []
+
+    class _FakeReader:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_by_memory_id(self, mid):
+            return fake_rows.get(mid)
+
+    class _FakeWriter:
+        def __init__(self, **kwargs):
+            pass
+
+        def correct(self, mid, **kwargs):
+            writer_calls.append((mid, kwargs))
+            return {"success": True, "old_memory_id": mid, "new_memory_id": mid + "_v2"}
+
+    monkeypatch.setattr(ams, "ActiveMemoryReader", _FakeReader)
+    monkeypatch.setattr(ams, "ActiveMemoryWriter", _FakeWriter)
+
+    gw = MCPGateway(_FakeCore(), pinned_ident)
+    res_b = json.loads(gw.call_tool("memory_correct", {"memory_id": "mem_sess_b", "replacement_content": "hijack"}))
+    assert res_b["success"] is False
+    assert res_b["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+    assert writer_calls == []
+
+    res_a = json.loads(gw.call_tool("memory_correct", {"memory_id": "mem_sess_a", "replacement_content": "valid"}))
+    assert res_a["success"] is True
+    assert len(writer_calls) == 1
+
+    # _is_checkpoint_visible: pinned identity hides other sessions' session-scoped checkpoints, keeps own & project-scoped
+    cp_sess_a = sc.SessionCheckpoint(
+        checkpoint_id="cp_a", session_id="sess_a", project_id="proj_a", agent_id="codex@m1", scope="session", goal="a"
+    )
+    cp_sess_b = sc.SessionCheckpoint(
+        checkpoint_id="cp_b", session_id="sess_b", project_id="proj_a", agent_id="codex@m1", scope="session", goal="b"
+    )
+    cp_proj_b = sc.SessionCheckpoint(
+        checkpoint_id="cp_proj", session_id="sess_b", project_id="proj_a", agent_id="hermes@m0", scope="project", goal="p"
+    )
+    assert _is_checkpoint_visible(cp_sess_a.to_dict(), pinned_ident) is True
+    assert _is_checkpoint_visible(cp_sess_b.to_dict(), pinned_ident) is False
+    assert _is_checkpoint_visible(cp_proj_b.to_dict(), pinned_ident) is True
+    assert _is_checkpoint_visible(cp_sess_b.to_dict(), unpinned_ident) is True
+
+
+
 

@@ -692,6 +692,25 @@ def handle_correct_action(args: dict, **kw) -> str:
             ensure_ascii=False,
         )
 
+    if core is not None:
+        notify = getattr(core, "_notify_topic_recall_invalidation", None)
+        if callable(notify):
+            try:
+                notify()
+            except Exception:  # noqa: BLE001 - fail-open post-commit hook
+                pass
+        if not result.get("deduplicated") or result.get("derived_propagation") == "applied":
+            req_rebuild = getattr(core, "_request_derived_rebuild_async", None)
+            if callable(req_rebuild):
+                try:
+                    req_rebuild(
+                        reason=f"memory_correct:{mode}",
+                        coalesce=True,
+                        wake_pending=True,
+                    )
+                except Exception:  # noqa: BLE001 - fail-open post-commit hook
+                    pass
+
     # Every receipt field is copied through verbatim. A missing status or
     # successor id is reported as absent/None — never defaulted to
     # 'active' or '', which would invent a version that does not exist.

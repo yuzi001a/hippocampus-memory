@@ -32,16 +32,36 @@ export class BridgeClient {
       err.transportError = true;
       throw err;
     }
-    const payload = await response.json().catch(() => null);
-    if (!payload || typeof payload !== "object") throw new Error("malformed-response");
-    return { status: response.status, payload };
+    const status = typeof response?.status === "number" ? response.status : 0;
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (err) {
+      const isSyntaxError = err instanceof SyntaxError || err?.name === "SyntaxError";
+      if (!isSyntaxError || status >= 500) {
+        const transportErr = new Error("transport-error");
+        transportErr.transportError = true;
+        throw transportErr;
+      }
+      throw new Error("malformed-response");
+    }
+    if (!payload || typeof payload !== "object") {
+      if (status >= 500) {
+        const transportErr = new Error("transport-error");
+        transportErr.transportError = true;
+        throw transportErr;
+      }
+      throw new Error("malformed-response");
+    }
+    return { status, payload, transportError: status >= 500 };
   }
 
   // The protocol handshake: only b01.1 is accepted. Anything else is reported
   // as unavailable rather than silently tolerated.
   async handshake() {
     try {
-      const { payload } = await this.#request("/health");
+      const { payload, transportError } = await this.#request("/health");
+      if (transportError) return { ok: false, reason: "unreachable" };
       if (payload.bridge_protocol_version !== REQUIRED_PROTOCOL) return { ok: false, reason: "protocol-mismatch" };
       return { ok: true, capabilities: payload.capabilities || {}, core: payload.core || "unknown" };
     } catch {
@@ -53,8 +73,8 @@ export class BridgeClient {
   // the raw server body never leaves this method.
   async sendEvent(event) {
     try {
-      const { status, payload } = await this.#request("/events", event);
-      const ok = payload.ok === true && (payload.status === "accepted" || payload.status === "duplicate");
+      const { status, payload, transportError } = await this.#request("/events", event);
+      const ok = !transportError && payload.ok === true && (payload.status === "accepted" || payload.status === "duplicate");
       const out = {
         ok,
         status: typeof payload.status === "string" ? payload.status : "failed",
@@ -63,6 +83,7 @@ export class BridgeClient {
       if (!ok) {
         out.httpStatus = status;
         if (typeof payload.error === "string" && payload.error.trim()) out.error = payload.error.trim().slice(0, 120);
+        if (transportError) out.transportError = true;
       }
       return out;
     } catch (err) {
@@ -82,8 +103,12 @@ export class BridgeClient {
         if (typeof options.projectId === "string" && options.projectId.trim()) body.project_id = options.projectId.trim();
         if (typeof options.agentId === "string" && options.agentId.trim()) body.agent_id = options.agentId.trim();
       }
-      const { payload } = await this.#request("/prefetch", body);
-      if (payload.ok !== true || typeof payload.block !== "string") return { ok: false, block: "" };
+      const { payload, transportError } = await this.#request("/prefetch", body);
+      if (transportError || payload.ok !== true || typeof payload.block !== "string") {
+        return transportError
+          ? { ok: false, block: "", transportError: true }
+          : { ok: false, block: "" };
+      }
       const references = Array.isArray(payload.references) ? payload.references : [];
       const out = { ok: true, block: payload.block, references };
       if (payload.diagnostics && typeof payload.diagnostics === "object") out.diagnostics = payload.diagnostics;
@@ -104,21 +129,38 @@ export class BridgeClient {
     if (agentId) params.set("agent_id", agentId);
     const qs = params.toString();
     try {
-      const { status, payload } = await this.#request(`/handoff${qs ? `?${qs}` : ""}`);
-      if (payload.ok !== true) return { ok: false, handoff: null, block: "", reason: status === 403 ? "scope-conflict" : "failed" };
+      const { status, payload, transportError } = await this.#request(`/handoff${qs ? `?${qs}` : ""}`);
+      if (transportError || payload.ok !== true) {
+        const out = {
+          ok: false,
+          handoff: null,
+          block: "",
+          reason: status === 403 ? "scope-conflict" : "failed",
+        };
+        if (transportError) out.transportError = true;
+        return out;
+      }
       return { ok: true, handoff: payload.handoff || null, block: typeof payload.block === "string" ? payload.block : "" };
-    } catch {
-      return { ok: false, handoff: null, block: "", reason: "unreachable" };
+    } catch (err) {
+      return err?.transportError
+        ? { ok: false, handoff: null, block: "", reason: "unreachable", transportError: true }
+        : { ok: false, handoff: null, block: "", reason: "unreachable" };
     }
   }
 
   async tool(name, args) {
     try {
-      const { payload } = await this.#request("/tool", { name, args });
-      if (payload.ok !== true) return { ok: false, result: null, found: false };
+      const { payload, transportError } = await this.#request("/tool", { name, args });
+      if (transportError || payload.ok !== true) {
+        return transportError
+          ? { ok: false, result: null, found: false, transportError: true }
+          : { ok: false, result: null, found: false };
+      }
       return { ok: true, result: typeof payload.result === "string" ? payload.result : null, found: true };
-    } catch {
-      return { ok: false, result: null, found: false };
+    } catch (err) {
+      return err?.transportError
+        ? { ok: false, result: null, found: false, transportError: true }
+        : { ok: false, result: null, found: false };
     }
   }
 }
