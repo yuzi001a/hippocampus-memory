@@ -25,6 +25,12 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import _safe_err
+from ._deadline import (
+    DeadlinePoolView,
+    PrefetchDeadlineExceeded,
+    bind_store_deadline,
+    coerce_deadline,
+)
 
 logger = logging.getLogger("v3core.session_checkpoint")
 
@@ -304,13 +310,33 @@ def extract_checkpoint_from_messages(
 
 
 @contextlib.contextmanager
-def _pg_conn_ctx(pg: Any):
+def _pg_conn_ctx(pg: Any, *, deadline: Any = None):
     if pg is None:
         yield None
         return
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context="session_checkpoint.pg_conn")
+        pg = bind_store_deadline(pg, bound)
     lease_fn = getattr(pg, "lease", None)
     if callable(lease_fn):
-        with pg.lease(timeout=5.0) as lease:
+        target = pg
+        if bound is not None and not isinstance(target, DeadlinePoolView):
+            pool = getattr(target, "pool", None)
+            if pool is not None and hasattr(pool, "lease"):
+                target = pool
+            else:
+                target = DeadlinePoolView(target, bound)
+        try:
+            lease_ctx = target.lease(timeout=5.0)
+        except TypeError:
+            if target is not pg:
+                if bound is not None:
+                    bound.check(context="session_checkpoint.pg_conn")
+                lease_ctx = pg.lease(timeout=5.0)
+            else:
+                raise
+        with lease_ctx as lease:
             yield getattr(lease, "connection", lease)
         return
     connect_fn = getattr(pg, "_connect", None)
@@ -328,6 +354,8 @@ def _has_pg_checkpoint_table(cur: Any) -> bool:
         cur.execute("SELECT to_regclass('public.session_checkpoints')")
         row = cur.fetchone()
         return bool(row and row[0])
+    except PrefetchDeadlineExceeded:
+        raise
     except Exception:
         return False
 
@@ -362,6 +390,8 @@ def _has_pg_checkpoint_scope_cols(cur: Any) -> bool:
         )
         row = cur.fetchone()
         return bool(row and int(row[0] or 0) >= 3)
+    except PrefetchDeadlineExceeded:
+        raise
     except Exception:
         return False
 
@@ -565,8 +595,12 @@ def load_latest_checkpoint(
     project_id: str = "",
     agent_id: str = "",
     unrestricted: bool = False,
+    deadline: Any = None,
 ) -> SessionCheckpoint | None:
     """Load latest checkpoint for ``session_id`` (or ``parent_session_id`` / project scope)."""
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context="session_checkpoint.load_latest")
     candidates = [str(session_id or "").strip()]
     if include_parent and parent_session_id and str(parent_session_id).strip() not in candidates:
         candidates.append(str(parent_session_id).strip())
@@ -575,7 +609,7 @@ def load_latest_checkpoint(
 
     if pg is not None:
         try:
-            with _pg_conn_ctx(pg) as conn:
+            with _pg_conn_ctx(pg, deadline=bound) as conn:
                 if conn is not None:
                     with conn.cursor() as cur:
                         if _has_pg_checkpoint_table(cur):
@@ -620,6 +654,8 @@ def load_latest_checkpoint(
                                     row = cur.fetchone()
                                     if row is not None:
                                         return _row_to_checkpoint(row)
+        except PrefetchDeadlineExceeded:
+            raise
         except Exception as exc:
             logger.warning("session_checkpoint PG load fallback to local: %s", exc)
 

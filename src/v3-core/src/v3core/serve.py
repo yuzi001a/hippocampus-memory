@@ -19,6 +19,11 @@ from typing import Any, Optional
 
 from . import _safe_err
 from .mcp_http import _get_header_values, _is_allowed_host
+from .reliability.redaction import (
+    install_redacting_log_filter,
+    sanitize_traceback,
+    sanitize_url,
+)
 
 logger = logging.getLogger("v3core.serve")
 
@@ -277,9 +282,14 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path == "/handoff" or self.path.startswith("/handoff?"):
                 self._handle_get_handoff()
                 return
-            self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
+            self._send_json(404, {"ok": False, "error": f"not found: {sanitize_url(self.path)}"})
         except Exception as e:
-            logger.exception("GET %s 异常", self.path)
+            logger.error(
+                "GET %s 异常: %s\n%s",
+                sanitize_url(self.path),
+                _safe_err(e),
+                sanitize_traceback(),
+            )
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
     def _handle_status(self) -> None:
@@ -331,14 +341,19 @@ class _Handler(BaseHTTPRequestHandler):
                 self._handle_post_checkpoints(body)
                 return
 
-            self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
+            self._send_json(404, {"ok": False, "error": f"not found: {sanitize_url(self.path)}"})
         except TimeoutError:
             self.close_connection = True
             self._send_json(408, {"ok": False, "error": "request timeout"})
         except ValueError as e:
             self._send_json(400, {"ok": False, "error": _safe_err(e)})
         except Exception as e:
-            logger.exception("POST %s 异常", self.path)
+            logger.error(
+                "POST %s 异常: %s\n%s",
+                sanitize_url(self.path),
+                _safe_err(e),
+                sanitize_traceback(),
+            )
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
     # ── 各端点实现 ──
@@ -1171,6 +1186,7 @@ def serve(
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s: %(message)s",
     )
+    install_redacting_log_filter(logger)
     logger.info("v3core.serve 启动: host=%s port=%d profile=%s", host, port, profile)
 
     # 1. 初始化 V3Core
@@ -1179,12 +1195,10 @@ def serve(
         core = V3Core(profile=profile)
         core.initialize()
     except Exception as e:
-        from .reliability.redaction import sanitize_text
-
         logger.error(
             "V3Core 初始化失败: %s\n%s",
             _safe_err(e),
-            sanitize_text(traceback.format_exc(), max_len=2000),
+            sanitize_traceback(max_len=2000),
         )
         sys.exit(1)
 

@@ -601,8 +601,10 @@ def _default_provider() -> Any:
 
         return LLMClient(resolve_config())
     except Exception as exc:  # noqa: BLE001
+        from .reliability.redaction import format_safe_exception
+
         raise _ProviderUnavailable(
-            f"无法构造默认 LLM provider（配置/凭据缺失）: {exc!r}"
+            f"无法构造默认 LLM provider（配置/凭据缺失）: {format_safe_exception(exc)}"
         ) from exc
 
 
@@ -638,7 +640,9 @@ def _invoke_provider(provider: Any, context: dict) -> tuple:
     except _ProviderUnavailable as exc:
         return None, None, None, [], REBUILD_PROVIDER_UNAVAILABLE, str(exc)
     except Exception as exc:  # noqa: BLE001
-        return None, None, None, [], REBUILD_FAILED, f"provider 调用失败: {exc!r}"
+        from .reliability.redaction import format_safe_exception
+
+        return None, None, None, [], REBUILD_FAILED, f"provider 调用失败: {format_safe_exception(exc)}"
 
     if isinstance(out, dict):
         title = out.get("title")

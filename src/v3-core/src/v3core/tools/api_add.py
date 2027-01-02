@@ -133,7 +133,13 @@ def handle_v3_add(args: dict, **kw) -> str:
         from .store import handle_v3_store
         return handle_v3_store(args, **kw)
     except Exception as e:
-        logger.exception("handle_v3_add 未捕获异常")
+        from ..reliability.redaction import format_safe_exception, sanitize_traceback
+
+        logger.error(
+            "handle_v3_add 未捕获异常: %s\n%s",
+            format_safe_exception(e),
+            sanitize_traceback(),
+        )
         return json.dumps({
             "success": False,
             "durable": False,

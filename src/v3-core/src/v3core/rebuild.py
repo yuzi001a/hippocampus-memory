@@ -472,10 +472,12 @@ def run_rebuild(
                 state["updated_at"] = _utc_now()
                 _save_checkpoint(checkpoint_path, state)
                 final_status = "failed"
-                error = f"{type(e).__name__}: {e!s}"
+                from .reliability.redaction import format_safe_exception, sanitize_traceback
+
+                error = format_safe_exception(e)
                 print(f"batch {batch_idx} failed: {error}", file=out)
                 logger.error("rebuild batch %d failed: %s\n%s",
-                             batch_idx, error, traceback.format_exc())
+                             batch_idx, error, sanitize_traceback())
                 return _result(final_status, batch_idx, state,
                                checkpoint_path, error)
 

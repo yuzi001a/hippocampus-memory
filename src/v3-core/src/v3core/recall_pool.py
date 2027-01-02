@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import contextlib
 import contextvars
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import copy
 import inspect
 import json
@@ -956,6 +956,131 @@ def _prep_qa_snapshot_rows(
     return prepped, scan_rows, by_id
 
 
+class _SnapshotInFlight:
+    """Single-flight refresh handle for a QA or topic snapshot cache slot."""
+
+    __slots__ = ("event", "version", "fetch_seq", "fetch_epoch", "scope_key")
+
+    def __init__(
+        self,
+        *,
+        version: Any,
+        fetch_seq: int,
+        fetch_epoch: int,
+        scope_key: Any = None,
+    ) -> None:
+        self.event = threading.Event()
+        self.version = version
+        self.fetch_seq = fetch_seq
+        self.fetch_epoch = fetch_epoch
+        self.scope_key = scope_key
+
+
+def _ensure_snapshot_slot_state(cache: dict) -> None:
+    """Ensure single-flight and monotonic-commit keys exist on a cache slot."""
+    if "in_flight" not in cache:
+        cache["in_flight"] = None
+    if "write_seq" not in cache:
+        cache["write_seq"] = 0
+    if "next_seq" not in cache:
+        cache["next_seq"] = 0
+    if "invalidation_epoch" not in cache:
+        cache["invalidation_epoch"] = 0
+
+
+def _acquire_snapshot_lock(
+    lock: threading.RLock,
+    bound: PrefetchDeadline | None,
+    *,
+    context: str,
+) -> None:
+    """Acquire a snapshot slot lock while respecting an optional PrefetchDeadline."""
+    if bound is None:
+        lock.acquire()
+        return
+    bound.check(context=context)
+    remaining = bound.remaining()
+    if remaining <= 0.0:
+        bound.check(context=context)
+    if not lock.acquire(timeout=remaining):
+        bound.check(context=context)
+        raise PrefetchDeadlineExceeded(
+            f"prefetch internal deadline exceeded waiting for {context} "
+            f"(remaining={bound.remaining():.3f}s, budget={bound.budget_s!r}, "
+            f"context={context})",
+            deadline=bound,
+            context=context,
+        )
+
+
+def _wait_for_snapshot_in_flight(
+    in_flight: _SnapshotInFlight | None,
+    *,
+    bound: PrefetchDeadline | None,
+    context: str,
+) -> None:
+    """Wait for a leader snapshot refresh without holding DB leases or slot locks."""
+    if in_flight is None:
+        return
+    if bound is None:
+        in_flight.event.wait()
+        return
+    bound.check(context=context)
+    remaining = bound.remaining()
+    if remaining <= 0.0:
+        bound.check(context=context)
+    if not in_flight.event.wait(timeout=remaining):
+        bound.check(context=context)
+        raise PrefetchDeadlineExceeded(
+            f"prefetch internal deadline exceeded waiting for {context} "
+            f"(remaining={bound.remaining():.3f}s, budget={bound.budget_s!r}, "
+            f"context={context})",
+            deadline=bound,
+            context=context,
+        )
+
+
+def _release_snapshot_handle(
+    cache: dict | None,
+    handle: _SnapshotInFlight | None,
+) -> None:
+    """Idempotently clear a leader handle from ``cache`` and wake all waiters."""
+    if cache is None or handle is None:
+        return
+    lock = cache.get("lock")
+    if lock is not None:
+        with lock:
+            if cache.get("in_flight") is handle:
+                cache["in_flight"] = None
+    else:
+        if cache.get("in_flight") is handle:
+            cache["in_flight"] = None
+    handle.event.set()
+
+
+def _release_snapshot_in_flight(fetch_result: Any) -> None:
+    """Release a claimed leader handle from a fetch_raw result (no-op for followers/hits)."""
+    if not isinstance(fetch_result, tuple) or len(fetch_result) < 4:
+        return
+    mode, cache, _payload, handle = (
+        fetch_result[0],
+        fetch_result[1],
+        fetch_result[2],
+        fetch_result[3],
+    )
+    if mode in ("full", "delta", "error") and handle is not None:
+        _release_snapshot_handle(cache, handle)
+
+
+def _unpack_snapshot_fetch_result(fetch_result: tuple) -> tuple[str, dict, Any, _SnapshotInFlight | None]:
+    """Unpack 4-tuple ``(mode, cache, payload, handle)`` or legacy 3-tuple."""
+    if len(fetch_result) >= 4:
+        return fetch_result[0], fetch_result[1], fetch_result[2], fetch_result[3]
+    mode, cache, payload = fetch_result[0], fetch_result[1], fetch_result[2]
+    handle = payload if mode == "wait" and isinstance(payload, _SnapshotInFlight) else None
+    return mode, cache, payload, handle
+
+
 def _qa_snapshot_fetch_raw(
     pool,
     cursor,
@@ -966,227 +1091,12 @@ def _qa_snapshot_fetch_raw(
 ):
     """Fetch only missing/stale QA snapshot rows while holding a DB cursor.
 
-    Returns ``("hit", cache, None)`` without issuing SQL when the versioned
-    snapshot is already warm; otherwise fetches delta or full raw rows and
-    returns them for lock-protected, connection-free Python preparation.
-    """
-    scope_key = read_context_cache_key(read_context)
-    cache = _qa_snapshot_cache_for_pool(
-        pool, version, preserve_on_mismatch=True, scope_key=scope_key
-    )
-    if cache is None:
-        return None
-    cached_ver = cache.get("version")
-    cached_scope = cache.get("scope_key")
-    cached_rows = cache.get("rows")
-    if cached_ver == version and cached_scope == scope_key and cached_rows is not None:
-        return ("hit", cache, None)
-
-    bound = coerce_deadline(deadline)
-    has_scope = has_table_scope_columns(cursor, "qa_pairs")
-    scope_sql, scope_params = (
-        qa_scope_sql_filter(read_context) if has_scope else ("", ())
-    )
-    scope_and = f" AND {scope_sql}" if scope_sql else ""
-    scope_where = f" WHERE {scope_sql}" if scope_sql else ""
-
-    if (
-        cached_scope == scope_key
-        and isinstance(cached_rows, list)
-        and isinstance(cached_ver, tuple)
-        and len(cached_ver) == 2
-        and isinstance(version, tuple)
-        and len(version) == 2
-    ):
-        old_count, old_max_id = cached_ver
-        new_count, new_max_id = version
-        if new_count > old_count and new_max_id > old_max_id:
-            try:
-                if bound is not None:
-                    bound.check(context="qa_snapshot_load delta SELECT")
-                cursor.execute(
-                    "SELECT id, timestamp, question, answer, session_id "
-                    f"FROM qa_pairs WHERE id > %s{scope_and} ORDER BY id",
-                    (old_max_id, *scope_params),
-                )
-                delta_raw = list(cursor.fetchall())
-            except PrefetchDeadlineExceeded:
-                raise
-            except Exception as delta_exc:
-                logger.debug(
-                    "qa_snapshot: incremental load failed (%s); falling back to full reload",
-                    _safe_err(delta_exc)[:120],
-                )
-                delta_raw = None
-                try:
-                    conn = getattr(cursor, "connection", None)
-                    if conn is not None:
-                        conn.rollback()
-                except Exception:
-                    pass
-            if delta_raw is not None and len(delta_raw) == (new_count - old_count):
-                return (
-                    "delta",
-                    cache,
-                    (cached_rows, cache.get("scan_rows"), cache.get("by_id"), delta_raw),
-                )
-
-    try:
-        if bound is not None:
-            bound.check(context="qa_snapshot_load SELECT")
-        cursor.execute(
-            f"SELECT id, timestamp, question, answer, session_id FROM qa_pairs{scope_where}",
-            scope_params,
-        )
-        raw_rows = list(cursor.fetchall())
-    except PrefetchDeadlineExceeded:
-        raise
-    except Exception as e:
-        logger.debug("qa_snapshot: load failed (%s); falling back", _safe_err(e)[:120])
-        try:
-            conn = getattr(cursor, "connection", None)
-            if conn is not None:
-                conn.rollback()
-        except Exception:
-            pass
-        return ("error", cache, None)
-    return ("full", cache, raw_rows)
-
-
-def _qa_snapshot_build_from_raw(
-    version,
-    fetch_result,
-    *,
-    deadline=None,
-    read_context: ReadContext | None = None,
-) -> dict | None:
-    """Populate the QA snapshot cache from prefetched raw rows without holding a DB lease."""
-    if fetch_result is None:
-        return None
-    mode, cache, payload = fetch_result
-    if mode == "hit":
-        return cache
-
-    scope_key = read_context_cache_key(read_context)
-    bound = coerce_deadline(deadline)
-    lock = cache.get("lock")
-    if lock is None:
-        lock = threading.RLock()
-        cache["lock"] = lock
-    if bound is not None:
-        bound.check(context="qa_snapshot_load lock")
-        remaining = bound.remaining()
-        if remaining <= 0.0:
-            bound.check(context="qa_snapshot_load lock")
-        if not lock.acquire(timeout=remaining):
-            bound.check(context="qa_snapshot_load lock")
-            raise PrefetchDeadlineExceeded(
-                f"prefetch internal deadline exceeded waiting for qa_snapshot lock "
-                f"(remaining={bound.remaining():.3f}s, budget={bound.budget_s!r}, "
-                f"context=qa_snapshot_load lock)",
-                deadline=bound,
-                context="qa_snapshot_load lock",
-            )
-    else:
-        lock.acquire()
-    try:
-        if (
-            cache.get("version") == version
-            and cache.get("scope_key") == scope_key
-            and cache.get("rows") is not None
-        ):
-            return cache
-        if mode == "error":
-            cache["version"] = version
-            cache["rows"] = None
-            return None
-
-        _check_every = _QA_SNAPSHOT_PREP_CHECK_EVERY
-        if mode == "delta":
-            base_rows, base_scan, base_by_id, delta_raw = payload
-            delta_prepped, delta_scan, delta_by_id = _prep_qa_snapshot_rows(
-                delta_raw,
-                bound=bound,
-                check_every=_check_every,
-                context="qa_snapshot_load delta prep",
-            )
-            cache["rows"] = list(base_rows) + delta_prepped
-            if isinstance(base_scan, list) and len(base_scan) == len(base_rows):
-                cache["scan_rows"] = list(base_scan) + delta_scan
-            else:
-                cache["scan_rows"] = [
-                    (
-                        r[0],
-                        (r[3] is not None and r[4] is not None and (".trajectory" not in r[4])),
-                        (f"{r[5]}\x00{r[6]}" if r[5] and r[6] else (r[5] or r[6])),
-                    )
-                    for r in cache["rows"]
-                ]
-            if isinstance(base_by_id, dict) and len(base_by_id) == len(base_rows):
-                new_by_id = dict(base_by_id)
-                new_by_id.update(delta_by_id)
-                cache["by_id"] = new_by_id
-            else:
-                cache["by_id"] = {r[0]: r for r in cache["rows"]}
-            if not isinstance(cache.get("term_cache"), dict):
-                cache["term_cache"] = {}
-            if cache.get("term_cache_lock") is None:
-                cache["term_cache_lock"] = threading.Lock()
-            cache["ids_sorted"] = True
-            cache["scope_key"] = scope_key
-            cache["version"] = version
-            return cache
-
-        prepped, scan_rows, by_id = _prep_qa_snapshot_rows(
-            payload,
-            bound=bound,
-            check_every=_check_every,
-            context="qa_snapshot_load prep",
-        )
-        if len(prepped) > 1 and any(prepped[i][0] > prepped[i + 1][0] for i in range(len(prepped) - 1)):
-            order = sorted(range(len(prepped)), key=lambda i: prepped[i][0])
-            prepped = [prepped[i] for i in order]
-            scan_rows = [scan_rows[i] for i in order]
-        cache["rows"] = prepped
-        cache["scan_rows"] = scan_rows
-        cache["by_id"] = by_id
-        cache["term_cache"] = {}
-        if cache.get("term_cache_lock") is None:
-            cache["term_cache_lock"] = threading.Lock()
-        cache["ids_sorted"] = True
-        cache["scope_key"] = scope_key
-        cache["version"] = version
-        return cache
-    finally:
-        lock.release()
-
-
-def _qa_snapshot_load(
-    pg,
-    pool,
-    cursor,
-    version,
-    config,
-    *,
-    deadline=None,
-    read_context: ReadContext | None = None,
-) -> dict | None:
-    """Build a pool-owner-scoped, versioned QA snapshot.
-
-    Returns a cache dict with rows pre-lowercased once per row. Returns
-    None on any failure (DB error, empty pool, custom store without
-    writable attrs) so the caller can transparently fall back to the
-    combined/parallel SQL path. Version mismatch invalidates the cache
-    and triggers a fresh load under the same lock.
-
-    ``deadline`` (2026-09-04 P1.3.1 deadline-closure): optional
-    ``PrefetchDeadline`` (or absolute monotonic float) that bounds the
-    lock wait and per-row prep loop.  The function checks the bound before
-    waiting on the scope lock and every ``_QA_SNAPSHOT_PREP_CHECK_EVERY``
-    rows, raising ``PrefetchDeadlineExceeded`` if the budget is exhausted,
-    so a long wait or prep does not silently overrun the 6.5/8s SLO.
-    ``PrefetchDeadlineExceeded`` is propagated unchanged — never swallowed
-    into ``None``.
+    Returns ``("hit", cache, None, None)`` without issuing SQL when the versioned
+    snapshot is already warm, or ``("wait", cache, None, in_flight)`` without
+    issuing SQL when another leader is already refreshing this scope slot so
+    Lease 1 releases its ``PgPool`` connection immediately. Otherwise claims
+    leadership, fetches delta or full raw rows, and returns them for
+    connection-free Python preparation.
     """
     scope_key = read_context_cache_key(read_context)
     cache = _qa_snapshot_cache_for_pool(
@@ -1199,29 +1109,34 @@ def _qa_snapshot_load(
     if lock is None:
         lock = threading.RLock()
         cache["lock"] = lock
-    if bound is not None:
-        bound.check(context="qa_snapshot_load lock")
-        remaining = bound.remaining()
-        if remaining <= 0.0:
-            bound.check(context="qa_snapshot_load lock")
-        if not lock.acquire(timeout=remaining):
-            bound.check(context="qa_snapshot_load lock")
-            raise PrefetchDeadlineExceeded(
-                f"prefetch internal deadline exceeded waiting for qa_snapshot lock "
-                f"(remaining={bound.remaining():.3f}s, budget={bound.budget_s!r}, "
-                f"context=qa_snapshot_load lock)",
-                deadline=bound,
-                context="qa_snapshot_load lock",
-            )
-    else:
-        lock.acquire()
+
+    _acquire_snapshot_lock(lock, bound, context="qa_snapshot_load lock")
     try:
+        _ensure_snapshot_slot_state(cache)
         cached_ver = cache.get("version")
         cached_scope = cache.get("scope_key")
         cached_rows = cache.get("rows")
+        cached_scan_rows = cache.get("scan_rows")
+        cached_by_id = cache.get("by_id")
         if cached_ver == version and cached_scope == scope_key and cached_rows is not None:
-            return cache
+            return ("hit", cache, None, None)
+        in_flight = cache.get("in_flight")
+        if in_flight is not None:
+            return ("wait", cache, None, in_flight)
+        fetch_seq = int(cache.get("next_seq", 0)) + 1
+        cache["next_seq"] = fetch_seq
+        fetch_epoch = int(cache.get("invalidation_epoch", 0))
+        handle = _SnapshotInFlight(
+            version=version,
+            fetch_seq=fetch_seq,
+            fetch_epoch=fetch_epoch,
+            scope_key=scope_key,
+        )
+        cache["in_flight"] = handle
+    finally:
+        lock.release()
 
+    try:
         has_scope = has_table_scope_columns(cursor, "qa_pairs")
         scope_sql, scope_params = (
             qa_scope_sql_filter(read_context) if has_scope else ("", ())
@@ -1229,7 +1144,6 @@ def _qa_snapshot_load(
         scope_and = f" AND {scope_sql}" if scope_sql else ""
         scope_where = f" WHERE {scope_sql}" if scope_sql else ""
 
-        _check_every = _QA_SNAPSHOT_PREP_CHECK_EVERY
         if (
             cached_scope == scope_key
             and isinstance(cached_rows, list)
@@ -1265,117 +1179,225 @@ def _qa_snapshot_load(
                     except Exception:
                         pass
                 if delta_raw is not None and len(delta_raw) == (new_count - old_count):
-                    delta_prepped = []
-                    delta_scan = []
-                    delta_by_id = {}
-                    for _i, row in enumerate(delta_raw):
-                        if bound is not None and _check_every and (_i % _check_every == 0):
-                            bound.check(context="qa_snapshot_load delta prep")
-                        rid = row[0]
-                        q = row[2] if row[2] is not None else ""
-                        a_raw = row[3]
-                        a_text = a_raw if a_raw is not None else ""
-                        s = row[4] if row[4] is not None else ""
-                        q_low = q.lower()
-                        a_low = a_text.lower()
-                        entry = (rid, row[1], q, a_raw, s, q_low, a_low)
-                        delta_prepped.append(entry)
-                        is_elig = a_raw is not None and s is not None and (".trajectory" not in s)
-                        qa_low = f"{q_low}\x00{a_low}" if q_low and a_low else (q_low or a_low)
-                        delta_scan.append((rid, is_elig, qa_low))
-                        delta_by_id[rid] = entry
-                    cache["rows"] = list(cached_rows) + delta_prepped
-                    old_scan = cache.get("scan_rows")
-                    if isinstance(old_scan, list) and len(old_scan) == len(cached_rows):
-                        cache["scan_rows"] = list(old_scan) + delta_scan
-                    else:
-                        cache["scan_rows"] = [
-                            (
-                                r[0],
-                                (r[3] is not None and r[4] is not None and (".trajectory" not in r[4])),
-                                (f"{r[5]}\x00{r[6]}" if r[5] and r[6] else (r[5] or r[6])),
-                            )
-                            for r in cache["rows"]
-                        ]
-                    old_by_id = cache.get("by_id")
-                    if isinstance(old_by_id, dict) and len(old_by_id) == len(cached_rows):
-                        new_by_id = dict(old_by_id)
-                        new_by_id.update(delta_by_id)
-                        cache["by_id"] = new_by_id
-                    else:
-                        cache["by_id"] = {r[0]: r for r in cache["rows"]}
-                    if not isinstance(cache.get("term_cache"), dict):
-                        cache["term_cache"] = {}
-                    if cache.get("term_cache_lock") is None:
-                        cache["term_cache_lock"] = threading.Lock()
-                    cache["ids_sorted"] = True
-                    cache["version"] = version
-                    return cache
+                    return (
+                        "delta",
+                        cache,
+                        (cached_rows, cached_scan_rows, cached_by_id, delta_raw),
+                        handle,
+                    )
 
-        rows = []
         try:
-            cur = cursor
-            # Use the existing real-cursor path so deadline / statement_timeout
-            # / connection ownership semantics are preserved exactly.
             if bound is not None:
                 bound.check(context="qa_snapshot_load SELECT")
-            cur.execute(
+            cursor.execute(
                 f"SELECT id, timestamp, question, answer, session_id FROM qa_pairs{scope_where}",
                 scope_params,
             )
-            raw_rows = list(cur.fetchall())
+            raw_rows = list(cursor.fetchall())
         except PrefetchDeadlineExceeded:
             raise
         except Exception as e:
             logger.debug("qa_snapshot: load failed (%s); falling back", _safe_err(e)[:120])
-            cache["version"] = version  # mark attempt; caller may invalidate via version bump
-            cache["rows"] = None
-            return None
-        # Precompute lowercase once per row.
-        # 2026-09-02 P1.3.1 fix: preserve SQL ``answer IS NOT NULL`` semantics —
-        # store the original (possibly None) answer separately from the lowercase
-        # text used for matching, so non-NULL empty-string answers are not
-        # accidentally treated as NULL by the eligibility check below.
-        # 2026-09-04 P1.3.1 deadline-closure: low-frequency deadline check
-        # inside the prep loop so a long CPU-bound lower() pass cannot run
-        # past the budget.  PrefetchDeadlineExceeded propagates; we never
-        # mask the signal into a partial cache.
-        prepped = []
-        scan_rows = []
-        by_id = {}
-        for _i, row in enumerate(raw_rows):
-            if bound is not None and _check_every and (_i % _check_every == 0):
-                bound.check(context="qa_snapshot_load prep")
-            rid = row[0]
-            q = row[2] if row[2] is not None else ""
-            a_raw = row[3]  # preserve None vs "" distinction for answer IS NOT NULL
-            a_text = a_raw if a_raw is not None else ""
-            s = row[4] if row[4] is not None else ""
-            q_low = q.lower()
-            a_low = a_text.lower()
-            entry = (rid, row[1], q, a_raw, s, q_low, a_low)
-            prepped.append(entry)
-            is_elig = a_raw is not None and s is not None and (".trajectory" not in s)
-            qa_low = f"{q_low}\x00{a_low}" if q_low and a_low else (q_low or a_low)
-            scan_rows.append((rid, is_elig, qa_low))
-            by_id[rid] = entry
-        if len(prepped) > 1 and any(prepped[i][0] > prepped[i + 1][0] for i in range(len(prepped) - 1)):
-            order = sorted(range(len(prepped)), key=lambda i: prepped[i][0])
-            prepped = [prepped[i] for i in order]
-            scan_rows = [scan_rows[i] for i in order]
-        # Atomic visibility: assign rows & scope_key first, then version last.
-        cache["rows"] = prepped
-        cache["scan_rows"] = scan_rows
-        cache["by_id"] = by_id
-        cache["term_cache"] = {}
-        if cache.get("term_cache_lock") is None:
-            cache["term_cache_lock"] = threading.Lock()
-        cache["ids_sorted"] = True
-        cache["scope_key"] = scope_key
-        cache["version"] = version
+            try:
+                conn = getattr(cursor, "connection", None)
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            return ("error", cache, None, handle)
+        return ("full", cache, raw_rows, handle)
+    except BaseException:
+        _release_snapshot_handle(cache, handle)
+        raise
+
+
+def _qa_snapshot_build_from_raw(
+    version,
+    fetch_result,
+    *,
+    deadline=None,
+    read_context: ReadContext | None = None,
+) -> dict | None:
+    """Populate the QA snapshot cache from prefetched raw rows without holding a DB lease."""
+    if fetch_result is None:
+        return None
+    mode, cache, payload, handle = _unpack_snapshot_fetch_result(fetch_result)
+    if mode == "hit":
         return cache
+
+    scope_key = read_context_cache_key(read_context)
+    bound = coerce_deadline(deadline)
+    lock = cache.get("lock")
+    if lock is None:
+        lock = threading.RLock()
+        cache["lock"] = lock
+
+    if mode == "wait":
+        _wait_for_snapshot_in_flight(handle, bound=bound, context="qa_snapshot_load wait")
+        _acquire_snapshot_lock(lock, bound, context="qa_snapshot_load lock")
+        try:
+            if (
+                cache.get("version") == version
+                and cache.get("scope_key") == scope_key
+                and cache.get("rows") is not None
+            ):
+                return cache
+            return None
+        finally:
+            lock.release()
+
+    try:
+        if mode == "error":
+            _acquire_snapshot_lock(lock, bound, context="qa_snapshot_load lock")
+            try:
+                _ensure_snapshot_slot_state(cache)
+                if handle is None or (
+                    handle.fetch_epoch == int(cache.get("invalidation_epoch", 0))
+                    and handle.fetch_seq >= int(cache.get("write_seq", 0))
+                ):
+                    cache["version"] = version
+                    cache["rows"] = None
+                if handle is not None and cache.get("in_flight") is handle:
+                    cache["in_flight"] = None
+                return None
+            finally:
+                lock.release()
+
+        _check_every = _QA_SNAPSHOT_PREP_CHECK_EVERY
+        is_delta = mode == "delta"
+        if is_delta:
+            base_rows, base_scan, base_by_id, delta_raw = payload
+            delta_prepped, delta_scan, delta_by_id = _prep_qa_snapshot_rows(
+                delta_raw,
+                bound=bound,
+                check_every=_check_every,
+                context="qa_snapshot_load delta prep",
+            )
+            new_rows = list(base_rows) + delta_prepped
+            if isinstance(base_scan, list) and len(base_scan) == len(base_rows):
+                new_scan_rows = list(base_scan) + delta_scan
+            else:
+                new_scan_rows = [
+                    (
+                        r[0],
+                        (r[3] is not None and r[4] is not None and (".trajectory" not in r[4])),
+                        (f"{r[5]}\x00{r[6]}" if r[5] and r[6] else (r[5] or r[6])),
+                    )
+                    for r in new_rows
+                ]
+            if isinstance(base_by_id, dict) and len(base_by_id) == len(base_rows):
+                new_by_id = dict(base_by_id)
+                new_by_id.update(delta_by_id)
+            else:
+                new_by_id = {r[0]: r for r in new_rows}
+        else:
+            new_rows, new_scan_rows, new_by_id = _prep_qa_snapshot_rows(
+                payload,
+                bound=bound,
+                check_every=_check_every,
+                context="qa_snapshot_load prep",
+            )
+            if len(new_rows) > 1 and any(
+                new_rows[i][0] > new_rows[i + 1][0] for i in range(len(new_rows) - 1)
+            ):
+                order = sorted(range(len(new_rows)), key=lambda i: new_rows[i][0])
+                new_rows = [new_rows[i] for i in order]
+                new_scan_rows = [new_scan_rows[i] for i in order]
+
+        _acquire_snapshot_lock(lock, bound, context="qa_snapshot_load lock")
+        try:
+            _ensure_snapshot_slot_state(cache)
+            current_epoch = int(cache.get("invalidation_epoch", 0))
+            current_write_seq = int(cache.get("write_seq", 0))
+            if handle is not None:
+                if handle.fetch_epoch < current_epoch:
+                    if cache.get("in_flight") is handle:
+                        cache["in_flight"] = None
+                    return None
+                if handle.fetch_seq < current_write_seq:
+                    if cache.get("in_flight") is handle:
+                        cache["in_flight"] = None
+                    if (
+                        cache.get("rows") is not None
+                        and cache.get("scope_key") == scope_key
+                    ):
+                        return cache
+                    return None
+            if (
+                cache.get("version") == version
+                and cache.get("scope_key") == scope_key
+                and cache.get("rows") is not None
+            ):
+                if handle is not None and cache.get("in_flight") is handle:
+                    cache["in_flight"] = None
+                return cache
+            cache["rows"] = new_rows
+            cache["scan_rows"] = new_scan_rows
+            cache["by_id"] = new_by_id
+            if is_delta:
+                if not isinstance(cache.get("term_cache"), dict):
+                    cache["term_cache"] = {}
+            else:
+                cache["term_cache"] = {}
+            if cache.get("term_cache_lock") is None:
+                cache["term_cache_lock"] = threading.Lock()
+            cache["ids_sorted"] = True
+            cache["scope_key"] = scope_key
+            cache["version"] = version
+            if handle is not None:
+                cache["write_seq"] = handle.fetch_seq
+                if cache.get("in_flight") is handle:
+                    cache["in_flight"] = None
+            return cache
+        finally:
+            lock.release()
     finally:
-        lock.release()
+        _release_snapshot_handle(cache, handle)
+
+
+def _qa_snapshot_load(
+    pg,
+    pool,
+    cursor,
+    version,
+    config,
+    *,
+    deadline=None,
+    read_context: ReadContext | None = None,
+) -> dict | None:
+    """Build a pool-owner-scoped, versioned QA snapshot.
+
+    Returns a cache dict with rows pre-lowercased once per row. Returns
+    None on any failure (DB error, empty pool, custom store without
+    writable attrs) so the caller can transparently fall back to the
+    combined/parallel SQL path. Version mismatch invalidates the cache
+    and triggers a fresh load with single-flight and monotonic commits.
+
+    ``deadline`` (2026-09-04 P1.3.1 deadline-closure): optional
+    ``PrefetchDeadline`` (or absolute monotonic float) that bounds the
+    lock wait and per-row prep loop.  The function checks the bound before
+    waiting on the scope lock and every ``_QA_SNAPSHOT_PREP_CHECK_EVERY``
+    rows, raising ``PrefetchDeadlineExceeded`` if the budget is exhausted,
+    so a long wait or prep does not silently overrun the 6.5/8s SLO.
+    ``PrefetchDeadlineExceeded`` is propagated unchanged — never swallowed
+    into ``None``.
+    """
+    raw_fetch = _qa_snapshot_fetch_raw(
+        pool,
+        cursor,
+        version,
+        deadline=deadline,
+        read_context=read_context,
+    )
+    try:
+        return _qa_snapshot_build_from_raw(
+            version,
+            raw_fetch,
+            deadline=deadline,
+            read_context=read_context,
+        )
+    finally:
+        _release_snapshot_in_flight(raw_fetch)
 
 
 _DEFAULT_QA_SNAPSHOT_LOAD = _qa_snapshot_load
@@ -1406,9 +1428,9 @@ def warm_qa_snapshot(
     bound = coerce_deadline(deadline)
     if bound is not None:
         bound.check(context="warm_qa_snapshot")
+    raw_fetch = None
     try:
         version = None
-        raw_fetch = None
         use_split = _qa_snapshot_load is _DEFAULT_QA_SNAPSHOT_LOAD
         with _lease_pg_connection(pg, deadline=bound) as conn:
             if not conn:
@@ -1455,6 +1477,8 @@ def warm_qa_snapshot(
     except Exception as exc:
         logger.debug("warm_qa_snapshot skipped (%s)", _safe_err(exc)[:120])
         return False
+    finally:
+        _release_snapshot_in_flight(raw_fetch)
 
 
 def warm_topic_snapshot(pg, config, *, deadline=None) -> bool:
@@ -1469,9 +1493,9 @@ def warm_topic_snapshot(pg, config, *, deadline=None) -> bool:
     bound = coerce_deadline(deadline)
     if bound is not None:
         bound.check(context="warm_topic_snapshot")
+    raw_fetch = None
     try:
         version = None
-        raw_fetch = None
         use_split = _topic_snapshot_load is _DEFAULT_TOPIC_SNAPSHOT_LOAD
         with _lease_pg_connection(pg, deadline=bound) as conn:
             if not conn:
@@ -1490,17 +1514,21 @@ def warm_topic_snapshot(pg, config, *, deadline=None) -> bool:
                     str(row[2] or "epoch"),
                 )
                 if use_split:
-                    raw_fetch = _topic_snapshot_fetch_raw(pool, cur, version)
+                    raw_fetch = _topic_snapshot_fetch_raw(
+                        pool, cur, version, deadline=bound
+                    )
                 else:
                     snap = _topic_snapshot_load(pg, pool, cur, version, config)
                     return bool(snap is not None and snap.get("rows") is not None)
-        snap = _topic_snapshot_build_from_raw(version, raw_fetch)
+        snap = _topic_snapshot_build_from_raw(version, raw_fetch, deadline=bound)
         return bool(snap is not None and snap.get("rows") is not None)
     except PrefetchDeadlineExceeded:
         raise
     except Exception as exc:
         logger.debug("warm_topic_snapshot skipped (%s)", _safe_err(exc)[:120])
         return False
+    finally:
+        _release_snapshot_in_flight(raw_fetch)
 
 
 # 2026-09-04 P1.3.1 deadline-closure: low-frequency deadline probe inside
@@ -1597,6 +1625,10 @@ def _qa_snapshot_cache_for_pool(
                     "lock": threading.RLock(),
                     "term_cache": {},
                     "term_cache_lock": threading.Lock(),
+                    "write_seq": 0,
+                    "next_seq": 0,
+                    "invalidation_epoch": 0,
+                    "in_flight": None,
                 }
                 lru[norm_scope_key] = cache
                 while len(lru) > cap:
@@ -1609,11 +1641,10 @@ def _qa_snapshot_cache_for_pool(
             # attribute for compatibility with callers/tests inspecting it.
             setattr(owner, "_prefetch_qa_snapshot_cache", cache)
 
-        if not preserve_on_mismatch and (
-            cache.get("version") != version or cache.get("scope_key") != norm_scope_key
-        ):
+        if not preserve_on_mismatch:
             slot_lock = cache["lock"]
             with slot_lock:
+                _ensure_snapshot_slot_state(cache)
                 if cache.get("version") != version or cache.get("scope_key") != norm_scope_key:
                     # Invalidate. Do not pre-write rows; the load function fills atomically.
                     cache["version"] = version
@@ -2184,7 +2215,10 @@ def _qa_snapshot_lookup(
 # on active topics, guarded by a per-pool lock, and falling back to None on
 # any failure so the existing combined/parallel SQL path runs unchanged.
 
-def _topic_snapshot_cache_for_pool(pool, version):
+_TOPIC_SNAPSHOT_INIT_LOCK = threading.Lock()
+
+
+def _topic_snapshot_cache_for_pool(pool, version, *, preserve_on_mismatch: bool = False):
     """Return a pool-owner-scoped, versioned topic-snapshot cache slot.
 
     Mirrors :func:`_qa_snapshot_cache_for_pool`: stores on the underlying
@@ -2203,79 +2237,153 @@ def _topic_snapshot_cache_for_pool(pool, version):
         return None
     try:
         cache = getattr(owner, "_prefetch_topic_snapshot_cache", None)
-        if not isinstance(cache, dict):
-            cache = {"version": None, "rows": None, "lock": threading.RLock()}
-            setattr(owner, "_prefetch_topic_snapshot_cache", cache)
-        if cache.get("lock") is None:
-            cache["lock"] = threading.RLock()
-        if cache.get("version") != version:
-            # Invalidate. Do not pre-write rows; the load function fills atomically.
-            cache["version"] = version
-            cache["rows"] = None
+        if not isinstance(cache, dict) or cache.get("lock") is None:
+            with _TOPIC_SNAPSHOT_INIT_LOCK:
+                cache = getattr(owner, "_prefetch_topic_snapshot_cache", None)
+                if not isinstance(cache, dict):
+                    cache = {
+                        "version": None,
+                        "rows": None,
+                        "lock": threading.RLock(),
+                        "write_seq": 0,
+                        "next_seq": 0,
+                        "invalidation_epoch": 0,
+                        "in_flight": None,
+                    }
+                    setattr(owner, "_prefetch_topic_snapshot_cache", cache)
+                if cache.get("lock") is None:
+                    cache["lock"] = threading.RLock()
+        if not preserve_on_mismatch:
+            slot_lock = cache["lock"]
+            with slot_lock:
+                _ensure_snapshot_slot_state(cache)
+                if cache.get("version") != version:
+                    # Invalidate. Do not pre-write rows; the load function fills atomically.
+                    cache["version"] = version
+                    cache["rows"] = None
         return cache
     except Exception:
         return None
 
 
-def _topic_snapshot_fetch_raw(pool, cursor, version):
+def _topic_snapshot_fetch_raw(pool, cursor, version, *, deadline=None):
     """Fetch only missing/stale active-topic rows while holding a DB cursor.
 
-    Returns ``("hit", cache, None)`` without issuing SQL when the versioned
-    snapshot is already warm; otherwise fetches raw active topic rows and
-    returns them for connection-free Python lowercasing.
+    Returns ``("hit", cache, None, None)`` without issuing SQL when the versioned
+    snapshot is already warm, or ``("wait", cache, None, in_flight)`` without
+    issuing SQL when another leader is already refreshing the slot so Lease 1
+    releases its ``PgPool`` connection immediately. Otherwise claims leadership,
+    fetches raw active topic rows, and returns them for connection-free Python
+    lowercasing.
     """
-    cache = _topic_snapshot_cache_for_pool(pool, version)
+    cache = _topic_snapshot_cache_for_pool(pool, version, preserve_on_mismatch=True)
     if cache is None:
         return None
-    if cache.get("version") == version and cache.get("rows") is not None:
-        return ("hit", cache, None)
+    bound = coerce_deadline(deadline)
+    lock = cache.get("lock")
+    if lock is None:
+        lock = threading.RLock()
+        cache["lock"] = lock
+
+    _acquire_snapshot_lock(lock, bound, context="topic_snapshot_load lock")
     try:
-        cur = cursor
-        cur.execute(
-            "SELECT topic_id, title, summary, body, keywords FROM topics "
-            "WHERE status='active'"
+        _ensure_snapshot_slot_state(cache)
+        if cache.get("version") == version and cache.get("rows") is not None:
+            return ("hit", cache, None, None)
+        in_flight = cache.get("in_flight")
+        if in_flight is not None:
+            return ("wait", cache, None, in_flight)
+        fetch_seq = int(cache.get("next_seq", 0)) + 1
+        cache["next_seq"] = fetch_seq
+        fetch_epoch = int(cache.get("invalidation_epoch", 0))
+        handle = _SnapshotInFlight(
+            version=version,
+            fetch_seq=fetch_seq,
+            fetch_epoch=fetch_epoch,
         )
-        raw_rows = list(cur.fetchall())
-        from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+        cache["in_flight"] = handle
+    finally:
+        lock.release()
 
-        if raw_rows and _has_pg_claims_tables(cur):
-            pending_candidate_repair = legacy_candidate_topic_ids(cur)
-            raw_rows = [r for r in raw_rows if str(r[0]) not in pending_candidate_repair]
-    except PrefetchDeadlineExceeded:
-        raise
-    except Exception as e:
-        logger.debug(
-            "topic_snapshot: load failed (%s); falling back",
-            _safe_err(e)[:120],
-        )
+    try:
         try:
-            conn = getattr(cursor, "connection", None)
-            if conn is not None:
-                conn.rollback()
-        except Exception:
-            pass
-        return ("error", cache, None)
-    return ("full", cache, raw_rows)
+            if bound is not None:
+                bound.check(context="topic_snapshot_load SELECT")
+            cur = cursor
+            cur.execute(
+                "SELECT topic_id, title, summary, body, keywords FROM topics "
+                "WHERE status='active'"
+            )
+            raw_rows = list(cur.fetchall())
+            from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+
+            if raw_rows and _has_pg_claims_tables(cur):
+                pending_candidate_repair = legacy_candidate_topic_ids(cur)
+                raw_rows = [r for r in raw_rows if str(r[0]) not in pending_candidate_repair]
+        except PrefetchDeadlineExceeded:
+            raise
+        except Exception as e:
+            logger.debug(
+                "topic_snapshot: load failed (%s); falling back",
+                _safe_err(e)[:120],
+            )
+            try:
+                conn = getattr(cursor, "connection", None)
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            return ("error", cache, None, handle)
+        return ("full", cache, raw_rows, handle)
+    except BaseException:
+        _release_snapshot_handle(cache, handle)
+        raise
 
 
-def _topic_snapshot_build_from_raw(version, fetch_result):
+def _topic_snapshot_build_from_raw(version, fetch_result, *, deadline=None):
     """Populate the topic snapshot cache from prefetched raw rows without holding a DB lease."""
     if fetch_result is None:
         return None
-    mode, cache, payload = fetch_result
+    mode, cache, payload, handle = _unpack_snapshot_fetch_result(fetch_result)
     if mode == "hit":
         return cache
-    lock = cache.get("lock") or threading.RLock()
-    cache["lock"] = lock
-    with lock:
-        if cache.get("version") == version and cache.get("rows") is not None:
-            return cache
-        if mode == "error":
-            cache["version"] = version
-            cache["rows"] = None
+    bound = coerce_deadline(deadline)
+    lock = cache.get("lock")
+    if lock is None:
+        lock = threading.RLock()
+        cache["lock"] = lock
+
+    if mode == "wait":
+        _wait_for_snapshot_in_flight(handle, bound=bound, context="topic_snapshot_load wait")
+        _acquire_snapshot_lock(lock, bound, context="topic_snapshot_load lock")
+        try:
+            if cache.get("version") == version and cache.get("rows") is not None:
+                return cache
             return None
+        finally:
+            lock.release()
+
+    try:
+        if mode == "error":
+            _acquire_snapshot_lock(lock, bound, context="topic_snapshot_load lock")
+            try:
+                _ensure_snapshot_slot_state(cache)
+                if handle is None or (
+                    handle.fetch_epoch == int(cache.get("invalidation_epoch", 0))
+                    and handle.fetch_seq >= int(cache.get("write_seq", 0))
+                ):
+                    cache["version"] = version
+                    cache["rows"] = None
+                if handle is not None and cache.get("in_flight") is handle:
+                    cache["in_flight"] = None
+                return None
+            finally:
+                lock.release()
+
         prepped = []
-        for row in payload:
+        for _i, row in enumerate(payload):
+            if bound is not None and (_i % _QA_SNAPSHOT_PREP_CHECK_EVERY == 0):
+                bound.check(context="topic_snapshot_load prep")
             tid = row[0]
             title = row[1] if row[1] is not None else ""
             summary = row[2] if row[2] is not None else ""
@@ -2297,12 +2405,41 @@ def _topic_snapshot_build_from_raw(version, fetch_result):
                 body.lower(),
                 [k.lower() for k in kw_list],
             ))
-        cache["rows"] = prepped
-        cache["version"] = version
-        return cache
+
+        _acquire_snapshot_lock(lock, bound, context="topic_snapshot_load lock")
+        try:
+            _ensure_snapshot_slot_state(cache)
+            current_epoch = int(cache.get("invalidation_epoch", 0))
+            current_write_seq = int(cache.get("write_seq", 0))
+            if handle is not None:
+                if handle.fetch_epoch < current_epoch:
+                    if cache.get("in_flight") is handle:
+                        cache["in_flight"] = None
+                    return None
+                if handle.fetch_seq < current_write_seq:
+                    if cache.get("in_flight") is handle:
+                        cache["in_flight"] = None
+                    if cache.get("rows") is not None:
+                        return cache
+                    return None
+            if cache.get("version") == version and cache.get("rows") is not None:
+                if handle is not None and cache.get("in_flight") is handle:
+                    cache["in_flight"] = None
+                return cache
+            cache["rows"] = prepped
+            cache["version"] = version
+            if handle is not None:
+                cache["write_seq"] = handle.fetch_seq
+                if cache.get("in_flight") is handle:
+                    cache["in_flight"] = None
+            return cache
+        finally:
+            lock.release()
+    finally:
+        _release_snapshot_handle(cache, handle)
 
 
-def _topic_snapshot_load(pg, pool, cursor, version, config=None):
+def _topic_snapshot_load(pg, pool, cursor, version, config=None, *, deadline=None):
     """Build a pool-owner-scoped, versioned active-topics snapshot.
 
     The snapshot reads ``topic_id, title, summary, body, keywords`` for
@@ -2314,8 +2451,11 @@ def _topic_snapshot_load(pg, pool, cursor, version, config=None):
     caller observes either a fully-populated cache or ``None`` (which
     triggers the existing SQL fallback).
     """
-    raw_fetch = _topic_snapshot_fetch_raw(pool, cursor, version)
-    return _topic_snapshot_build_from_raw(version, raw_fetch)
+    raw_fetch = _topic_snapshot_fetch_raw(pool, cursor, version, deadline=deadline)
+    try:
+        return _topic_snapshot_build_from_raw(version, raw_fetch, deadline=deadline)
+    finally:
+        _release_snapshot_in_flight(raw_fetch)
 
 
 _DEFAULT_TOPIC_SNAPSHOT_LOAD = _topic_snapshot_load
@@ -3500,6 +3640,42 @@ def _has_qa_embedding_chunks_table(cur: Any) -> bool:
     return present
 
 
+def _call_topic_match(
+    topic_recaller: Any,
+    query: str,
+    *,
+    threshold: float,
+    top_k: int,
+    query_embedding: Any,
+    deadline: Optional[PrefetchDeadline],
+    suppress_invalidated: bool,
+    exclude_ids: Any,
+) -> list:
+    """Invoke ``topic_recaller.match`` while preserving compatibility with test fakes."""
+    match_fn = topic_recaller.match
+    all_kwargs: dict[str, Any] = {
+        "threshold": threshold,
+        "top_k": top_k,
+        "query_embedding": query_embedding,
+        "deadline": deadline,
+        "suppress_invalidated": suppress_invalidated,
+        "exclude_ids": exclude_ids,
+    }
+    try:
+        sig = inspect.signature(match_fn)
+        params = sig.parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if has_var_kw:
+            call_kwargs = all_kwargs
+        else:
+            call_kwargs = {k: v for k, v in all_kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        call_kwargs = all_kwargs
+    return match_fn(query, **call_kwargs)
+
+
 def recall_pool(
     query,
     card_index=None,
@@ -3782,6 +3958,17 @@ def _recall_pool_impl(
     topic_ids = set()
     yin_ids = set()
     notes_ids = set()
+    _m03_topic_sup = None
+    _m03_topic_sup_loaded = False
+
+    def _get_topic_suppression():
+        nonlocal _m03_topic_sup, _m03_topic_sup_loaded
+        if not _m03_topic_sup_loaded:
+            _m03_topic_sup = _m03_read_suppression(pg, _M03_KIND_TOPIC)
+            _m03_topic_sup_loaded = True
+        return _m03_topic_sup
+
+    _shared_topic_matches: Optional[list] = None
     _total_qa = 0  # 2026-08-12 A-1: keyword 分支填充, 保送阈值归一化用 (未执行时保送走绝对下限 3)
     # 2026-08-17: include_keyword=False 时下面 keyword 分支不会执行, 但 line 664 `if _rare_bonus:`
     # 和 line 678 `if _qa_boost_sig:` 仍引用这两个名字 — 在函数级先初始化为 {} 避免 UnboundLocalError,
@@ -4142,204 +4329,212 @@ def _recall_pool_impl(
                     # Lease 1: fetch version metadata, missing snapshot rows,
                     # and assistant delivery candidates (plus SQL fallback
                     # directly when snapshot is ineligible).
-                    with _lease_pg_connection(pg) as _pg_conn:
-                        if _pg_conn:
-                            _got_pg_conn = True
-                            with _pg_conn.cursor() as _pg_cur:
-                                _cursor_is_real_pg = _is_real_pg_cursor(_pg_cur)
-                                try:
-                                    _qa_ver_where, _qa_ver_params = _qa_scope_where_clause(_pg_cur, read_context)
-                                    _qa_ver_sql = f"SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs{_qa_ver_where}"
-                                    if _qa_ver_params:
-                                        _pg_cur.execute(_qa_ver_sql, _qa_ver_params)
-                                    else:
-                                        _pg_cur.execute(_qa_ver_sql)
-                                    _total_row = _pg_cur.fetchone() or (0,)
-                                    _total_qa = int(_total_row[0] or 0)
-                                    if len(_total_row) > 1:
-                                        _total_qa_version = (_total_qa, int(_total_row[1] or 0))
-                                    _total_qa_ok = True
-                                except PrefetchDeadlineExceeded:
-                                    raise
-                                except Exception:
-                                    _term_freq_ok = False
-                                    logger.debug("词频统计失败, 稀有加权禁用: %s", _safe_err(Exception)[:80])
-                                if has_table_scope_columns(_pg_cur, "qa_pairs"):
-                                    _unscoped_qa_clause, _unscoped_qa_params = qa_scope_sql_filter(None)
-                                _qa_cache = (
-                                    _qa_keyword_cache_for_pool(
-                                        _pg_pool,
-                                        _total_qa_version,
-                                        _qa_cache_params,
-                                    )
-                                    if _use_combined_qa and _total_qa_ok
-                                    else None
-                                )
-                                if (
-                                    _snapshot_eligible
-                                    and _total_qa_ok
-                                    and _qa_snapshot_load is _DEFAULT_QA_SNAPSHOT_LOAD
-                                ):
+                    try:
+                        with _lease_pg_connection(pg) as _pg_conn:
+                            if _pg_conn:
+                                _got_pg_conn = True
+                                with _pg_conn.cursor() as _pg_cur:
+                                    _cursor_is_real_pg = _is_real_pg_cursor(_pg_cur)
                                     try:
-                                        _qa_snapshot_raw = _qa_snapshot_fetch_raw(
+                                        _qa_ver_where, _qa_ver_params = _qa_scope_where_clause(_pg_cur, read_context)
+                                        _qa_ver_sql = f"SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs{_qa_ver_where}"
+                                        if _qa_ver_params:
+                                            _pg_cur.execute(_qa_ver_sql, _qa_ver_params)
+                                        else:
+                                            _pg_cur.execute(_qa_ver_sql)
+                                        _total_row = _pg_cur.fetchone() or (0,)
+                                        _total_qa = int(_total_row[0] or 0)
+                                        if len(_total_row) > 1:
+                                            _total_qa_version = (_total_qa, int(_total_row[1] or 0))
+                                        _total_qa_ok = True
+                                    except PrefetchDeadlineExceeded:
+                                        raise
+                                    except Exception:
+                                        _term_freq_ok = False
+                                        logger.debug("词频统计失败, 稀有加权禁用: %s", _safe_err(Exception)[:80])
+                                    if has_table_scope_columns(_pg_cur, "qa_pairs"):
+                                        _unscoped_qa_clause, _unscoped_qa_params = qa_scope_sql_filter(None)
+                                    _qa_cache = (
+                                        _qa_keyword_cache_for_pool(
                                             _pg_pool,
-                                            _pg_cur,
                                             _total_qa_version,
-                                            deadline=deadline,
-                                            read_context=read_context,
+                                            _qa_cache_params,
                                         )
-                                    except PrefetchDeadlineExceeded:
-                                        raise
-                                    except Exception:
-                                        _qa_snapshot_raw = None
-                                        try:
-                                            _pg_conn.rollback()
-                                        except Exception:
-                                            pass
-                                if (
-                                    include_topic
-                                    and _snapshot_eligible
-                                    and _use_combined_qa
-                                    and _cursor_is_real_pg
-                                ):
-                                    try:
-                                        _pg_cur.execute(
-                                            "SELECT COUNT(*), "
-                                            "       COALESCE(MAX(topic_id), ''), "
-                                            "       COALESCE(MAX(updated_at), 'epoch') "
-                                            "FROM topics WHERE status='active'"
-                                        )
-                                        _tv_row = _pg_cur.fetchone() or (0, "", "epoch")
-                                        _topic_version = (
-                                            int(_tv_row[0] or 0),
-                                            str(_tv_row[1] or ""),
-                                            str(_tv_row[2] or "epoch"),
-                                        )
-                                    except PrefetchDeadlineExceeded:
-                                        raise
-                                    except Exception:
-                                        _topic_version = None
-                                        try:
-                                            _pg_conn.rollback()
-                                        except Exception:
-                                            pass
+                                        if _use_combined_qa and _total_qa_ok
+                                        else None
+                                    )
                                     if (
-                                        _topic_version is not None
-                                        and _topic_snapshot_load is _DEFAULT_TOPIC_SNAPSHOT_LOAD
+                                        _snapshot_eligible
+                                        and _total_qa_ok
+                                        and _qa_snapshot_load is _DEFAULT_QA_SNAPSHOT_LOAD
                                     ):
                                         try:
-                                            _topic_snapshot_raw = _topic_snapshot_fetch_raw(
+                                            _qa_snapshot_raw = _qa_snapshot_fetch_raw(
                                                 _pg_pool,
                                                 _pg_cur,
-                                                _topic_version,
+                                                _total_qa_version,
+                                                deadline=deadline,
+                                                read_context=read_context,
                                             )
                                         except PrefetchDeadlineExceeded:
                                             raise
                                         except Exception:
-                                            _topic_snapshot_raw = None
+                                            _qa_snapshot_raw = None
                                             try:
                                                 _pg_conn.rollback()
                                             except Exception:
                                                 pass
-                                # P0-C2: assistant deliveries join the existing
-                                # lexical QA retrieval path, but only their real
-                                # assistant content is searched (never a fake Q).
+                                    if (
+                                        include_topic
+                                        and _snapshot_eligible
+                                        and _use_combined_qa
+                                        and _cursor_is_real_pg
+                                    ):
+                                        try:
+                                            _pg_cur.execute(
+                                                "SELECT COUNT(*), "
+                                                "       COALESCE(MAX(topic_id), ''), "
+                                                "       COALESCE(MAX(updated_at), 'epoch') "
+                                                "FROM topics WHERE status='active'"
+                                            )
+                                            _tv_row = _pg_cur.fetchone() or (0, "", "epoch")
+                                            _topic_version = (
+                                                int(_tv_row[0] or 0),
+                                                str(_tv_row[1] or ""),
+                                                str(_tv_row[2] or "epoch"),
+                                            )
+                                        except PrefetchDeadlineExceeded:
+                                            raise
+                                        except Exception:
+                                            _topic_version = None
+                                            try:
+                                                _pg_conn.rollback()
+                                            except Exception:
+                                                pass
+                                        if (
+                                            _topic_version is not None
+                                            and _topic_snapshot_load is _DEFAULT_TOPIC_SNAPSHOT_LOAD
+                                        ):
+                                            try:
+                                                _topic_snapshot_raw = _topic_snapshot_fetch_raw(
+                                                    _pg_pool,
+                                                    _pg_cur,
+                                                    _topic_version,
+                                                    deadline=deadline,
+                                                )
+                                            except PrefetchDeadlineExceeded:
+                                                raise
+                                            except Exception:
+                                                _topic_snapshot_raw = None
+                                                try:
+                                                    _pg_conn.rollback()
+                                                except Exception:
+                                                    pass
+                                    # P0-C2: assistant deliveries join the existing
+                                    # lexical QA retrieval path, but only their real
+                                    # assistant content is searched (never a fake Q).
+                                    try:
+                                        from .assistant_delivery import keyword_delivery_candidates
+                                        _delivery_hits_raw = keyword_delivery_candidates(
+                                            _pg_cur, _terms,
+                                            limit=max(rerank_top_n or 0, limit * 8),
+                                        )
+                                    except PrefetchDeadlineExceeded:
+                                        raise
+                                    except Exception as _delivery_lookup_error:
+                                        try:
+                                            _pg_conn.rollback()
+                                        except Exception:
+                                            pass
+                                        logger.debug(
+                                            "assistant-delivery keyword lookup failed: %s",
+                                            _safe_err(_delivery_lookup_error)[:100],
+                                        )
+                                    # When snapshot is ineligible, run the SQL fallback
+                                    # queries inside this same short-lived lease and
+                                    # release immediately before Python dedup/scoring.
+                                    if not _snapshot_eligible:
+                                        _run_keyword_sql_fallback(
+                                            _pg_conn,
+                                            _pg_cur,
+                                            need_qa=True,
+                                            need_topic=include_topic,
+                                        )
+
+                        # Lease 1 is now released — perform snapshot lowercasing and
+                        # Python substring matching without holding a DB connection.
+                        if _got_pg_conn:
+                            if _snapshot_eligible and _total_qa_ok:
                                 try:
-                                    from .assistant_delivery import keyword_delivery_candidates
-                                    _delivery_hits_raw = keyword_delivery_candidates(
-                                        _pg_cur, _terms,
-                                        limit=max(rerank_top_n or 0, limit * 8),
-                                    )
+                                    if _qa_snapshot_load is _DEFAULT_QA_SNAPSHOT_LOAD:
+                                        _snapshot = _qa_snapshot_build_from_raw(
+                                            _total_qa_version,
+                                            _qa_snapshot_raw,
+                                            deadline=deadline,
+                                            read_context=read_context,
+                                        )
+                                    else:
+                                        _snapshot = _qa_snapshot_load(
+                                            pg, _pg_pool, None,
+                                            _total_qa_version, config,
+                                            deadline=deadline,
+                                            read_context=read_context,
+                                        )
+                                    if _snapshot is not None:
+                                        _term_freq, _combined_qa_rows = _qa_snapshot_lookup(
+                                            _snapshot, _terms,
+                                            rare_limit=_qa_rare_limit,
+                                            per_term_limit=_qa_per_term_limit,
+                                            freq_limit=_qa_freq_limit,
+                                            tail_quota=_qa_tail_quota,
+                                            matched_terms_out=_qa_matched_terms_by_id,
+                                            deadline=deadline,
+                                        )
+                                        _term_freq_ok = True
                                 except PrefetchDeadlineExceeded:
                                     raise
-                                except Exception as _delivery_lookup_error:
-                                    try:
-                                        _pg_conn.rollback()
-                                    except Exception:
-                                        pass
-                                    logger.debug(
-                                        "assistant-delivery keyword lookup failed: %s",
-                                        _safe_err(_delivery_lookup_error)[:100],
-                                    )
-                                # When snapshot is ineligible, run the SQL fallback
-                                # queries inside this same short-lived lease and
-                                # release immediately before Python dedup/scoring.
-                                if not _snapshot_eligible:
-                                    _run_keyword_sql_fallback(
-                                        _pg_conn,
-                                        _pg_cur,
-                                        need_qa=True,
-                                        need_topic=include_topic,
-                                    )
+                                except Exception:
+                                    pass
 
-                    # Lease 1 is now released — perform snapshot lowercasing and
-                    # Python substring matching without holding a DB connection.
-                    if _got_pg_conn:
-                        if _snapshot_eligible and _total_qa_ok:
-                            try:
-                                if _qa_snapshot_load is _DEFAULT_QA_SNAPSHOT_LOAD:
-                                    _snapshot = _qa_snapshot_build_from_raw(
-                                        _total_qa_version,
-                                        _qa_snapshot_raw,
-                                        deadline=deadline,
-                                        read_context=read_context,
-                                    )
-                                else:
-                                    _snapshot = _qa_snapshot_load(
-                                        pg, _pg_pool, None,
-                                        _total_qa_version, config,
-                                        deadline=deadline,
-                                        read_context=read_context,
-                                    )
-                                if _snapshot is not None:
-                                    _term_freq, _combined_qa_rows = _qa_snapshot_lookup(
-                                        _snapshot, _terms,
-                                        rare_limit=_qa_rare_limit,
-                                        per_term_limit=_qa_per_term_limit,
-                                        freq_limit=_qa_freq_limit,
-                                        tail_quota=_qa_tail_quota,
-                                        matched_terms_out=_qa_matched_terms_by_id,
-                                        deadline=deadline,
-                                    )
-                                    _term_freq_ok = True
-                            except PrefetchDeadlineExceeded:
-                                raise
-                            except Exception:
-                                pass
-
-                        if (
-                            include_topic
-                            and _snapshot_eligible
-                            and _use_combined_qa
-                            and _topic_version is not None
-                        ):
-                            try:
-                                if _topic_snapshot_load is _DEFAULT_TOPIC_SNAPSHOT_LOAD:
-                                    _topic_snapshot_cache = _topic_snapshot_build_from_raw(
-                                        _topic_version,
-                                        _topic_snapshot_raw,
-                                    )
-                                else:
-                                    _topic_snapshot_cache = _topic_snapshot_load(
-                                        pg, _pg_pool, None,
-                                        _topic_version, config,
-                                    )
-                            except PrefetchDeadlineExceeded:
-                                raise
-                            except Exception:
-                                _topic_snapshot_cache = None
-                            if _topic_snapshot_cache is not None:
+                            if (
+                                include_topic
+                                and _snapshot_eligible
+                                and _use_combined_qa
+                                and _topic_version is not None
+                            ):
                                 try:
-                                    (
-                                        _topic_snapshot_main,
-                                        _topic_snapshot_rare,
-                                    ) = _topic_snapshot_lookup(
-                                        _topic_snapshot_cache,
-                                        _terms,
-                                        limit=max(rerank_top_n or 0, limit * 3),
-                                    )
+                                    if _topic_snapshot_load is _DEFAULT_TOPIC_SNAPSHOT_LOAD:
+                                        _topic_snapshot_cache = _topic_snapshot_build_from_raw(
+                                            _topic_version,
+                                            _topic_snapshot_raw,
+                                            deadline=deadline,
+                                        )
+                                    else:
+                                        _topic_snapshot_cache = _topic_snapshot_load(
+                                            pg, _pg_pool, None,
+                                            _topic_version, config,
+                                        )
+                                except PrefetchDeadlineExceeded:
+                                    raise
                                 except Exception:
                                     _topic_snapshot_cache = None
+                                if _topic_snapshot_cache is not None:
+                                    try:
+                                        (
+                                            _topic_snapshot_main,
+                                            _topic_snapshot_rare,
+                                        ) = _topic_snapshot_lookup(
+                                            _topic_snapshot_cache,
+                                            _terms,
+                                            limit=max(rerank_top_n or 0, limit * 3),
+                                        )
+                                    except Exception:
+                                        _topic_snapshot_cache = None
+                    finally:
+                        _release_snapshot_in_flight(_qa_snapshot_raw)
+                        _release_snapshot_in_flight(_topic_snapshot_raw)
+
+                    if _got_pg_conn:
 
                         # Lease 2 (short-lived): only if snapshot was eligible
                         # but QA or topic snapshot lookup failed/returned None.
@@ -4698,6 +4893,9 @@ def _recall_pool_impl(
     _bg_vec_future = None
     _bg_vec_reservation = None
     _bg_vec_result = None
+    _bg_vec_cancel = threading.Event()
+    _bg_vec_release_cb = None
+    _bg_vec_release_bound = False
     try:
         if (
             not scoped
@@ -4724,7 +4922,21 @@ def _recall_pool_impl(
                     else _bg_owner.try_reserve_workers(desired=2, minimum=2)
                 )
                 if _bg_vec_reservation.granted >= 2:
-                    def _run_bg_vector_and_yin_notes() -> dict[str, Any]:
+                    _bg_res_token = _bg_vec_reservation.token
+                    _bg_release_lock = threading.Lock()
+                    _bg_released = False
+
+                    def _release_bg_vec_reservation(_fut: Any = None) -> None:
+                        nonlocal _bg_released
+                        with _bg_release_lock:
+                            if _bg_released:
+                                return
+                            _bg_released = True
+                        _bg_res_token.close()
+
+                    _bg_vec_release_cb = _release_bg_vec_reservation
+
+                    def _run_bg_vector_and_yin_notes(cancel_event: threading.Event) -> dict[str, Any]:
                         out: dict[str, Any] = {
                             "msg_hits": [],
                             "eff_hits": [],
@@ -4738,6 +4950,8 @@ def _recall_pool_impl(
                         }
                         _vec_lim = max(rerank_top_n or 0, limit * 3)
                         if include_message_vector:
+                            if cancel_event.is_set():
+                                return out
                             if deadline is not None:
                                 deadline.check(context="message vector path")
                             try:
@@ -4748,6 +4962,8 @@ def _recall_pool_impl(
                                 out["errors"].append(("vector", _me))
                                 out["msg_warn"] = _safe_err(_me)[:200]
                         if include_effective:
+                            if cancel_event.is_set():
+                                return out
                             if deadline is not None:
                                 deadline.check(context="effective path")
                             try:
@@ -4757,6 +4973,8 @@ def _recall_pool_impl(
                             except Exception as _ee:
                                 out["errors"].append(("vector", _ee))
                         if include_yin or include_notes:
+                            if cancel_event.is_set():
+                                return out
                             _t_bg_yn0 = time.perf_counter()
                             try:
                                 if deadline is not None:
@@ -4764,6 +4982,10 @@ def _recall_pool_impl(
                                 with _lease_pg_connection(pg) as _yn_conn:
                                     if _yn_conn:
                                         if include_yin:
+                                            if cancel_event.is_set():
+                                                return out
+                                            if deadline is not None:
+                                                deadline.check(context="yin path")
                                             try:
                                                 from .yin_pool import search_yin
                                                 out["yin_hits"] = list(
@@ -4778,6 +5000,8 @@ def _recall_pool_impl(
                                                     pass
                                                 out["errors"].append(("vector", _ye))
                                         if include_notes:
+                                            if cancel_event.is_set():
+                                                return out
                                             if deadline is not None:
                                                 deadline.check(context="observation notes path")
                                             try:
@@ -4825,8 +5049,11 @@ def _recall_pool_impl(
 
                     _bg_vec_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v3-vec")
                     _bg_vec_future = _bg_vec_executor.submit(
-                        contextvars.copy_context().run, _run_bg_vector_and_yin_notes
+                        contextvars.copy_context().run, _run_bg_vector_and_yin_notes, _bg_vec_cancel
                     )
+                    if hasattr(_bg_vec_future, "add_done_callback"):
+                        _bg_vec_future.add_done_callback(_release_bg_vec_reservation)
+                        _bg_vec_release_bound = True
                 else:
                     _bg_vec_reservation.token.close()
                     _bg_vec_reservation = None
@@ -4921,6 +5148,8 @@ def _recall_pool_impl(
                 # outside the ``if include_card_vector:`` branch.
                 _vec_mult = int((config.get("recall") or {}).get("vector_top_mult", 4)) if isinstance(config, dict) else 4
                 if include_topic:
+                    from .topic_recall import MATCH_THRESHOLD as _TOPIC_MATCH_THRESHOLD
+
                     _emb_cfg = _extract_embed(config) if config is not None else None
                     # Runtime cache when a real runtime-backed Core is passed; legacy
                     # core._topic_recall and core=None temporary fallback unchanged.
@@ -4928,17 +5157,26 @@ def _recall_pool_impl(
                         _tr = _resolve_topic_recall(core, _emb_cfg, pg)
                     else:
                         _tr = _resolve_topic_recall(core, _emb_cfg, pg, deadline=deadline)
+                    _card_top_k = max(rerank_top_n or 0, limit * _vec_mult)
+                    _topic_top_k = max(rerank_top_n or 0, limit * 2)
+                    _topic_sup = _get_topic_suppression()
                     # 2026-08-17: 把上游已算好的 q_emb 透传给 TopicRecall.match,
                     # 避免长 query (>1000 字符) 因 cache key 与上游 call_embedding 不同
                     # 而再次调 provider embedding (实测多耗 0.5-1.9s). q_emb 缺失时
                     # match 仍走旧路径 (内部 call_embedding(query[:1000], ...)).
-                    _tm = _tr.match(
+                    _shared_topic_matches = _call_topic_match(
+                        _tr,
                         query,
-                        threshold=0.4,
-                        top_k=max(rerank_top_n or 0, limit * _vec_mult),
+                        threshold=min(0.4, _TOPIC_MATCH_THRESHOLD),
+                        top_k=max(_card_top_k, _topic_top_k),
                         query_embedding=q_emb,
                         deadline=deadline,
+                        suppress_invalidated=False,
+                        exclude_ids=_topic_sup.ids if _topic_sup is not None else (),
                     )
+                    _tm = [
+                        (_s, _t) for _s, _t in _shared_topic_matches if float(_s) >= 0.4
+                    ][:_card_top_k]
                     for _sim, _t in _tm:
                         _tid = _t.get('id')
                         if _tid is None:
@@ -5242,8 +5480,26 @@ def _recall_pool_impl(
         # Vector message path (j/) + noise filter
         if _bg_vec_future is not None:
             try:
-                _bg_vec_result = _bg_vec_future.result()
+                if deadline is not None:
+                    _bg_vec_result = _bg_vec_future.result(timeout=max(0.0, deadline.remaining()))
+                else:
+                    _bg_vec_result = _bg_vec_future.result()
+            except FuturesTimeoutError:
+                _bg_vec_cancel.set()
+                try:
+                    _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
+                except Exception:
+                    pass
+                _bg_rem = deadline.remaining() if deadline is not None else 0.0
+                raise PrefetchDeadlineExceeded(
+                    f"prefetch internal deadline exceeded "
+                    f"(remaining={_bg_rem:.3f}s, budget={getattr(deadline, 'budget_s', None)!r}, "
+                    f"context=background vector path)",
+                    deadline=deadline,
+                    context="background vector path",
+                ) from None
             except PrefetchDeadlineExceeded:
+                _bg_vec_cancel.set()
                 try:
                     _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
                 except Exception:
@@ -5389,12 +5645,23 @@ def _recall_pool_impl(
                         pass
                     logger.debug("effective recall failed: %s", _safe_err(e)[:100])
     finally:
+        _bg_still_running = _bg_vec_future is not None and not _bg_vec_future.done()
         try:
             if _bg_vec_executor is not None:
-                _bg_vec_executor.shutdown(wait=True)
+                if _bg_still_running:
+                    _bg_vec_cancel.set()
+                    try:
+                        _bg_vec_executor.shutdown(wait=False, cancel_futures=True)
+                    except TypeError:
+                        _bg_vec_executor.shutdown(wait=False)
+                else:
+                    _bg_vec_executor.shutdown(wait=True)
         finally:
-            if _bg_vec_reservation is not None:
-                _bg_vec_reservation.token.close()
+            if _bg_vec_reservation is not None and (not _bg_vec_release_bound or not _bg_still_running):
+                if _bg_vec_release_cb is not None:
+                    _bg_vec_release_cb()
+                else:
+                    _bg_vec_reservation.token.close()
 
     # Topic recall path (5th RRF path) — 层次化主题召回, 权重最高
     if _timings is not None:
@@ -5405,23 +5672,38 @@ def _recall_pool_impl(
         if deadline is not None:
             deadline.check(context="topic path")
         try:
-            embed_cfg = _extract_embed(config) if config is not None else None
-            # Runtime cache when a real runtime-backed Core is passed; legacy
-            # core._topic_recall and core=None temporary fallback unchanged.
-            if deadline is None:
-                topic_recaller = _resolve_topic_recall(core, embed_cfg, pg)
+            from .topic_recall import MATCH_THRESHOLD as _TOPIC_MATCH_THRESHOLD
+
+            _topic_top_k = max(rerank_top_n or 0, limit * 2)
+            if _shared_topic_matches is not None:
+                topic_matches = [
+                    (_s, _t)
+                    for _s, _t in _shared_topic_matches
+                    if float(_s) >= _TOPIC_MATCH_THRESHOLD
+                ][:_topic_top_k]
             else:
-                topic_recaller = _resolve_topic_recall(core, embed_cfg, pg, deadline=deadline)
-            # 2026-08-17: 把上游已算好的 q_emb 透传给 TopicRecall.match,
-            # 避免长 query (>1000 字符) 因 cache key 与上游 call_embedding 不同
-            # 而再次调 provider embedding (实测多耗 0.5-1.9s). q_emb 缺失时
-            # match 仍走旧路径 (内部 call_embedding(query[:1000], ...)).
-            topic_matches = topic_recaller.match(
-                query,
-                top_k=max(rerank_top_n or 0, limit * 2),
-                query_embedding=q_emb,
-                deadline=deadline,
-            )
+                embed_cfg = _extract_embed(config) if config is not None else None
+                # Runtime cache when a real runtime-backed Core is passed; legacy
+                # core._topic_recall and core=None temporary fallback unchanged.
+                if deadline is None:
+                    topic_recaller = _resolve_topic_recall(core, embed_cfg, pg)
+                else:
+                    topic_recaller = _resolve_topic_recall(core, embed_cfg, pg, deadline=deadline)
+                _topic_sup = _get_topic_suppression()
+                # 2026-08-17: 把上游已算好的 q_emb 透传给 TopicRecall.match,
+                # 避免长 query (>1000 字符) 因 cache key 与上游 call_embedding 不同
+                # 而再次调 provider embedding (实测多耗 0.5-1.9s). q_emb 缺失时
+                # match 仍走旧路径 (内部 call_embedding(query[:1000], ...)).
+                topic_matches = _call_topic_match(
+                    topic_recaller,
+                    query,
+                    threshold=_TOPIC_MATCH_THRESHOLD,
+                    top_k=_topic_top_k,
+                    query_embedding=q_emb,
+                    deadline=deadline,
+                    suppress_invalidated=False,
+                    exclude_ids=_topic_sup.ids if _topic_sup is not None else (),
+                )
             for sim, t in topic_matches:
                 tid = t.get("id")
                 if tid is None:
@@ -5837,7 +6119,7 @@ def _recall_pool_impl(
     # layer is touched: non-invalidated candidates and every rank map / score
     # computation below are unchanged, and Recall V2 is not rewritten. A sidecar
     # read failure fails OPEN (keeps injecting) but is made visible.
-    _m03_sup = _m03_read_suppression(pg, _M03_KIND_TOPIC)
+    _m03_sup = _get_topic_suppression()
     if _m03_log_degraded(_m03_sup, "recall_pool topic lane", logger):
         _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool topic lane)')
     for _m03_sid in _m03_suppress_topic_hits(hits, _m03_sup):
@@ -5852,14 +6134,17 @@ def _recall_pool_impl(
                     _qa_hit_ids[int(_num)] = _sid
         if _qa_hit_ids:
             try:
-                with _lease_pg_connection(pg) as _qa_inv_conn:
+                with _lease_pg_connection(pg, deadline=deadline) as _qa_inv_conn:
                     if _qa_inv_conn is not None:
                         with _qa_inv_conn.cursor() as _qa_inv_cur:
-                            _qa_inv_cur.execute(
-                                "SELECT to_regclass('public.derived_memory_invalidations')"
-                            )
-                            _inv_reg = _qa_inv_cur.fetchone()
-                            if _inv_reg and _inv_reg[0]:
+                            _inv_table_ok = bool(_m03_sup is not None and not _m03_sup.degraded)
+                            if not _inv_table_ok:
+                                _qa_inv_cur.execute(
+                                    "SELECT to_regclass('public.derived_memory_invalidations')"
+                                )
+                                _inv_reg = _qa_inv_cur.fetchone()
+                                _inv_table_ok = bool(_inv_reg and _inv_reg[0])
+                            if _inv_table_ok:
                                 _qa_inv_cur.execute(
                                     "SELECT DISTINCT canonical_qa_id "
                                     "FROM public.derived_memory_invalidations "

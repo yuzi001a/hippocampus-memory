@@ -101,7 +101,13 @@ def handle_v3_propagate(args: dict, **kw) -> str:
                 target, correction_id=correction_id, dry_run=dry_run
             )
     except Exception as exc:  # noqa: BLE001
-        logger.exception("v3_update(propagate) 未捕获异常")
+        from ..reliability.redaction import format_safe_exception, sanitize_traceback
+
+        logger.error(
+            "v3_update(propagate) 未捕获异常: %s\n%s",
+            format_safe_exception(exc),
+            sanitize_traceback(),
+        )
         return _fail(
             _di.PROPAGATION_FAILED,
             f"derived propagation raised: {_safe_err(exc)}",

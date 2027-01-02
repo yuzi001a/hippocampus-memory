@@ -83,18 +83,31 @@ def test_configure_skips_connection_already_in_transaction():
 
 
 class _FallbackCursor:
-    def __init__(self, connection):
+    def __init__(self, connection, *, primary_rows=None, fail_on_retry=None):
         self.connection = connection
         self.statements = []
         self.query_count = 0
+        self._primary_rows = primary_rows
+        self._fail_on_retry = fail_on_retry
         self._rows = []
         self._row = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
 
     def execute(self, statement, _params=None):
         self.statements.append(str(statement))
         if str(statement).startswith("SELECT yin_version"):
             self.query_count += 1
-            self._rows = [] if self.query_count == 1 else [("y1", "s1", "body", 0.9)]
+            if self.query_count == 1:
+                self._rows = [] if self._primary_rows is None else list(self._primary_rows)
+            else:
+                if self._fail_on_retry is not None:
+                    raise self._fail_on_retry
+                self._rows = [("y1", "s1", "body", 0.9)]
         elif str(statement).startswith("SELECT EXISTS"):
             self._row = (True,)
 
@@ -112,15 +125,49 @@ class _FallbackConnection:
         self.commits = 0
         self.rollbacks = 0
         self.transaction_status = 0
+        self.cleanup_statements = []
 
     def get_transaction_status(self):
         return self.transaction_status
+
+    def cursor(self):
+        conn = self
+
+        class _CleanupCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, statement, _params=None):
+                conn.cleanup_statements.append(str(statement))
+
+        return _CleanupCursor()
 
     def commit(self):
         self.commits += 1
 
     def rollback(self):
         self.rollbacks += 1
+
+
+def test_nonempty_ann_autocommit_skips_begin_and_commit():
+    conn = _FallbackConnection()
+    expected = [("y0", "s0", "fast", 0.95)]
+    cur = _FallbackCursor(conn, primary_rows=expected)
+    sql = "SELECT yin_version FROM yin_paragraphs ORDER BY embedding <=> %s::vector LIMIT 3"
+
+    rows, used_fallback = vector_recall.query_with_exact_fallback(
+        cur, sql, ("[]",), table="yin_paragraphs", context="unit-fast"
+    )
+
+    assert rows == expected
+    assert used_fallback is False
+    assert cur.statements == [sql]
+    assert conn.commits == 0
+    assert conn.rollbacks == 0
+    assert conn.cleanup_statements == []
 
 
 def test_empty_ann_retries_in_owned_transaction_and_warns_with_context(caplog):
@@ -136,8 +183,8 @@ def test_empty_ann_retries_in_owned_transaction_and_warns_with_context(caplog):
     assert rows == [("y1", "s1", "body", 0.9)]
     assert used_fallback is True
     assert cur.statements == [
-        "BEGIN",
         sql,
+        "BEGIN",
         "SET LOCAL enable_indexscan = off",
         "SET LOCAL enable_seqscan = on",
         sql,
@@ -147,6 +194,29 @@ def test_empty_ann_retries_in_owned_transaction_and_warns_with_context(caplog):
     assert conn.commits == 0
     assert conn.rollbacks == 0
     assert any("table=yin_paragraphs context=unit-yin" in record.getMessage() for record in caplog.records)
+
+
+def test_owned_fallback_rolls_back_on_retry_error():
+    conn = _FallbackConnection()
+    cur = _FallbackCursor(conn, fail_on_retry=RuntimeError("retry boom"))
+    sql = "SELECT yin_version FROM yin_paragraphs ORDER BY embedding <=> %s::vector LIMIT 3"
+
+    with pytest.raises(RuntimeError, match="retry boom"):
+        vector_recall.query_with_exact_fallback(
+            cur, sql, ("[]",), table="yin_paragraphs", context="unit-rollback"
+        )
+
+    assert cur.statements == [
+        sql,
+        "BEGIN",
+        "SET LOCAL enable_indexscan = off",
+        "SET LOCAL enable_seqscan = on",
+        sql,
+    ]
+    assert conn.cleanup_statements == ["ROLLBACK"]
+    assert "COMMIT" not in cur.statements
+    assert conn.commits == 0
+    assert conn.rollbacks == 0
 
 
 def test_fallback_does_not_commit_an_existing_transaction():
@@ -162,8 +232,27 @@ def test_fallback_does_not_commit_an_existing_transaction():
     assert rows
     assert used_fallback is True
     assert cur.statements[0] == sql
+    assert "BEGIN" not in cur.statements
     assert "COMMIT" not in cur.statements
     assert conn.commits == 0
+
+
+def test_fallback_does_not_rollback_existing_transaction_on_retry_error():
+    conn = _FallbackConnection()
+    conn.transaction_status = 2
+    cur = _FallbackCursor(conn, fail_on_retry=RuntimeError("caller tx boom"))
+    sql = "SELECT yin_version FROM yin_paragraphs ORDER BY embedding <=> %s::vector LIMIT 3"
+
+    with pytest.raises(RuntimeError, match="caller tx boom"):
+        vector_recall.query_with_exact_fallback(
+            cur, sql, ("[]",), table="yin_paragraphs", context="existing-tx-err"
+        )
+
+    assert "BEGIN" not in cur.statements
+    assert "COMMIT" not in cur.statements
+    assert conn.cleanup_statements == []
+    assert conn.commits == 0
+    assert conn.rollbacks == 0
 
 
 def test_fallback_rejects_untrusted_table_identifier_before_query():

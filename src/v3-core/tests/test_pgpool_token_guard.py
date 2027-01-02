@@ -372,3 +372,177 @@ def test_recall_pool_releases_bg_vec_reservation_on_executor_creation_and_submit
         assert pool.stats()["worker_reserved"] == 0
     finally:
         pool.shutdown()
+
+
+def test_recall_pool_bg_vec_timeout_unwinds_without_blocking_and_releases_reservation_on_exit():
+    import threading
+    import time
+
+    started = threading.Event()
+    release_bg = threading.Event()
+    effective_called = threading.Event()
+    pool = PgPool(connect=lambda: _DummyConn(), max_connections=4, min_connections=0)
+
+    class _BlockingBgPg(_DummyPg):
+        def search(self, q_emb, kind="message", limit=15):
+            started.set()
+            # Block well beyond the foreground deadline unless explicitly released.
+            release_bg.wait(timeout=5.0)
+            return []
+
+        def search_effective(self, q_emb, limit=15):
+            effective_called.set()
+            return []
+
+    class _RecordingTrace:
+        def __init__(self):
+            self.events = []
+
+        def lane_finish(self, lane, **kwargs):
+            self.events.append((lane, kwargs))
+
+    pg = _BlockingBgPg(pool)
+    trace = _RecordingTrace()
+
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(PrefetchDeadlineExceeded):
+            rp.recall_pool(
+                "hello",
+                pg=pg,
+                q_emb=[0.1, 0.2, 0.3],
+                include_keyword=False,
+                include_card_vector=False,
+                include_topic=False,
+                include_message_vector=True,
+                include_effective=True,
+                include_yin=False,
+                include_notes=False,
+                limit=5,
+                deadline=PrefetchDeadline(budget_s=0.05),
+                trace=trace,
+            )
+        elapsed = time.monotonic() - t0
+
+        # Foreground unwound promptly without waiting for the blocked background thread.
+        assert elapsed < 1.0
+        assert started.is_set()
+        # Vector lane timeout probe was recorded before raising.
+        assert ("vector", {"timed_out": True, "reason": "deadline"}) in trace.events
+        # Worker slots remain reserved while the background thread is still active.
+        assert pool.stats()["worker_reserved"] == 2
+
+        # Unblock background worker and verify cooperative cancellation + slot release.
+        release_bg.set()
+        deadline_wait = time.monotonic() + 2.0
+        while pool.stats()["worker_reserved"] != 0 and time.monotonic() < deadline_wait:
+            time.sleep(0.01)
+
+        assert pool.stats()["worker_reserved"] == 0
+        # Subsequent sub-lane must not run after cooperative cancellation was signalled.
+        assert not effective_called.is_set()
+    finally:
+        release_bg.set()
+        pool.shutdown()
+
+
+def test_recall_pool_bg_vec_normal_completion_releases_reservation_synchronously():
+    pool = PgPool(connect=lambda: _DummyConn(), max_connections=4, min_connections=0)
+
+    class _FastBgPg(_DummyPg):
+        def search(self, q_emb, kind="message", limit=15):
+            return [
+                {
+                    "source_id": "msg_1",
+                    "title": "Msg 1",
+                    "content_preview": "hello memory",
+                    "content": "hello memory",
+                    "cosine": 0.9,
+                    "created_at": "",
+                }
+            ]
+
+    pg = _FastBgPg(pool)
+    try:
+        result = rp.recall_pool(
+            "hello",
+            pg=pg,
+            q_emb=[0.1, 0.2, 0.3],
+            include_keyword=False,
+            include_card_vector=False,
+            include_topic=False,
+            include_message_vector=True,
+            include_effective=False,
+            include_yin=False,
+            include_notes=False,
+            limit=5,
+            deadline=PrefetchDeadline(budget_s=2.0),
+        )
+        hits = result[0] if isinstance(result, tuple) else result
+        assert any(h.source_id == "msg_1" for h in hits)
+        assert pool.stats()["worker_reserved"] == 0
+    finally:
+        pool.shutdown()
+
+
+def test_recall_pool_foreground_deadline_error_skips_blocking_shutdown():
+    import threading
+    import time
+
+    started = threading.Event()
+    release_bg = threading.Event()
+    pool = PgPool(connect=lambda: _DummyConn(), max_connections=4, min_connections=0)
+
+    class _SlowBgAndTimeoutCardPg(_DummyPg):
+        def search(self, q_emb, kind="message", limit=15):
+            started.set()
+            release_bg.wait(timeout=5.0)
+            return []
+
+    pg = _SlowBgAndTimeoutCardPg(pool)
+    try:
+        # Force include_card_vector foreground check to raise PrefetchDeadlineExceeded
+        # while the background worker is already running.
+        class _ExpiredAfterSubmitDeadline(PrefetchDeadline):
+            def __init__(self):
+                super().__init__(budget_s=5.0)
+                self._expired = False
+
+            def check(self, *, context: str = "") -> None:
+                if context == "topic vector path":
+                    started.wait(timeout=1.0)
+                    self._expired = True
+                    raise PrefetchDeadlineExceeded("forced fg deadline", deadline=self, context=context)
+
+            def is_exceeded(self) -> bool:
+                return self._expired
+
+        t0 = time.monotonic()
+        with pytest.raises(PrefetchDeadlineExceeded, match="forced fg deadline"):
+            rp.recall_pool(
+                "hello",
+                pg=pg,
+                q_emb=[0.1, 0.2, 0.3],
+                include_keyword=False,
+                include_card_vector=True,
+                include_topic=False,
+                include_message_vector=True,
+                include_effective=False,
+                include_yin=False,
+                include_notes=False,
+                limit=5,
+                deadline=_ExpiredAfterSubmitDeadline(),
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0
+        assert started.is_set()
+        assert pool.stats()["worker_reserved"] == 2
+
+        release_bg.set()
+        deadline_wait = time.monotonic() + 2.0
+        while pool.stats()["worker_reserved"] != 0 and time.monotonic() < deadline_wait:
+            time.sleep(0.01)
+        assert pool.stats()["worker_reserved"] == 0
+    finally:
+        release_bg.set()
+        pool.shutdown()

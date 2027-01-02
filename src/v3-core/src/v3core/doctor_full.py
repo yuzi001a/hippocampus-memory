@@ -212,12 +212,14 @@ def run_full_checks_cli(argv: list[str]) -> int:
     except Exception as e:  # noqa: BLE001
         # Belt and suspenders: run_full_checks must not raise, but if
         # a future regression slips through, surface it cleanly.
+        from .reliability.redaction import format_safe_exception, sanitize_traceback
+
         report = {
             "checks": [{
                 "id": "doctor_full_internal",
                 "status": "fail",
-                "detail": f"run_full_checks raised: {type(e).__name__}: {e}",
-                "evidence": {"trace": traceback.format_exc(limit=4)},
+                "detail": f"run_full_checks raised: {format_safe_exception(e)}",
+                "evidence": {"trace": sanitize_traceback(limit=4)},
             }],
             "summary": {"ok": 0, "fail": 1, "skip": 0, "warn": 0},
         }
@@ -273,11 +275,13 @@ def _safe(fn: Callable[[], dict[str, Any]], *, fallback_id: str) -> dict[str, An
     try:
         return fn()
     except Exception as e:  # noqa: BLE001
+        from .reliability.redaction import format_safe_exception, sanitize_traceback
+
         return {
             "id": fallback_id,
             "status": "fail",
-            "detail": f"check raised: {type(e).__name__}: {e!s}",
-            "evidence": {"trace": traceback.format_exc(limit=3)},
+            "detail": f"check raised: {format_safe_exception(e)}",
+            "evidence": {"trace": sanitize_traceback(limit=3)},
         }
 
 

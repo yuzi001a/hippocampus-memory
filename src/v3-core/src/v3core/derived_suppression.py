@@ -180,12 +180,12 @@ def read_suppression_cursor(cur: Any, kind: str) -> DerivedSuppression:
 
 
 def read_suppression(pg: Any, kind: str) -> DerivedSuppression:
-    """Read suppression ids from a store/pool exposing ``lease()``.
+    """Read suppression ids from a store/pool exposing ``lease()`` in one lease.
 
-    Primary reader is the canonical ``derived_invalidation.invalidated_ids``.
-    Because that function returns an EMPTY set on failure, an empty result is
-    disambiguated with one bounded readability probe on the same sidecar table;
-    if that probe also fails the result is ``degraded=True``.
+    Acquires a single ``_lease(pg)`` and executes ``read_suppression_cursor``
+    directly so an empty sidecar result requires only one pool lease and one
+    SQL query while still distinguishing "nothing invalidated" from a read
+    failure (``degraded=True``).
 
     ``pg is None`` means no PG store is in play (offline / SQLite fallback), where
     M02 corrections and the M03 sidecar do not exist — that is reported as
@@ -198,25 +198,12 @@ def read_suppression(pg: Any, kind: str) -> DerivedSuppression:
 
     from ._deadline import PrefetchDeadlineExceeded
     try:
-        ids = invalidated_ids(pg, kind)
-    except PrefetchDeadlineExceeded:
-        raise
-    except Exception as exc:  # pragma: no cover - invalidated_ids swallows internally
-        return DerivedSuppression(kind, frozenset(), True, f"invalidated_ids: {exc}"[:200])
-    if ids:
-        return DerivedSuppression(kind, frozenset(str(x) for x in ids), False, "")
-
-    # Empty: either genuinely nothing invalidated, or the read failed.
-    try:
         with _lease(pg) as conn:
-            probe = read_suppression_cursor(conn.cursor(), kind)
+            return read_suppression_cursor(conn.cursor(), kind)
     except PrefetchDeadlineExceeded:
         raise
     except Exception as exc:
         return DerivedSuppression(kind, frozenset(), True, f"{type(exc).__name__}: {exc}"[:200])
-    if probe.degraded:
-        return probe
-    return DerivedSuppression(kind, probe.ids, False, "")
 
 
 def log_degraded(suppression: Optional[DerivedSuppression], where: str,
