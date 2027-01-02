@@ -167,6 +167,12 @@ def _check_header_identity_conflicts(headers: Any, identity: MCPCallerIdentity) 
         hdr_agent = raw_agent.strip()
         if hdr_agent and hdr_agent != identity.effective_agent_id:
             return f"X-Hippocampus-Agent={hdr_agent!r} conflicts with token agent_id"
+    pinned_session = str(identity.session_id or "").strip()
+    if pinned_session:
+        for raw_session in _get_header_values(headers, "X-Hippocampus-Session"):
+            hdr_session = raw_session.strip()
+            if hdr_session and hdr_session != pinned_session:
+                return f"X-Hippocampus-Session={hdr_session!r} conflicts with token session_id"
     return ""
 
 
@@ -416,6 +422,13 @@ class MCPStreamableHTTPDispatcher:
         header_session: str,
         out_headers: dict[str, str],
     ) -> tuple[int, dict[str, Any] | None]:
+        hdr_sess = str(header_session or "").strip()
+        pinned_sid = str(entry.identity.session_id or "").strip()
+        if pinned_sid and hdr_sess and hdr_sess != pinned_sid:
+            return 403, {
+                "ok": False,
+                "error": f"X-Hippocampus-Session={hdr_sess!r} conflicts with token session_id",
+            }
         if not isinstance(msg, Mapping):
             return 200, _jsonrpc_error(None, -32600, "Invalid Request: expected JSON object")
 
@@ -492,13 +505,13 @@ class MCPStreamableHTTPDispatcher:
             else:
                 return 200, _jsonrpc_error(req_id, -32602, "Invalid params: arguments must be an object")
 
-            if header_session and "session_id" not in call_args and tool_name in (
+            if hdr_sess and not pinned_sid and "session_id" not in call_args and tool_name in (
                 "memory_recall",
                 "memory_remember",
                 "memory_checkpoint",
                 "memory_handoff",
             ):
-                call_args["session_id"] = header_session
+                call_args["session_id"] = hdr_sess
 
             try:
                 gw = MCPGateway(self.core, entry.identity)

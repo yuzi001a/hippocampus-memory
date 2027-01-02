@@ -251,10 +251,22 @@ class MCPCallerIdentity:
         scopes.append("session")
         return tuple(scopes)
 
+    def resolve_session_id(self, session_id: str = "") -> str:
+        """Resolve effective session_id, failing closed on conflict with pinned session_id."""
+        req_sid = str(session_id or "").strip()
+        pinned_sid = str(self.session_id or "").strip()
+        if pinned_sid:
+            if req_sid and req_sid != pinned_sid:
+                raise ValueError(
+                    f"session_id={req_sid!r} conflicts with server-pinned session_id"
+                )
+            return pinned_sid
+        return req_sid
+
     def to_read_context(self, *, session_id: str = "") -> ReadContext | None:
+        eff_sid = self.resolve_session_id(session_id)
         if self.is_unscoped:
             return None
-        eff_sid = str(session_id or self.session_id or "").strip()
         return ReadContext(
             agent_id=self.effective_agent_id,
             project_id=self.project_id,
@@ -373,7 +385,10 @@ def _is_explicit_memory_visible(
     if raw_scope == "agent":
         return bool(identity.effective_agent_id) and ag == identity.effective_agent_id
     if raw_scope == "session":
-        eff_sid = str(session_id or identity.session_id or "").strip()
+        try:
+            eff_sid = identity.resolve_session_id(session_id)
+        except ValueError:
+            return False
         if not eff_sid or sess != eff_sid:
             return False
         if proj and proj != identity.project_id:
@@ -493,7 +508,12 @@ def _can_mutate_explicit_memory(
             return False, ERR_SCOPE_OWNERSHIP_CONFLICT, "session memory belongs to another project"
         if ag and ag != identity.effective_agent_id:
             return False, ERR_SCOPE_OWNERSHIP_CONFLICT, "session memory belongs to another agent/body"
-        if proj or ag or (identity.session_id and sess == identity.session_id):
+        pinned_sid = str(identity.session_id or "").strip()
+        if pinned_sid:
+            if not sess or sess != pinned_sid:
+                return False, ERR_SCOPE_OWNERSHIP_CONFLICT, "session memory belongs to another session"
+            return True, "", ""
+        if proj or ag:
             return True, "", ""
         return False, ERR_SCOPE_OWNERSHIP_CONFLICT, "session memory is outside caller ownership"
 
@@ -519,6 +539,11 @@ def _is_checkpoint_visible(cp: Mapping[str, Any], identity: MCPCallerIdentity) -
         return False
     if cp_ag and cp_ag != identity.effective_agent_id:
         return False
+    pinned_sid = str(identity.session_id or "").strip()
+    if pinned_sid:
+        cp_sid = str(cp.get("session_id") or "").strip()
+        if not cp_sid or cp_sid != pinned_sid:
+            return False
     return True
 
 
@@ -788,7 +813,10 @@ class MCPGateway:
         except (TypeError, ValueError):
             return _json_err(ERR_INVALID_REQUEST, "max_chars must be an integer")
 
-        eff_sid = str(session_id or self.identity.session_id or "").strip()
+        try:
+            eff_sid = self.identity.resolve_session_id(session_id)
+        except ValueError as exc:
+            return _json_err(ERR_SCOPE_OWNERSHIP_CONFLICT, str(exc))
         read_ctx = self.identity.to_read_context(session_id=eff_sid)
         _, _, cfg = self._pool_pg_cfg()
 
@@ -920,7 +948,10 @@ class MCPGateway:
         if eff_scope == "agent" and not self.identity.effective_agent_id:
             return _json_err(ERR_SCOPE_OWNERSHIP_CONFLICT, "scope='agent' requires a pinned agent_id", durable=False)
 
-        eff_sid = str(session_id or self.identity.session_id or "").strip()
+        try:
+            eff_sid = self.identity.resolve_session_id(session_id)
+        except ValueError as exc:
+            return _json_err(ERR_SCOPE_OWNERSHIP_CONFLICT, str(exc), durable=False)
         if eff_scope == "session" and not eff_sid:
             return _json_err(ERR_INVALID_REQUEST, "scope='session' requires a non-empty session_id", durable=False)
 
@@ -1101,7 +1132,7 @@ class MCPGateway:
         session_id: str = "",
         parent_session_id: str = "",
     ) -> dict[str, Any] | None:
-        eff_sid = str(session_id or self.identity.session_id or "").strip()
+        eff_sid = self.identity.resolve_session_id(session_id)
         eff_parent = str(parent_session_id or "").strip()
         if self.identity.is_unscoped:
             if not eff_sid:
@@ -1180,7 +1211,10 @@ class MCPGateway:
         if act not in ("get", "save", "list"):
             return _json_err(ERR_INVALID_REQUEST, f"invalid action={action!r}; expected get/save/list")
 
-        eff_sid = str(session_id or self.identity.session_id or "").strip()
+        try:
+            eff_sid = self.identity.resolve_session_id(session_id)
+        except ValueError as exc:
+            return _json_err(ERR_SCOPE_OWNERSHIP_CONFLICT, str(exc))
         eff_parent = str(parent_session_id or "").strip()
 
         if act == "save":
@@ -1366,7 +1400,10 @@ class MCPGateway:
         except (TypeError, ValueError):
             return _json_err(ERR_INVALID_REQUEST, "max_chars must be an integer")
 
-        eff_sid = str(session_id or self.identity.session_id or "").strip()
+        try:
+            eff_sid = self.identity.resolve_session_id(session_id)
+        except ValueError as exc:
+            return _json_err(ERR_SCOPE_OWNERSHIP_CONFLICT, str(exc))
         eff_parent = str(parent_session_id or "").strip()
         eff_task = str(task_id or "").strip()
         read_ctx = self.identity.to_read_context(session_id=eff_sid)
