@@ -365,23 +365,8 @@ _CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua97f]")
 
 # Noise filter (j/ message specific)
 def _cjk_bigrams(text):
-    if not text:
-        return []
-    out = []
-    seen = set()
-    for run in _CJK_RUN_RE.findall(text):
-        if len(run) == 1:
-            if run not in seen:
-                seen.add(run)
-                out.append(run)
-            continue
-        for i in range(len(run) - 1):
-            bg = run[i : i + 2]
-            if bg in seen:
-                continue
-            seen.add(bg)
-            out.append(bg)
-    return out
+    from .tokenizer import cjk_bigrams
+    return cjk_bigrams(text, include_single_char=True)
 
 def _keyword_score(card_id, meta, query_terms):
     """Keyword scoring using tokenizer (jieba or tri-gram fallback)"""

@@ -75,6 +75,31 @@ def has_cjk(text: str) -> bool:
     return bool(text and _CJK_CHAR_RE.search(text))
 
 
+def cjk_bigrams(text: str, *, include_single_char: bool = True) -> list[str]:
+    """Extract deduplicated CJK bigrams in deterministic order.
+
+    When ``include_single_char`` is True (default), 1-character CJK runs are
+    preserved as-is. When False, only 2-character bigrams from runs of length
+    >= 2 are emitted.
+    """
+    if not text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for run in _CJK_RUN_RE.findall(text):
+        if len(run) == 1:
+            if include_single_char and run not in seen:
+                seen.add(run)
+                out.append(run)
+            continue
+        for i in range(len(run) - 1):
+            bg = run[i : i + 2]
+            if bg not in seen:
+                seen.add(bg)
+                out.append(bg)
+    return out
+
+
 def is_stopword(token: str) -> bool:
     """Return True if ``token`` is a bilingual English/Chinese stopword."""
     if not token:
