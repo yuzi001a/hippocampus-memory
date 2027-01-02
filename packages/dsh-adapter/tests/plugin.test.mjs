@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import * as plugin from "../src/index.js";
 import { createMemoryRuntime } from "../src/index.js";
 import { loadConfig, configPathFor, normalizeConfig } from "../src/config.js";
-import { REQUIRED_PROTOCOL, HOST_ID } from "../src/bridge.js";
+import { BridgeClient, REQUIRED_PROTOCOL, HOST_ID } from "../src/bridge.js";
 import { join as joinPath } from "node:path";
 
 const { name, apply } = plugin;
@@ -71,11 +71,11 @@ const CONFIG = { mode: "external", bridgeUrl: "http://127.0.0.1:9",
 // `apply(ctx, overlay)` with the file loader injected, so the two-source
 // precedence wiring under test is the production one while neither the config
 // file nor the real `fetch` is reached.
-function runtime(routes, { config = CONFIG, configState = "ok", overlay = OVERLAY, fileConfig = null } = {}) {
+function runtime(routes, { config = CONFIG, configState = "ok", overlay = OVERLAY, fileConfig = null, now = Date.now } = {}) {
   const fetchImpl = fakeFetch(routes);
   const warnings = [];
   const ctx = fakeCtx(warnings);
-  const adapter = createMemoryRuntime({ ctx, config: config ?? null, configState, fetchImpl,
+  const adapter = createMemoryRuntime({ ctx, config: config ?? null, configState, fetchImpl, now,
     warn: (m) => ctx.logger.warn(m) });
   // `fileConfig === null` means "the loader reports a failure class";
   // otherwise the loader reports this (already normalized) file config.
@@ -86,7 +86,7 @@ function runtime(routes, { config = CONFIG, configState = "ok", overlay = OVERLA
   const bind = (target = ctx) => {
     bound = apply(target, overlay, {
       loadConfigImpl,
-      createRuntime: (options) => createMemoryRuntime({ ...options, fetchImpl }),
+      createRuntime: (options) => createMemoryRuntime({ ...options, fetchImpl, now }),
     });
     return bound;
   };
@@ -261,12 +261,13 @@ test("session/event capture records committed user and assistant text only, in o
 
 test("a failed send does not advance the dedupe set and the next offer retries it", async () => {
   let attempt = 0;
+  let clock = 1000;
   const { bind, onEvent, fetchImpl, idle, warnings, ctx } = runtime({ "/health": HEALTH, "/events": () => {
     attempt += 1;
     return attempt === 1
       ? { status: 500, payload: { ok: false, status: "retryable", error: "writer rejected host=db" } }
       : ACCEPTED;
-  } });
+  } }, { now: () => clock });
   bind();
 
   onEvent({ id: "sess-A", header: {} }, userEvent("u1", "first"));
@@ -276,6 +277,8 @@ test("a failed send does not advance the dedupe set and the next offer retries i
     "no raw server error is ever printed");
   assert.ok(warnings.some((w) => /not acknowledged|retry/i.test(w)), "the failure is reported honestly");
 
+  // HTTP 500 trips transport backoff; advance past the retry window before re-offering.
+  clock += 5000;
   onEvent({ id: "sess-A", header: {} }, userEvent("u1", "first"));
   await idle();
   const afterRetry = fetchImpl.calls.filter((c) => c.path === "/events");
@@ -808,4 +811,229 @@ test("repeated capture failure warnings are throttled within warnThrottleMs", as
   }
   await rt.whenIdle();
   assert.equal(warnings.length, 1, "5 consecutive failures within throttle window emit only 1 warning");
+});
+
+// ── 7. body timeouts, 5xx transport classification, and 4xx preservation ──
+function makeBodyFailureResponse(kind) {
+  if (kind === "body-abort") {
+    return {
+      status: 200,
+      json: async () => {
+        const err = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+        throw err;
+      },
+    };
+  }
+  if (kind === "non-json-502") {
+    return {
+      status: 502,
+      json: async () => {
+        throw new SyntaxError("Unexpected token '<', \"<html>502\" is not valid JSON");
+      },
+    };
+  }
+  if (kind === "non-json-503") {
+    return {
+      status: 503,
+      json: async () => {
+        throw new SyntaxError("Unexpected token '<', \"<html>503\" is not valid JSON");
+      },
+    };
+  }
+  if (kind === "json-500") {
+    return {
+      status: 500,
+      json: async () => ({ ok: false, status: "retryable", error: "internal db error" }),
+    };
+  }
+  if (kind === "json-503") {
+    return {
+      status: 503,
+      json: async () => ({ ok: false, status: "retryable", error: "service overloaded" }),
+    };
+  }
+  throw new Error(`unknown failure kind: ${kind}`);
+}
+
+test("BridgeClient classifies body aborts, non-JSON 502/503, and JSON 500/503 as transportError across all RPC methods", async () => {
+  const failureKinds = ["body-abort", "non-json-502", "non-json-503", "json-500", "json-503"];
+  for (const kind of failureKinds) {
+    const client = new BridgeClient({
+      baseUrl: "http://127.0.0.1:9",
+      fetchImpl: async () => makeBodyFailureResponse(kind),
+    });
+
+    const ev = await client.sendEvent({ host: "dsh", session_id: "s", event_id: "e1", role: "user", content: "hi" });
+    assert.equal(ev.ok, false, `${kind}: sendEvent ok`);
+    assert.equal(ev.transportError, true, `${kind}: sendEvent transportError`);
+    if (kind === "json-500") {
+      assert.equal(ev.httpStatus, 500);
+      assert.equal(ev.error, "internal db error");
+    }
+    if (kind === "json-503") {
+      assert.equal(ev.httpStatus, 503);
+      assert.equal(ev.error, "service overloaded");
+    }
+
+    const pf = await client.prefetch("q", "s");
+    assert.equal(pf.ok, false, `${kind}: prefetch ok`);
+    assert.equal(pf.block, "");
+    assert.equal(pf.transportError, true, `${kind}: prefetch transportError`);
+
+    const ho = await client.getHandoff({ taskId: "task:1", sessionId: "s" });
+    assert.equal(ho.ok, false, `${kind}: getHandoff ok`);
+    assert.equal(ho.transportError, true, `${kind}: getHandoff transportError`);
+    assert.equal(ho.reason, kind.startsWith("json-") ? "failed" : "unreachable");
+
+    const tl = await client.tool("v3_get", { source_id: "m1" });
+    assert.equal(tl.ok, false, `${kind}: tool ok`);
+    assert.equal(tl.transportError, true, `${kind}: tool transportError`);
+  }
+});
+
+test("dsh runtime trips invalidateHandshake() on body aborts, non-JSON 502/503, and JSON 500/503 across onSessionEvent, onPreStep, and getHandoff", async () => {
+  const HEALTH_WITH_HANDOFF = {
+    ok: true,
+    bridge_protocol_version: REQUIRED_PROTOCOL,
+    capabilities: { events: "v1", prefetch: "v1", task_handoff: "v1" },
+  };
+  const failureKinds = ["body-abort", "non-json-502", "non-json-503", "json-500", "json-503"];
+  const callers = ["onSessionEvent", "onPreStep", "getHandoff"];
+
+  for (const caller of callers) {
+    for (const kind of failureKinds) {
+      let clock = 1000;
+      let fail = false;
+      let healthCalls = 0;
+      let rpcCalls = 0;
+      const warnings = [];
+      const fetchImpl = async (url) => {
+        const path = String(url).replace(/^https?:\/\/[^/]+/, "").split("?")[0];
+        if (path === "/health") {
+          healthCalls += 1;
+          return { status: 200, json: async () => HEALTH_WITH_HANDOFF };
+        }
+        rpcCalls += 1;
+        if (fail) return makeBodyFailureResponse(kind);
+        if (path === "/events") return { status: 200, json: async () => ACCEPTED.payload };
+        if (path === "/prefetch") return { status: 200, json: async () => ({ ok: true, block: BLOCK, references: REFERENCES }) };
+        if (path === "/handoff") return { status: 200, json: async () => ({ ok: true, handoff: { task_id: "t1" }, block: "H" }) };
+        return { status: 404, json: async () => ({ ok: false }) };
+      };
+
+      const rt = createMemoryRuntime({
+        config: CONFIG,
+        fetchImpl,
+        warn: (m) => warnings.push(m),
+        handshakeRetryMs: 5000,
+        now: () => clock,
+      });
+      const session = { id: "sess-t", header: {} };
+
+      // Establish healthy handshake first.
+      rt.onSessionEvent(session, userEvent("u-init", "init"));
+      await rt.whenIdle();
+      assert.equal(healthCalls, 1);
+      assert.equal(rpcCalls, 1);
+
+      // Trigger failure via the caller under test.
+      fail = true;
+      if (caller === "onSessionEvent") {
+        rt.onSessionEvent(session, userEvent("u-fail", "fail"));
+        await rt.whenIdle();
+      } else if (caller === "onPreStep") {
+        const m = claimed("fail query?");
+        const decision = await rt.onPreStep(preStep("sess-t", m, { turn: 1 }), async () => enterDecision(m));
+        assert.equal(decision.messages, m);
+      } else {
+        const ho = await rt.getHandoff({ taskId: "t1", sessionId: "sess-t" });
+        assert.equal(ho.ok, false);
+        assert.equal(ho.transportError, true);
+      }
+      assert.equal(rpcCalls, 2, `${caller}/${kind}: failing RPC ran once`);
+      assert.ok(rt.status().startsWith("unavailable"), `${caller}/${kind}: handshake invalidated`);
+
+      // Inside backoff window: subsequent calls skip network completely.
+      clock += 1000;
+      rt.onSessionEvent(session, userEvent("u-skip", "skip"));
+      await rt.whenIdle();
+      const mSkip = claimed("skip recall?");
+      const dSkip = await rt.onPreStep(preStep("sess-t", mSkip, { turn: 2 }), async () => enterDecision(mSkip));
+      assert.equal(dSkip.messages, mSkip);
+      const hoSkip = await rt.getHandoff({ taskId: "t1", sessionId: "sess-t" });
+      assert.equal(hoSkip.ok, false);
+      assert.equal(hoSkip.reason, "unavailable");
+      assert.equal(rpcCalls, 2, `${caller}/${kind}: zero RPCs during backoff window`);
+      assert.equal(healthCalls, 1, `${caller}/${kind}: zero /health calls during backoff window`);
+
+      // After backoff expires and bridge recovers: re-handshakes and succeeds.
+      fail = false;
+      clock += 4000;
+      const hoRecovered = await rt.getHandoff({ taskId: "t1", sessionId: "sess-t" });
+      assert.equal(hoRecovered.ok, true, `${caller}/${kind}: recovered after backoff`);
+      assert.equal(healthCalls, 2);
+      for (const w of warnings) {
+        assert.doesNotMatch(w, /internal db error|service overloaded|<html>|127\.0\.0\.1/);
+      }
+    }
+  }
+});
+
+test("dsh preserves JSON 400, 403, and 409 responses without false transportError classification", async () => {
+  const HEALTH_WITH_HANDOFF = {
+    ok: true,
+    bridge_protocol_version: REQUIRED_PROTOCOL,
+    capabilities: { events: "v1", prefetch: "v1", task_handoff: "v1" },
+  };
+  for (const status of [400, 403, 409]) {
+    const client = new BridgeClient({
+      baseUrl: "http://127.0.0.1:9",
+      fetchImpl: async () => ({
+        status,
+        json: async () => ({ ok: false, status: "rejected", error: `client-${status}` }),
+      }),
+    });
+    const ev = await client.sendEvent({ host: "dsh", session_id: "s", event_id: "e1", role: "user", content: "hi" });
+    assert.equal(ev.ok, false);
+    assert.equal(ev.httpStatus, status);
+    assert.equal(ev.error, `client-${status}`);
+    assert.equal(ev.transportError, undefined, `HTTP ${status} sendEvent must not set transportError`);
+
+    const pf = await client.prefetch("q", "s");
+    assert.equal(pf.ok, false);
+    assert.equal(pf.transportError, undefined, `HTTP ${status} prefetch must not set transportError`);
+
+    const ho = await client.getHandoff({ taskId: "t1", sessionId: "s" });
+    assert.equal(ho.ok, false);
+    assert.equal(ho.reason, status === 403 ? "scope-conflict" : "failed");
+    assert.equal(ho.transportError, undefined, `HTTP ${status} getHandoff must not set transportError`);
+
+    const tl = await client.tool("v3_get", { source_id: "m1" });
+    assert.equal(tl.ok, false);
+    assert.equal(tl.transportError, undefined, `HTTP ${status} tool must not set transportError`);
+
+    // Runtime must NOT invalidate handshake on JSON 4xx.
+    const rt = createMemoryRuntime({
+      config: CONFIG,
+      fetchImpl: fakeFetch({
+        "/health": { payload: HEALTH_WITH_HANDOFF },
+        "/events": { status, payload: { ok: false, status: "rejected", error: `client-${status}` } },
+        "/prefetch": { status, payload: { ok: false, error: `client-${status}` } },
+        "/handoff?task_id=t1&session_id=sess-4xx": { status, payload: { ok: false, error: `client-${status}` } },
+      }),
+      warn: () => {},
+    });
+    rt.onSessionEvent({ id: "sess-4xx", header: {} }, userEvent("u1", "hello"));
+    await rt.whenIdle();
+    assert.match(rt.status(), /^active /, `HTTP ${status} onSessionEvent keeps handshake active`);
+
+    const m = claimed("query?");
+    await rt.onPreStep(preStep("sess-4xx", m, { turn: 1 }), async () => enterDecision(m));
+    assert.match(rt.status(), /^active /, `HTTP ${status} onPreStep keeps handshake active`);
+
+    const handoff = await rt.getHandoff({ taskId: "t1", sessionId: "sess-4xx" });
+    assert.equal(handoff.ok, false);
+    assert.equal(handoff.reason, status === 403 ? "scope-conflict" : "failed");
+    assert.match(rt.status(), /^active /, `HTTP ${status} getHandoff keeps handshake active`);
+  }
 });
