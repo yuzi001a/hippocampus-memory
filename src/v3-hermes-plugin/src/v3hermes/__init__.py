@@ -800,18 +800,47 @@ class V3HermesProvider(MemoryProvider):
                 )
                 return ""
         deadline = PrefetchDeadline(budget_s=effective_budget, foreground=foreground_signal_enabled())
+        recall_meta: dict[str, Any] = {}
         try:
-            block = core.build_memory_context(
-                query,
-                session_id=session_id or getattr(self, "_current_session_id", ""),
-                deadline=deadline,
-            )
+            import inspect as _inspect
+
+            bmc_kwargs: dict[str, Any] = {
+                "session_id": session_id or getattr(self, "_current_session_id", ""),
+                "deadline": deadline,
+            }
+            try:
+                _bmc_params = _inspect.signature(core.build_memory_context).parameters
+                if "recall_meta" in _bmc_params or any(
+                    p.kind is _inspect.Parameter.VAR_KEYWORD for p in _bmc_params.values()
+                ):
+                    bmc_kwargs["recall_meta"] = recall_meta
+            except (TypeError, ValueError):
+                pass
+            block = core.build_memory_context(query, **bmc_kwargs)
+            if not recall_meta:
+                _last_meta = getattr(core, "_last_recall_meta", None)
+                if isinstance(_last_meta, dict):
+                    recall_meta.update(_last_meta)
+            self._last_recall_meta = dict(recall_meta)
             if not block:
-                logger.info(
-                    "prefetch 未召回任何结果 (query=%s, session=%s)",
-                    query_fingerprint(query),
-                    session_id,
+                abstention = (
+                    recall_meta.get("abstention")
+                    if isinstance(recall_meta.get("abstention"), dict)
+                    else None
                 )
+                if abstention and abstention.get("abstained"):
+                    logger.info(
+                        "prefetch 因低置信度主动弃权 (confidence_abstained, dropped=%d, query=%s, session=%s)",
+                        int(abstention.get("dropped_count") or 0),
+                        query_fingerprint(query),
+                        session_id,
+                    )
+                else:
+                    logger.info(
+                        "prefetch 未召回任何结果 (query=%s, session=%s)",
+                        query_fingerprint(query),
+                        session_id,
+                    )
                 return ""
             from v3core.anti_echo import wrap_anti_echo_envelope
 
