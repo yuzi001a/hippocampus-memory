@@ -73,7 +73,7 @@ def handle_v3_rebuild(args: dict, **kw) -> str:
 
     try:
         from .memory_correction import resolve_scope
-        pool, pg, _cfg = resolve_scope(kw)
+        pool, pg, cfg = resolve_scope(kw)
     except Exception as exc:  # noqa: BLE001
         # A declared runtime with no pool/config must never fall through to the
         # default profile's database.
@@ -88,6 +88,19 @@ def handle_v3_rebuild(args: dict, **kw) -> str:
 
     target = pool if pool is not None else pg
     provider = kw.get("rebuild_provider")
+    embed_fn = kw.get("embed_fn")
+    embed_model = str(kw.get("embed_model") or "")
+    embed_cfg = kw.get("embed_cfg")
+    if embed_cfg is None and embed_fn is None and cfg is not None:
+        from ..embedding import safe_embed_cfg
+
+        try:
+            embed_cfg = safe_embed_cfg(cfg)
+        except ValueError:
+            # Preserve invalid embed config for embed_for_write so it records a
+            # durable CONFIG failure marker while still committing the rebuild.
+            if isinstance(cfg, dict):
+                embed_cfg = cfg.get("embed") or cfg.get("embedding")
     try:
         receipt = _dr.rebuild_topic(
             target,
@@ -95,6 +108,9 @@ def handle_v3_rebuild(args: dict, **kw) -> str:
             invalidation_id=invalidation_id if has_iid else None,
             dry_run=dry_run,
             provider=provider,
+            embed_cfg=embed_cfg,
+            embed_fn=embed_fn,
+            embed_model=embed_model,
         )
     except Exception as exc:  # noqa: BLE001
         from ..reliability.redaction import format_safe_exception, sanitize_traceback
@@ -116,6 +132,32 @@ def handle_v3_rebuild(args: dict, **kw) -> str:
             _dr.REBUILD_FAILED,
             "derived rebuild returned an unusable receipt",
         )
+
+    if (
+        not dry_run
+        and receipt.get("success") is True
+        and receipt.get("status") in (_dr.REBUILD_APPLIED, _dr.REBUILD_DEDUPLICATED)
+    ):
+        core = kw.get("core")
+        if core is not None:
+            notify = getattr(core, "_notify_topic_recall_invalidation", None)
+            if callable(notify):
+                try:
+                    notify()
+                except Exception as exc:  # noqa: BLE001 - fail-open post-commit hook
+                    logger.warning(
+                        "derived_rebuild _notify_topic_recall_invalidation 失败 (非阻塞): %s",
+                        _safe_err(exc)[:120],
+                    )
+        try:
+            from ..revision_guard import invalidate_recall_caches
+
+            invalidate_recall_caches(target)
+        except Exception as exc:  # noqa: BLE001 - fail-open post-commit hook
+            logger.warning(
+                "derived_rebuild invalidate_recall_caches 失败 (非阻塞): %s",
+                _safe_err(exc)[:120],
+            )
 
     # The receipt's own truthful verdict is the answer — its status, counts,
     # lineage and generation_context are copied through verbatim.

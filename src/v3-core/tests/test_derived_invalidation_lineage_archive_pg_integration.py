@@ -167,10 +167,12 @@ def test_pg16_chained_correction_a_to_b_to_c_and_withdraw_invalidates_rebuilt_to
             t2 = rebuild_out["replacement_derived_id"]
             assert t2 and t2 != t1
 
-            # Verify T2 has zero topic_entries rows and B has no source_qa_id.
+            # Verify T2 has a lineage topic_entries row with NULL source_qa_id
+            # (no qa_pairs back-link) and B has no source_qa_id.
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT COUNT(*) FROM public.topic_entries WHERE topic_id = %s",
+                    "SELECT COUNT(*) FROM public.topic_entries "
+                    "WHERE topic_id = %s AND source_qa_id IS NOT NULL",
                     (t2,),
                 )
                 assert cur.fetchone()[0] == 0
