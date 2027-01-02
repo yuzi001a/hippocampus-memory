@@ -37,10 +37,12 @@ def test_source_ingest_does_not_drop_normal_user_assistant_messages_for_provider
 
     import v3core
 
-    src = Path(v3core.__file__).read_text(encoding="utf-8")
-    assert "RIVER_MAX_MESSAGE_CHARS" not in src
-    assert "len(content) > 24000" not in src
-    assert "embed_chunks" in src
+    pkg_dir = Path(v3core.__file__).parent
+    core_files = [Path(v3core.__file__), *sorted(pkg_dir.glob("_core_*.py"))]
+    combined_src = "\n".join(p.read_text(encoding="utf-8") for p in core_files)
+    assert "RIVER_MAX_MESSAGE_CHARS" not in combined_src
+    assert "len(content) > 24000" not in combined_src
+    assert "embed_chunks" in combined_src
 
 
 def test_fresh_bootstrap_reaches_the_current_schema_level():
