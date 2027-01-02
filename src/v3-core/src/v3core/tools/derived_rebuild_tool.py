@@ -25,6 +25,8 @@ from __future__ import annotations
 import json
 import logging
 
+from ..reliability.redaction import format_safe_exception, sanitize_text, sanitize_traceback
+
 try:
     from . import _safe_err
 except (ImportError, AttributeError):
@@ -50,7 +52,7 @@ def _fail(code: str, message: str, **extra) -> str:
         "action": "rebuild",
         "error_code": code,
         "code": code,
-        "error": message,
+        "error": sanitize_text(message, max_len=None),
     }
     payload.update(extra)
     return json.dumps(payload, ensure_ascii=False)
@@ -113,8 +115,6 @@ def handle_v3_rebuild(args: dict, **kw) -> str:
             embed_model=embed_model,
         )
     except Exception as exc:  # noqa: BLE001
-        from ..reliability.redaction import format_safe_exception, sanitize_traceback
-
         logger.error(
             "v3_update(rebuild) 未捕获异常: %s\n%s",
             format_safe_exception(exc),
@@ -147,7 +147,7 @@ def handle_v3_rebuild(args: dict, **kw) -> str:
                 except Exception as exc:  # noqa: BLE001 - fail-open post-commit hook
                     logger.warning(
                         "derived_rebuild _notify_topic_recall_invalidation 失败 (非阻塞): %s",
-                        _safe_err(exc)[:120],
+                        format_safe_exception(exc, max_len=120),
                     )
         try:
             from ..revision_guard import invalidate_recall_caches
@@ -156,11 +156,24 @@ def handle_v3_rebuild(args: dict, **kw) -> str:
         except Exception as exc:  # noqa: BLE001 - fail-open post-commit hook
             logger.warning(
                 "derived_rebuild invalidate_recall_caches 失败 (非阻塞): %s",
-                _safe_err(exc)[:120],
+                format_safe_exception(exc, max_len=120),
             )
 
     # The receipt's own truthful verdict is the answer — its status, counts,
-    # lineage and generation_context are copied through verbatim.
+    # lineage and generation_context are copied through, with error text scrubbed
+    # at the response boundary.
     payload = dict(receipt)
+    if isinstance(payload.get("error"), str):
+        payload["error"] = sanitize_text(payload["error"], max_len=None)
+    if isinstance(payload.get("results"), list):
+        sanitized_results = []
+        for item in payload["results"]:
+            if isinstance(item, dict) and isinstance(item.get("error"), str):
+                item_copy = dict(item)
+                item_copy["error"] = sanitize_text(item_copy["error"], max_len=None)
+                sanitized_results.append(item_copy)
+            else:
+                sanitized_results.append(item)
+        payload["results"] = sanitized_results
     payload["action"] = "rebuild"
     return json.dumps(payload, ensure_ascii=False)

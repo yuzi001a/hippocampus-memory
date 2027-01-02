@@ -125,6 +125,7 @@ from .memory_scope import (
     session_scope_sql_predicate,
 )
 from .pg_pool import DEFAULT_LEASE_TIMEOUT, PgPool
+from .reliability.redaction import format_safe_exception
 
 logger = logging.getLogger("v3core.active_memory_store")
 
@@ -926,7 +927,7 @@ def _resolve_source_provenance(
         return (
             dict(prov),
             _di.PROPAGATION_FAILED,
-            f"source reference 解析失败（fail closed）: {exc!r}",
+            f"source reference 解析失败（fail closed）: {format_safe_exception(exc)}",
         )
 
     if status == _di.NO_SOURCE:
@@ -1161,7 +1162,7 @@ class ActiveMemoryWriter:
         try:
             lease_a = _acquire_lease(self._pool, self._pg)
         except Exception as exc:
-            return _failed(mid, mid, f"INSERT lease 失败: {exc!r}")
+            return _failed(mid, mid, f"INSERT lease 失败: {format_safe_exception(exc)}")
 
         try:
             try:
@@ -1190,13 +1191,13 @@ class ActiveMemoryWriter:
             finally:
                 lease_a.close()
         except Exception as exc:
-            return _failed(mid, mid, f"INSERT failed: {exc!r}")
+            return _failed(mid, mid, f"INSERT failed: {format_safe_exception(exc)}")
 
         # fresh readback through lease #2
         try:
             lease_b = _acquire_lease(self._pool, self._pg)
         except Exception as exc:
-            return _failed(mid, mid, f"readback lease 失败: {exc!r}")
+            return _failed(mid, mid, f"readback lease 失败: {format_safe_exception(exc)}")
 
         record: Optional[dict[str, Any]] = None
         try:
@@ -1215,7 +1216,7 @@ class ActiveMemoryWriter:
             finally:
                 lease_b.close()
         except Exception as exc:
-            return _failed(mid, mid, f"readback failed: {exc!r}")
+            return _failed(mid, mid, f"readback failed: {format_safe_exception(exc)}")
 
         if row is None:
             return _failed(mid, mid, "readback returned no row after INSERT")
@@ -1320,8 +1321,6 @@ class ActiveMemoryWriter:
         try:
             lease = _acquire_lease(self._pool, self._pg)
         except Exception as exc:
-            from .reliability.redaction import format_safe_exception
-
             return MemoryArchiveResult(
                 memory_id=mid,
                 found=False,
@@ -1431,7 +1430,7 @@ class ActiveMemoryWriter:
                 lease.close()
         except Exception as exc:
             return MemoryArchiveResult(
-                memory_id=mid, found=True, error=f"archive UPDATE failed: {exc!r}"
+                memory_id=mid, found=True, error=f"archive UPDATE failed: {format_safe_exception(exc)}"
             )
 
         derived_propagation, derived_receipt = (
@@ -1689,7 +1688,7 @@ class ActiveMemoryWriter:
         except Exception as exc:
             return _correction_failure(
                 ERR_DURABLE_FAILED, target, None, request["mode"],
-                f"纠正 lease 失败: {exc!r}",
+                f"纠正 lease 失败: {format_safe_exception(exc)}",
             )
 
         committed = False
@@ -1995,7 +1994,7 @@ class ActiveMemoryWriter:
                         # would imply nothing was written).
                         return _correction_indeterminate(
                             target, new_id, mode,
-                            f"纠正 COMMIT 结果不确定：提交阶段抛出 {exc!r}；"
+                            f"纠正 COMMIT 结果不确定：提交阶段抛出 {format_safe_exception(exc)}；"
                             f"无法判定事务是否已持久化，不声明回滚",
                         )
                     if _is_missing_relation_table(exc):
@@ -2006,7 +2005,7 @@ class ActiveMemoryWriter:
                         )
                     return _correction_failure(
                         ERR_DURABLE_FAILED, target, new_id, mode,
-                        f"纠正事务失败: {exc!r}",
+                        f"纠正事务失败: {format_safe_exception(exc)}",
                     )
             finally:
                 if took_txn_ownership:
@@ -2027,16 +2026,16 @@ class ActiveMemoryWriter:
             if committed:
                 return _post_commit_failure(
                     target, new_id, mode,
-                    f"纠正已提交但连接释放失败: {exc!r}",
+                    f"纠正已提交但连接释放失败: {format_safe_exception(exc)}",
                 )
             if commit_attempted:
                 return _correction_indeterminate(
                     target, new_id, mode,
-                    f"纠正 COMMIT 结果不确定：{exc!r}",
+                    f"纠正 COMMIT 结果不确定：{format_safe_exception(exc)}",
                 )
             return _correction_failure(
                 ERR_DURABLE_FAILED, target, new_id, mode,
-                f"纠正执行失败: {exc!r}",
+                f"纠正执行失败: {format_safe_exception(exc)}",
             )
 
         if race_lost is not None:
@@ -2172,8 +2171,6 @@ class ActiveMemoryWriter:
         try:
             receipt = _di.propagate_correction(pg, correction_id=correction_id)
         except Exception as exc:  # noqa: BLE001 - derived fault, correction stays
-            from .reliability.redaction import format_safe_exception
-
             safe_exc = format_safe_exception(exc)
             logger.warning(
                 "M03 derived propagation failed for %s (correction stays durable): %s",
@@ -2337,7 +2334,7 @@ class ActiveMemoryWriter:
         try:
             lease = _acquire_lease(self._pool, self._pg)
         except Exception as exc:
-            return None, f"{reason}；且无法重新读取已提交状态: {exc!r}"
+            return None, f"{reason}；且无法重新读取已提交状态: {format_safe_exception(exc)}"
         conn: Any = None
         try:
             try:
@@ -2364,7 +2361,7 @@ class ActiveMemoryWriter:
                         logger.warning("纠正 race 读取事务清理失败: %r", exc)
                 lease.close()
         except Exception as exc:
-            return None, f"{reason}；重新读取已提交状态失败: {exc!r}"
+            return None, f"{reason}；重新读取已提交状态失败: {format_safe_exception(exc)}"
 
     def _read_chain_facts(
         self, conn: Any, cur: Any, start: Optional[str],
@@ -2491,7 +2488,7 @@ class ActiveMemoryWriter:
             code = (ERR_MIGRATION_REQUIRED if _is_missing_relation_table(exc)
                     else ERR_DURABLE_FAILED)
             return _post_commit_failure(
-                target, new_id, mode, f"纠正已提交但 readback 失败: {exc!r}",
+                target, new_id, mode, f"纠正已提交但 readback 失败: {format_safe_exception(exc)}",
                 code=code,
             )
 
@@ -2642,7 +2639,7 @@ class ActiveMemoryWriter:
                 else _resolve_embed_cfg(self._config)
             )
         except Exception as exc:
-            msg = f"safe_embed_cfg 解析失败: {exc!r}"
+            msg = f"safe_embed_cfg 解析失败: {format_safe_exception(exc)}"
             return [msg], msg
         if cfg is None:
             return [], None
@@ -2668,7 +2665,7 @@ class ActiveMemoryWriter:
             else:
                 vector = caller_embedder(content, cfg)
         except Exception as exc:
-            msg = f"embedding 调用失败: {exc!r}"
+            msg = f"embedding 调用失败: {format_safe_exception(exc)}"
             return [msg], msg
         if not vector:
             msg = "embedder 返回空向量"
@@ -2677,12 +2674,13 @@ class ActiveMemoryWriter:
         try:
             model = _resolve_model(cfg)
         except Exception as exc:
-            return [f"resolve_model 失败: {exc!r}"], f"resolve_model 失败: {exc!r}"
+            safe_msg = f"resolve_model 失败: {format_safe_exception(exc)}"
+            return [safe_msg], safe_msg
 
         try:
             lease = _acquire_lease(self._pool, self._pg)
         except Exception as exc:
-            msg = f"embedding lease 失败: {exc!r}"
+            msg = f"embedding lease 失败: {format_safe_exception(exc)}"
             return [msg], msg
 
         warning_text: Optional[str] = None
@@ -2719,7 +2717,7 @@ class ActiveMemoryWriter:
             finally:
                 lease.close()
         except Exception as exc:
-            msg = f"embedding UPDATE 失败: {exc!r}"
+            msg = f"embedding UPDATE 失败: {format_safe_exception(exc)}"
             return [msg], msg
 
         if warning_text:
@@ -3562,7 +3560,7 @@ class ActiveMemoryReader:
                     f"schema/memory_relations.sql 迁移（{exc}）",
                 )
             return _read_version_error(
-                ERR_DURABLE_FAILED, mid, f"读取 {mid} 的纠正链失败: {exc!r}",
+                ERR_DURABLE_FAILED, mid, f"读取 {mid} 的纠正链失败: {format_safe_exception(exc)}",
             )
 
         if chain is None:  # pragma: no cover - read_chain raises instead
@@ -3683,7 +3681,7 @@ class ActiveMemoryReader:
                 )
             return _read_version_error(
                 ERR_DURABLE_FAILED, mid,
-                f"读取 {mid} 的时间线失败: {exc!r}",
+                f"读取 {mid} 的时间线失败: {format_safe_exception(exc)}",
             )
 
         base = {
@@ -3966,7 +3964,7 @@ class ActiveMemoryReader:
                 )
             return _read_version_error(
                 ERR_DURABLE_FAILED, mid,
-                f"读取 {mid} 的区间轨迹失败: {exc!r}",
+                f"读取 {mid} 的区间轨迹失败: {format_safe_exception(exc)}",
             )
 
         base = {
@@ -4342,7 +4340,7 @@ class _ReadSnapshot:
             _end_open_transaction(self._conn)
         except Exception as exc:
             raise _SnapshotCleanupFailed(
-                f"read-only snapshot rollback failed: {exc!r}"
+                f"read-only snapshot rollback failed: {format_safe_exception(exc)}"
             ) from exc
 
     def __enter__(self) -> "_ReadSnapshot":

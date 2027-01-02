@@ -985,6 +985,70 @@ def qa_scope_sql_filter(reader: ReadContext | None, *, alias: str = "") -> tuple
     return ("(" + " OR ".join(clauses) + ")", tuple(params))
 
 
+@dataclass(frozen=True)
+class QaScopeFilterResolution:
+    """Result of fail-closed ``qa_pairs`` scope resolution for a cursor and reader.
+
+    - ``fail_closed`` is ``True`` when ``limits_recall(reader)`` is ``True``
+      and ``qa_pairs`` scope columns are unavailable (unmigrated schema or
+      transient catalog error). Callers must return empty results without
+      executing unfiltered SQL or updating per-scope caches.
+    - ``has_scope_columns`` reflects whether scope columns were detected.
+    - ``sql`` and ``params`` hold the parameterized predicate when
+      ``has_scope_columns`` is ``True``, ``("FALSE", ())`` when ``fail_closed``
+      is ``True``, or ``("", ())`` for legacy unscoped/unrestricted readers
+      when scope columns are absent.
+    """
+
+    sql: str
+    params: tuple[Any, ...]
+    has_scope_columns: bool
+    fail_closed: bool
+
+
+def resolve_qa_scope_sql_filter(
+    cursor: Any,
+    reader: ReadContext | None = None,
+    *,
+    alias: str = "",
+    table: str = "qa_pairs",
+    has_scope_columns: bool | None = None,
+) -> QaScopeFilterResolution:
+    """Resolve parameterized ``qa_pairs`` scope filtering with fail-closed semantics.
+
+    Matches peer fail-closed contracts in ``claim_recall.py``, ``pg_store.py``,
+    and ``recall_pool.py``: scoped readers (``limits_recall(reader) is True``)
+    fail closed when ``has_table_scope_columns(cursor, table)`` is ``False``,
+    while unscoped/unrestricted legacy readers preserve existing behavior.
+    """
+    has_scope = (
+        bool(has_scope_columns)
+        if has_scope_columns is not None
+        else bool(has_table_scope_columns(cursor, table))
+    )
+    if has_scope:
+        scope_sql, scope_params = qa_scope_sql_filter(reader, alias=alias)
+        return QaScopeFilterResolution(
+            sql=scope_sql,
+            params=tuple(scope_params),
+            has_scope_columns=True,
+            fail_closed=False,
+        )
+    if limits_recall(reader):
+        return QaScopeFilterResolution(
+            sql="FALSE",
+            params=(),
+            has_scope_columns=False,
+            fail_closed=True,
+        )
+    return QaScopeFilterResolution(
+        sql="",
+        params=(),
+        has_scope_columns=False,
+        fail_closed=False,
+    )
+
+
 __all__ = [
     "VALID_SCOPES",
     "DEFAULT_SCOPE",
@@ -997,7 +1061,9 @@ __all__ = [
     "ResolvedReadScope",
     "MemoryScope",
     "ReadContext",
+    "QaScopeFilterResolution",
     "is_visible",
+    "limits_recall",
     "can_mutate",
     "filter_items_by_scope",
     "pg_advisory_lock",
@@ -1005,6 +1071,7 @@ __all__ = [
     "has_table_scope_columns",
     "session_scope_sql_predicate",
     "qa_scope_sql_filter",
+    "resolve_qa_scope_sql_filter",
     "resolve_scoped_write_scope",
     "enforce_read_scope",
     "enforce_tool_scope",

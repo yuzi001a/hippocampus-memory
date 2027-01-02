@@ -48,6 +48,7 @@ from ._expand_query import _maybe_expand_query
 from .tokenizer import MAX_QUERY_TOKENS, build_query_tokens, is_salient_keyword_token
 from . import config as _config
 from .pg_pool import PgPool
+from .reliability.redaction import format_safe_exception
 from .derived_suppression import (
     DERIVED_KIND_TOPIC as _M03_KIND_TOPIC,
     log_degraded as _m03_log_degraded,
@@ -2110,7 +2111,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                         # A7 (G6B Slice B): record the degradation in the
                         # trace BEFORE the existing logger call.
                         try:
-                            _probe(trace, 'error', 'lane=explicit: ' + str(_am_kw_exc)[:200])
+                            _probe(trace, 'error', 'lane=explicit: ' + format_safe_exception(_am_kw_exc, max_len=200))
                         except Exception:
                             pass
                         logger.debug(
@@ -2144,7 +2145,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                 # A7 (G6B Slice B): record the degradation in the trace
                 # BEFORE the existing logger call.
                 try:
-                    _probe(trace, 'error', 'lane=explicit: ' + str(_am_kw_outer)[:200])
+                    _probe(trace, 'error', 'lane=explicit: ' + format_safe_exception(_am_kw_outer, max_len=200))
                 except Exception:
                     pass
                 logger.debug(
@@ -2304,11 +2305,18 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                             if _combined_qa_rows is None and _total_qa_ok:
                                 try:
                                     _patterns = [f'%{_t}%' for _t in _terms]
-                                    _fb_cur.execute(
-                                        "SELECT p, COUNT(*) FROM qa_pairs, unnest(%s::text[]) AS p "
-                                        "WHERE question ILIKE p OR answer ILIKE p GROUP BY p",
-                                        (_patterns,),
-                                    )
+                                    if _unscoped_qa_clause:
+                                        _fb_cur.execute(
+                                            "SELECT p, COUNT(*) FROM qa_pairs, unnest(%s::text[]) AS p "
+                                            f"WHERE ({_unscoped_qa_clause}) AND (question ILIKE p OR answer ILIKE p) GROUP BY p",
+                                            (_patterns, *_unscoped_qa_params),
+                                        )
+                                    else:
+                                        _fb_cur.execute(
+                                            "SELECT p, COUNT(*) FROM qa_pairs, unnest(%s::text[]) AS p "
+                                            "WHERE question ILIKE p OR answer ILIKE p GROUP BY p",
+                                            (_patterns,),
+                                        )
                                     for _pat, _cnt in _fb_cur.fetchall():
                                         _term_freq[_pat.strip("%")] = int(_cnt or 0)
                                 except PrefetchDeadlineExceeded:
@@ -2701,10 +2709,10 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                     # A7 (G6B Slice B): record the degradation in the
                     # trace BEFORE the existing logger call.
                     try:
-                        _probe(trace, 'error', 'lane=keyword: ' + str(_e)[:200])
+                        _probe(trace, 'error', 'lane=keyword: ' + format_safe_exception(_e, max_len=200))
                     except Exception:
                         pass
-                    logger.debug("PG keyword search failed: %s", str(_e)[:100])
+                    logger.debug("PG keyword search failed: %s", format_safe_exception(_e, max_len=100))
             elif _terms and include_topic:
                 # SQLite 兜底
                 import os as _os
@@ -2937,7 +2945,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
             # lane's top-level except — covers the PG / SQLite /
             # scoring seams of the entire keyword block.
             try:
-                _probe(trace, 'error', 'lane=keyword: ' + str(e)[:200])
+                _probe(trace, 'error', 'lane=keyword: ' + format_safe_exception(e, max_len=200))
             except Exception:
                 pass
             logger.debug("topic keyword search failed: %s", _safe_err(e)[:100])
@@ -3265,7 +3273,7 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                                 # A7 (G6B Slice B): record the degradation
                                 # in the trace BEFORE the existing logger.
                                 try:
-                                    _probe(trace, 'error', 'lane=explicit: ' + str(_am_vec_exc)[:200])
+                                    _probe(trace, 'error', 'lane=explicit: ' + format_safe_exception(_am_vec_exc, max_len=200))
                                 except Exception:
                                     pass
                                 logger.debug(
@@ -3307,7 +3315,7 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                     # A7 (G6B Slice B): record the degradation in the trace
                     # BEFORE the existing logger call.
                     try:
-                        _probe(trace, 'error', 'lane=explicit: ' + str(_am_vec_outer)[:200])
+                        _probe(trace, 'error', 'lane=explicit: ' + format_safe_exception(_am_vec_outer, max_len=200))
                     except Exception:
                         pass
                     logger.debug(
@@ -3563,10 +3571,10 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                         # the QA-collection block embedded in the vector
                         # topic path.
                         try:
-                            _probe(trace, 'error', 'lane=qa: ' + str(_qe)[:200])
+                            _probe(trace, 'error', 'lane=qa: ' + format_safe_exception(_qe, max_len=200))
                         except Exception:
                             pass
-                        logger.debug("QA vector recall failed: %s", str(_qe)[:100])
+                        logger.debug("QA vector recall failed: %s", format_safe_exception(_qe, max_len=100))
             except ValueError:
                 raise
             except PrefetchDeadlineExceeded:
@@ -3582,7 +3590,7 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                 # BEFORE the existing logger call.  This is the vector
                 # topic path's top-level except.
                 try:
-                    _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                    _probe(trace, 'error', 'lane=vector: ' + format_safe_exception(e, max_len=200))
                 except Exception:
                     pass
                 logger.debug("vector topic recall failed: %s", _safe_err(e)[:200])
@@ -3680,7 +3688,7 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
             if _bg_vec_result is not None:
                 for _err_lane, _err_exc in _bg_vec_result.get("errors") or ():
                     try:
-                        _probe(trace, 'error', f'lane={_err_lane}: ' + str(_err_exc)[:200])
+                        _probe(trace, 'error', f'lane={_err_lane}: ' + format_safe_exception(_err_exc, max_len=200))
                     except Exception:
                         pass
                 if _bg_vec_result.get("msg_warn"):
@@ -3766,7 +3774,7 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                     # BEFORE the existing logger call.  This is the vector
                     # message path's except — part of the vector lane family.
                     try:
-                        _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                        _probe(trace, 'error', 'lane=vector: ' + format_safe_exception(e, max_len=200))
                     except Exception:
                         pass
                     logger.warning("message vector recall failed: %s", _safe_err(e)[:200])
@@ -3812,7 +3820,7 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                     # BEFORE the existing logger call.  This is the effective
                     # pool path's except — part of the vector lane family.
                     try:
-                        _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                        _probe(trace, 'error', 'lane=vector: ' + format_safe_exception(e, max_len=200))
                     except Exception:
                         pass
                     logger.debug("effective recall failed: %s", _safe_err(e)[:100])
@@ -3915,7 +3923,7 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
             # BEFORE the existing logger call.  This is the topic
             # lane's top-level except.
             try:
-                _probe(trace, 'error', 'lane=topic: ' + str(e)[:200])
+                _probe(trace, 'error', 'lane=topic: ' + format_safe_exception(e, max_len=200))
             except Exception:
                 pass
             logger.debug("topic recall failed: %s", _safe_err(e)[:200])
@@ -3997,7 +4005,7 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                             except Exception:
                                 pass
                             try:
-                                _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                                _probe(trace, 'error', 'lane=vector: ' + format_safe_exception(e, max_len=200))
                             except Exception:
                                 pass
                             logger.debug("yin recall failed: %s", _safe_err(e)[:200])
@@ -4060,7 +4068,7 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                             raise
                         except Exception as e:
                             try:
-                                _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                                _probe(trace, 'error', 'lane=vector: ' + format_safe_exception(e, max_len=200))
                             except Exception:
                                 pass
                             logger.debug("observation_notes recall failed: %s", _safe_err(e)[:200])
@@ -4136,7 +4144,7 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
             # BEFORE the existing logger call.  This is the yin
             # recall block's except — part of the vector lane family.
             try:
-                _probe(trace, 'error', 'lane=vector: ' + str(e)[:200])
+                _probe(trace, 'error', 'lane=vector: ' + format_safe_exception(e, max_len=200))
             except Exception:
                 pass
             logger.debug("yin recall failed: %s", _safe_err(e)[:200])

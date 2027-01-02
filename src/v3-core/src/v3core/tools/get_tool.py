@@ -173,7 +173,7 @@ def _canonical_explicit_read(source_id: str, args: dict, core, kw: dict) -> str:
             ensure_ascii=False,
         )
     try:
-        from ..memory_scope import ScopeEnforcementError
+        from ..memory_scope import ReadContext, ScopeEnforcementError
 
         resolved_scope = _resolve_hm_read_context(args, cfg, core=core)
     except ScopeEnforcementError as exc:
@@ -208,8 +208,11 @@ def _canonical_explicit_read(source_id: str, args: dict, core, kw: dict) -> str:
             "pg": pg,
             "config": cfg,
         }
-        if resolved_scope.read_context is not None:
-            rv_kwargs["read_context"] = resolved_scope.read_context
+        rv_kwargs["read_context"] = (
+            resolved_scope.read_context
+            if resolved_scope.read_context is not None
+            else ReadContext()
+        )
         if from_ts is not None or to_ts is not None:
             rv_kwargs["from_ts"] = from_ts
             rv_kwargs["to_ts"] = to_ts
@@ -494,20 +497,21 @@ def handle_hm_get(args: dict, **kw) -> str:
 
         if _explicit_record is not None:
             record = _explicit_record
-            if _read_ctx is not None:
-                from ..active_memory_store import _row_visible_for_read_context
+            from ..active_memory_store import _row_visible_for_read_context
+            from ..memory_scope import ReadContext
 
-                if not _row_visible_for_read_context(record, _read_ctx):
-                    return json.dumps(
-                        {
-                            "success": False,
-                            "source_id": source_id,
-                            "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
-                            "code": ERR_SCOPE_OWNERSHIP_CONFLICT,
-                            "error": "memory is outside caller scope",
-                        },
-                        ensure_ascii=False,
-                    )
+            _effective_ctx = _read_ctx if _read_ctx is not None else ReadContext()
+            if not _row_visible_for_read_context(record, _effective_ctx):
+                return json.dumps(
+                    {
+                        "success": False,
+                        "source_id": source_id,
+                        "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                        "code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                        "error": "memory is outside caller scope",
+                    },
+                    ensure_ascii=False,
+                )
             # An explicit-memory exact hit. Two contracts:
             #
             #   * a plain read (no history parameters) of an
