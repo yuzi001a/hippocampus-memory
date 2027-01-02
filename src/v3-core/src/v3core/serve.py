@@ -18,17 +18,25 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any, Mapping, Optional
 
 from . import _safe_err
+from .http_authz import (
+    AuthorizedRequest,
+    authorize_http_request,
+)
 from .http_transport import (
     BoundedLocalHTTPServer,
     DEFAULT_MAX_WORKERS,
     DEFAULT_SHUTDOWN_DRAIN_S,
     DEFAULT_SOCKET_TIMEOUT_S,
+    HTTPBodyError,
+    MAX_HTTP_BODY_BYTES,
     SessionTokenBinder,
     build_ready_payload,
     check_transport_guards,
     get_header_values as _get_header_values,
     has_disallowed_origin as _has_disallowed_origin,
     is_allowed_host as _is_allowed_host,
+    read_request_body,
+    set_socket_timeout,
     verify_bearer_token,
 )
 from .reliability.redaction import (
@@ -51,7 +59,7 @@ DEFAULT_SERVE_TOKEN_ENV: str = "V3CORE_SERVE_TOKEN"
 
 # ── 工具 dispatch: v3hermes handle_tool_call 的等价物 ──
 # v3_prefetch / v3_get_message_context 走 core 方法; 其余走 v3core.tools._handle_tool
-def _dispatch_tool(core, name: str, args: dict) -> str:
+def _dispatch_tool(core, name: str, args: dict, *, effective_config: Any = None) -> str:
     """把 /tool 请求按 v3hermes.V3HermesProvider.handle_tool_call 的方式转发.
 
     返回字符串 (与 v3-hermes handle_tool_call 一致).
@@ -59,6 +67,13 @@ def _dispatch_tool(core, name: str, args: dict) -> str:
     if name == "v3_prefetch":
         try:
             from .prefetch import host_prefetch
+            if effective_config is not None:
+                return host_prefetch(
+                    core,
+                    args,
+                    session_id=args.get("session_id", ""),
+                    effective_config=effective_config,
+                )
             return host_prefetch(core, args, session_id=args.get("session_id", ""))
         except Exception as e:
             return json.dumps({"success": False, "error": _safe_err(e)}, ensure_ascii=False)
@@ -66,7 +81,11 @@ def _dispatch_tool(core, name: str, args: dict) -> str:
         try:
             from .memory_scope import ScopeEnforcementError, enforce_read_scope
 
-            _cfg = getattr(core, "config", None) or getattr(core, "_config", None)
+            _cfg = (
+                effective_config
+                if effective_config is not None
+                else (getattr(core, "config", None) or getattr(core, "_config", None))
+            )
             _active_sid = str(getattr(core, "_active_session_id", "") or "").strip()
             resolved = enforce_read_scope(
                 _cfg,
@@ -93,7 +112,7 @@ def _dispatch_tool(core, name: str, args: dict) -> str:
     # resolve_config()，否则非默认 profile 的 MCP/HTTP 调用会静默落到
     # default profile 的库上（跨 profile 读写错误 DB）。
     from .tools import handle_tool_call as _core_handle_tool
-    _cfg = getattr(core, "config", None)
+    _cfg = effective_config if effective_config is not None else getattr(core, "config", None)
     _pool = getattr(core, "pg_pool", None)
     if _pool is None:
         _pool = getattr(core, "_pg_pool", None)
@@ -192,16 +211,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _read_body(self) -> Optional[dict]:
         try:
-            length = int(self.headers.get("Content-Length", "0") or 0)
-        except (TypeError, ValueError):
-            return None
-        if length <= 0:
-            return None
-        if length > 4 * 1024 * 1024:  # 4MB 上限 — 防御恶意大 body
-            raise ValueError(f"body too large: {length}")
-        try:
-            raw = self.rfile.read(length)
-        except TimeoutError as e:
+            raw = read_request_body(
+                self.rfile,
+                self.headers,
+                connection=getattr(self, "connection", None),
+                timeout=self.timeout,
+                default_timeout=DEFAULT_SOCKET_TIMEOUT_S,
+                max_bytes=MAX_HTTP_BODY_BYTES,
+                empty_error="empty body",
+            )
+        except HTTPBodyError:
+            raise
+        except (TimeoutError, socket.timeout) as e:
             self.close_connection = True
             logger.warning("读取请求体超时: %s", _safe_err(e))
             raise
@@ -229,7 +250,7 @@ class _Handler(BaseHTTPRequestHandler):
         return True
 
     def _authenticate_request(self) -> tuple[bool, Any | None]:
-        """Enforce staged Bearer authentication and optional session-to-token binding."""
+        """Enforce staged Bearer authentication and return ``(ok, token_entry)``."""
         if self.registry is None and not self.require_auth:
             return True, None
         headers = getattr(self, "headers", None)
@@ -242,32 +263,40 @@ class _Handler(BaseHTTPRequestHandler):
                 extra_headers={"WWW-Authenticate": "Bearer"},
             )
             return False, None
-
-        # Optional session-to-token binding when Bearer auth is active.
-        mcp_sid_vals = _get_header_values(headers, "Mcp-Session-Id")
-        hippo_sid_vals = _get_header_values(headers, "X-Hippocampus-Session")
-        bound_sid = ""
-        for val in (*mcp_sid_vals, *hippo_sid_vals):
-            cleaned = str(val or "").strip()
-            if cleaned:
-                bound_sid = cleaned
-                break
-        if bound_sid:
-            identity = getattr(entry, "identity", None)
-            pinned_sid = str(getattr(identity, "session_id", "") or "").strip()
-            if pinned_sid and bound_sid != pinned_sid:
-                self._send_json(403, {"ok": False, "error": "session conflicts with token session_id"})
-                return False, None
-            binder = getattr(self, "session_binder", None)
-            if binder is not None:
-                sess_status, sess_err = binder.bind_or_validate(bound_sid, entry.token_id)
-                if sess_status != 200:
-                    self._send_json(sess_status, {"ok": False, "error": sess_err})
-                    return False, None
         return True, entry
+
+    def _authorize_request(
+        self,
+        method: str,
+        route: str,
+        entry: Any | None,
+        *,
+        raw_query: Mapping[str, list[str]] | None = None,
+        body: Mapping[str, Any] | None = None,
+    ) -> AuthorizedRequest | None:
+        """Run shared HTTP authorization (headers, permission tier, scope, session binding)."""
+        self._current_authz = None
+        authz, err = authorize_http_request(
+            method=method,
+            route=route,
+            headers=getattr(self, "headers", None),
+            entry=entry,
+            base_config=getattr(self.core, "config", None),
+            session_binder=getattr(self, "session_binder", None),
+            raw_query=raw_query,
+            body=body,
+        )
+        if err is not None:
+            status, payload = err
+            self._send_json(status, payload)
+            return None
+        self._current_authz = authz
+        return authz
 
     # ── 路由 ──
     def do_GET(self) -> None:  # noqa: N802
+        from urllib.parse import parse_qs, urlparse
+
         try:
             if not self._check_transport_guards():
                 return
@@ -305,8 +334,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(200, payload)
                 return
             if self.path == "/status" or self.path.startswith("/status?"):
-                auth_ok, _ = self._authenticate_request()
+                auth_ok, entry = self._authenticate_request()
                 if not auth_ok:
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                authz = self._authorize_request("GET", "/status", entry, raw_query=qs)
+                if authz is None:
                     return
                 self._handle_status()
                 return
@@ -328,14 +361,22 @@ class _Handler(BaseHTTPRequestHandler):
                 })
                 return
             if self.path == "/checkpoints" or self.path.startswith("/checkpoints?"):
-                auth_ok, _ = self._authenticate_request()
+                auth_ok, entry = self._authenticate_request()
                 if not auth_ok:
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                authz = self._authorize_request("GET", "/checkpoints", entry, raw_query=qs)
+                if authz is None:
                     return
                 self._handle_get_checkpoints()
                 return
             if self.path == "/handoff" or self.path.startswith("/handoff?"):
-                auth_ok, _ = self._authenticate_request()
+                auth_ok, entry = self._authenticate_request()
                 if not auth_ok:
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                authz = self._authorize_request("GET", "/handoff", entry, raw_query=qs)
+                if authz is None:
                     return
                 self._handle_get_handoff()
                 return
@@ -373,7 +414,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if not self._check_transport_guards():
                 return
-            auth_ok, _ = self._authenticate_request()
+            auth_ok, entry = self._authenticate_request()
             if not auth_ok:
                 return
             if not _is_json_content_type(self.headers):
@@ -386,25 +427,53 @@ class _Handler(BaseHTTPRequestHandler):
                 return
 
             if self.path == "/events" or self.path.startswith("/events?"):
-                self._handle_events(body)
+                authz = self._authorize_request("POST", "/events", entry, body=body)
+                if authz is None:
+                    return
+                self._handle_events(authz.body if authz.body is not None else body)
                 return
             if self.path == "/prefetch" or self.path.startswith("/prefetch?"):
-                self._handle_prefetch(body)
+                authz = self._authorize_request("POST", "/prefetch", entry, body=body)
+                if authz is None:
+                    return
+                self._handle_prefetch(authz.body if authz.body is not None else body)
                 return
             if self.path == "/tool" or self.path.startswith("/tool?"):
-                self._handle_tool(body)
+                authz = self._authorize_request("POST", "/tool", entry, body=body)
+                if authz is None:
+                    return
+                self._handle_tool(authz.body if authz.body is not None else body)
                 return
             if self.path == "/crl/evaluate" or self.path.startswith("/crl/evaluate?"):
-                self._handle_crl_evaluate(body)
+                authz = self._authorize_request("POST", "/crl/evaluate", entry, body=body)
+                if authz is None:
+                    return
+                self._handle_crl_evaluate(authz.body if authz.body is not None else body)
                 return
             if self.path == "/checkpoints" or self.path.startswith("/checkpoints?"):
-                self._handle_post_checkpoints(body)
+                authz = self._authorize_request("POST", "/checkpoints", entry, body=body)
+                if authz is None:
+                    return
+                self._handle_post_checkpoints(authz.body if authz.body is not None else body)
                 return
 
             self._send_json(404, {"ok": False, "error": f"not found: {sanitize_url(self.path)}"})
-        except TimeoutError:
+        except HTTPBodyError as e:
             self.close_connection = True
-            self._send_json(408, {"ok": False, "error": "request timeout"})
+            self._send_json(
+                e.status,
+                {"ok": False, "error": e.message},
+                extra_headers={"Connection": "close"},
+            )
+        except (TimeoutError, socket.timeout):
+            body_timeout = float(self.timeout) if self.timeout is not None else DEFAULT_SOCKET_TIMEOUT_S
+            set_socket_timeout(getattr(self, "connection", None), min(2.0, max(0.1, body_timeout)))
+            self.close_connection = True
+            self._send_json(
+                408,
+                {"ok": False, "error": "request timeout"},
+                extra_headers={"Connection": "close"},
+            )
         except ValueError as e:
             self._send_json(400, {"ok": False, "error": _safe_err(e)})
         except Exception as e:
@@ -471,13 +540,15 @@ class _Handler(BaseHTTPRequestHandler):
         session_id: str,
         event_host: str,
         legacy_host: bool,
+        effective_config: Any = None,
+        allow_explicit_global: bool = False,
     ) -> tuple[str, dict[str, str] | None, tuple[int, str] | None]:
-        """Bind incoming event attribution against the trusted bridge profile.
+        """Bind incoming event attribution against the trusted bridge profile or token identity.
 
         Returns ``(bound_host, trusted_attribution_or_None, error_tuple_or_None)``.
-        When the bridge profile configures ``project_id`` or ``agent_id``,
+        When the bridge profile or token configures ``project_id`` or ``agent_id``,
         conflicting request fields fail closed with HTTP 403 and omitted fields
-        are filled from the trusted profile. Unscoped profiles preserve request
+        are filled from the trusted scope. Unscoped profiles preserve request
         fields as untrusted metadata only.
         """
         from .memory_scope import VALID_SCOPES, ReadContext
@@ -486,9 +557,8 @@ class _Handler(BaseHTTPRequestHandler):
         if raw_scope and raw_scope not in VALID_SCOPES:
             return event_host, None, (400, "invalid scope")
 
-        configured = ReadContext.from_config(
-            getattr(self.core, "config", None), session_id=session_id
-        )
+        cfg = effective_config if effective_config is not None else getattr(self.core, "config", None)
+        configured = ReadContext.from_config(cfg, session_id=session_id)
         bound_host = event_host
         if configured.host:
             if not legacy_host and event_host != configured.host:
@@ -508,7 +578,7 @@ class _Handler(BaseHTTPRequestHandler):
             return bound_host, None, (403, "scope conflicts with the bridge profile")
         if req_agent and req_agent != configured.agent_id:
             return bound_host, None, (403, "scope conflicts with the bridge profile")
-        if raw_scope == "global":
+        if raw_scope == "global" and not allow_explicit_global:
             return bound_host, None, (403, "scope conflicts with the bridge profile")
         if raw_scope == "project" and not configured.project_id:
             return bound_host, None, (403, "scope conflicts with the bridge profile")
@@ -532,6 +602,7 @@ class _Handler(BaseHTTPRequestHandler):
         # means the historical namespace, so old clients keep working.
         from .bridge_contract import STATUS_CONFLICT, ack_from_receipt, normalize_event
 
+        authz: AuthorizedRequest | None = getattr(self, "_current_authz", None)
         try:
             event = normalize_event(body)
         except ValueError as e:
@@ -545,6 +616,8 @@ class _Handler(BaseHTTPRequestHandler):
             session_id=session_id,
             event_host=event["host"],
             legacy_host=bool(event.get("legacy_host")),
+            effective_config=authz.effective_config if authz is not None else None,
+            allow_explicit_global=bool(authz.allow_explicit_global) if authz is not None else False,
         )
         if bind_err is not None:
             code, err_msg = bind_err
@@ -675,6 +748,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         session_id = body.get("session_id", "")
         include_diagnostics = body.get("include_diagnostics") is True
+        authz: AuthorizedRequest | None = getattr(self, "_current_authz", None)
         try:
             from .bridge_contract import BRIDGE_PROTOCOL_VERSION
             from .memory_scope import (
@@ -683,10 +757,11 @@ class _Handler(BaseHTTPRequestHandler):
                 enforce_read_scope,
             )
 
+            eff_cfg = authz.effective_config if authz is not None else getattr(self.core, "config", None)
             caller_scoped = any(k in body for k in ("agent_id", "project_id", "include_scopes"))
             try:
                 resolved = enforce_read_scope(
-                    getattr(self.core, "config", None),
+                    eff_cfg,
                     session_id=session_id,
                     project_id=str(body.get("project_id") or ""),
                     agent_id=str(body.get("agent_id") or ""),
@@ -781,21 +856,41 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(args, dict):
             self._send_json(400, {"ok": False, "error": "args must be object"})
             return
+        authz: AuthorizedRequest | None = getattr(self, "_current_authz", None)
         try:
             from .anti_echo import (
                 ERR_ECHO_RECAPTURE_REJECTED,
                 contains_anti_echo_in_value,
                 sanitize_checkpoint_fields,
             )
-            from .memory_scope import ScopeEnforcementError, enforce_tool_scope
+            from .memory_scope import (
+                SCOPED_WRITE_TOOL_NAMES,
+                ScopeEnforcementError,
+                enforce_tool_scope,
+            )
 
             tool_name = str(name)
-            args = enforce_tool_scope(
-                getattr(self.core, "config", None),
-                tool_name,
-                args,
-                session_id=str(args.get("session_id") or ""),
-            )
+            eff_cfg = authz.effective_config if authz is not None else getattr(self.core, "config", None)
+            allow_explicit_global = bool(authz.allow_explicit_global) if authz is not None else False
+            req_scope = str(args.get("scope") or "").strip().lower()
+            if allow_explicit_global and tool_name in SCOPED_WRITE_TOOL_NAMES and req_scope == "global":
+                # Full-tier token on an unscoped server profile explicitly writing global scope:
+                # validate identity bindings without letting resolve_scoped_write_scope reject global.
+                probe_args = {k: v for k, v in args.items() if k != "scope"}
+                args = enforce_tool_scope(
+                    eff_cfg,
+                    tool_name,
+                    probe_args,
+                    session_id=str(args.get("session_id") or ""),
+                )
+                args["scope"] = "global"
+            else:
+                args = enforce_tool_scope(
+                    eff_cfg,
+                    tool_name,
+                    args,
+                    session_id=str(args.get("session_id") or ""),
+                )
 
             # Anti-echo guard for explicit memory write / correction / checkpoint tools
             if tool_name in ("v3_store", "v3_add", "hm_write", "hm_handbook_set"):
@@ -844,7 +939,10 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 args = cleaned_args
 
-            result = _dispatch_tool(self.core, name, args)
+            if authz is not None and authz.entry is not None:
+                result = _dispatch_tool(self.core, name, args, effective_config=eff_cfg)
+            else:
+                result = _dispatch_tool(self.core, name, args)
             # 兼容: 有些 handler 返回 str, 有些 dict — 一律包成字符串
             if not isinstance(result, str):
                 try:
@@ -898,6 +996,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not session_id:
             self._send_json(400, {"ok": False, "error": "session_id is required"})
             return
+        authz: AuthorizedRequest | None = getattr(self, "_current_authz", None)
         try:
             from .anti_echo import (
                 ERR_ECHO_RECAPTURE_REJECTED,
@@ -913,11 +1012,23 @@ class _Handler(BaseHTTPRequestHandler):
                           "agent_id", "project_id", "scope")
                 if k in body and body[k] is not None
             }
-            fields = enforce_checkpoint_write_scope(
-                getattr(self.core, "config", None),
-                fields,
-                session_id=session_id,
-            )
+            eff_cfg = authz.effective_config if authz is not None else getattr(self.core, "config", None)
+            allow_explicit_global = bool(authz.allow_explicit_global) if authz is not None else False
+            req_scope = str(fields.get("scope") or "").strip().lower()
+            if allow_explicit_global and req_scope == "global":
+                probe_fields = {k: v for k, v in fields.items() if k != "scope"}
+                fields = enforce_checkpoint_write_scope(
+                    eff_cfg,
+                    probe_fields,
+                    session_id=session_id,
+                )
+                fields["scope"] = "global"
+            else:
+                fields = enforce_checkpoint_write_scope(
+                    eff_cfg,
+                    fields,
+                    session_id=session_id,
+                )
             fields, had_field_echo, field_provided, field_remaining = sanitize_checkpoint_fields(fields)
             clean_messages, had_msg_echo, msg_provided, msg_remaining = sanitize_checkpoint_messages(
                 body.get("messages")
@@ -964,19 +1075,31 @@ class _Handler(BaseHTTPRequestHandler):
         from urllib.parse import parse_qs, urlparse
         from .memory_scope import ScopeEnforcementError, enforce_read_scope
 
-        parsed = urlparse(self.path)
-        qs = parse_qs(parsed.query)
-        session_id = (qs.get("session_id") or [""])[0].strip()
-        parent_session_id = (qs.get("parent_session_id") or [""])[0].strip()
-        project_id = (qs.get("project_id") or [""])[0].strip()
-        agent_id = (qs.get("agent_id") or [""])[0].strip()
-        limit_raw = (qs.get("limit") or [""])[0].strip()
+        authz: AuthorizedRequest | None = getattr(self, "_current_authz", None)
+
+        if authz is not None:
+            qp = authz.query_params
+            session_id = qp.get("session_id", "")
+            parent_session_id = qp.get("parent_session_id", "")
+            project_id = qp.get("project_id", "")
+            agent_id = qp.get("agent_id", "")
+            limit_raw = qp.get("limit", "")
+            eff_cfg = authz.effective_config
+        else:
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            session_id = (qs.get("session_id") or [""])[0].strip()
+            parent_session_id = (qs.get("parent_session_id") or [""])[0].strip()
+            project_id = (qs.get("project_id") or [""])[0].strip()
+            agent_id = (qs.get("agent_id") or [""])[0].strip()
+            limit_raw = (qs.get("limit") or [""])[0].strip()
+            eff_cfg = getattr(self.core, "config", None)
         if not session_id:
             self._send_json(400, {"ok": False, "error": "session_id query parameter is required"})
             return
         try:
             resolved = enforce_read_scope(
-                getattr(self.core, "config", None),
+                eff_cfg,
                 session_id=session_id,
                 project_id=project_id,
                 agent_id=agent_id,
@@ -1008,17 +1131,29 @@ class _Handler(BaseHTTPRequestHandler):
         from urllib.parse import parse_qs, urlparse
         from .memory_scope import ScopeEnforcementError, enforce_read_scope
 
-        parsed = urlparse(self.path)
-        qs = parse_qs(parsed.query)
-        task_id = (qs.get("task_id") or [""])[0].strip()
-        session_id = (qs.get("session_id") or [""])[0].strip()
-        parent_session_id = (qs.get("parent_session_id") or [""])[0].strip()
-        project_id = (qs.get("project_id") or [""])[0].strip()
-        agent_id = (qs.get("agent_id") or [""])[0].strip()
+        authz: AuthorizedRequest | None = getattr(self, "_current_authz", None)
+
+        if authz is not None:
+            qp = authz.query_params
+            task_id = qp.get("task_id", "")
+            session_id = qp.get("session_id", "")
+            parent_session_id = qp.get("parent_session_id", "")
+            project_id = qp.get("project_id", "")
+            agent_id = qp.get("agent_id", "")
+            eff_cfg = authz.effective_config
+        else:
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            task_id = (qs.get("task_id") or [""])[0].strip()
+            session_id = (qs.get("session_id") or [""])[0].strip()
+            parent_session_id = (qs.get("parent_session_id") or [""])[0].strip()
+            project_id = (qs.get("project_id") or [""])[0].strip()
+            agent_id = (qs.get("agent_id") or [""])[0].strip()
+            eff_cfg = getattr(self.core, "config", None)
 
         try:
             resolved = enforce_read_scope(
-                getattr(self.core, "config", None),
+                eff_cfg,
                 session_id=session_id,
                 project_id=project_id,
                 agent_id=agent_id,

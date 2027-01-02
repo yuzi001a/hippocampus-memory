@@ -32,6 +32,7 @@ from .memory_scope import (
     limits_recall,
     qa_scope_sql_filter,
 )
+from .reliability.redaction import format_safe_exception
 from .revision_guard import is_misstatement_reason
 from .tokenizer import build_query_tokens, filter_stopwords, has_cjk
 
@@ -396,10 +397,18 @@ def fetch_claims_for_topics(
 ) -> dict[str, list[dict[str, Any]]]:
     """Fetch active (and optionally superseded) claims + QA evidence for topics.
 
-    When ``limits_recall(read_context)`` is active, enforces fail-closed scope
-    isolation by INNER JOINing ``public.topic_claim_evidence`` to scoped
-    ``public.qa_pairs`` rows; claims without verified in-scope supporting QA
-    evidence are excluded.
+    Whenever ``public.topic_claim_evidence`` exists, enforces fail-closed scope
+    isolation for both scoped and unscoped callers by joining
+    ``public.topic_claim_evidence`` to ``public.qa_pairs`` with
+    ``qa_scope_sql_filter(read_context, alias="q")``; evidence-backed claims
+    without visible supporting QA rows are excluded. For scoped callers,
+    ``INNER JOIN`` requires verified in-scope supporting QA evidence; for
+    unscoped callers, ``LEFT JOIN`` + ``HAVING COUNT(e.qa_id) = 0 OR COUNT(q.id) > 0``
+    preserves authorized ``manual_unlinked`` claims (e.g. created via
+    ``v3_topic_correct(action="correct_claim")`` without a ``source_qa_id``)
+    while still excluding any claim backed only by non-global or invalidated QA
+    rows. When ``public.derived_memory_invalidations`` exists, invalidated
+    supporting ``qa_id`` rows are excluded via ``NOT EXISTS``.
     """
     tids = [str(t).strip() for t in (topic_ids or ()) if str(t).strip()]
     if not tids or pg is None:
@@ -410,12 +419,9 @@ def fetch_claims_for_topics(
         bound.check(context="claim_recall.fetch_claims")
 
     scoped = limits_recall(read_context)
-    scope_sql = ""
-    scope_params: tuple[Any, ...] = ()
-    if scoped:
-        scope_sql, scope_params = qa_scope_sql_filter(read_context, alias="q")
-        if scope_sql == "FALSE":
-            return {}
+    scope_sql, scope_params = qa_scope_sql_filter(read_context, alias="q")
+    if scope_sql == "FALSE":
+        return {}
 
     per_topic_cap = max(1, int(max_claims_per_topic))
     sup_cap = max(1, int(max_superseded_per_topic))
@@ -427,20 +433,53 @@ def fetch_claims_for_topics(
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT to_regclass('public.topic_claims'), "
-                    "to_regclass('public.topic_claim_evidence')"
+                    "to_regclass('public.topic_claim_evidence'), "
+                    "to_regclass('public.derived_memory_invalidations')"
                 )
                 reg = cur.fetchone()
                 if not reg or reg[0] is None:
                     return {}
-                has_evidence = reg[1] is not None
+                has_evidence = len(reg) > 1 and reg[1] is not None
+                has_invalidations = len(reg) > 2 and reg[2] is not None
 
-                if scoped:
-                    # Fail-closed: scoped claim recall requires topic_claim_evidence
-                    # and qa_pairs scope columns on real PostgreSQL.
-                    if not has_evidence:
+                if has_evidence:
+                    # Fail-closed: scope predicates require qa_pairs scope columns
+                    # on real PostgreSQL unless the reader is unrestricted (TRUE).
+                    if (
+                        _is_real_pg_cursor(cur)
+                        and scope_sql != "TRUE"
+                        and not has_table_scope_columns(cur, "qa_pairs")
+                    ):
                         return {}
-                    if _is_real_pg_cursor(cur) and not has_table_scope_columns(cur, "qa_pairs"):
-                        return {}
+                    inv_sql = (
+                        " AND NOT EXISTS ("
+                        "SELECT 1 FROM public.derived_memory_invalidations d "
+                        "WHERE d.canonical_qa_id = e.qa_id"
+                        ")"
+                        if has_invalidations
+                        else ""
+                    )
+                    if scoped:
+                        join_sql = (
+                            "INNER JOIN public.topic_claim_evidence e "
+                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
+                            "INNER JOIN public.qa_pairs q "
+                            f"  ON q.id = e.qa_id AND ({scope_sql}) "
+                        )
+                        where_inv_sql = inv_sql
+                        having_sql = ""
+                        ev_col = "e.qa_id"
+                    else:
+                        join_sql = (
+                            "LEFT JOIN public.topic_claim_evidence e "
+                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
+                            "LEFT JOIN public.qa_pairs q "
+                            f"  ON q.id = e.qa_id AND ({scope_sql}){inv_sql} "
+                        )
+                        where_inv_sql = ""
+                        having_sql = " HAVING COUNT(e.qa_id) = 0 OR COUNT(q.id) > 0"
+                        ev_col = "q.id"
+
                     if include_superseded:
                         cur.execute(
                             "SELECT c.claim_id, c.topic_id, c.claim_text, "
@@ -449,17 +488,16 @@ def fetch_claims_for_topics(
                             "COALESCE(c.replaced_by_claim_id, ''), "
                             "COALESCE(c.supersede_reason, ''), "
                             "c.superseded_at, "
-                            "COALESCE(array_agg(DISTINCT e.qa_id) "
-                            "  FILTER (WHERE e.qa_id IS NOT NULL), ARRAY[]::bigint[]) "
+                            f"COALESCE(array_agg(DISTINCT {ev_col}) "
+                            f"  FILTER (WHERE {ev_col} IS NOT NULL), ARRAY[]::bigint[]) "
                             "FROM public.topic_claims c "
-                            "INNER JOIN public.topic_claim_evidence e "
-                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
-                            "INNER JOIN public.qa_pairs q "
-                            f"  ON q.id = e.qa_id AND ({scope_sql}) "
-                            "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) AND c.kind <> 'candidate' "
+                            f"{join_sql}"
+                            "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) "
+                            f"AND c.kind <> 'candidate'{where_inv_sql} "
                             "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
                             "  c.status, c.effective_at, c.updated_at, "
-                            "  c.replaced_by_claim_id, c.supersede_reason, c.superseded_at "
+                            "  c.replaced_by_claim_id, c.supersede_reason, "
+                            f"  c.superseded_at{having_sql} "
                             "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
                             "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
                             (*scope_params, tids, list(allowed_statuses)),
@@ -469,91 +507,52 @@ def fetch_claims_for_topics(
                             "SELECT c.claim_id, c.topic_id, c.claim_text, "
                             "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
                             "c.effective_at, c.updated_at, "
-                            "COALESCE(array_agg(DISTINCT e.qa_id) "
-                            "  FILTER (WHERE e.qa_id IS NOT NULL), ARRAY[]::bigint[]) "
+                            f"COALESCE(array_agg(DISTINCT {ev_col}) "
+                            f"  FILTER (WHERE {ev_col} IS NOT NULL), ARRAY[]::bigint[]) "
                             "FROM public.topic_claims c "
-                            "INNER JOIN public.topic_claim_evidence e "
-                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
-                            "INNER JOIN public.qa_pairs q "
-                            f"  ON q.id = e.qa_id AND ({scope_sql}) "
-                            "WHERE c.topic_id = ANY(%s) AND c.status = 'active' AND c.kind <> 'candidate' "
+                            f"{join_sql}"
+                            "WHERE c.topic_id = ANY(%s) AND c.status = 'active' "
+                            f"AND c.kind <> 'candidate'{where_inv_sql} "
                             "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
-                            "  c.status, c.effective_at, c.updated_at "
+                            f"  c.status, c.effective_at, c.updated_at{having_sql} "
                             "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
                             "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
                             (*scope_params, tids),
                         )
+                elif scoped:
+                    # Fail-closed: scoped claim recall requires topic_claim_evidence.
+                    return {}
                 elif include_superseded:
-                    if has_evidence:
-                        cur.execute(
-                            "SELECT c.claim_id, c.topic_id, c.claim_text, "
-                            "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
-                            "c.effective_at, c.updated_at, "
-                            "COALESCE(c.replaced_by_claim_id, ''), "
-                            "COALESCE(c.supersede_reason, ''), "
-                            "c.superseded_at, "
-                            "COALESCE(array_agg(DISTINCT e.qa_id) "
-                            "  FILTER (WHERE e.qa_id IS NOT NULL), ARRAY[]::bigint[]) "
-                            "FROM public.topic_claims c "
-                            "LEFT JOIN public.topic_claim_evidence e "
-                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
-                            "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) AND c.kind <> 'candidate' "
-                            "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
-                            "  c.status, c.effective_at, c.updated_at, "
-                            "  c.replaced_by_claim_id, c.supersede_reason, c.superseded_at "
-                            "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
-                            "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
-                            (tids, list(allowed_statuses)),
-                        )
-                    else:
-                        cur.execute(
-                            "SELECT c.claim_id, c.topic_id, c.claim_text, "
-                            "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
-                            "c.effective_at, c.updated_at, "
-                            "COALESCE(c.replaced_by_claim_id, ''), "
-                            "COALESCE(c.supersede_reason, ''), "
-                            "c.superseded_at, "
-                            "ARRAY[]::bigint[] "
-                            "FROM public.topic_claims c "
-                            "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) AND c.kind <> 'candidate' "
-                            "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
-                            "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
-                            (tids, list(allowed_statuses)),
-                        )
+                    cur.execute(
+                        "SELECT c.claim_id, c.topic_id, c.claim_text, "
+                        "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
+                        "c.effective_at, c.updated_at, "
+                        "COALESCE(c.replaced_by_claim_id, ''), "
+                        "COALESCE(c.supersede_reason, ''), "
+                        "c.superseded_at, "
+                        "ARRAY[]::bigint[] "
+                        "FROM public.topic_claims c "
+                        "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) AND c.kind <> 'candidate' "
+                        "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
+                        "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
+                        (tids, list(allowed_statuses)),
+                    )
                 else:
-                    if has_evidence:
-                        cur.execute(
-                            "SELECT c.claim_id, c.topic_id, c.claim_text, "
-                            "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
-                            "c.effective_at, c.updated_at, "
-                            "COALESCE(array_agg(DISTINCT e.qa_id) "
-                            "  FILTER (WHERE e.qa_id IS NOT NULL), ARRAY[]::bigint[]) "
-                            "FROM public.topic_claims c "
-                            "LEFT JOIN public.topic_claim_evidence e "
-                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
-                            "WHERE c.topic_id = ANY(%s) AND c.status = 'active' AND c.kind <> 'candidate' "
-                            "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
-                            "  c.status, c.effective_at, c.updated_at "
-                            "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
-                            "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
-                            (tids,),
-                        )
-                    else:
-                        cur.execute(
-                            "SELECT c.claim_id, c.topic_id, c.claim_text, "
-                            "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
-                            "c.effective_at, c.updated_at, ARRAY[]::bigint[] "
-                            "FROM public.topic_claims c "
-                            "WHERE c.topic_id = ANY(%s) AND c.status = 'active' AND c.kind <> 'candidate' "
-                            "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
-                            "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
-                            (tids,),
-                        )
+                    cur.execute(
+                        "SELECT c.claim_id, c.topic_id, c.claim_text, "
+                        "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
+                        "c.effective_at, c.updated_at, ARRAY[]::bigint[] "
+                        "FROM public.topic_claims c "
+                        "WHERE c.topic_id = ANY(%s) AND c.status = 'active' AND c.kind <> 'candidate' "
+                        "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
+                        "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
+                        (tids,),
+                    )
                 rows = cur.fetchall() or []
     except PrefetchDeadlineExceeded:
         raise
     except Exception as exc:
-        logger.debug("claim_recall fetch failed (fail-open): %s", str(exc)[:120])
+        logger.debug("claim_recall fetch failed (fail-open): %s", format_safe_exception(exc, max_len=120))
         return {}
 
     grouped: dict[str, list[dict[str, Any]]] = {}
