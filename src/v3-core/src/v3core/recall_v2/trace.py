@@ -22,6 +22,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from ..reliability.redaction import sanitize_text
 from .contracts import (
     ALL_LANES,
     CandidateEvent, CandidateEventType,
@@ -886,13 +887,15 @@ class RecallTrace:
 
     def warn(self, message: str) -> None:
         if message:
+            safe_msg = sanitize_text(message, max_len=None)
             with self._lock:
-                self.warnings.append(message)
+                self.warnings.append(safe_msg)
 
     def error(self, message: str) -> None:
         if message:
+            safe_msg = sanitize_text(message, max_len=None)
             with self._lock:
-                self.errors.append(message)
+                self.errors.append(safe_msg)
 
     def finish(self) -> None:
         with self._lock:
@@ -936,8 +939,8 @@ class RecallTrace:
                 "injection_layout": [dict(item) for item in self.injection_layout],
                 "shadow_diffs": {k: dict(v) for k, v in self.shadow_diffs.items()},
                 "abstention_metadata": dict(self.abstention_metadata),
-                "warnings": list(self.warnings),
-                "errors": list(self.errors),
+                "warnings": [sanitize_text(w, max_len=None) for w in self.warnings],
+                "errors": [sanitize_text(e, max_len=None) for e in self.errors],
                 "timed_out": self.timed_out,
             }
             if include_query:

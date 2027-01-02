@@ -2195,3 +2195,374 @@ def test_serve_post_tool_blocks_scoped_timeline_handbook_and_moc_with_http_403(t
         server.server_close()
 
 
+# ── Default ReadContext for unscoped direct explicit-memory reads & gateway ──
+
+
+def _make_explicit_mem_row(memory_id: str, provenance: dict, *, status: str = "active", content: str = "secret payload"):
+    return {
+        "memory_id": memory_id,
+        "category": "decisions",
+        "title": f"Title-{memory_id}",
+        "content": content,
+        "tags": ["t1"],
+        "provenance": provenance,
+        "status": status,
+        "created_at": "2026-01-10T00:00:00+00:00",
+        "updated_at": "2026-01-10T00:00:00+00:00",
+    }
+
+
+def test_unscoped_hm_get_denies_scoped_explicit_memories_and_allows_global_and_legacy(monkeypatch):
+    from v3core.active_memory_store import ActiveMemoryReader, _row_visible_for_read_context
+    from v3core.tools.get_tool import handle_hm_get
+
+    rows_by_id = {
+        "mem-secret-1": _make_explicit_mem_row(
+            "mem-secret-1",
+            {"scope": "project", "project_id": "proj-alpha"},
+            content="CONFIDENTIAL_PROJ_ALPHA_SECRET",
+        ),
+        "mem-agent-1": _make_explicit_mem_row(
+            "mem-agent-1",
+            {"scope": "agent", "agent_id": "agent-alpha"},
+            content="CONFIDENTIAL_AGENT_SECRET",
+        ),
+        "mem-sess-1": _make_explicit_mem_row(
+            "mem-sess-1",
+            {"scope": "session", "session_id": "sess-alpha"},
+            content="CONFIDENTIAL_SESSION_SECRET",
+        ),
+        "mem-global-1": _make_explicit_mem_row(
+            "mem-global-1",
+            {"scope": "global"},
+            content="PUBLIC_GLOBAL_FACT",
+        ),
+        "mem-legacy-1": _make_explicit_mem_row(
+            "mem-legacy-1",
+            {"source": "legacy_cli"},
+            content="LEGACY_UNSCOPED_FACT",
+        ),
+        "mem-secret-archived": _make_explicit_mem_row(
+            "mem-secret-archived",
+            {"scope": "project", "project_id": "proj-alpha"},
+            status="archived",
+            content="CONFIDENTIAL_ARCHIVED_SECRET",
+        ),
+        "mem-global-archived": _make_explicit_mem_row(
+            "mem-global-archived",
+            {"scope": "global"},
+            status="archived",
+            content="PUBLIC_GLOBAL_ARCHIVED",
+        ),
+    }
+
+    class _FakeCur:
+        def __init__(self):
+            self._row = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            mid = params[0] if params else None
+            self._row = rows_by_id.get(mid)
+
+        def fetchone(self):
+            return self._row
+
+    class _FakePg:
+        @contextlib.contextmanager
+        def lease(self, timeout=3.0):
+            cur = _FakeCur()
+            yield type("_Conn", (), {"cursor": lambda _s: cur})()
+
+    class _UnscopedCore:
+        config = {}
+        _pg = _FakePg()
+
+        def get_message_context(self, source_id, read_context=None):
+            return json.dumps({"success": False, "source_id": source_id})
+
+    core = _UnscopedCore()
+
+    # 1) Unscoped hm_get denies project, agent, and session explicit memories with zero content leak
+    for forbidden_id, secret_tok in (
+        ("mem-secret-1", "CONFIDENTIAL_PROJ_ALPHA_SECRET"),
+        ("mem-agent-1", "CONFIDENTIAL_AGENT_SECRET"),
+        ("mem-sess-1", "CONFIDENTIAL_SESSION_SECRET"),
+        ("mem-secret-archived", "CONFIDENTIAL_ARCHIVED_SECRET"),
+    ):
+        raw = handle_hm_get({"source_id": forbidden_id}, core=core)
+        parsed = json.loads(raw)
+        assert parsed["success"] is False, forbidden_id
+        assert parsed["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT, forbidden_id
+        assert secret_tok not in raw
+
+    # 2) Unscoped hm_get allows global and legacy unscoped active rows
+    for allowed_id, expected_content in (
+        ("mem-global-1", "PUBLIC_GLOBAL_FACT"),
+        ("mem-legacy-1", "LEGACY_UNSCOPED_FACT"),
+    ):
+        parsed = json.loads(handle_hm_get({"source_id": allowed_id}, core=core))
+        assert parsed["success"] is True, allowed_id
+        assert parsed["content"] == expected_content
+
+    # 3) _canonical_explicit_read path (archived / history) always passes ReadContext() when unscoped
+    seen_contexts: list[object] = []
+
+    def _fake_read_version(self, memory_id, **kwargs):
+        ctx = kwargs.get("read_context")
+        seen_contexts.append(ctx)
+        row = rows_by_id.get(memory_id)
+        if row is None:
+            return {"success": False, "error_code": "NOT_FOUND", "error": "not found"}
+        if not _row_visible_for_read_context(row, ctx):
+            return {
+                "success": False,
+                "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "error": "memory is outside caller scope",
+            }
+        return {
+            "success": True,
+            "mode": kwargs.get("mode", "current"),
+            "requested_memory_id": memory_id,
+            "resolved_memory_id": memory_id,
+            "requested": row,
+            "memory": row,
+        }
+
+    monkeypatch.setattr(ActiveMemoryReader, "read_version", _fake_read_version)
+
+    res_arch_global = json.loads(handle_hm_get({"source_id": "mem-global-archived"}, core=core))
+    assert res_arch_global["success"] is True
+    assert res_arch_global["content"] == "PUBLIC_GLOBAL_ARCHIVED"
+    assert len(seen_contexts) == 1
+    assert isinstance(seen_contexts[0], ReadContext)
+    assert seen_contexts[0] == ReadContext()
+
+    res_hist_legacy = json.loads(
+        handle_hm_get({"source_id": "mem-legacy-1", "mode": "history"}, core=core)
+    )
+    assert res_hist_legacy["success"] is True
+    assert res_hist_legacy["content"] == "LEGACY_UNSCOPED_FACT"
+    assert isinstance(seen_contexts[-1], ReadContext)
+    assert seen_contexts[-1] == ReadContext()
+
+    # 4) Explicit ReadContext(unrestricted=True) bypass behavior is preserved
+    assert _row_visible_for_read_context(rows_by_id["mem-secret-1"], ReadContext(unrestricted=True)) is True
+    assert _row_visible_for_read_context(rows_by_id["mem-secret-1"], ReadContext()) is False
+
+
+def test_unscoped_handle_memory_target_passes_default_read_context_and_denies_scoped(monkeypatch):
+    from v3core.active_memory_store import ActiveMemoryReader, _row_visible_for_read_context
+    from v3core.tools.memory_correction import handle_memory_target
+
+    rows_by_id = {
+        "mem-secret-1": _make_explicit_mem_row(
+            "mem-secret-1",
+            {"scope": "project", "project_id": "proj-alpha"},
+            content="CONFIDENTIAL_PROJ_ALPHA_SECRET",
+        ),
+        "mem-agent-1": _make_explicit_mem_row(
+            "mem-agent-1",
+            {"scope": "agent", "agent_id": "agent-alpha"},
+            content="CONFIDENTIAL_AGENT_SECRET",
+        ),
+        "mem-sess-1": _make_explicit_mem_row(
+            "mem-sess-1",
+            {"scope": "session", "session_id": "sess-alpha"},
+            content="CONFIDENTIAL_SESSION_SECRET",
+        ),
+        "mem-global-1": _make_explicit_mem_row(
+            "mem-global-1",
+            {"scope": "global"},
+            content="PUBLIC_GLOBAL_FACT",
+        ),
+        "mem-legacy-1": _make_explicit_mem_row(
+            "mem-legacy-1",
+            {"source": "legacy_cli"},
+            content="LEGACY_UNSCOPED_FACT",
+        ),
+    }
+
+    seen_contexts: list[object] = []
+
+    def _fake_read_version(self, memory_id, **kwargs):
+        ctx = kwargs.get("read_context")
+        seen_contexts.append(ctx)
+        row = rows_by_id.get(memory_id)
+        if row is None:
+            return {"success": False, "error_code": "NOT_FOUND", "error": "not found"}
+        if not _row_visible_for_read_context(row, ctx):
+            return {
+                "success": False,
+                "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "error": "memory is outside caller scope",
+            }
+        return {
+            "success": True,
+            "mode": kwargs.get("mode", "current"),
+            "requested_memory_id": memory_id,
+            "resolved_memory_id": memory_id,
+            "requested": row,
+            "memory": row,
+        }
+
+    monkeypatch.setattr(ActiveMemoryReader, "read_version", _fake_read_version)
+
+    class _UnscopedCore:
+        config = {}
+        _pg = object()
+
+    core = _UnscopedCore()
+
+    for forbidden_id, secret_tok in (
+        ("mem-secret-1", "CONFIDENTIAL_PROJ_ALPHA_SECRET"),
+        ("mem-agent-1", "CONFIDENTIAL_AGENT_SECRET"),
+        ("mem-sess-1", "CONFIDENTIAL_SESSION_SECRET"),
+    ):
+        raw = handle_memory_target({"memory_id": forbidden_id}, core=core)
+        parsed = json.loads(raw)
+        assert parsed["success"] is False, forbidden_id
+        assert parsed["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT, forbidden_id
+        assert secret_tok not in raw
+        assert isinstance(seen_contexts[-1], ReadContext)
+        assert seen_contexts[-1] == ReadContext()
+
+    for allowed_id, expected_content in (
+        ("mem-global-1", "PUBLIC_GLOBAL_FACT"),
+        ("mem-legacy-1", "LEGACY_UNSCOPED_FACT"),
+    ):
+        parsed = json.loads(handle_memory_target({"memory_id": allowed_id}, core=core))
+        assert parsed["success"] is True, allowed_id
+        assert parsed["memory"]["content"] == expected_content
+        assert isinstance(seen_contexts[-1], ReadContext)
+        assert seen_contexts[-1] == ReadContext()
+
+
+def test_unscoped_mcp_gateway_visibility_and_memory_timeline_fail_closed(monkeypatch):
+    from v3core.active_memory_store import ActiveMemoryReader
+    from v3core.mcp_gateway import _is_explicit_memory_visible, resolve_caller_identity
+
+    unscoped_ident = resolve_caller_identity(
+        {}, harness="hermes", machine_id="m1", permission_tier="full", allow_unscoped=True,
+    )
+    assert unscoped_ident.is_unscoped is True
+
+    # 1) _is_explicit_memory_visible for unscoped identity
+    assert _is_explicit_memory_visible({"scope": "global"}, unscoped_ident) is True
+    assert _is_explicit_memory_visible({"source": "legacy_cli"}, unscoped_ident) is True
+    assert _is_explicit_memory_visible({}, unscoped_ident) is True
+    assert _is_explicit_memory_visible(None, unscoped_ident) is True
+
+    assert _is_explicit_memory_visible({"scope": "project", "project_id": "proj-alpha"}, unscoped_ident) is False
+    assert _is_explicit_memory_visible({"scope": "agent", "agent_id": "agent-1"}, unscoped_ident) is False
+    assert _is_explicit_memory_visible({"scope": "session", "session_id": "sess-1"}, unscoped_ident) is False
+    assert _is_explicit_memory_visible({"corrected_from": "mem-old"}, unscoped_ident) is False
+    assert _is_explicit_memory_visible({"project_id": "proj-alpha"}, unscoped_ident) is False
+    assert _is_explicit_memory_visible({"agent_id": "agent-1"}, unscoped_ident) is False
+    assert _is_explicit_memory_visible({"session_id": "sess-1"}, unscoped_ident) is False
+
+    # 2) MCPGateway.memory_timeline passes non-null visibility_check and validates candidates when unscoped
+    rows_by_id = {
+        "mem-secret-1": _make_explicit_mem_row(
+            "mem-secret-1",
+            {"scope": "project", "project_id": "proj-alpha"},
+            content="CONFIDENTIAL_PROJ_ALPHA_SECRET",
+        ),
+        "mem-agent-1": _make_explicit_mem_row(
+            "mem-agent-1",
+            {"scope": "agent", "agent_id": "agent-1"},
+            content="CONFIDENTIAL_AGENT_SECRET",
+        ),
+        "mem-sess-1": _make_explicit_mem_row(
+            "mem-sess-1",
+            {"scope": "session", "session_id": "sess-1"},
+            content="CONFIDENTIAL_SESSION_SECRET",
+        ),
+        "mem-global-1": _make_explicit_mem_row(
+            "mem-global-1",
+            {"scope": "global"},
+            content="PUBLIC_GLOBAL_FACT",
+        ),
+        "mem-legacy-1": _make_explicit_mem_row(
+            "mem-legacy-1",
+            {"source": "legacy_cli"},
+            content="LEGACY_UNSCOPED_FACT",
+        ),
+    }
+
+    seen_checks: list[object] = []
+
+    def _fake_read_version(self, memory_id, **kwargs):
+        vis = kwargs.get("visibility_check")
+        seen_checks.append(vis)
+        row = rows_by_id[memory_id]
+        # Intentionally return the row even if visibility_check is ignored on "mem-leak-bypass"
+        if memory_id == "mem-secret-1" and kwargs.get("mode") == "history":
+            # Simulate a reader that failed to apply visibility_check to verify post-read validation
+            return {
+                "success": True,
+                "requested": row,
+                "memory": row,
+                "history": {"versions": [row]},
+            }
+        if vis is not None and not vis(row):
+            return {
+                "success": False,
+                "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "error": "memory is outside caller scope",
+            }
+        return {
+            "success": True,
+            "requested": row,
+            "memory": row,
+        }
+
+    monkeypatch.setattr(ActiveMemoryReader, "read_version", _fake_read_version)
+
+    class _Core:
+        config = {}
+        _pg = object()
+
+    gw = MCPGateway(_Core(), unscoped_ident)
+
+    # Scoped rows denied via visibility_check
+    for forbidden_id, secret_tok in (
+        ("mem-secret-1", "CONFIDENTIAL_PROJ_ALPHA_SECRET"),
+        ("mem-agent-1", "CONFIDENTIAL_AGENT_SECRET"),
+        ("mem-sess-1", "CONFIDENTIAL_SESSION_SECRET"),
+    ):
+        raw = gw.call_tool("memory_timeline", {"target": "memory", "memory_id": forbidden_id})
+        parsed = json.loads(raw)
+        assert parsed["success"] is False, forbidden_id
+        assert parsed["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT, forbidden_id
+        assert secret_tok not in raw
+        assert callable(seen_checks[-1])
+
+    # Post-read candidate validation catches scoped row even if reader ignored visibility_check
+    raw_post = gw.call_tool(
+        "memory_timeline",
+        {"target": "memory", "memory_id": "mem-secret-1", "mode": "history"},
+    )
+    parsed_post = json.loads(raw_post)
+    assert parsed_post["success"] is False
+    assert parsed_post["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+    assert "CONFIDENTIAL_PROJ_ALPHA_SECRET" not in raw_post
+    assert callable(seen_checks[-1])
+
+    # Global and legacy unscoped rows remain readable
+    for allowed_id, expected_content in (
+        ("mem-global-1", "PUBLIC_GLOBAL_FACT"),
+        ("mem-legacy-1", "LEGACY_UNSCOPED_FACT"),
+    ):
+        parsed = json.loads(gw.call_tool("memory_timeline", {"target": "memory", "memory_id": allowed_id}))
+        assert parsed["success"] is True, allowed_id
+        assert parsed["memory"]["content"] == expected_content
+        assert callable(seen_checks[-1])
+
+
+

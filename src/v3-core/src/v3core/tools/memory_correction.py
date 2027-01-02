@@ -795,7 +795,7 @@ def handle_memory_target(args: dict, **kw) -> str:
         )
 
     try:
-        from ..memory_scope import ScopeEnforcementError, enforce_read_scope
+        from ..memory_scope import ReadContext, ScopeEnforcementError, enforce_read_scope
 
         core = kw.get("core")
         active_sid = str(
@@ -844,8 +844,11 @@ def handle_memory_target(args: dict, **kw) -> str:
             "pg": pg,
             "config": cfg,
         }
-        if resolved_scope.read_context is not None:
-            rv_kwargs["read_context"] = resolved_scope.read_context
+        rv_kwargs["read_context"] = (
+            resolved_scope.read_context
+            if resolved_scope.read_context is not None
+            else ReadContext()
+        )
         if from_ts is not None or to_ts is not None:
             rv_kwargs["from_ts"] = from_ts
             rv_kwargs["to_ts"] = to_ts

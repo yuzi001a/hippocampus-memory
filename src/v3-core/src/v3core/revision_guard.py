@@ -13,19 +13,27 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ._deadline import (
+    DeadlinePoolView,
+    PrefetchDeadlineExceeded,
+    bind_store_deadline,
+    coerce_deadline,
+)
 from .derived_invalidation import (
     DERIVED_KIND_OBSERVER_NOTE,
     DERIVED_KIND_TOPIC,
     DERIVED_KIND_YIN_PARAGRAPH,
+    _lease as _lease_invalidation_conn,
     propagate_correction,
 )
-from .derived_suppression import read_suppression
+from .derived_suppression import read_suppression, read_suppression_cursor
 from .memory_scope import (
     MemoryScope,
     ReadContext,
     can_mutate,
     has_table_scope_columns,
     qa_scope_sql_filter,
+    resolve_qa_scope_sql_filter,
 )
 
 logger = logging.getLogger("v3core.revision_guard")
@@ -533,6 +541,133 @@ def invalidate_recall_caches(pg_or_pool: Any) -> dict[str, bool]:
     return cleared
 
 
+@dataclass(frozen=True)
+class CheckpointInvalidations:
+    """Invalidated topic, explicit memory, and canonical QA IDs for checkpoint filtering."""
+
+    topic_ids: tuple[str, ...] = ()
+    memory_ids: tuple[str, ...] = ()
+    superseded_qa_ids: tuple[int, ...] = ()
+
+
+def load_checkpoint_invalidations(
+    pg: Any,
+    *,
+    deadline: Any = None,
+) -> CheckpointInvalidations:
+    """Load invalidated topics, archived/withdrawn explicit memories, and superseded QAs.
+
+    Uses a single PG lease and fails open on storage errors while always
+    propagating :class:`PrefetchDeadlineExceeded`.
+    """
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context="checkpoint invalidations")
+    if pg is None:
+        return CheckpointInvalidations()
+
+    target = pg
+    if bound is not None:
+        from .pg_pool import PgPool
+
+        if isinstance(target, PgPool):
+            target = DeadlinePoolView(target, bound)
+        elif not isinstance(target, DeadlinePoolView):
+            target = bind_store_deadline(target, bound)
+
+    inv_topics: set[str] = set()
+    inv_memories: set[str] = set()
+    superseded_qas: set[int] = set()
+    try:
+        with _lease_invalidation_conn(target) as conn:
+            cur = conn.cursor()
+            try:
+                if callable(getattr(cur, "fetchone", None)):
+                    cur.execute(
+                        "SELECT to_regclass('public.explicit_memories'), "
+                        "to_regclass('public.memory_relations'), "
+                        "to_regclass('public.derived_memory_invalidations')"
+                    )
+                    reg = cur.fetchone()
+                    if reg is not None and len(reg) >= 3:
+                        has_mem, has_rel, has_dmi = bool(reg[0]), bool(reg[1]), bool(reg[2])
+                    elif reg is not None and len(reg) == 1:
+                        has_mem, has_rel, has_dmi = False, False, bool(reg[0])
+                    else:
+                        has_mem, has_rel, has_dmi = False, False, False
+
+                    if has_mem:
+                        cur.execute(
+                            "SELECT memory_id FROM public.explicit_memories WHERE status = 'archived'"
+                        )
+                        for row in cur.fetchall() or ():
+                            if row and row[0]:
+                                clean = str(row[0]).strip()
+                                if clean:
+                                    inv_memories.add(clean)
+
+                    if has_rel:
+                        cur.execute(
+                            "SELECT DISTINCT from_memory_id FROM public.memory_relations "
+                            "WHERE relation_type IN ('supersedes', 'withdraws')"
+                        )
+                        for row in cur.fetchall() or ():
+                            if row and row[0]:
+                                clean = str(row[0]).strip()
+                                if clean:
+                                    inv_memories.add(clean)
+
+                    if has_dmi:
+                        sup = read_suppression_cursor(cur, DERIVED_KIND_TOPIC)
+                        if not sup.degraded and sup.ids:
+                            inv_topics.update(str(t).strip() for t in sup.ids if str(t).strip())
+                        cur.execute(
+                            "SELECT DISTINCT canonical_qa_id FROM public.derived_memory_invalidations "
+                            "WHERE canonical_qa_id IS NOT NULL"
+                        )
+                        for row in cur.fetchall() or ():
+                            if row and row[0] is not None:
+                                try:
+                                    qint = int(row[0])
+                                except (TypeError, ValueError):
+                                    continue
+                                if qint > 0:
+                                    superseded_qas.add(qint)
+                else:
+                    sup = read_suppression_cursor(cur, DERIVED_KIND_TOPIC)
+                    if not sup.degraded and sup.ids:
+                        inv_topics.update(str(t).strip() for t in sup.ids if str(t).strip())
+            finally:
+                close_cur = getattr(cur, "close", None)
+                if callable(close_cur):
+                    try:
+                        close_cur()
+                    except Exception:
+                        pass
+    except PrefetchDeadlineExceeded:
+        raise
+    except Exception as exc:
+        from .reliability.redaction import format_safe_exception
+
+        logger.debug("load_checkpoint_invalidations skipped: %s", format_safe_exception(exc))
+
+    return CheckpointInvalidations(
+        topic_ids=tuple(sorted(inv_topics)),
+        memory_ids=tuple(sorted(inv_memories)),
+        superseded_qa_ids=tuple(sorted(superseded_qas)),
+    )
+
+
+def _normalize_topic_id(raw_tid: Any) -> str:
+    """Normalize ``topic_<id>``, ``topic:<id>``, or ``<id>`` to bare ``<id>``."""
+    text = str(raw_tid or "").strip()
+    if text.startswith("topic_"):
+        text = text[len("topic_"):]
+    elif text.startswith("topic:"):
+        text = text[len("topic:"):]
+    return text.strip()
+
+
 def filter_stale_checkpoint(
     checkpoint: Mapping[str, Any] | Any,
     *,
@@ -572,9 +707,18 @@ def filter_stale_checkpoint(
         return False, []
 
     matched: list[str] = []
+    seen_topics: set[str] = set()
     for tid in invalidated_topic_ids or ():
-        clean = str(tid or "").strip().removeprefix("topic_")
-        if clean and re.search(rf"(?<![A-Za-z0-9_]){re.escape(clean)}(?![A-Za-z0-9_])", haystack):
+        clean = _normalize_topic_id(tid)
+        if not clean or clean in seen_topics:
+            continue
+        seen_topics.add(clean)
+        escaped = re.escape(clean)
+        if clean.isdigit():
+            pattern = rf"(?<![A-Za-z0-9_])topic[_:]{escaped}(?![A-Za-z0-9_])"
+        else:
+            pattern = rf"(?<![A-Za-z0-9_])(?:topic[_:])?{escaped}(?![A-Za-z0-9_])"
+        if re.search(pattern, haystack):
             matched.append(f"topic:{clean}")
     for mid in invalidated_memory_ids or ():
         clean = str(mid or "").strip()
@@ -625,9 +769,11 @@ def mixed_summary_fallback_units(
             if not reg or not reg[0]:
                 return []
             has_inv = bool(reg[1])
-            has_scope = has_table_scope_columns(cur, "qa_pairs")
+            resolved = resolve_qa_scope_sql_filter(cur, reader, alias="q")
+            if resolved.fail_closed:
+                return []
             scope_sql, scope_params = (
-                qa_scope_sql_filter(reader, alias="q") if has_scope else ("TRUE", ())
+                (resolved.sql, resolved.params) if resolved.sql else ("TRUE", ())
             )
             inv_sql = (
                 "AND NOT EXISTS (SELECT 1 FROM public.derived_memory_invalidations d WHERE d.canonical_qa_id = q.id)"

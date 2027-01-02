@@ -33,6 +33,7 @@ from ._deadline import (
     bind_store_deadline,
     coerce_deadline,
 )
+from .memory_scope import ReadContext, recall_read_context
 from .reliability.redaction import format_safe_exception
 
 logger = logging.getLogger("v3core.recall_pool")
@@ -546,7 +547,8 @@ def chain_recall(query, pg=None, q_emb=None,
                  cards_top_n=_CHAIN_CARDS_TOP_N,
                  traces_per_card=_CHAIN_TRACES_PER_CARD,
                  config=None, core=None, *, deadline=None, hooks=None,
-                 anchor_top_n=None):
+                 anchor_top_n=None,
+                 read_context: ReadContext | None = None):
     """Path A three-layer diffusion recall -- segment -> bei -> trace.
 
     Args:
@@ -560,6 +562,8 @@ def chain_recall(query, pg=None, q_emb=None,
         core: 可选 V3Core 实例 — 透传给 _chain_fallback_b → recall_pool,
               用于复用 core._topic_recall 守护线程预热的共享缓存,
               避免每次召回都重新加载全部 topics.
+        read_context: 可选显式 ReadContext — 非 None 时直接路由到 Path B
+              `_chain_fallback_b`, 避免执行无作用域的 Path A topics 查询.
 
     Returns:
         dict {query, type, anchor, cards, traces, [warning], [error]}
@@ -572,6 +576,24 @@ def chain_recall(query, pg=None, q_emb=None,
     if deadline is not None:
         deadline.check(context="chain_recall")
         pg = bind_store_deadline(pg, deadline)
+
+    effective_read_context = (
+        read_context
+        if read_context is not None
+        else recall_read_context(config if config is not None else getattr(core, "config", None))
+    )
+    if effective_read_context is not None:
+        return _chain_fallback_b(
+            query,
+            pg,
+            q_emb,
+            reason="scoped_read_context",
+            config=config,
+            core=core,
+            deadline=deadline,
+            hooks=h,
+            read_context=effective_read_context,
+        )
 
     # Path 1: PG + embedding available -> try Path A
     if pg and h._pg_is_connected(pg, deadline) and q_emb:
@@ -796,14 +818,25 @@ def chain_recall(query, pg=None, q_emb=None,
     return _chain_fallback_file(query, pg, deadline=deadline, hooks=h)
 
 
-def _chain_fallback_b(query, pg, q_emb, reason, config=None, core=None, *, deadline=None, hooks=None):
+def _chain_fallback_b(
+    query,
+    pg,
+    q_emb,
+    reason,
+    config=None,
+    core=None,
+    *,
+    deadline=None,
+    hooks=None,
+    read_context: ReadContext | None = None,
+):
     """Path B fallback -- multi-path recall + RRF, wrapped as fallback shape
 
     core: 可选 V3Core 实例 — 透传给 recall_pool, 复用 _topic_recall 守护缓存.
     """
     h = _resolve_hooks(hooks)
     try:
-        hits, pg_fail = h.recall_pool(
+        rp_kwargs = dict(
             query=query,
             card_index=None,
             pg=pg,
@@ -814,6 +847,9 @@ def _chain_fallback_b(query, pg, q_emb, reason, config=None, core=None, *, deadl
             core=core,
             deadline=deadline,
         )
+        if read_context is not None:
+            rp_kwargs["read_context"] = read_context
+        hits, pg_fail = h.recall_pool(**rp_kwargs)
     except PrefetchDeadlineExceeded:
         raise
     except Exception as e:

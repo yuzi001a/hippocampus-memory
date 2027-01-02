@@ -42,9 +42,14 @@ from .reliability.redaction import (
 )
 from .bridge_contract import get_bridge_capabilities
 from .http_transport import (
+    BODY_READ_CHUNK_BYTES,
     BoundedLocalHTTPServer,
     DEFAULT_SHUTDOWN_DRAIN_S,
+    HTTPBodyError,
     LOOPBACK_HOSTS,
+    MAX_CHUNK_HEADER_LINE_BYTES,
+    MAX_CHUNK_TRAILER_LINES,
+    MAX_HTTP_BODY_BYTES,
     build_ready_payload,
     check_transport_guards,
     extract_host_name,
@@ -53,6 +58,11 @@ from .http_transport import (
     is_allowed_host,
     is_allowed_origin,
     is_valid_port,
+    read_chunked_body,
+    read_exact_with_deadline,
+    read_request_body,
+    readline_with_deadline,
+    set_socket_timeout,
     verify_bearer_token,
 )
 from .mcp_gateway import (
@@ -76,14 +86,13 @@ DEFAULT_MCP_HTTP_HOST: str = "127.0.0.1"
 DEFAULT_MCP_HTTP_PORT: int = 39091
 DEFAULT_MCP_HTTP_TIMEOUT_S: float = 30.0
 DEFAULT_MCP_HTTP_MAX_WORKERS: int = 32
-MAX_HTTP_BODY_BYTES: int = 4 * 1024 * 1024
 MAX_HTTP_SESSIONS: int = 256
 MAX_HTTP_SESSIONS_PER_TOKEN: int = 32
 MAX_JSONRPC_BATCH_SIZE: int = 32
 SESSION_IDLE_TTL_S: float = 6 * 3600.0
-_BODY_READ_CHUNK_BYTES: int = 65536
-_MAX_CHUNK_HEADER_LINE_BYTES: int = 8192
-_MAX_CHUNK_TRAILER_LINES: int = 64
+_BODY_READ_CHUNK_BYTES: int = BODY_READ_CHUNK_BYTES
+_MAX_CHUNK_HEADER_LINE_BYTES: int = MAX_CHUNK_HEADER_LINE_BYTES
+_MAX_CHUNK_TRAILER_LINES: int = MAX_CHUNK_TRAILER_LINES
 _STDLIB_THREADING_HTTP_SERVER = ThreadingHTTPServer
 
 _READ_ONLY_DISABLED_TOOLS: frozenset[str] = frozenset({
@@ -100,27 +109,9 @@ _get_header_values = get_header_values
 
 
 def _check_header_identity_conflicts(headers: Any, identity: MCPCallerIdentity) -> str:
-    if headers is None:
-        return ""
-    for raw_proj in _get_header_values(headers, "X-Hippocampus-Project"):
-        hdr_proj = raw_proj.strip()
-        if hdr_proj and hdr_proj != identity.project_id:
-            return f"X-Hippocampus-Project={hdr_proj!r} conflicts with token project_id"
-    for raw_harness in _get_header_values(headers, "X-Hippocampus-Harness"):
-        hdr_harness = raw_harness.strip().lower()
-        if hdr_harness and hdr_harness != identity.harness:
-            return f"X-Hippocampus-Harness={hdr_harness!r} conflicts with token harness"
-    for raw_agent in _get_header_values(headers, "X-Hippocampus-Agent"):
-        hdr_agent = raw_agent.strip()
-        if hdr_agent and hdr_agent != identity.effective_agent_id:
-            return f"X-Hippocampus-Agent={hdr_agent!r} conflicts with token agent_id"
-    pinned_session = str(identity.session_id or "").strip()
-    if pinned_session:
-        for raw_session in _get_header_values(headers, "X-Hippocampus-Session"):
-            hdr_session = raw_session.strip()
-            if hdr_session and hdr_session != pinned_session:
-                return f"X-Hippocampus-Session={hdr_session!r} conflicts with token session_id"
-    return ""
+    from .http_authz import check_header_identity_conflicts
+
+    return check_header_identity_conflicts(headers, identity, check_mcp_session_id=False)
 
 
 # ── Token-to-Identity Registry ──────────────────────────────────────────────
@@ -562,13 +553,7 @@ _SERVICE_UNAVAILABLE_RESPONSE: bytes = (
 )
 
 
-class _HTTPBodyError(Exception):
-    """Structured HTTP body read/framing error with status code."""
-
-    def __init__(self, status: int, message: str) -> None:
-        super().__init__(message)
-        self.status = int(status)
-        self.message = str(message)
+_HTTPBodyError = HTTPBodyError
 
 
 class BoundedMCPHTTPServer(BoundedLocalHTTPServer):
@@ -706,112 +691,41 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
             self._send_internal_error("GET", exc)
 
     def _set_socket_timeout(self, timeout_s: float | None) -> None:
-        conn = getattr(self, "connection", None)
-        if conn is None:
-            return
-        try:
-            conn.settimeout(timeout_s)
-        except OSError:
-            pass
+        set_socket_timeout(getattr(self, "connection", None), timeout_s)
 
     def _read_exact_with_deadline(self, length: int, deadline: float) -> bytes:
-        buf = bytearray()
-        read_fn = getattr(self.rfile, "read1", self.rfile.read)
-        while len(buf) < length:
-            remaining_s = deadline - time.monotonic()
-            if remaining_s <= 0:
-                raise TimeoutError("request body read timed out")
-            self._set_socket_timeout(remaining_s)
-            to_read = min(length - len(buf), _BODY_READ_CHUNK_BYTES)
-            chunk = read_fn(to_read)
-            if not chunk:
-                raise _HTTPBodyError(400, "incomplete request body")
-            buf.extend(chunk)
-        return bytes(buf)
+        return read_exact_with_deadline(
+            self.rfile,
+            length,
+            deadline,
+            connection=getattr(self, "connection", None),
+        )
 
     def _readline_with_deadline(self, deadline: float, *, max_len: int = _MAX_CHUNK_HEADER_LINE_BYTES) -> bytes:
-        remaining_s = deadline - time.monotonic()
-        if remaining_s <= 0:
-            raise TimeoutError("request body read timed out")
-        self._set_socket_timeout(remaining_s)
-        line = self.rfile.readline(max_len + 1)
-        if len(line) > max_len:
-            raise _HTTPBodyError(400, "chunked header line too long")
-        return line
+        return readline_with_deadline(
+            self.rfile,
+            deadline,
+            connection=getattr(self, "connection", None),
+            max_len=max_len,
+        )
 
     def _read_chunked_body(self, deadline: float, *, max_bytes: int = MAX_HTTP_BODY_BYTES) -> bytes:
-        chunks: list[bytes] = []
-        total_bytes = 0
-        while True:
-            line = self._readline_with_deadline(deadline)
-            if not line or not line.endswith(b"\r\n"):
-                raise _HTTPBodyError(400, "malformed chunked encoding")
-            size_part = line[:-2].split(b";", 1)[0].strip()
-            if not size_part or not all(c in b"0123456789abcdefABCDEF" for c in size_part):
-                raise _HTTPBodyError(400, "invalid chunk size")
-            chunk_size = int(size_part, 16)
-            if chunk_size == 0:
-                trailer_lines = 0
-                while True:
-                    tline = self._readline_with_deadline(deadline)
-                    if tline == b"\r\n":
-                        break
-                    if not tline or not tline.endswith(b"\r\n"):
-                        raise _HTTPBodyError(400, "malformed chunked trailer")
-                    trailer_lines += 1
-                    if trailer_lines > _MAX_CHUNK_TRAILER_LINES:
-                        raise _HTTPBodyError(400, "too many chunked trailer headers")
-                break
-            if total_bytes + chunk_size > max_bytes:
-                raise _HTTPBodyError(413, "request body exceeds 4MB limit")
-            data = self._read_exact_with_deadline(chunk_size, deadline)
-            crlf = self._read_exact_with_deadline(2, deadline)
-            if crlf != b"\r\n":
-                raise _HTTPBodyError(400, "malformed chunk terminator")
-            chunks.append(data)
-            total_bytes += chunk_size
-        raw = b"".join(chunks)
-        if not raw:
-            raise _HTTPBodyError(400, "non-empty JSON body required")
-        return raw
+        return read_chunked_body(
+            self.rfile,
+            deadline,
+            connection=getattr(self, "connection", None),
+            max_bytes=max_bytes,
+        )
 
     def _read_request_body(self) -> bytes:
-        te_values = _get_header_values(self.headers, "Transfer-Encoding")
-        cl_values = _get_header_values(self.headers, "Content-Length")
-
-        if te_values and cl_values:
-            raise _HTTPBodyError(400, "conflicting Transfer-Encoding and Content-Length headers")
-        if len(cl_values) > 1:
-            raise _HTTPBodyError(400, "duplicate Content-Length header")
-
-        body_timeout = float(self.timeout) if self.timeout is not None else DEFAULT_MCP_HTTP_TIMEOUT_S
-        deadline = time.monotonic() + max(0.001, body_timeout)
-        try:
-            if te_values:
-                codings = [
-                    part.strip().lower()
-                    for val in te_values
-                    for part in val.split(",")
-                    if part.strip()
-                ]
-                if codings != ["chunked"]:
-                    raise _HTTPBodyError(400, "unsupported Transfer-Encoding; only chunked is supported")
-                return self._read_chunked_body(deadline, max_bytes=MAX_HTTP_BODY_BYTES)
-
-            if not cl_values:
-                raise _HTTPBodyError(400, "non-empty JSON body required")
-            raw_cl = cl_values[0].strip()
-            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
-                raise _HTTPBodyError(400, "non-empty JSON body required")
-            length = int(raw_cl)
-            if length <= 0:
-                raise _HTTPBodyError(400, "non-empty JSON body required")
-            if length > MAX_HTTP_BODY_BYTES:
-                raise _HTTPBodyError(413, "request body exceeds 4MB limit")
-            return self._read_exact_with_deadline(length, deadline)
-        finally:
-            if self.timeout is not None:
-                self._set_socket_timeout(float(self.timeout))
+        return read_request_body(
+            self.rfile,
+            self.headers,
+            connection=getattr(self, "connection", None),
+            timeout=self.timeout,
+            default_timeout=DEFAULT_MCP_HTTP_TIMEOUT_S,
+            max_bytes=MAX_HTTP_BODY_BYTES,
+        )
 
     def _handle_post(self) -> None:
         if not self._check_transport_guards():

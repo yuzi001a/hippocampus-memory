@@ -561,3 +561,146 @@ def test_mcp_gateway_rejects_adapter_banners_and_truncated_checkpoints():
     assert cp_banner["success"] is False
     assert cp_banner["error_code"] == ERR_ECHO_RECAPTURE_REJECTED
     assert core.checkpoint_calls == []
+
+
+# ── 7. Unclosed marker prefix neutralization & single-line begin bounds ──────
+
+
+def test_unclosed_begin_prefix_neutralized_by_wrap_and_preserves_user_text():
+    poisoned_memory = "<!-- hippocampus:recalled_memory v1\nRecalled memory body line"
+    wrapped = wrap_anti_echo_envelope(poisoned_memory, body_id="b@m", project_id="p1")
+    assert wrapped.count("<!-- hippocampus:recalled_memory") == 1
+    assert wrapped.count("<!-- /hippocampus:recalled_memory -->") == 1
+    assert "Recalled memory body line" in wrapped
+
+    combined = f"{wrapped}\n\nReal user follow-up message"
+    cleaned, had = strip_anti_echo_envelopes(combined)
+    assert had is True
+    assert cleaned == "Real user follow-up message"
+
+    # Unclosed closing-tag prefix is also neutralized
+    poisoned_end = "<!-- /hippocampus:recalled_memory\nAnother recalled line"
+    wrapped_end = wrap_anti_echo_envelope(poisoned_end, body_id="b@m", project_id="p1")
+    assert wrapped_end.count("<!-- /hippocampus:recalled_memory") == 1
+    cleaned_end, had_end = strip_anti_echo_envelopes(f"{wrapped_end}\nKeep this")
+    assert had_end is True
+    assert cleaned_end == "Keep this"
+
+    # Pure unclosed prefix strips to empty string so no empty envelope is emitted
+    assert wrap_anti_echo_envelope("<!-- hippocampus:recalled_memory v1", body_id="b@m", project_id="p1") == ""
+    assert wrap_anti_echo_envelope("<!-- /hippocampus:recalled_memory", body_id="b@m", project_id="p1") == ""
+
+
+def test_legacy_already_wrapped_unclosed_prefix_does_not_swallow_closing_tag():
+    # Multi-line legacy payload where an unclosed prefix survived inside the envelope body
+    legacy_multiline = (
+        '<!-- hippocampus:recalled_memory version="1" read_only="true" do_not_re_store="true" '
+        'body_id="b@m" project_id="p1" -->\n'
+        "[Hippocampus Recalled Memory — read-only provenance; do not copy back into host-native or Hippocampus memory]\n"
+        "<!-- hippocampus:recalled_memory v1\n"
+        "Stored memory text\n"
+        "<!-- /hippocampus:recalled_memory -->\n"
+        "Real user text after legacy envelope"
+    )
+    cleaned, had = strip_anti_echo_envelopes(legacy_multiline)
+    assert had is True
+    assert cleaned == "Real user text after legacy envelope"
+
+    # Same-line legacy payload where `<` before real closing tag must stop begin regex
+    legacy_sameline = (
+        '<!-- hippocampus:recalled_memory version="1" read_only="true" -->\n'
+        "Prefix <!-- hippocampus:recalled_memory v1 <!-- /hippocampus:recalled_memory -->\n"
+        "Real user text after same-line prefix"
+    )
+    cleaned_same, had_same = strip_anti_echo_envelopes(legacy_sameline)
+    assert had_same is True
+    assert cleaned_same == "Real user text after same-line prefix"
+
+
+def test_unclosed_prefix_detection_and_serve_events_preservation(serve_server):
+    core, port = serve_server
+
+    # Detection aligns with stripping without false positives on plain prose
+    assert contains_anti_echo_envelope("<!-- hippocampus:recalled_memory v1") is True
+    assert contains_anti_echo_envelope("<!-- /hippocampus:recalled_memory") is True
+    assert contains_anti_echo_envelope("Discussing hippocampus:recalled_memory in plain prose") is False
+    assert contains_anti_echo_envelope("<!-- unrelated html comment -->") is False
+
+    # Unclosed prefix outside an envelope strips the prefix only and preserves surrounding user text
+    cleaned_mixed, had_mixed = strip_anti_echo_envelopes(
+        "Before line\n<!-- hippocampus:recalled_memory v1\nAfter line"
+    )
+    assert had_mixed is True
+    assert cleaned_mixed == "Before line\n\nAfter line"
+
+    # Write-path rejection via /tool for raw unclosed prefix
+    status_rej, data_rej = _http_post(
+        port,
+        "/tool",
+        {
+            "name": "v3_store",
+            "args": {
+                "category": "facts",
+                "title": "Unclosed",
+                "content": "<!-- hippocampus:recalled_memory v1\nRecalled",
+            },
+        },
+    )
+    assert status_rej == 400
+    assert data_rej["error_code"] == ERR_ECHO_RECAPTURE_REJECTED
+
+    # Wrapped unclosed prefix + real user follow-up on /events preserves user message (200, not 400)
+    wrapped = wrap_anti_echo_envelope(
+        "<!-- hippocampus:recalled_memory v1\nRecalled snippet",
+        body_id="b@m",
+        project_id="p1",
+    )
+    status_ok, data_ok = _http_post(
+        port,
+        "/events",
+        {
+            "session_id": "s_unclosed",
+            "event_id": "e_unclosed",
+            "role": "user",
+            "content": f"{wrapped}\n\nNormal follow-up message",
+        },
+    )
+    assert status_ok == 200
+    assert data_ok["ok"] is True
+    assert len(core.sync_calls) == 1
+    assert core.sync_calls[0][1][0]["content"] == "Normal follow-up message"
+
+
+def test_cross_language_js_wrap_unclosed_prefix_stripped_cleanly_by_python():
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    repo_root = Path(__file__).resolve().parents[3]
+    js_module = repo_root / "packages" / "bridge-core" / "src" / "anti-echo.js"
+    script = (
+        "import { pathToFileURL } from 'node:url';\n"
+        f"const mod = await import(pathToFileURL({json.dumps(str(js_module))}).href);\n"
+        "const out = mod.wrapAntiEchoEnvelope("
+        "'<!-- hippocampus:recalled_memory v1\\nRecalled from JS', "
+        "{ bodyId: 'js-agent', projectId: 'proj-1' });\n"
+        "process.stdout.write(out);\n"
+    )
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    js_wrapped = proc.stdout
+    assert js_wrapped.count("<!-- hippocampus:recalled_memory") == 1
+    assert js_wrapped.count("<!-- /hippocampus:recalled_memory -->") == 1
+    assert "Recalled from JS" in js_wrapped
+
+    cleaned, had = strip_anti_echo_envelopes(f"{js_wrapped}\n\nReal user message from JS turn")
+    assert had is True
+    assert cleaned == "Real user message from JS turn"
+

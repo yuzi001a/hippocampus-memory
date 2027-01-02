@@ -10,6 +10,7 @@ import logging
 from typing import Any
 
 from ._deadline import PrefetchDeadlineExceeded, bind_store_deadline, coerce_deadline
+from .reliability.redaction import format_safe_exception
 
 logger = logging.getLogger("v3core.graph_index")
 
@@ -262,7 +263,7 @@ def fetch_related_topics(pg, topic_ids: list[str], limit: int = 5, *, deadline=N
     except PrefetchDeadlineExceeded:
         raise
     except Exception as e:
-        logger.debug("fetch_related_topics failed: %s", str(e)[:120])
+        logger.debug("fetch_related_topics failed: %s", format_safe_exception(e, max_len=120))
         return []
 
 

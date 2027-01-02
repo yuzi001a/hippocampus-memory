@@ -1476,6 +1476,36 @@ test("pi recall wraps block in canonical closed anti-echo envelope", async () =>
   assert.ok(result.message.content.endsWith("<!-- /hippocampus:recalled_memory -->"));
 });
 
+test("pi recall neutralizes unclosed anti-echo marker prefixes before wrapping", async () => {
+  const { adapter } = makeAdapter({
+    "/health": {
+      payload: {
+        ok: true,
+        bridge_protocol_version: REQUIRED_PROTOCOL,
+        capabilities: { events: "v1", prefetch: "v1", scopes: "v1" },
+      },
+    },
+    "/prefetch": {
+      payload: {
+        ok: true,
+        block: "<!-- hippocampus:recalled_memory v1\nRECALLED-CLEAN-BODY",
+      },
+    },
+  }, { config: { ...config, projectId: "proj-pi", agentId: "pi-agent" } });
+  adapter.recallArmed = true;
+  const result = await adapter.onBeforeAgentStart({ prompt: "hello" }, ctxFor([]));
+  assert.equal(
+    (result.message.content.match(/<!--\s*hippocampus:recalled_memory/gi) || []).length,
+    1,
+  );
+  assert.equal(
+    (result.message.content.match(/<!--\s*\/hippocampus:recalled_memory/gi) || []).length,
+    1,
+  );
+  assert.ok(result.message.content.includes("RECALLED-CLEAN-BODY"));
+  assert.ok(result.message.content.endsWith("<!-- /hippocampus:recalled_memory -->"));
+});
+
 test("pi /hippocampus handoff and checkpoint commands work when supported and degrade cleanly when unsupported", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hippocampus-cmd-parity-"));
   const configPath = join(dir, "hippocampus.json");

@@ -118,6 +118,7 @@ from .derived_invalidation import (
     _is_missing_table,
     _lease,
 )
+from .reliability.redaction import format_safe_exception, sanitize_text
 
 logger = logging.getLogger("v3core.derived_rebuild")
 
@@ -662,8 +663,6 @@ def _invoke_provider(provider: Any, context: dict) -> tuple:
     except _ProviderUnavailable as exc:
         return None, None, None, [], REBUILD_PROVIDER_UNAVAILABLE, str(exc)
     except Exception as exc:  # noqa: BLE001
-        from .reliability.redaction import format_safe_exception
-
         return None, None, None, [], REBUILD_FAILED, f"provider 调用失败: {format_safe_exception(exc)}"
 
     if isinstance(out, dict):
@@ -1254,8 +1253,6 @@ def _rebuild_one(
                             embed_model=emb_fp,
                         )
                     except Exception as exc:  # noqa: BLE001
-                        from .reliability.redaction import format_safe_exception
-
                         logger.warning(
                             "derived_rebuild 去重回填 embedding 失败 (非阻塞): %s",
                             format_safe_exception(exc),
@@ -1276,7 +1273,7 @@ def _rebuild_one(
         return _result(
             status=REBUILD_FAILED, success=False,
             rebuild_state=REBUILD_STATE_NONE, row=row,
-            error=f"读取派生件 {derived_id} 失败: {exc!r}",
+            error=f"读取派生件 {derived_id} 失败: {format_safe_exception(exc)}",
         )
     try:
         existing = _read_topic(pg, new_topic_id)
@@ -1284,7 +1281,7 @@ def _rebuild_one(
         return _result(
             status=REBUILD_FAILED, success=False,
             rebuild_state=REBUILD_STATE_NONE, row=row,
-            error=f"检查 {new_topic_id} 是否已存在失败: {exc!r}",
+            error=f"检查 {new_topic_id} 是否已存在失败: {format_safe_exception(exc)}",
         )
     if existing is not None:
         embed_status = None
@@ -1324,8 +1321,6 @@ def _rebuild_one(
             except _MissingSidecarTable:
                 raise
             except Exception as exc:  # noqa: BLE001
-                from .reliability.redaction import format_safe_exception
-
                 return _result(
                     status=REBUILD_FAILED, success=False,
                     rebuild_state=REBUILD_STATE_PENDING, row=row,
@@ -1348,7 +1343,7 @@ def _rebuild_one(
         return _result(
             status=REBUILD_FAILED, success=False,
             rebuild_state=REBUILD_STATE_NONE, row=row,
-            error=f"读取纠正关系失败: {exc!r}",
+            error=f"读取纠正关系失败: {format_safe_exception(exc)}",
         )
     try:
         state = _read_canonical_state(pg, source_memory_id)
@@ -1356,13 +1351,13 @@ def _rebuild_one(
         return _result(
             status=REBUILD_FAILED, success=False,
             rebuild_state=REBUILD_STATE_NONE, row=row,
-            error=str(exc),
+            error=sanitize_text(str(exc), max_len=None),
         )
     except Exception as exc:  # noqa: BLE001
         return _result(
             status=REBUILD_FAILED, success=False,
             rebuild_state=REBUILD_STATE_NONE, row=row,
-            error=f"读取规范纠正状态失败: {exc!r}",
+            error=f"读取规范纠正状态失败: {format_safe_exception(exc)}",
         )
 
     source_item = state.get("source")
@@ -1465,14 +1460,14 @@ def _rebuild_one(
             status=REBUILD_FAILED, success=False,
             rebuild_state=REBUILD_STATE_PENDING, row=row,
             generation_context=context, lineage=lineage,
-            error=str(exc),
+            error=sanitize_text(str(exc), max_len=None),
         )
     except Exception as exc:  # noqa: BLE001
         return _result(
             status=REBUILD_FAILED, success=False,
             rebuild_state=REBUILD_STATE_PENDING, row=row,
             generation_context=context, lineage=lineage,
-            error=f"写入重建件/侧车失败: {exc!r}",
+            error=f"写入重建件/侧车失败: {format_safe_exception(exc)}",
         )
 
     return _result(
@@ -1530,14 +1525,14 @@ def rebuild_topic(
             status=REBUILD_MIGRATION_REQUIRED, success=False,
             rebuild_state=REBUILD_STATE_NONE, correction_id=cid,
             invalidation_id=iid, dry_run=dry_run,
-            error=f"{_INVALIDATION_TABLE} 不存在；请先应用 M03 侧车迁移（{exc}）",
+            error=f"{_INVALIDATION_TABLE} 不存在；请先应用 M03 侧车迁移（{format_safe_exception(exc)}）",
         )
     except Exception as exc:  # noqa: BLE001
         return _receipt(
             status=REBUILD_FAILED, success=False,
             rebuild_state=REBUILD_STATE_PENDING, correction_id=cid,
             invalidation_id=iid, dry_run=dry_run,
-            error=f"读取 {_INVALIDATION_TABLE} 失败: {exc!r}",
+            error=f"读取 {_INVALIDATION_TABLE} 失败: {format_safe_exception(exc)}",
         )
 
     if iid is not None and cid is not None:
