@@ -33,6 +33,7 @@ from .memory_scope import (
     can_mutate,
     has_table_scope_columns,
     qa_scope_sql_filter,
+    resolve_qa_scope_sql_filter,
 )
 
 logger = logging.getLogger("v3core.revision_guard")
@@ -768,9 +769,11 @@ def mixed_summary_fallback_units(
             if not reg or not reg[0]:
                 return []
             has_inv = bool(reg[1])
-            has_scope = has_table_scope_columns(cur, "qa_pairs")
+            resolved = resolve_qa_scope_sql_filter(cur, reader, alias="q")
+            if resolved.fail_closed:
+                return []
             scope_sql, scope_params = (
-                qa_scope_sql_filter(reader, alias="q") if has_scope else ("TRUE", ())
+                (resolved.sql, resolved.params) if resolved.sql else ("TRUE", ())
             )
             inv_sql = (
                 "AND NOT EXISTS (SELECT 1 FROM public.derived_memory_invalidations d WHERE d.canonical_qa_id = q.id)"

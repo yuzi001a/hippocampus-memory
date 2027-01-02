@@ -285,7 +285,8 @@ def test_recall_pool_version_query_uses_qa_scope_sql_filter(monkeypatch):
         pool.shutdown(timeout=2.0)
 
 
-def test_qa_snapshot_load_lock_wait_raises_prefetch_deadline_exceeded():
+def test_qa_snapshot_load_lock_wait_raises_prefetch_deadline_exceeded(monkeypatch):
+    monkeypatch.setattr(rp, "has_table_scope_columns", lambda cur, table: True)
     pool = PgPool(connect=_DummyConn, max_connections=2, min_connections=0)
     try:
         rc_a = ReadContext(project_id="proj-a")

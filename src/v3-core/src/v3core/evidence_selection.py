@@ -14,7 +14,9 @@ from .memory_scope import (
     ReadContext,
     has_table_scope_columns,
     is_visible,
+    limits_recall,
     qa_scope_sql_filter,
+    resolve_qa_scope_sql_filter,
 )
 
 logger = logging.getLogger("v3core.evidence_selection")
@@ -532,8 +534,10 @@ def fetch_bounded_complements(
                 }
             )
             continue
-        if reader is not None:
+        if limits_recall(reader):
             allowed = cand.memory_scope is not None and is_visible(cand.memory_scope, reader)
+        elif reader is not None:
+            allowed = True
         else:
             allowed = _unscoped_visible(cand.memory_scope)
         if not allowed:
@@ -681,9 +685,12 @@ class PgBoundedComplementProvider:
         if not tbl_row or not tbl_row[0]:
             return []
         has_inv = bool(tbl_row[1])
-        has_scope = has_table_scope_columns(cur, "qa_pairs")
+        resolved = resolve_qa_scope_sql_filter(cur, self._reader, alias="q")
+        if resolved.fail_closed:
+            return []
+        has_scope = resolved.has_scope_columns
         scope_sql, scope_params = (
-            qa_scope_sql_filter(self._reader, alias="q") if has_scope else ("TRUE", ())
+            (resolved.sql, resolved.params) if resolved.sql else ("TRUE", ())
         )
         inv_sql = (
             "AND NOT EXISTS (SELECT 1 FROM public.derived_memory_invalidations d WHERE d.canonical_qa_id = q.id)"
@@ -731,7 +738,7 @@ class PgBoundedComplementProvider:
                         session_id=str(qsess or "").strip(),
                     )
             else:
-                ms = MemoryScope(scope="global", session_id=str(qsess or "").strip())
+                ms = None
             q_str = str(qq or "")
             a_str = str(qa_ans or "")
             results.append(
