@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sys
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -199,15 +200,88 @@ def pg_store(pg_pool: PgPool) -> PgEmbedStore:
     return PgEmbedStore(config=cfg, pool=pg_pool)
 
 
-def _cleanup_pg_rows(pool: PgPool) -> None:
+_PROTECTED_SCHEMAS = frozenset({"public", "information_schema", "pg_catalog", "pg_toast"})
+
+
+@dataclass
+class _PgCleanupRegistry:
+    """Tracks non-prefixed PG16 IDs and temporary schemas created by a test."""
+
+    topic_ids: set[str] = field(default_factory=set)
+    memory_ids: set[str] = field(default_factory=set)
+    correction_ids: set[str] = field(default_factory=set)
+    delivery_hosts: set[str] = field(default_factory=set)
+    delivery_source_ids: set[str] = field(default_factory=set)
+    checkpoint_ids: set[str] = field(default_factory=set)
+    checkpoint_session_ids: set[str] = field(default_factory=set)
+    schemas: set[str] = field(default_factory=set)
+
+    def track_topic(self, *topic_ids: str | None) -> None:
+        for tid in topic_ids:
+            if tid:
+                self.topic_ids.add(str(tid))
+
+    def track_memory(self, *memory_ids: str | None) -> None:
+        for mid in memory_ids:
+            if mid:
+                self.memory_ids.add(str(mid))
+
+    def track_correction(self, *correction_ids: str | None) -> None:
+        for cid in correction_ids:
+            if cid:
+                self.correction_ids.add(str(cid))
+
+    def track_delivery(
+        self,
+        *,
+        host: str | None = None,
+        source_id: str | None = None,
+    ) -> None:
+        if host:
+            self.delivery_hosts.add(str(host))
+        if source_id:
+            self.delivery_source_ids.add(str(source_id))
+
+    def track_checkpoint(
+        self,
+        *,
+        checkpoint_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        if checkpoint_id:
+            self.checkpoint_ids.add(str(checkpoint_id))
+        if session_id:
+            self.checkpoint_session_ids.add(str(session_id))
+
+    def track_schema(self, *schemas: str | None) -> None:
+        for schema in schemas:
+            if not schema:
+                continue
+            name = str(schema).strip()
+            if not name or name in _PROTECTED_SCHEMAS or name.startswith("pg_"):
+                raise ValueError(f"Refusing to track protected schema for cleanup: {schema!r}")
+            self.schemas.add(name)
+
+
+def _table_exists(cur: Any, table_name: str) -> bool:
+    cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
+    row = cur.fetchone()
+    return bool(row and row[0])
+
+
+def _cleanup_pg_rows(pool: PgPool, registry: _PgCleanupRegistry | None = None) -> None:
+    tracked_topics = sorted(registry.topic_ids) if registry else []
+    tracked_memories = sorted(registry.memory_ids) if registry else []
+    tracked_corrections = sorted(registry.correction_ids) if registry else []
+    tracked_delivery_hosts = sorted(registry.delivery_hosts) if registry else []
+    tracked_delivery_sources = sorted(registry.delivery_source_ids) if registry else []
+    tracked_checkpoint_ids = sorted(registry.checkpoint_ids) if registry else []
+    tracked_checkpoint_sessions = sorted(registry.checkpoint_session_ids) if registry else []
+    tracked_schemas = sorted(registry.schemas) if registry else []
+
     with pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute(
-            "DELETE FROM public.topics WHERE topic_id LIKE %s OR topic_id = %s",
-            (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
-        )
-        cur.execute("DELETE FROM public.topic_entries WHERE topic_id LIKE %s", (_TOPIC_PREFIX + "%",))
         cur.execute(
             "DELETE FROM public.topic_claim_evidence WHERE topic_id LIKE %s OR topic_id = %s",
             (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
@@ -216,18 +290,23 @@ def _cleanup_pg_rows(pool: PgPool) -> None:
             "DELETE FROM public.topic_claims WHERE topic_id LIKE %s OR topic_id = %s",
             (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
         )
+        cur.execute("DELETE FROM public.topic_entries WHERE topic_id LIKE %s", (_TOPIC_PREFIX + "%",))
+        cur.execute(
+            "DELETE FROM public.topics WHERE topic_id LIKE %s OR topic_id = %s",
+            (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
+        )
         cur.execute("DELETE FROM public.topic_v2_state")
         cur.execute("DELETE FROM public.observation_notes WHERE version LIKE %s", (_NOTE_PREFIX + "%",))
         cur.execute("DELETE FROM public.yin WHERE version LIKE %s", (_NOTE_PREFIX + "%",))
         cur.execute("DELETE FROM public.yin_paragraphs WHERE yin_version LIKE %s", (_NOTE_PREFIX + "%",))
-        cur.execute("SELECT to_regclass('public.yin_topic_revisions')")
-        if cur.fetchone()[0]:
+        has_yin_revisions = _table_exists(cur, "yin_topic_revisions")
+        if has_yin_revisions:
             cur.execute(
                 "DELETE FROM public.yin_topic_revisions WHERE topic_id LIKE %s OR topic_id = %s",
                 (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
             )
-        cur.execute("SELECT to_regclass('public.derived_memory_invalidations')")
-        if cur.fetchone()[0]:
+        has_invalidations = _table_exists(cur, "derived_memory_invalidations")
+        if has_invalidations:
             cur.execute(
                 "DELETE FROM public.derived_memory_invalidations "
                 "WHERE correction_id LIKE %s OR correction_id LIKE %s "
@@ -239,15 +318,138 @@ def _cleanup_pg_rows(pool: PgPool) -> None:
                     _LEGACY_TOPIC_ID,
                 ),
             )
+
+        if tracked_topics:
+            # Respect FK/reference order: evidence -> claims -> entries -> topics -> revisions/invalidations
+            cur.execute(
+                "DELETE FROM public.topic_claim_evidence WHERE topic_id = ANY(%s)",
+                (tracked_topics,),
+            )
+            cur.execute(
+                "DELETE FROM public.topic_claims WHERE topic_id = ANY(%s)",
+                (tracked_topics,),
+            )
+            cur.execute(
+                "DELETE FROM public.topic_entries WHERE topic_id = ANY(%s)",
+                (tracked_topics,),
+            )
+            cur.execute(
+                "DELETE FROM public.topics WHERE topic_id = ANY(%s)",
+                (tracked_topics,),
+            )
+            if has_yin_revisions:
+                cur.execute(
+                    "DELETE FROM public.yin_topic_revisions WHERE topic_id = ANY(%s)",
+                    (tracked_topics,),
+                )
+            if has_invalidations:
+                claim_patterns = [f"topic_claim:{tid}:%" for tid in tracked_topics]
+                cur.execute(
+                    "DELETE FROM public.derived_memory_invalidations "
+                    "WHERE derived_id = ANY(%s) OR correction_id LIKE ANY(%s)",
+                    (tracked_topics, claim_patterns),
+                )
+
+        if tracked_corrections or tracked_memories:
+            if has_invalidations:
+                if tracked_corrections:
+                    cur.execute(
+                        "DELETE FROM public.derived_memory_invalidations "
+                        "WHERE correction_id = ANY(%s)",
+                        (tracked_corrections,),
+                    )
+                if tracked_memories:
+                    cur.execute(
+                        "DELETE FROM public.derived_memory_invalidations "
+                        "WHERE source_memory_id = ANY(%s) OR replacement_memory_id = ANY(%s)",
+                        (tracked_memories, tracked_memories),
+                    )
+            if _table_exists(cur, "memory_relations"):
+                if tracked_corrections:
+                    cur.execute(
+                        "DELETE FROM public.memory_relations WHERE correction_id = ANY(%s)",
+                        (tracked_corrections,),
+                    )
+                if tracked_memories:
+                    cur.execute(
+                        "DELETE FROM public.memory_relations "
+                        "WHERE from_memory_id = ANY(%s) OR to_memory_id = ANY(%s)",
+                        (tracked_memories, tracked_memories),
+                    )
+            if tracked_memories:
+                if _table_exists(cur, "explicit_memory_embedding_chunks"):
+                    cur.execute(
+                        "DELETE FROM public.explicit_memory_embedding_chunks "
+                        "WHERE memory_id = ANY(%s)",
+                        (tracked_memories,),
+                    )
+                if _table_exists(cur, "explicit_memories"):
+                    cur.execute(
+                        "DELETE FROM public.explicit_memories WHERE memory_id = ANY(%s)",
+                        (tracked_memories,),
+                    )
+
+        if (tracked_delivery_hosts or tracked_delivery_sources) and _table_exists(
+            cur, "assistant_deliveries"
+        ):
+            if tracked_delivery_hosts:
+                cur.execute(
+                    "DELETE FROM public.assistant_deliveries WHERE host = ANY(%s)",
+                    (tracked_delivery_hosts,),
+                )
+            if tracked_delivery_sources:
+                cur.execute(
+                    "DELETE FROM public.assistant_deliveries WHERE source_id = ANY(%s)",
+                    (tracked_delivery_sources,),
+                )
+
+        if (tracked_checkpoint_ids or tracked_checkpoint_sessions) and _table_exists(
+            cur, "session_checkpoints"
+        ):
+            if tracked_checkpoint_ids:
+                cur.execute(
+                    "DELETE FROM public.session_checkpoints WHERE checkpoint_id = ANY(%s)",
+                    (tracked_checkpoint_ids,),
+                )
+            if tracked_checkpoint_sessions:
+                cur.execute(
+                    "DELETE FROM public.session_checkpoints WHERE session_id = ANY(%s)",
+                    (tracked_checkpoint_sessions,),
+                )
+
+        if tracked_schemas:
+            from psycopg2 import sql as pg_sql
+
+            for schema_name in tracked_schemas:
+                if schema_name in _PROTECTED_SCHEMAS or schema_name.startswith("pg_"):
+                    continue
+                cur.execute(
+                    pg_sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                        pg_sql.Identifier(schema_name)
+                    )
+                )
+
         lease.connection.commit()
 
 
+@pytest.fixture
+def pg_cleanup_registry() -> _PgCleanupRegistry:
+    return _PgCleanupRegistry()
+
+
 @pytest.fixture(autouse=True)
-def _clean_each_test(pg_pool: PgPool, tmp_path: Path, monkeypatch):
+def _clean_each_test(
+    pg_pool: PgPool,
+    pg_cleanup_registry: _PgCleanupRegistry,
+    tmp_path: Path,
+    monkeypatch,
+):
     monkeypatch.setattr(v3_config, "_resolve_data_dir", lambda cfg=None: tmp_path)
-    _cleanup_pg_rows(pg_pool)
-    yield
-    _cleanup_pg_rows(pg_pool)
+    _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
+    try:
+        yield
+    finally:
+        _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
 
 def _insert_qa(
@@ -3545,7 +3747,11 @@ def test_pg16_topic_v2_stale_backlog_fallback_poll_and_cli_health(
 
 
 def test_pg16_phase2_m03_topic_v2_correct_and_delivery_vector(
-    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path, monkeypatch
+    pg_pool: PgPool,
+    pg_store: PgEmbedStore,
+    pg_cleanup_registry: _PgCleanupRegistry,
+    tmp_path: Path,
+    monkeypatch,
 ):
     """PG16 integration test for Phase 2:
     1) M03 derived_invalidation discovers & suppresses Topic V2 topics via topic_claim_evidence;
@@ -3573,155 +3779,169 @@ def test_pg16_phase2_m03_topic_v2_correct_and_delivery_vector(
         cur.execute("DELETE FROM public.assistant_deliveries WHERE host = %s", ("p2_host",))
         lease.connection.commit()
 
-    data_dir = tmp_path / "phase2_pg16"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    ensure_topic_v2_baseline_watermark(pg_store, state_dir=data_dir)
+    pg_cleanup_registry.track_delivery(host="p2_host")
+    try:
+        data_dir = tmp_path / "phase2_pg16"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        ensure_topic_v2_baseline_watermark(pg_store, state_dir=data_dir)
 
-    qa_src = _insert_qa(
-        pg_pool,
-        source_id=f"{_QA_PREFIX}p2_m03",
-        session_id="sess_p2",
-        turn_id=1,
-        question="缓存后端用什么？",
-        answer="主库旁路缓存采用 Memcached。",
-        ts=datetime.now(timezone.utc) - timedelta(minutes=5),
-    )
-
-    def _p2_llm(_messages: list[dict[str, str]]) -> str:
-        return json.dumps(
-            {
-                "action": "create",
-                "topic_id": "",
-                "topic_title": "缓存后端选型",
-                "title": "缓存后端选型",
-                "summary": "旁路缓存采用 Memcached。",
-                "keywords": ["Memcached", "缓存"],
-                "update_type": "add",
-                "claim_text": "主库旁路缓存采用 Memcached。",
-                "claim_kind": "decision",
-                "replaces_claim_ids": [],
-                "supersede_reason": "",
-                "confidence": 0.95,
-                "reason": "phase2 seed",
-            },
-            ensure_ascii=False,
+        qa_src = _insert_qa(
+            pg_pool,
+            source_id=f"{_QA_PREFIX}p2_m03",
+            session_id="sess_p2",
+            turn_id=1,
+            question="缓存后端用什么？",
+            answer="主库旁路缓存采用 Memcached。",
+            ts=datetime.now(timezone.utc) - timedelta(minutes=5),
         )
 
-    res_tv2 = consolidate_pg_incremental(
-        pg_store, embed_fn=_EMBED_FN, llm_fn=_p2_llm, state_dir=data_dir, embed_model="p2-fp"
-    )
-    assert res_tv2["created_topics"] == 1
+        def _p2_llm(_messages: list[dict[str, str]]) -> str:
+            return json.dumps(
+                {
+                    "action": "create",
+                    "topic_id": "",
+                    "topic_title": "缓存后端选型",
+                    "title": "缓存后端选型",
+                    "summary": "旁路缓存采用 Memcached。",
+                    "keywords": ["Memcached", "缓存"],
+                    "update_type": "add",
+                    "claim_text": "主库旁路缓存采用 Memcached。",
+                    "claim_kind": "decision",
+                    "replaces_claim_ids": [],
+                    "supersede_reason": "",
+                    "confidence": 0.95,
+                    "reason": "phase2 seed",
+                },
+                ensure_ascii=False,
+            )
 
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("SELECT DISTINCT topic_id FROM public.topic_claim_evidence WHERE qa_id = %s", (qa_src,))
-        tv2_tid = cur.fetchone()[0]
+        res_tv2 = consolidate_pg_incremental(
+            pg_store, embed_fn=_EMBED_FN, llm_fn=_p2_llm, state_dir=data_dir, embed_model="p2-fp"
+        )
+        assert res_tv2["created_topics"] == 1
 
-    # 1) M03 correction referencing source_qa_id invalidates tv2_tid via topic_claim_evidence.
-    writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
-    old_m = writer.create(
-        category="tech",
-        title="旧缓存",
-        content="使用 Memcached",
-        provenance={"source_qa_id": str(qa_src)},
-    )
-    assert old_m.success is True
-    corr = writer.correct(
-        old_m.memory_id,
-        "改用 Redis Cluster",
-        correction_reason="需要持久化与分片",
-        authority=REQUIRED_CORRECTION_AUTHORITY,
-    )
-    assert corr["success"] is True
-    assert corr["derived_propagation"] == di.DERIVED_PROPAGATION_APPLIED
-    assert tv2_tid in corr["derived_receipt"]["derived"]["topic"]
-    prop = di.propagate_correction(pg_pool, correction_id=corr["relation"]["correction_id"])
-    assert prop["success"] is True
-    assert prop["status"] == di.PROPAGATION_DEDUPLICATED
-    assert tv2_tid in prop["derived"]["topic"]
-    assert ds.read_suppression(pg_pool, "topic").suppresses(tv2_tid) is True
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("SELECT DISTINCT topic_id FROM public.topic_claim_evidence WHERE qa_id = %s", (qa_src,))
+            tv2_tid = cur.fetchone()[0]
+        pg_cleanup_registry.track_topic(tv2_tid)
 
-    # 2) v3_topic_correct on PG16: correct_claim, edit, create, merge, delete.
-    cfg_dict = {"basePath": str(data_dir)}
-    r_cc = json.loads(handle_v3_topic_correct(
-        {
-            "action": "correct_claim",
-            "topic_id": tv2_tid,
-            "old_claim_text": "Memcached",
-            "new_claim_text": "主库旁路缓存已改用 Redis Cluster。",
-            "reason": "M02 人工纠偏",
-        },
-        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
-    ))
-    assert r_cc["success"] is True and r_cc["engine"] == "pg_topic_v2"
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("SELECT status FROM public.topic_claims WHERE claim_id = %s", (r_cc["superseded_claim_id"],))
-        assert cur.fetchone()[0] == "superseded"
-        cur.execute("SELECT status FROM public.topic_claims WHERE claim_id = %s", (r_cc["new_claim_id"],))
-        assert cur.fetchone()[0] == "active"
+        # 1) M03 correction referencing source_qa_id invalidates tv2_tid via topic_claim_evidence.
+        writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+        old_m = writer.create(
+            category="tech",
+            title="旧缓存",
+            content="使用 Memcached",
+            provenance={"source_qa_id": str(qa_src)},
+        )
+        pg_cleanup_registry.track_memory(old_m.memory_id)
+        assert old_m.success is True
+        corr = writer.correct(
+            old_m.memory_id,
+            "改用 Redis Cluster",
+            correction_reason="需要持久化与分片",
+            authority=REQUIRED_CORRECTION_AUTHORITY,
+        )
+        pg_cleanup_registry.track_memory(corr.get("new_memory_id"))
+        pg_cleanup_registry.track_correction((corr.get("relation") or {}).get("correction_id"))
+        assert corr["success"] is True
+        assert corr["derived_propagation"] == di.DERIVED_PROPAGATION_APPLIED
+        assert tv2_tid in corr["derived_receipt"]["derived"]["topic"]
+        prop = di.propagate_correction(pg_pool, correction_id=corr["relation"]["correction_id"])
+        assert prop["success"] is True
+        assert prop["status"] == di.PROPAGATION_DEDUPLICATED
+        assert tv2_tid in prop["derived"]["topic"]
+        assert ds.read_suppression(pg_pool, "topic").suppresses(tv2_tid) is True
 
-    r_ed = json.loads(handle_v3_topic_correct(
-        {"action": "edit", "topic_id": tv2_tid, "field": "summary", "new_content": "旁路缓存已切换 Redis Cluster"},
-        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
-    ))
-    assert r_ed["success"] is True
-    r_ae = json.loads(handle_v3_topic_correct(
-        {
-            "action": "add_entry",
-            "topic_id": tv2_tid,
-            "entry": {"question": "分片数量？", "answer": "3 主 3 从", "source": "sess_p2"},
-        },
-        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
-    ))
-    assert r_ae["success"] is True
+        # 2) v3_topic_correct on PG16: correct_claim, edit, create, merge, delete.
+        cfg_dict = {"basePath": str(data_dir)}
+        r_cc = json.loads(handle_v3_topic_correct(
+            {
+                "action": "correct_claim",
+                "topic_id": tv2_tid,
+                "old_claim_text": "Memcached",
+                "new_claim_text": "主库旁路缓存已改用 Redis Cluster。",
+                "reason": "M02 人工纠偏",
+            },
+            pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+        ))
+        assert r_cc["success"] is True and r_cc["engine"] == "pg_topic_v2"
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("SELECT status FROM public.topic_claims WHERE claim_id = %s", (r_cc["superseded_claim_id"],))
+            assert cur.fetchone()[0] == "superseded"
+            cur.execute("SELECT status FROM public.topic_claims WHERE claim_id = %s", (r_cc["new_claim_id"],))
+            assert cur.fetchone()[0] == "active"
 
-    r_cr2 = json.loads(handle_v3_topic_correct(
-        {"action": "create", "title": "旧方案归档", "summary": "旧缓存笔记", "body": "早期评估记录"},
-        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
-    ))
-    assert r_cr2["success"] is True
-    tid2 = r_cr2["topic_id"]
-    r_mg = json.loads(handle_v3_topic_correct(
-        {"action": "merge", "topic_id": tv2_tid, "source_topic_id": tid2},
-        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
-    ))
-    assert r_mg["success"] is True
-    r_dl = json.loads(handle_v3_topic_correct(
-        {"action": "delete", "topic_id": tv2_tid},
-        pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
-    ))
-    assert r_dl["success"] is True
+        r_ed = json.loads(handle_v3_topic_correct(
+            {"action": "edit", "topic_id": tv2_tid, "field": "summary", "new_content": "旁路缓存已切换 Redis Cluster"},
+            pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+        ))
+        assert r_ed["success"] is True
+        r_ae = json.loads(handle_v3_topic_correct(
+            {
+                "action": "add_entry",
+                "topic_id": tv2_tid,
+                "entry": {"question": "分片数量？", "answer": "3 主 3 从", "source": "sess_p2"},
+            },
+            pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+        ))
+        assert r_ae["success"] is True
 
-    # 3) assistant_deliveries vector write & vector_delivery_candidates recall on PG16.
-    vec_1024 = _EMBED_FN("cron check")
-    monkeypatch.setattr(
-        "v3core.embed_failures.embed_for_write",
-        lambda *a, **kw: EmbedOutcome(
-            status=EmbedOutcomeStatus.OK, vector=vec_1024, error_class="", retryable=False, marker_recorded=False
-        ),
-    )
-    dg = DeliveryGroup(
-        trigger_event_id="ev_p2_1",
-        trigger_kind="ASYNC_BOUNDARY",
-        host="p2_host",
-        session_id="sess_p2",
-        event_ids=["msg_p2_1"],
-        segments=[("msg_p2_1", "夜间巡检确认 Redis 集群健康")],
-        content="夜间巡检确认 Redis 集群健康",
-    )
-    assert write_delivery(
-        pg_store, dg, strict=True, embed_cfg={"endpoint": "http://u", "model": "m", "_fingerprint": "p2-fp"}
-    ) is True
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        emb_str = "[" + ",".join(str(x) for x in vec_1024) + "]"
-        hits = vector_delivery_candidates(cur, emb_str, limit=5, min_cosine=0.5)
-        assert any(h["source_id"] == dg.source_id for h in hits)
+        r_cr2 = json.loads(handle_v3_topic_correct(
+            {"action": "create", "title": "旧方案归档", "summary": "旧缓存笔记", "body": "早期评估记录"},
+            pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+        ))
+        pg_cleanup_registry.track_topic(r_cr2.get("topic_id"))
+        assert r_cr2["success"] is True
+        tid2 = r_cr2["topic_id"]
+        r_mg = json.loads(handle_v3_topic_correct(
+            {"action": "merge", "topic_id": tv2_tid, "source_topic_id": tid2},
+            pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p2-fp", runtime_context=True,
+        ))
+        assert r_mg["success"] is True
+        r_dl = json.loads(handle_v3_topic_correct(
+            {"action": "delete", "topic_id": tv2_tid},
+            pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
+        ))
+        assert r_dl["success"] is True
+
+        # 3) assistant_deliveries vector write & vector_delivery_candidates recall on PG16.
+        vec_1024 = _EMBED_FN("cron check")
+        monkeypatch.setattr(
+            "v3core.embed_failures.embed_for_write",
+            lambda *a, **kw: EmbedOutcome(
+                status=EmbedOutcomeStatus.OK, vector=vec_1024, error_class="", retryable=False, marker_recorded=False
+            ),
+        )
+        dg = DeliveryGroup(
+            trigger_event_id="ev_p2_1",
+            trigger_kind="ASYNC_BOUNDARY",
+            host="p2_host",
+            session_id="sess_p2",
+            event_ids=["msg_p2_1"],
+            segments=[("msg_p2_1", "夜间巡检确认 Redis 集群健康")],
+            content="夜间巡检确认 Redis 集群健康",
+        )
+        pg_cleanup_registry.track_delivery(host=dg.host, source_id=dg.source_id)
+        assert write_delivery(
+            pg_store, dg, strict=True, embed_cfg={"endpoint": "http://u", "model": "m", "_fingerprint": "p2-fp"}
+        ) is True
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            emb_str = "[" + ",".join(str(x) for x in vec_1024) + "]"
+            hits = vector_delivery_candidates(cur, emb_str, limit=5, min_cosine=0.5)
+            assert any(h["source_id"] == dg.source_id for h in hits)
+    finally:
+        _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
 
 def test_pg16_v441_delivery_backfill_and_health_visibility(
-    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path, monkeypatch
+    pg_pool: PgPool,
+    pg_store: PgEmbedStore,
+    pg_cleanup_registry: _PgCleanupRegistry,
+    tmp_path: Path,
+    monkeypatch,
 ):
     """PG16 integration test for v4.4.1:
     1) HealthService (DM06_assistant_deliveries) & v3_health detect missing delivery embeddings;
@@ -3744,75 +3964,82 @@ def test_pg16_v441_delivery_backfill_and_health_visibility(
         cur.execute("DELETE FROM public.assistant_deliveries")
         lease.connection.commit()
 
-    dg = DeliveryGroup(
-        trigger_event_id="ev_441_1",
-        trigger_kind="ASYNC_BOUNDARY",
-        host="p441_host",
-        session_id="sess_441",
-        event_ids=["msg_441_1"],
-        segments=[("msg_441_1", "历史备份文件 gzip 完整性校验通过")],
-        content="历史备份文件 gzip 完整性校验通过",
-    )
-    # Persist WITHOUT embedding (simulating pre-4.4.0 historical NULL delivery row)
-    assert write_delivery(pg_store, dg, strict=True, embed_cfg=None) is True
+    pg_cleanup_registry.track_delivery(host="p441_host")
+    try:
+        dg = DeliveryGroup(
+            trigger_event_id="ev_441_1",
+            trigger_kind="ASYNC_BOUNDARY",
+            host="p441_host",
+            session_id="sess_441",
+            event_ids=["msg_441_1"],
+            segments=[("msg_441_1", "历史备份文件 gzip 完整性校验通过")],
+            content="历史备份文件 gzip 完整性校验通过",
+        )
+        pg_cleanup_registry.track_delivery(host=dg.host, source_id=dg.source_id)
+        # Persist WITHOUT embedding (simulating pre-4.4.0 historical NULL delivery row)
+        assert write_delivery(pg_store, dg, strict=True, embed_cfg=None) is True
 
-    from v3core.embedding import safe_embed_cfg
-    cfg_dict = _default_pg_dict_config(tmp_path)
-    ecfg = safe_embed_cfg(cfg_dict)
-    fp_expected = ecfg["_fingerprint"]
-    hs = HealthService(
-        base_path=tmp_path,
-        pg=cfg_dict["storage"]["pg"],
-        pg_connect=_REAL_CONNECT,
-        allow_production_read=True,
-        config_loader=lambda **kw: cfg_dict,
-        runtime_integrity_enabled=False,
-    )
-    rep1 = hs.collect()
-    dm06_1 = next(c for c in rep1.checks if c.check_id == "DM06_assistant_deliveries")
-    assert dm06_1.status == STATUS_WARN
-    assert dm06_1.evidence["missing_embedding"] >= 1
+        from v3core.embedding import safe_embed_cfg
+        cfg_dict = _default_pg_dict_config(tmp_path)
+        ecfg = safe_embed_cfg(cfg_dict)
+        fp_expected = ecfg["_fingerprint"]
+        hs = HealthService(
+            base_path=tmp_path,
+            pg=cfg_dict["storage"]["pg"],
+            pg_connect=_REAL_CONNECT,
+            allow_production_read=True,
+            config_loader=lambda **kw: cfg_dict,
+            runtime_integrity_enabled=False,
+        )
+        rep1 = hs.collect()
+        dm06_1 = next(c for c in rep1.checks if c.check_id == "DM06_assistant_deliveries")
+        assert dm06_1.status == STATUS_WARN
+        assert dm06_1.evidence["missing_embedding"] >= 1
 
-    vh1 = json.loads(handle_v3_health({}, pool=pg_pool, pg=pg_store, effective_config=cfg_dict))
-    assert vh1["checks"]["assistant_deliveries"]["status"] == "degraded"
-    assert vh1["checks"]["assistant_deliveries"]["missing_embedding"] >= 1
+        vh1 = json.loads(handle_v3_health({}, pool=pg_pool, pg=pg_store, effective_config=cfg_dict))
+        assert vh1["checks"]["assistant_deliveries"]["status"] == "degraded"
+        assert vh1["checks"]["assistant_deliveries"]["missing_embedding"] >= 1
 
-    vec_1024 = _EMBED_FN("gzip 完整性校验")
-    monkeypatch.setattr(
-        "v3core.embed_failures.embed_for_write",
-        lambda *a, **kw: EmbedOutcome(
-            status=EmbedOutcomeStatus.OK,
-            vector=vec_1024,
-            error_class="",
-            retryable=False,
-            marker_recorded=False,
-            model_fingerprint=fp_expected,
-        ),
-    )
+        vec_1024 = _EMBED_FN("gzip 完整性校验")
+        monkeypatch.setattr(
+            "v3core.embed_failures.embed_for_write",
+            lambda *a, **kw: EmbedOutcome(
+                status=EmbedOutcomeStatus.OK,
+                vector=vec_1024,
+                error_class="",
+                retryable=False,
+                marker_recorded=False,
+                model_fingerprint=fp_expected,
+            ),
+        )
 
-    dry = backfill_delivery_embeddings(pg_store, ecfg, apply=False)
-    assert dry["selected"] >= 1 and dry["repaired"] == 0
+        dry = backfill_delivery_embeddings(pg_store, ecfg, apply=False)
+        assert dry["selected"] >= 1 and dry["repaired"] == 0
 
-    applied = backfill_delivery_embeddings(pg_store, ecfg, apply=True)
-    assert applied["repaired"] >= 1
+        applied = backfill_delivery_embeddings(pg_store, ecfg, apply=True)
+        assert applied["repaired"] >= 1
 
-    rep2 = hs.collect()
-    dm06_2 = next(c for c in rep2.checks if c.check_id == "DM06_assistant_deliveries")
-    assert dm06_2.status == STATUS_OK
-    assert dm06_2.evidence["missing_embedding"] == 0
+        rep2 = hs.collect()
+        dm06_2 = next(c for c in rep2.checks if c.check_id == "DM06_assistant_deliveries")
+        assert dm06_2.status == STATUS_OK
+        assert dm06_2.evidence["missing_embedding"] == 0
 
-    vh2 = json.loads(handle_v3_health({}, pool=pg_pool, pg=pg_store, effective_config=cfg_dict))
-    assert vh2["checks"]["assistant_deliveries"]["status"] == "ok"
-    assert vh2["checks"]["assistant_deliveries"]["missing_embedding"] == 0
+        vh2 = json.loads(handle_v3_health({}, pool=pg_pool, pg=pg_store, effective_config=cfg_dict))
+        assert vh2["checks"]["assistant_deliveries"]["status"] == "ok"
+        assert vh2["checks"]["assistant_deliveries"]["missing_embedding"] == 0
 
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        hits = vector_delivery_candidates(cur, _vec_literal(vec_1024), limit=5, min_cosine=0.5)
-        assert any(h["source_id"] == dg.source_id for h in hits)
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            hits = vector_delivery_candidates(cur, _vec_literal(vec_1024), limit=5, min_cosine=0.5)
+            assert any(h["source_id"] == dg.source_id for h in hits)
+    finally:
+        _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
 
 def test_pg16_phase3a_m04_interval_and_topic_claims_effective_at(
-    pg_pool: PgPool, tmp_path: Path
+    pg_pool: PgPool,
+    pg_cleanup_registry: _PgCleanupRegistry,
+    tmp_path: Path,
 ):
     """PG16 integration test for Phase 3A (v4.5.0):
     1) M04-2 interval query (from_ts/to_ts) across explicit memory A->B->C with effective_at;
@@ -3833,109 +4060,120 @@ def test_pg16_phase3a_m04_interval_and_topic_claims_effective_at(
         cur.execute("DELETE FROM public.explicit_memories")
         lease.connection.commit()
 
-    # 1) M04-2 interval query on real PG16
-    writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
-    m_a = writer.create(category="arch", title="队列v1", content="采用 RabbitMQ")
-    assert m_a.success is True
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute(
-            "UPDATE public.explicit_memories SET created_at = %s WHERE memory_id = %s",
-            ("2026-05-01T00:00:00+00:00", m_a.memory_id),
+    try:
+        # 1) M04-2 interval query on real PG16
+        writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+        m_a = writer.create(category="arch", title="队列v1", content="采用 RabbitMQ")
+        pg_cleanup_registry.track_memory(m_a.memory_id)
+        assert m_a.success is True
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "UPDATE public.explicit_memories SET created_at = %s WHERE memory_id = %s",
+                ("2026-05-01T00:00:00+00:00", m_a.memory_id),
+            )
+            lease.connection.commit()
+        t_eff_ab = "2026-06-01T00:00:00+00:00"
+        t_eff_bc = "2026-07-01T00:00:00+00:00"
+        c_ab = writer.correct(
+            m_a.memory_id,
+            "改用 Kafka",
+            effective_at=t_eff_ab,
+            authority=REQUIRED_CORRECTION_AUTHORITY,
         )
-        lease.connection.commit()
-    t_eff_ab = "2026-06-01T00:00:00+00:00"
-    t_eff_bc = "2026-07-01T00:00:00+00:00"
-    c_ab = writer.correct(
-        m_a.memory_id,
-        "改用 Kafka",
-        effective_at=t_eff_ab,
-        authority=REQUIRED_CORRECTION_AUTHORITY,
-    )
-    assert c_ab["success"] is True
-    c_bc = writer.correct(
-        c_ab["new_memory_id"],
-        "改用 NATS JetStream",
-        effective_at=t_eff_bc,
-        authority=REQUIRED_CORRECTION_AUTHORITY,
-    )
-    assert c_bc["success"] is True
+        pg_cleanup_registry.track_memory(c_ab.get("new_memory_id"))
+        pg_cleanup_registry.track_correction((c_ab.get("relation") or {}).get("correction_id"))
+        assert c_ab["success"] is True
+        c_bc = writer.correct(
+            c_ab["new_memory_id"],
+            "改用 NATS JetStream",
+            effective_at=t_eff_bc,
+            authority=REQUIRED_CORRECTION_AUTHORITY,
+        )
+        pg_cleanup_registry.track_memory(c_bc.get("new_memory_id"))
+        pg_cleanup_registry.track_correction((c_bc.get("relation") or {}).get("correction_id"))
+        assert c_bc["success"] is True
 
-    cfg_dict = {"basePath": str(tmp_path)}
-    iv_res = json.loads(handle_v3_get(
-        {
-            "target": "memory",
-            "memory_id": m_a.memory_id,
-            "from_ts": "2026-05-15T00:00:00+00:00",
-            "to_ts": "2026-07-15T00:00:00+00:00",
-            "basis": "effective",
-        },
-        pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
-    ))
-    assert iv_res["success"] is True
-    assert iv_res["final_memory_id"] == c_bc["new_memory_id"]
-    assert len(iv_res["transitions"]) == 2
-    assert [s["memory_id"] for s in iv_res["segments"]] == [
-        m_a.memory_id, c_ab["new_memory_id"], c_bc["new_memory_id"]
-    ]
+        cfg_dict = {"basePath": str(tmp_path)}
+        iv_res = json.loads(handle_v3_get(
+            {
+                "target": "memory",
+                "memory_id": m_a.memory_id,
+                "from_ts": "2026-05-15T00:00:00+00:00",
+                "to_ts": "2026-07-15T00:00:00+00:00",
+                "basis": "effective",
+            },
+            pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
+        ))
+        assert iv_res["success"] is True
+        assert iv_res["final_memory_id"] == c_bc["new_memory_id"]
+        assert len(iv_res["transitions"]) == 2
+        assert [s["memory_id"] for s in iv_res["segments"]] == [
+            m_a.memory_id, c_ab["new_memory_id"], c_bc["new_memory_id"]
+        ]
 
-    # 2) Topic V2 claim effective_at persistence + topic_timeline query on real PG16
-    r_cr = json.loads(handle_v3_topic_correct(
-        {
-            "action": "create",
-            "title": "相位3时序测试",
-            "summary": "初始使用 SQLite",
-            "body": "初始使用 SQLite 存储",
-            "effective_at": "2026-05-01T00:00:00+00:00",
-        },
-        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p3-fp", runtime_context=True,
-    ))
-    assert r_cr["success"] is True
-    tid = r_cr["topic_id"]
+        # 2) Topic V2 claim effective_at persistence + topic_timeline query on real PG16
+        r_cr = json.loads(handle_v3_topic_correct(
+            {
+                "action": "create",
+                "title": "相位3时序测试",
+                "summary": "初始使用 SQLite",
+                "body": "初始使用 SQLite 存储",
+                "effective_at": "2026-05-01T00:00:00+00:00",
+            },
+            pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p3-fp", runtime_context=True,
+        ))
+        pg_cleanup_registry.track_topic(r_cr.get("topic_id"))
+        assert r_cr["success"] is True
+        tid = r_cr["topic_id"]
 
-    r_cc = json.loads(handle_v3_topic_correct(
-        {
-            "action": "correct_claim",
-            "topic_id": tid,
-            "old_claim_text": "SQLite",
-            "new_claim_text": "生产切换 PostgreSQL 16",
-            "reason": "并发扩展",
-            "effective_at": "2026-06-15T00:00:00+00:00",
-        },
-        pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p3-fp", runtime_context=True,
-    ))
-    assert r_cc["success"] is True
+        r_cc = json.loads(handle_v3_topic_correct(
+            {
+                "action": "correct_claim",
+                "topic_id": tid,
+                "old_claim_text": "SQLite",
+                "new_claim_text": "生产切换 PostgreSQL 16",
+                "reason": "并发扩展",
+                "effective_at": "2026-06-15T00:00:00+00:00",
+            },
+            pool=pg_pool, effective_config=cfg_dict, embed_fn=_EMBED_FN, embed_model="p3-fp", runtime_context=True,
+        ))
+        assert r_cc["success"] is True
 
-    tl_may = json.loads(handle_v3_get(
-        {
-            "target": "topic_timeline",
-            "topic_id": tid,
-            "as_of": "2026-05-20T00:00:00+00:00",
-            "basis": "effective",
-        },
-        pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
-    ))
-    assert tl_may["success"] is True
-    assert [c["claim_id"] for c in tl_may["active_at_as_of"]] == [r_cc["superseded_claim_id"]]
-    assert [c["claim_id"] for c in tl_may["future_claims"]] == [r_cc["new_claim_id"]]
+        tl_may = json.loads(handle_v3_get(
+            {
+                "target": "topic_timeline",
+                "topic_id": tid,
+                "as_of": "2026-05-20T00:00:00+00:00",
+                "basis": "effective",
+            },
+            pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
+        ))
+        assert tl_may["success"] is True
+        assert [c["claim_id"] for c in tl_may["active_at_as_of"]] == [r_cc["superseded_claim_id"]]
+        assert [c["claim_id"] for c in tl_may["future_claims"]] == [r_cc["new_claim_id"]]
 
-    tl_iv = json.loads(handle_v3_get(
-        {
-            "target": "topic_timeline",
-            "topic_id": tid,
-            "from_ts": "2026-05-01T00:00:00+00:00",
-            "to_ts": "2026-06-30T00:00:00+00:00",
-            "basis": "effective",
-        },
-        pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
-    ))
-    assert tl_iv["success"] is True
-    assert len(tl_iv["claims_in_interval"]) == 2
-    assert any(ev["event"] == "claim_superseded" for ev in tl_iv["events"])
+        tl_iv = json.loads(handle_v3_get(
+            {
+                "target": "topic_timeline",
+                "topic_id": tid,
+                "from_ts": "2026-05-01T00:00:00+00:00",
+                "to_ts": "2026-06-30T00:00:00+00:00",
+                "basis": "effective",
+            },
+            pool=pg_pool, effective_config=cfg_dict, runtime_context=True,
+        ))
+        assert tl_iv["success"] is True
+        assert len(tl_iv["claims_in_interval"]) == 2
+        assert any(ev["event"] == "claim_superseded" for ev in tl_iv["events"])
+    finally:
+        _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
 
 def test_pg16_phase3b_session_checkpoints_and_crl_hooks(
-    pg_pool: PgPool, tmp_path: Path
+    pg_pool: PgPool,
+    pg_cleanup_registry: _PgCleanupRegistry,
+    tmp_path: Path,
 ):
     """PG16 integration test for Phase 3B (v4.6.0):
     1) public.session_checkpoints write/read + parent handoff + MemoryInjector injection;
@@ -3950,46 +4188,54 @@ def test_pg16_phase3b_session_checkpoints_and_crl_hooks(
         cur.execute("DELETE FROM public.session_checkpoints")
         lease.connection.commit()
 
-    cfg = V3Config(mode="local", base_path=str(tmp_path), pg=None)
-    core = V3Core(effective_config=cfg, pg_pool=pg_pool)
-    core.prefetch = lambda q, limit=5, deadline=None: [
-        {"source_id": "qa_pg_1", "title": "PG16 迁移", "content": "使用 session_checkpoints 表持久化任务断点", "kind": "qa", "score": 0.95}
-    ]
+    pg_cleanup_registry.track_checkpoint(session_id="pg_sess_1")
+    pg_cleanup_registry.track_checkpoint(session_id="pg_sess_2")
+    try:
+        cfg = V3Config(mode="local", base_path=str(tmp_path), pg=None)
+        core = V3Core(effective_config=cfg, pg_pool=pg_pool)
+        core.prefetch = lambda q, limit=5, deadline=None: [
+            {"source_id": "qa_pg_1", "title": "PG16 迁移", "content": "使用 session_checkpoints 表持久化任务断点", "kind": "qa", "score": 0.95}
+        ]
 
-    saved = core.save_session_checkpoint(
-        "pg_sess_1",
-        goal="在 PG16 上验证长任务断点",
-        summary="已应用 session_checkpoints DDL",
-        decisions=["使用 jsonb 字段存储列表"],
-        next_steps=["验证 MemoryInjector 跨会话续接"],
-        trigger="pre_compress",
-    )
-    assert saved["success"] is True
-    assert saved["pg_saved"] is True
+        saved = core.save_session_checkpoint(
+            "pg_sess_1",
+            goal="在 PG16 上验证长任务断点",
+            summary="已应用 session_checkpoints DDL",
+            decisions=["使用 jsonb 字段存储列表"],
+            next_steps=["验证 MemoryInjector 跨会话续接"],
+            trigger="pre_compress",
+        )
+        pg_cleanup_registry.track_checkpoint(checkpoint_id=saved.get("checkpoint_id"), session_id="pg_sess_1")
+        assert saved["success"] is True
+        assert saved["pg_saved"] is True
 
-    core.switch_session("pg_sess_2", parent_session_id="pg_sess_1")
-    inj = MemoryInjector(core)
-    inj._get_identity = lambda ctx=None: ""
-    inj._get_situation = lambda ctx=None: ""
-    inj._format_first_round_block = lambda sid, **kw: ("", [])
-    inj._get_recall = lambda q, **kw: ""
-    block = inj.build_context("继续任务", session_id="pg_sess_2")
-    assert "[任务检查点恢复]" in block
-    assert "在 PG16 上验证长任务断点" in block
+        core.switch_session("pg_sess_2", parent_session_id="pg_sess_1")
+        inj = MemoryInjector(core)
+        inj._get_identity = lambda ctx=None: ""
+        inj._get_situation = lambda ctx=None: ""
+        inj._format_first_round_block = lambda sid, **kw: ("", [])
+        inj._get_recall = lambda q, **kw: ""
+        block = inj.build_context("继续任务", session_id="pg_sess_2")
+        assert "[任务检查点恢复]" in block
+        assert "在 PG16 上验证长任务断点" in block
 
-    dec = core.observe_tool_result(
-        "psql",
-        "ERROR: session_checkpoints 迁移冲突，需要核对",
-        session_id="pg_sess_2",
-        turn_id="t1",
-        is_error=True,
-    )
-    assert dec["triggered"] is True
-    assert "[CRL 主动回忆 | HYPOTHESIS_CONFLICT]" in dec["block"]
+        dec = core.observe_tool_result(
+            "psql",
+            "ERROR: session_checkpoints 迁移冲突，需要核对",
+            session_id="pg_sess_2",
+            turn_id="t1",
+            is_error=True,
+        )
+        assert dec["triggered"] is True
+        assert "[CRL 主动回忆 | HYPOTHESIS_CONFLICT]" in dec["block"]
+    finally:
+        _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
 
 def test_pg16_phase4_shared_brain_and_configurable_dim(
-    pg_pool: PgPool, tmp_path: Path
+    pg_pool: PgPool,
+    pg_cleanup_registry: _PgCleanupRegistry,
+    tmp_path: Path,
 ):
     """PG16 integration test for Phase 4 (v4.7.0):
     1) pg_advisory_lock acquisition & release;
@@ -4014,83 +4260,92 @@ def test_pg16_phase4_shared_brain_and_configurable_dim(
         cur.execute("DELETE FROM public.explicit_memories")
         lease.connection.commit()
 
-    # 1) Advisory lock
-    with pg_advisory_lock(pg_pool, "v3core:phase4:test") as acquired:
-        assert acquired is True
+    pg_cleanup_registry.track_checkpoint(checkpoint_id="cp_pg4_proj", session_id="hermes-win-1")
+    pg_cleanup_registry.track_schema("phase4_dim768")
+    try:
+        # 1) Advisory lock
+        with pg_advisory_lock(pg_pool, "v3core:phase4:test") as acquired:
+            assert acquired is True
 
-    # 2) Scoped explicit_memories + ownership guard + read filtering
-    writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
-    m_agent = writer.create(
-        category="note",
-        title="AgentA 私有路径",
-        content="只在 agent-a 可见的本地工作路径",
-        provenance={"scope": "agent", "agent_id": "agent-a"},
-    )
-    m_global = writer.create(
-        category="arch",
-        title="全局共享契约",
-        content="所有 body 共享的全局架构规范",
-        provenance={"scope": "global"},
-    )
-    assert m_agent.success is True and m_global.success is True
-
-    denied = writer.correct(
-        m_agent.memory_id,
-        "AgentB 试图覆盖",
-        authority=REQUIRED_CORRECTION_AUTHORITY,
-        actor_agent_id="agent-b",
-    )
-    assert denied["success"] is False
-    assert denied["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
-
-    reader = ActiveMemoryReader(pool=pg_pool)
-    hits_a = reader.search_keyword("路径", read_context=ReadContext(agent_id="agent-a"))
-    hits_b = reader.search_keyword("路径", read_context=ReadContext(agent_id="agent-b"))
-    assert any(h["memory_id"] == m_agent.memory_id for h in hits_a)
-    assert not any(h["memory_id"] == m_agent.memory_id for h in hits_b)
-    accepted = writer.correct(
-        m_agent.memory_id, "修订后的私有工作路径", authority=REQUIRED_CORRECTION_AUTHORITY,
-        actor_agent_id="agent-a",
-    )
-    assert accepted["success"], accepted
-    assert reader.search_keyword("修订后的私有工作路径", read_context=ReadContext(agent_id="agent-a"))
-    assert not reader.search_keyword("修订后的私有工作路径", read_context=ReadContext(agent_id="agent-b"))
-
-    # 3) Project-scoped checkpoint cross-body handoff on real PG16
-    cp = SessionCheckpoint(
-        checkpoint_id="cp_pg4_proj",
-        session_id="hermes-win-1",
-        agent_id="hermes-win",
-        project_id="proj-alpha",
-        scope="project",
-        goal="PG16 跨 body 接力",
-        summary="已完成前半段",
-    )
-    save_res = save_checkpoint(cp, pg=pg_pool, state_dir=tmp_path)
-    assert save_res["pg_saved"] is True
-    loaded = load_latest_checkpoint("pi-mac-2", pg=pg_pool, project_id="proj-alpha")
-    assert loaded is not None and loaded.checkpoint_id == "cp_pg4_proj"
-
-    # 4) Non-1024 VECTOR(768) + IVFFlat DDL in isolated temporary schema
-    base_ddl = (
-        "CREATE TABLE IF NOT EXISTS phase4_dim768.explicit_memories ("
-        "memory_id TEXT PRIMARY KEY, embedding public.VECTOR(1024)"
-        ");"
-        "CREATE INDEX IF NOT EXISTS em_768_ivf "
-        "ON phase4_dim768.explicit_memories USING ivfflat (embedding public.vector_cosine_ops) WITH (lists = 10);"
-    )
-    ddl_768 = render_ddl_for_vector_dim(base_ddl, 768)
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("CREATE SCHEMA IF NOT EXISTS phase4_dim768")
-        cur.execute(ddl_768)
-        cur.execute(
-            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
-            "WHERE attrelid = 'phase4_dim768.explicit_memories'::regclass AND attname = 'embedding'"
+        # 2) Scoped explicit_memories + ownership guard + read filtering
+        writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+        m_agent = writer.create(
+            category="note",
+            title="AgentA 私有路径",
+            content="只在 agent-a 可见的本地工作路径",
+            provenance={"scope": "agent", "agent_id": "agent-a"},
         )
-        assert cur.fetchone()[0] == "vector(768)"
-        cur.execute("DROP SCHEMA phase4_dim768 CASCADE")
-        lease.connection.commit()
+        pg_cleanup_registry.track_memory(m_agent.memory_id)
+        m_global = writer.create(
+            category="arch",
+            title="全局共享契约",
+            content="所有 body 共享的全局架构规范",
+            provenance={"scope": "global"},
+        )
+        pg_cleanup_registry.track_memory(m_global.memory_id)
+        assert m_agent.success is True and m_global.success is True
+
+        denied = writer.correct(
+            m_agent.memory_id,
+            "AgentB 试图覆盖",
+            authority=REQUIRED_CORRECTION_AUTHORITY,
+            actor_agent_id="agent-b",
+        )
+        assert denied["success"] is False
+        assert denied["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+        reader = ActiveMemoryReader(pool=pg_pool)
+        hits_a = reader.search_keyword("路径", read_context=ReadContext(agent_id="agent-a"))
+        hits_b = reader.search_keyword("路径", read_context=ReadContext(agent_id="agent-b"))
+        assert any(h["memory_id"] == m_agent.memory_id for h in hits_a)
+        assert not any(h["memory_id"] == m_agent.memory_id for h in hits_b)
+        accepted = writer.correct(
+            m_agent.memory_id, "修订后的私有工作路径", authority=REQUIRED_CORRECTION_AUTHORITY,
+            actor_agent_id="agent-a",
+        )
+        pg_cleanup_registry.track_memory(accepted.get("new_memory_id"))
+        pg_cleanup_registry.track_correction((accepted.get("relation") or {}).get("correction_id"))
+        assert accepted["success"], accepted
+        assert reader.search_keyword("修订后的私有工作路径", read_context=ReadContext(agent_id="agent-a"))
+        assert not reader.search_keyword("修订后的私有工作路径", read_context=ReadContext(agent_id="agent-b"))
+
+        # 3) Project-scoped checkpoint cross-body handoff on real PG16
+        cp = SessionCheckpoint(
+            checkpoint_id="cp_pg4_proj",
+            session_id="hermes-win-1",
+            agent_id="hermes-win",
+            project_id="proj-alpha",
+            scope="project",
+            goal="PG16 跨 body 接力",
+            summary="已完成前半段",
+        )
+        save_res = save_checkpoint(cp, pg=pg_pool, state_dir=tmp_path)
+        assert save_res["pg_saved"] is True
+        loaded = load_latest_checkpoint("pi-mac-2", pg=pg_pool, project_id="proj-alpha")
+        assert loaded is not None and loaded.checkpoint_id == "cp_pg4_proj"
+
+        # 4) Non-1024 VECTOR(768) + IVFFlat DDL in isolated temporary schema
+        base_ddl = (
+            "CREATE TABLE IF NOT EXISTS phase4_dim768.explicit_memories ("
+            "memory_id TEXT PRIMARY KEY, embedding public.VECTOR(1024)"
+            ");"
+            "CREATE INDEX IF NOT EXISTS em_768_ivf "
+            "ON phase4_dim768.explicit_memories USING ivfflat (embedding public.vector_cosine_ops) WITH (lists = 10);"
+        )
+        ddl_768 = render_ddl_for_vector_dim(base_ddl, 768)
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("CREATE SCHEMA IF NOT EXISTS phase4_dim768")
+            cur.execute(ddl_768)
+            cur.execute(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+                "WHERE attrelid = 'phase4_dim768.explicit_memories'::regclass AND attname = 'embedding'"
+            )
+            assert cur.fetchone()[0] == "vector(768)"
+            cur.execute("DROP SCHEMA phase4_dim768 CASCADE")
+            lease.connection.commit()
+    finally:
+        _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
 
 def test_pg_create_deduplicates_only_within_the_same_owner(pg_pool: PgPool):
@@ -5021,7 +5276,9 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
 
 
 
-def test_pg_public_topic_timeline_backdated_correction_and_knowledge_cutoff(pg_pool, tmp_path):
+def test_pg_public_topic_timeline_backdated_correction_and_knowledge_cutoff(
+    pg_pool, pg_cleanup_registry: _PgCleanupRegistry, tmp_path
+):
     """Public write/read chain; the later correction is invisible, not just ranked lower."""
     from v3core.tools.api_get import handle_v3_get
     from v3core.tools.topic_correct import handle_v3_topic_correct
@@ -5031,6 +5288,7 @@ def test_pg_public_topic_timeline_backdated_correction_and_knowledge_cutoff(pg_p
 
     def write(**args):
         result = json.loads(handle_v3_topic_correct(args, **scope, embed_fn=_EMBED_FN, embed_model="test"))
+        pg_cleanup_registry.track_topic(result.get("topic_id"))
         assert result["success"], result
         return result
 
@@ -5041,95 +5299,104 @@ def test_pg_public_topic_timeline_backdated_correction_and_knowledge_cutoff(pg_p
         assert result["success"], result
         return [x["claim_id"] for x in result["active_at_as_of"]]
 
-    tid = write(action="create", title="clock-receipt-regression", summary="Original",
-                effective_at="2000-01-01T00:00:00Z")["topic_id"]
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("SELECT clock_timestamp()")
-        before_correction = cur.fetchone()[0].isoformat()
-        lease.connection.commit()
-    changed = write(action="correct_claim", topic_id=tid, old_claim_text="Original",
-                    new_claim_text="Revised", reason="late correction",
-                    effective_at="2000-02-01T00:00:00.123456Z")
-    old, new = changed["superseded_claim_id"], changed["new_claim_id"]
-    jan, feb = "2000-01-15T00:00:00Z", "2000-02-15T00:00:00Z"
-    assert active(read(as_of=jan, basis="effective")) == [old]
-    assert active(read(as_of=feb, basis="effective")) == [new]
-    then = read(as_of=feb, basis="effective", known_at=before_correction)
-    assert active(then) == [old]
-    assert all(s not in json.dumps(then) for s in ("Revised", "late correction", new, "evidence_qa_ids", "title"))
-    assert then["claims"][0]["replaced_by_claim_id"] == ""
-    now = read()
-    entries = {c["claim_id"]: c for c in now["claims"]}
-    switch = entries[old]["recorded_until"]
-    assert entries[new]["recorded_from"] == switch
-    assert switch and entries[old]["recorded_from"] < switch
-    assert active(read(as_of=before_correction, basis="recorded")) == [old]
-    assert active(read(as_of=switch, basis="recorded")) == [new]
-    assert active(read(as_of=feb, basis="effective", known_at=switch)) == [new]
-    assert active(read(as_of="2000-02-01T00:00:00.123455Z", basis="effective")) == [old]
-    assert active(read(as_of="2000-02-01T00:00:00.123456Z", basis="effective")) == [new]
-    assert {c["claim_id"] for c in read(from_ts=entries[old]["recorded_from"], to_ts=switch,
-                                       basis="recorded")["claims_in_interval"]} == {old, new}
-    # New connection/read without the local dossier. Returning to the same
-    # value must allocate a third revision; do not resurrect/overwrite A.
-    mirror = tmp_path / "topic_v2_dossiers.json"
-    if mirror.exists():
-        mirror.unlink()
-    revert = write(action="correct_claim", topic_id=tid, claim_id=new, new_claim_text="Original",
-                   effective_at="2099-01-01T00:00:00Z")
-    third = revert["new_claim_id"]
-    assert third not in (old, new)
-    assert active(read(as_of=feb, basis="effective")) == [new]
-    assert active(read(as_of="2099-01-01T00:00:00Z", basis="effective")) == [third]
-    assert active(read(as_of=feb, basis="effective", known_at=before_correction)) == [old]
-    assert next(c for c in read()["claims"] if c["claim_id"] == old)["recorded_until"] == switch
-    # Missing declarations are not reconstructed from any database/source clock.
-    write(action="correct_claim", topic_id=tid, claim_id=third, new_claim_text="Time unknown")
-    after = read(as_of="2100-01-01T00:00:00Z", basis="effective")
-    assert set(c["text"] for c in after["indeterminate_claims"]) == {"Original", "Time unknown"}
-    # A legacy retirement has no observation receipt. A no-op replay must not
-    # assign today's date to that historic retirement.
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("UPDATE public.topic_claims SET recorded_superseded_at = NULL WHERE claim_id = %s", (old,))
-        lease.connection.commit()
-    write(action="correct_claim", topic_id=tid, old_claim_text="Time unknown", new_claim_text="Another")
-    assert next(c for c in read()["claims"] if c["claim_id"] == old)["recorded_until"] is None
-    assert old in {c["claim_id"] for c in read(as_of=before_correction)["indeterminate_claims"]}
-    assert read(as_of=feb, basis="effective", known_at=before_correction)["error_code"] == "TOPIC_HISTORY_INDETERMINATE"
-    assert read(as_of=feb, known_at=switch)["error_code"] == "INVALID_REQUEST"
-    assert read(as_of=feb, basis="effective", known_at="2000-02-15")["error_code"] == "INVALID_REQUEST"
+    try:
+        tid = write(action="create", title="clock-receipt-regression", summary="Original",
+                    effective_at="2000-01-01T00:00:00Z")["topic_id"]
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("SELECT clock_timestamp()")
+            before_correction = cur.fetchone()[0].isoformat()
+            lease.connection.commit()
+        changed = write(action="correct_claim", topic_id=tid, old_claim_text="Original",
+                        new_claim_text="Revised", reason="late correction",
+                        effective_at="2000-02-01T00:00:00.123456Z")
+        old, new = changed["superseded_claim_id"], changed["new_claim_id"]
+        jan, feb = "2000-01-15T00:00:00Z", "2000-02-15T00:00:00Z"
+        assert active(read(as_of=jan, basis="effective")) == [old]
+        assert active(read(as_of=feb, basis="effective")) == [new]
+        then = read(as_of=feb, basis="effective", known_at=before_correction)
+        assert active(then) == [old]
+        assert all(s not in json.dumps(then) for s in ("Revised", "late correction", new, "evidence_qa_ids", "title"))
+        assert then["claims"][0]["replaced_by_claim_id"] == ""
+        now = read()
+        entries = {c["claim_id"]: c for c in now["claims"]}
+        switch = entries[old]["recorded_until"]
+        assert entries[new]["recorded_from"] == switch
+        assert switch and entries[old]["recorded_from"] < switch
+        assert active(read(as_of=before_correction, basis="recorded")) == [old]
+        assert active(read(as_of=switch, basis="recorded")) == [new]
+        assert active(read(as_of=feb, basis="effective", known_at=switch)) == [new]
+        assert active(read(as_of="2000-02-01T00:00:00.123455Z", basis="effective")) == [old]
+        assert active(read(as_of="2000-02-01T00:00:00.123456Z", basis="effective")) == [new]
+        assert {c["claim_id"] for c in read(from_ts=entries[old]["recorded_from"], to_ts=switch,
+                                           basis="recorded")["claims_in_interval"]} == {old, new}
+        # New connection/read without the local dossier. Returning to the same
+        # value must allocate a third revision; do not resurrect/overwrite A.
+        mirror = tmp_path / "topic_v2_dossiers.json"
+        if mirror.exists():
+            mirror.unlink()
+        revert = write(action="correct_claim", topic_id=tid, claim_id=new, new_claim_text="Original",
+                       effective_at="2099-01-01T00:00:00Z")
+        third = revert["new_claim_id"]
+        assert third not in (old, new)
+        assert active(read(as_of=feb, basis="effective")) == [new]
+        assert active(read(as_of="2099-01-01T00:00:00Z", basis="effective")) == [third]
+        assert active(read(as_of=feb, basis="effective", known_at=before_correction)) == [old]
+        assert next(c for c in read()["claims"] if c["claim_id"] == old)["recorded_until"] == switch
+        # Missing declarations are not reconstructed from any database/source clock.
+        write(action="correct_claim", topic_id=tid, claim_id=third, new_claim_text="Time unknown")
+        after = read(as_of="2100-01-01T00:00:00Z", basis="effective")
+        assert set(c["text"] for c in after["indeterminate_claims"]) == {"Original", "Time unknown"}
+        # A legacy retirement has no observation receipt. A no-op replay must not
+        # assign today's date to that historic retirement.
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute("UPDATE public.topic_claims SET recorded_superseded_at = NULL WHERE claim_id = %s", (old,))
+            lease.connection.commit()
+        write(action="correct_claim", topic_id=tid, old_claim_text="Time unknown", new_claim_text="Another")
+        assert next(c for c in read()["claims"] if c["claim_id"] == old)["recorded_until"] is None
+        assert old in {c["claim_id"] for c in read(as_of=before_correction)["indeterminate_claims"]}
+        assert read(as_of=feb, basis="effective", known_at=before_correction)["error_code"] == "TOPIC_HISTORY_INDETERMINATE"
+        assert read(as_of=feb, known_at=switch)["error_code"] == "INVALID_REQUEST"
+        assert read(as_of=feb, basis="effective", known_at="2000-02-15")["error_code"] == "INVALID_REQUEST"
+    finally:
+        _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
 
-def test_pg_topic_in_place_declaration_does_not_leak_into_old_cutoff(pg_pool, tmp_path):
+def test_pg_topic_in_place_declaration_does_not_leak_into_old_cutoff(
+    pg_pool, pg_cleanup_registry: _PgCleanupRegistry, tmp_path
+):
     """Late recovery of an effective date is new knowledge, not an earlier recorded fact."""
     from v3core.tools.api_get import handle_v3_get
     from v3core.tools.topic_correct import handle_v3_topic_correct
     from v3core.topic_v2 import backfill_claims_effective_at
 
     scope = dict(pool=pg_pool, effective_config=_default_pg_dict_config(tmp_path), runtime_context=True)
-    created = json.loads(handle_v3_topic_correct(
-        {"action": "create", "title": "late-declaration-regression",
-         "summary": "从 2000-02-01 起正式启用归档系统"},
-        **scope, embed_fn=_EMBED_FN, embed_model="test",
-    ))
-    assert created["success"], created
-    tid = created["topic_id"]
+    try:
+        created = json.loads(handle_v3_topic_correct(
+            {"action": "create", "title": "late-declaration-regression",
+             "summary": "从 2000-02-01 起正式启用归档系统"},
+            **scope, embed_fn=_EMBED_FN, embed_model="test",
+        ))
+        pg_cleanup_registry.track_topic(created.get("topic_id"))
+        assert created["success"], created
+        tid = created["topic_id"]
 
-    def read(**kw):
-        return json.loads(handle_v3_get(dict(target="topic_timeline", topic_id=tid, **kw), **scope))
+        def read(**kw):
+            return json.loads(handle_v3_get(dict(target="topic_timeline", topic_id=tid, **kw), **scope))
 
-    args = dict(as_of="2000-02-15T00:00:00Z", basis="effective")
-    before = read()["claims"][0]["recorded_from"]
-    assert read(**args, known_at=before)["indeterminate_claims"]
-    result = backfill_claims_effective_at(pg_pool, topic_id=tid, dry_run=False)
-    assert result["updated"] == 1, result
-    assert read(**args)["active_at_as_of"]
-    withheld = read(**args, known_at=before)
-    assert withheld["error_code"] == "TOPIC_HISTORY_INDETERMINATE"
-    assert "归档系统" not in str(withheld)
-    assert "claims" not in withheld
+        args = dict(as_of="2000-02-15T00:00:00Z", basis="effective")
+        before = read()["claims"][0]["recorded_from"]
+        assert read(**args, known_at=before)["indeterminate_claims"]
+        result = backfill_claims_effective_at(pg_pool, topic_id=tid, dry_run=False)
+        assert result["updated"] == 1, result
+        assert read(**args)["active_at_as_of"]
+        withheld = read(**args, known_at=before)
+        assert withheld["error_code"] == "TOPIC_HISTORY_INDETERMINATE"
+        assert "归档系统" not in str(withheld)
+        assert "claims" not in withheld
+    finally:
+        _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
 
 def test_pg_frozen_profile_readable_not_redistilled_or_privileged(
@@ -5215,3 +5482,222 @@ def test_pg_frozen_profile_readable_not_redistilled_or_privileged(
     hits, _ = recall_pool("我现在住在哪里？", config=scoped, pg=pg_store)
     assert all(h.kind != "topic" for h in hits)
     assert not list(tmp_path.rglob("USER.md"))
+
+
+def test_pg_cleanup_registry_removes_all_tracked_rows_and_schemas(
+    pg_pool: PgPool,
+    pg_store: PgEmbedStore,
+    tmp_path: Path,
+):
+    """Regression check: tracked cleanup leaves zero rows across all ten tables and drops temp schemas."""
+    from v3core.active_memory_store import ActiveMemoryWriter, REQUIRED_CORRECTION_AUTHORITY
+    from v3core.assistant_delivery import DeliveryGroup, write_delivery
+    from v3core.session_checkpoint import SessionCheckpoint, save_checkpoint
+    from v3core.tools.topic_correct import handle_v3_topic_correct
+
+    known_topic_ids = ["t_5780c8c7", "t_18586c39", "t_97866c00", "t_4c87e7d0"]
+    known_hosts = ["p2_host", "p441_host"]
+    known_checkpoint_ids = ["cp_pg4_proj"]
+    known_checkpoint_sessions = ["pg_sess_1"]
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        for tbl in ("topics", "topic_entries", "topic_claims", "topic_claim_evidence"):
+            cur.execute(
+                f"SELECT COUNT(*) FROM public.{tbl} WHERE topic_id = ANY(%s)",
+                (known_topic_ids,),
+            )
+            assert cur.fetchone()[0] == 0, f"leaked rows in public.{tbl}"
+        if _table_exists(cur, "yin_topic_revisions"):
+            cur.execute(
+                "SELECT COUNT(*) FROM public.yin_topic_revisions WHERE topic_id = ANY(%s)",
+                (known_topic_ids,),
+            )
+            assert cur.fetchone()[0] == 0, "leaked rows in public.yin_topic_revisions"
+        if _table_exists(cur, "derived_memory_invalidations"):
+            cur.execute(
+                "SELECT COUNT(*) FROM public.derived_memory_invalidations WHERE derived_id = ANY(%s)",
+                (known_topic_ids,),
+            )
+            assert cur.fetchone()[0] == 0, "leaked rows in public.derived_memory_invalidations"
+        if _table_exists(cur, "assistant_deliveries"):
+            cur.execute(
+                "SELECT COUNT(*) FROM public.assistant_deliveries WHERE host = ANY(%s)",
+                (known_hosts,),
+            )
+            assert cur.fetchone()[0] == 0, "leaked rows in public.assistant_deliveries"
+        if _table_exists(cur, "session_checkpoints"):
+            cur.execute(
+                "SELECT COUNT(*) FROM public.session_checkpoints "
+                "WHERE checkpoint_id = ANY(%s) OR session_id = ANY(%s)",
+                (known_checkpoint_ids, known_checkpoint_sessions),
+            )
+            assert cur.fetchone()[0] == 0, "leaked rows in public.session_checkpoints"
+        cur.execute(
+            "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = %s",
+            ("phase4_dim768",),
+        )
+        assert cur.fetchone()[0] == 0, "leftover schema phase4_dim768"
+
+    reg = _PgCleanupRegistry()
+    temp_schema = "tv2_cleanup_reg_tmp"
+    cfg_dict = _default_pg_dict_config(tmp_path)
+    try:
+        reg.track_schema(temp_schema)
+        created = json.loads(
+            handle_v3_topic_correct(
+                {
+                    "action": "create",
+                    "title": "cleanup-registry-regression",
+                    "summary": "Cleanup seed summary",
+                    "body": "Cleanup seed body",
+                },
+                pool=pg_pool,
+                effective_config=cfg_dict,
+                embed_fn=_EMBED_FN,
+                embed_model="cleanup-test",
+                runtime_context=True,
+            )
+        )
+        reg.track_topic(created.get("topic_id"))
+        assert created["success"], created
+        tid = created["topic_id"]
+
+        added = json.loads(
+            handle_v3_topic_correct(
+                {
+                    "action": "add_entry",
+                    "topic_id": tid,
+                    "entry": {"question": "Cleanup Q?", "answer": "Cleanup A.", "source": "cleanup_reg"},
+                },
+                pool=pg_pool,
+                effective_config=cfg_dict,
+                embed_fn=_EMBED_FN,
+                embed_model="cleanup-test",
+                runtime_context=True,
+            )
+        )
+        assert added["success"], added
+
+        corrected = json.loads(
+            handle_v3_topic_correct(
+                {
+                    "action": "correct_claim",
+                    "topic_id": tid,
+                    "old_claim_text": "Cleanup seed",
+                    "new_claim_text": "Cleanup revised",
+                    "reason": "verify tracked cleanup",
+                },
+                pool=pg_pool,
+                effective_config=cfg_dict,
+                embed_fn=_EMBED_FN,
+                embed_model="cleanup-test",
+                runtime_context=True,
+            )
+        )
+        assert corrected["success"], corrected
+
+        qa_id = _insert_qa(
+            pg_pool,
+            source_id=f"{_QA_PREFIX}cleanup_reg_1",
+            session_id="cleanup_reg_sess",
+            turn_id=1,
+            question="Cleanup QA?",
+            answer="Cleanup QA answer.",
+            ts=datetime.now(timezone.utc),
+        )
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "INSERT INTO public.topic_claim_evidence (claim_id, topic_id, qa_id, relation) "
+                "VALUES (%s, %s, %s, 'supports') ON CONFLICT DO NOTHING",
+                (corrected["new_claim_id"], tid, qa_id),
+            )
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {temp_schema}")
+            lease.connection.commit()
+
+        writer = ActiveMemoryWriter(pool=pg_pool, embed_cfg=None)
+        m1 = writer.create(
+            category="note",
+            title="cleanup-reg-mem",
+            content="initial",
+            provenance={"source_qa_id": str(qa_id)},
+        )
+        reg.track_memory(m1.memory_id)
+        assert m1.success is True
+        corr = writer.correct(
+            m1.memory_id,
+            "updated",
+            correction_reason="cleanup test",
+            authority=REQUIRED_CORRECTION_AUTHORITY,
+        )
+        reg.track_memory(corr.get("new_memory_id"))
+        reg.track_correction((corr.get("relation") or {}).get("correction_id"))
+        assert corr["success"] is True
+
+        dg = DeliveryGroup(
+            trigger_event_id="ev_cleanup_reg",
+            trigger_kind="ASYNC_BOUNDARY",
+            host="cleanup_reg_host",
+            session_id="cleanup_reg_sess",
+            event_ids=["msg_cleanup_reg"],
+            segments=[("msg_cleanup_reg", "cleanup delivery")],
+            content="cleanup delivery",
+        )
+        reg.track_delivery(host=dg.host, source_id=dg.source_id)
+        assert write_delivery(pg_store, dg, strict=True, embed_cfg=None) is True
+
+        cp = SessionCheckpoint(
+            checkpoint_id="cp_cleanup_reg",
+            session_id="cleanup_reg_sess",
+            goal="cleanup test",
+            summary="cleanup test",
+        )
+        reg.track_checkpoint(checkpoint_id=cp.checkpoint_id, session_id=cp.session_id)
+        assert save_checkpoint(cp, pg=pg_pool, state_dir=tmp_path)["pg_saved"] is True
+    finally:
+        _cleanup_pg_rows(pg_pool, registry=reg)
+
+    with pg_pool.lease() as lease:
+        cur = lease.connection.cursor()
+        for tbl in ("topics", "topic_entries", "topic_claims", "topic_claim_evidence", "yin_topic_revisions"):
+            if _table_exists(cur, tbl):
+                cur.execute(f"SELECT COUNT(*) FROM public.{tbl} WHERE topic_id = %s", (tid,))
+                assert cur.fetchone()[0] == 0, f"tracked cleanup leaked row in public.{tbl}"
+        if _table_exists(cur, "derived_memory_invalidations"):
+            cur.execute(
+                "SELECT COUNT(*) FROM public.derived_memory_invalidations "
+                "WHERE derived_id = %s OR correction_id = ANY(%s)",
+                (tid, list(reg.correction_ids)),
+            )
+            assert cur.fetchone()[0] == 0, "tracked cleanup leaked row in public.derived_memory_invalidations"
+        if _table_exists(cur, "memory_relations"):
+            cur.execute(
+                "SELECT COUNT(*) FROM public.memory_relations "
+                "WHERE from_memory_id = ANY(%s) OR to_memory_id = ANY(%s)",
+                (list(reg.memory_ids), list(reg.memory_ids)),
+            )
+            assert cur.fetchone()[0] == 0, "tracked cleanup leaked row in public.memory_relations"
+        if _table_exists(cur, "explicit_memories"):
+            cur.execute(
+                "SELECT COUNT(*) FROM public.explicit_memories WHERE memory_id = ANY(%s)",
+                (list(reg.memory_ids),),
+            )
+            assert cur.fetchone()[0] == 0, "tracked cleanup leaked row in public.explicit_memories"
+        if _table_exists(cur, "assistant_deliveries"):
+            cur.execute(
+                "SELECT COUNT(*) FROM public.assistant_deliveries WHERE host = %s OR source_id = %s",
+                (dg.host, dg.source_id),
+            )
+            assert cur.fetchone()[0] == 0, "tracked cleanup leaked row in public.assistant_deliveries"
+        if _table_exists(cur, "session_checkpoints"):
+            cur.execute(
+                "SELECT COUNT(*) FROM public.session_checkpoints WHERE checkpoint_id = %s OR session_id = %s",
+                (cp.checkpoint_id, cp.session_id),
+            )
+            assert cur.fetchone()[0] == 0, "tracked cleanup leaked row in public.session_checkpoints"
+        cur.execute(
+            "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = %s",
+            (temp_schema,),
+        )
+        assert cur.fetchone()[0] == 0, f"tracked cleanup failed to drop schema {temp_schema}"

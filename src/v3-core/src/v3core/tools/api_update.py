@@ -64,6 +64,11 @@ V3_UPDATE_SCHEMA = {
             "soul_md": {"type": "string", "description": "新 SOUL.md 内容 (organize/apply optional)"},
             "shou_zhang_append": {"type": "string", "description": "追加手帐内容 (organize/apply optional)"},
             "source_id": {"type": "string", "description": "要删除/归档的卡 source_id (delete action 必填)"},
+            "yes": {
+                "type": "boolean",
+                "description": "delete action 确认删除开关 (必须为 true 才执行删除，默认 False)",
+                "default": False,
+            },
             "dry_run": {"type": "boolean", "description": "topic_maintain 预览开关 (默认 True)", "default": True},
             "mode": {
                 "type": "string",
@@ -215,7 +220,7 @@ def handle_v3_update(args: dict, **kw) -> str:
             from .api_delete import handle_v3_delete
             return handle_v3_delete({
                 "source_id": args.get("source_id", ""),
-                "yes": True,
+                "yes": bool(args.get("yes", False)),
             }, **kw)
         elif action == "topic_maintain":
             from .topic_maintain_tool import handle_v3_topic_maintain
@@ -230,10 +235,13 @@ def handle_v3_update(args: dict, **kw) -> str:
             return handle_correct_action(args, **kw)
         elif action == "propagate":
             from .derived_propagation_tool import handle_v3_propagate
-            return handle_v3_propagate({
+            prop_args = {
                 "correction_id": args.get("correction_id", ""),
                 "dry_run": args.get("propagate_dry_run", False),
-            }, **kw)
+            }
+            if args.get("memory_id") is not None:
+                prop_args["memory_id"] = args.get("memory_id")
+            return handle_v3_propagate(prop_args, **kw)
         elif action == "rebuild":
             from .derived_rebuild_tool import handle_v3_rebuild
             return handle_v3_rebuild({

@@ -16,11 +16,12 @@ import os
 import subprocess
 from pathlib import Path
 
+from .identity import SCOPE_CRITICAL
 from .models import ResolutionResult
 
 
 _PROBE_CODE = r'''
-import hashlib, json, sys, importlib.util
+import hashlib, json, pathlib, sys, importlib.util
 
 def _sha256(p):
     h = hashlib.sha256()
@@ -31,6 +32,9 @@ def _sha256(p):
 
 _CRIT = ("__init__.py", "embed_chunks.py", "embedding.py", "tokenizer.py",
          "schema/qa_embedding_chunks.sql", "reliability/__init__.py")
+_EXCLUDED_DIR_PARTS = {"__pycache__"}
+_EXCLUDED_SUFFIXES = {".pyc", ".pyo"}
+_SCOPE = sys.argv[1] if len(sys.argv) > 1 else "critical"
 
 out = {"python_executable": sys.executable, "sys_path_head": sys.path[:8]}
 
@@ -47,16 +51,33 @@ def _resolve(pkg):
         return {"origin": None, "locations": list(spec.submodule_search_locations or [])}
     return {"origin": origin}
 
-def _fingerprint(root):
+def _is_code_file(relparts):
+    if any(p in _EXCLUDED_DIR_PARTS for p in relparts):
+        return False
+    if relparts and pathlib.Path(relparts[-1]).suffix in _EXCLUDED_SUFFIXES:
+        return False
+    return True
+
+def _fingerprint(root, scope):
     pairs = []
-    for rel in _CRIT:
-        f = root / rel
-        if f.is_file():
-            pairs.append("v3core/" + rel + ":" + _sha256(str(f)))
+    if scope == "critical":
+        for rel in _CRIT:
+            f = root / rel
+            if f.is_file():
+                pairs.append(("v3core/" + rel, _sha256(str(f))))
+    else:
+        for f in sorted(root.rglob("*")):
+            if not f.is_file():
+                continue
+            relparts = f.relative_to(root).parts
+            if not _is_code_file(relparts):
+                continue
+            rel = "/".join(relparts)
+            pairs.append(("v3core/" + rel, _sha256(str(f))))
     if not pairs:
         return None, 0
-    import hashlib as _h
-    agg = _h.sha256("\n".join(sorted(pairs)).encode("utf-8")).hexdigest()
+    body = "\n".join(name + ":" + digest for name, digest in sorted(pairs))
+    agg = hashlib.sha256(body.encode("utf-8")).hexdigest()
     return agg, len(pairs)
 
 for pkgname in ("v3core", "v3hermes"):
@@ -78,11 +99,10 @@ out["fingerprint"] = None
 out["fingerprint_scope"] = None
 out["capabilities"] = {}
 if core_file:
-    import pathlib
     root = pathlib.Path(core_file).parent
-    fp, n = _fingerprint(root)
+    fp, n = _fingerprint(root, _SCOPE)
     out["fingerprint"] = fp
-    out["fingerprint_scope"] = "critical" if fp else None
+    out["fingerprint_scope"] = _SCOPE if fp else None
     text = ""
     init = root / "__init__.py"
     if init.is_file():
@@ -112,6 +132,7 @@ def probe_environment(
     pythonpath: str,
     cwd: str | None = None,
     timeout: float = 120.0,
+    scope: str = SCOPE_CRITICAL,
 ) -> ResolutionResult:
     """Resolve v3core/v3hermes under ``python_executable`` with the EXACT
     ``pythonpath`` supplied (empty string means "no PYTHONPATH", faithfully).
@@ -125,7 +146,7 @@ def probe_environment(
     env["PYTHONIOENCODING"] = "utf-8"
     try:
         r = subprocess.run(
-            [python_executable, "-c", _PROBE_CODE],
+            [python_executable, "-c", _PROBE_CODE, scope],
             env=env,
             cwd=cwd,
             capture_output=True,
@@ -173,10 +194,15 @@ def probe_environment(
     )
 
 
-def probe_import_source_static(python_executable: str, pythonpath: str) -> dict:
+def probe_import_source_static(
+    python_executable: str,
+    pythonpath: str,
+    *,
+    scope: str = SCOPE_CRITICAL,
+) -> dict:
     """Lightweight variant used by tests: run the same probe and return the
     raw payload dict (or {\"error\": ...})."""
-    res = probe_environment(python_executable, pythonpath=pythonpath)
+    res = probe_environment(python_executable, pythonpath=pythonpath, scope=scope)
     if res.error and res.v3core_file is None:
         return {"error": res.error}
     return {

@@ -1,6 +1,7 @@
 """v3-hermes-plugin — Hermes MemoryProvider 适配层 (v4.0.0)"""
 from __future__ import annotations
 import copy
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -9,6 +10,7 @@ import queue
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger("v3hermes")
@@ -51,6 +53,7 @@ from v3core._deadline import (
 from v3core.session_context import V3SessionContext
 from v3core.config import _find_config, resolve_config
 from v3core.pg_pool import PgPool
+from v3core.reliability.redaction import query_fingerprint
 from v3core.runtime import RuntimeIdentity, RuntimeRegistry, RuntimeState, StaleRuntimeError
 from v3core.tools import get_tool_schemas as _get_schemas, handle_tool_call as _handle_tool
 from v3core.vector_recall import with_recall_configuration
@@ -97,7 +100,19 @@ _RUNTIME_LEASES: dict[RuntimeIdentity, int] = {}
 
 _SUMMARY_DURABLE_VERSION = 1
 _SUMMARY_SHUTDOWN_JOIN_TIMEOUT = 0.25
+_SUMMARY_INIT_JOIN_TIMEOUT = 0.5
 _SUMMARY_DURABLE_LOCK = threading.RLock()
+
+
+def _resolve_env_profile_and_home() -> tuple[str, str]:
+    """Resolve active profile and HERMES_HOME from os.environ consistently."""
+    profile = (
+        os.environ.get("HERMES_PROFILE")
+        or os.environ.get("V3CORE_PROFILE")
+        or "default"
+    )
+    hermes_home = os.environ.get("HERMES_HOME", "") or ""
+    return profile, hermes_home
 
 
 def _spawn_background_job(target, *, name: str) -> threading.Thread:
@@ -207,6 +222,7 @@ class V3HermesProvider(MemoryProvider):
         self._summary_lock = threading.Lock()
         self._summary_stop = threading.Event()
         self._summary_accepting = True
+        self._shutdown_deferred = False
         self._summary_generation = 0
         self._summary_enqueued_jobs: set[str] = set()
         self._summary_completed_jobs: set[str] = set()
@@ -231,13 +247,7 @@ class V3HermesProvider(MemoryProvider):
             # —— 只复用 v3core.config._find_config 做文件系统存在性检查,
             # 路径来源: HERMES_PROFILE > V3CORE_PROFILE > "default",
             # HERMES_HOME 缺省时按空串透传 (与 _find_config 契约一致)。
-            import os as _os
-            _profile = (
-                _os.environ.get("HERMES_PROFILE")
-                or _os.environ.get("V3CORE_PROFILE")
-                or "default"
-            )
-            _hermes_home = _os.environ.get("HERMES_HOME", "") or ""
+            _profile, _hermes_home = _resolve_env_profile_and_home()
             _cfg = _find_config(_profile, hermes_home=_hermes_home)
             return _cfg is not None
         except Exception:
@@ -388,6 +398,20 @@ class V3HermesProvider(MemoryProvider):
     def initialize(self, session_id: str, **kwargs) -> None:
         """Hermes ABC: initialize with session context."""
         warmup_target: tuple[Any, Any, float] | None = None
+        agent_context = kwargs.get("agent_context", "primary")
+        if agent_context in ("primary", "cli"):
+            # Wait outside _init_lock so a finishing worker can acquire
+            # _init_lock in its finally cleanup block without deadlocking.
+            with self._summary_lock:
+                prior_worker = self._summary_worker
+                if prior_worker is not None and prior_worker.is_alive():
+                    self._summary_stop.set()
+            if (
+                prior_worker is not None
+                and prior_worker is not threading.current_thread()
+                and prior_worker.is_alive()
+            ):
+                prior_worker.join(timeout=_SUMMARY_INIT_JOIN_TIMEOUT)
         with self._init_lock:
             self._init_attempted = True
             try:
@@ -400,7 +424,7 @@ class V3HermesProvider(MemoryProvider):
                     if raw_platform is not None and str(raw_platform).strip()
                     else ""
                 )
-                self._agent_context = kwargs.get("agent_context", "primary")
+                self._agent_context = agent_context
 
                 if self._agent_context not in ("primary", "cli"):
                     if not self._release_runtime_binding():
@@ -418,12 +442,14 @@ class V3HermesProvider(MemoryProvider):
 
                 # Never replace a live Core/Runtime binding.  A failed cleanup is
                 # retryable; it must block a second acquire for this provider.
-                old_worker = self._summary_worker
-                if old_worker is not None and old_worker.is_alive():
-                    self._init_skip_reason = "summary_worker_running"
-                    logger.warning("V3HermesProvider initialize aborted: summary worker still running")
-                    return
                 with self._summary_lock:
+                    old_worker = self._summary_worker
+                    if old_worker is not None and old_worker.is_alive():
+                        self._init_skip_reason = "summary_worker_running"
+                        logger.warning("V3HermesProvider initialize aborted: summary worker still running")
+                        return
+                    self._summary_worker = None
+                    self._shutdown_deferred = False
                     self._summary_accepting = True
                     self._summary_stop.clear()
                 if not self._release_runtime_binding():
@@ -525,10 +551,15 @@ class V3HermesProvider(MemoryProvider):
                 and getattr(self, "_agent_context", "primary") in ("primary", "cli")
                 and self.is_available()
             ):
+                env_profile, env_home = _resolve_env_profile_and_home()
+                profile = getattr(self, "_profile", "default") or "default"
+                if profile == "default":
+                    profile = env_profile
+                hermes_home = getattr(self, "_hermes_home", "") or env_home
                 self.initialize(
                     session_id or getattr(self, "_current_session_id", "") or "",
-                    profile=getattr(self, "_profile", "default") or "default",
-                    hermes_home=getattr(self, "_hermes_home", "") or "",
+                    profile=profile,
+                    hermes_home=hermes_home,
                     platform=getattr(self, "_platform", "cli") or "cli",
                     agent_context=getattr(self, "_agent_context", "primary") or "primary",
                 )
@@ -664,6 +695,8 @@ class V3HermesProvider(MemoryProvider):
         if not query:
             logger.debug("prefetch 跳过: query 为空")
             return ""
+        was_warm = self._core is not None
+        started = time.monotonic()
         init_budget = (
             INTERNAL_PREFETCH_BUDGET_SECONDS
             if timeout is None
@@ -696,8 +729,20 @@ class V3HermesProvider(MemoryProvider):
         budget = configured_budget if timeout is None else min(float(timeout), configured_budget)
         if budget <= 0:
             budget = INTERNAL_PREFETCH_BUDGET_SECONDS
-        deadline = PrefetchDeadline(budget_s=budget, foreground=foreground_signal_enabled())
-        started = time.monotonic()
+        effective_budget = budget
+        if not was_warm:
+            init_elapsed = max(0.0, time.monotonic() - started)
+            effective_budget = budget - init_elapsed
+            if effective_budget <= 0:
+                logger.warning(
+                    "prefetch internal deadline exceeded during initialization elapsed=%.3fs budget=%.3fs query_len=%d session_id=%s",
+                    init_elapsed,
+                    budget,
+                    len(query),
+                    session_id or getattr(self, "_current_session_id", "") or "-",
+                )
+                return ""
+        deadline = PrefetchDeadline(budget_s=effective_budget, foreground=foreground_signal_enabled())
         try:
             block = core.build_memory_context(
                 query,
@@ -705,7 +750,11 @@ class V3HermesProvider(MemoryProvider):
                 deadline=deadline,
             )
             if not block:
-                logger.info("prefetch 未召回任何结果 (query=%r, session=%s)", query, session_id)
+                logger.info(
+                    "prefetch 未召回任何结果 (query=%s, session=%s)",
+                    query_fingerprint(query),
+                    session_id,
+                )
             return block
         except PrefetchDeadlineExceeded as exc:
             logger.warning(
@@ -951,21 +1000,40 @@ class V3HermesProvider(MemoryProvider):
 
     def _summary_worker_loop(self) -> None:
         """后台 worker — 顺序处理 session 摘要队列 (FIFO)"""
-        while not self._summary_stop.is_set():
-            try:
-                session_id, messages, generation = self._summary_queue.get(timeout=0.25)
-            except queue.Empty:
-                continue
-            job_id = self._summary_job_id(session_id, messages)
-            try:
+        try:
+            while not self._summary_stop.is_set():
+                try:
+                    session_id, messages, generation = self._summary_queue.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                job_id = self._summary_job_id(session_id, messages)
+                try:
+                    with self._summary_lock:
+                        accepting = self._summary_accepting
+                    if accepting:
+                        self._run_summary_item(session_id, messages, generation)
+                finally:
+                    self._summary_queue.task_done()
+                    with self._summary_lock:
+                        self._summary_enqueued_jobs.discard(job_id)
+        finally:
+            with self._init_lock:
                 with self._summary_lock:
-                    accepting = self._summary_accepting
-                if accepting:
-                    self._run_summary_item(session_id, messages, generation)
-            finally:
-                self._summary_queue.task_done()
-                with self._summary_lock:
-                    self._summary_enqueued_jobs.discard(job_id)
+                    if self._summary_worker is threading.current_thread():
+                        self._summary_worker = None
+                    deferred = bool(getattr(self, "_shutdown_deferred", False))
+                if deferred:
+                    if self._release_runtime_binding():
+                        with self._summary_lock:
+                            self._shutdown_deferred = False
+                        self._init_skip_reason = "shutdown"
+                        logger.info(
+                            "V3HermesProvider deferred shutdown completed after summary worker exit"
+                        )
+                    else:
+                        logger.warning(
+                            "V3HermesProvider deferred shutdown retained Runtime binding for retry"
+                        )
 
     def _enrich_sync_messages(self, messages: list) -> list:
         """Shallow-copy messages and attach truthful host session_source if absent."""
@@ -987,30 +1055,84 @@ class V3HermesProvider(MemoryProvider):
         # V3_SYNC_DISABLED=1 时跳过写入，用于数据重建期间
         if os.environ.get("V3_SYNC_DISABLED", "") == "1":
             return
-        logger.info("sync_turn 调用: session=%s, user=%s, msgs=%s",
-                    session_id, str(user_content)[:40], len(messages) if messages else 0)
+        logger.info(
+            "sync_turn 调用: session=%s, user=(%s), msgs=%s",
+            session_id,
+            query_fingerprint(user_content),
+            len(messages) if messages else 0,
+        )
         # F4-FIX-syncturn: messages 缺失或为空时，用 user_content/assistant_content 构造
         # 一对标准消息，避免上游只传两个 content 时静默丢 turn 漏记记忆。
         # sync_turn carries the session_id for the retained lifecycle hooks.
         if session_id:
             self._current_session_id = session_id
 
+        core = self._ensure_core_for_read(
+            session_id=session_id,
+            wait_timeout=1.0,
+            allow_lazy_init=True,
+        )
+        if not core:
+            skip_reason = str(getattr(self, "_init_skip_reason", "") or "")
+            if skip_reason.startswith("non_primary_context:"):
+                logger.debug(
+                    "sync_turn 跳过: 非主上下文 (%s, session=%s)",
+                    getattr(self, "_agent_context", ""),
+                    session_id,
+                )
+            else:
+                reason = skip_reason or str(getattr(self, "_last_init_error", "") or "") or "not_initialized"
+                logger.warning(
+                    "sync_turn 跳过: V3Core 未初始化 (session=%s, context=%s, init_attempted=%s, reason=%s)",
+                    session_id,
+                    getattr(self, "_agent_context", ""),
+                    bool(getattr(self, "_init_attempted", False)),
+                    reason,
+                )
+            return
+
         if not messages:
             msgs: list[dict] = []
-            if user_content:
-                msgs.append({"role": "user", "content": user_content})
-            if assistant_content:
-                msgs.append({"role": "assistant", "content": assistant_content})
+            if user_content or assistant_content:
+                turn_id = f"hermes-compat-{uuid.uuid4().hex}"
+                ts = datetime.now(timezone.utc).isoformat()
+                if user_content:
+                    msgs.append(
+                        {
+                            "id": f"{turn_id}:user",
+                            "turn_id": turn_id,
+                            "timestamp": ts,
+                            "role": "user",
+                            "content": user_content,
+                        }
+                    )
+                if assistant_content:
+                    msgs.append(
+                        {
+                            "id": f"{turn_id}:assistant",
+                            "turn_id": turn_id,
+                            "timestamp": ts,
+                            "role": "assistant",
+                            "content": assistant_content,
+                        }
+                    )
             messages = msgs
         enriched = self._enrich_sync_messages(messages)
-        if self._core:
+        try:
             try:
-                self._core.sync_turn(session_id, enriched, host=HERMES_HOST)
+                core.sync_turn(session_id, enriched, host=HERMES_HOST)
             except TypeError as exc:
                 if "host" in str(exc) and "unexpected keyword" in str(exc):
-                    self._core.sync_turn(session_id, enriched)
+                    core.sync_turn(session_id, enriched)
                 else:
                     raise
+        except Exception as exc:
+            logger.warning(
+                "sync_turn 失败 (fail-open, session=%s): %s",
+                session_id,
+                _safe_err(exc),
+            )
+            return
 
         # 消息计数 — 每 SUMMARY_THRESHOLD 条调一次摘要
         if not session_id:
@@ -1033,11 +1155,6 @@ class V3HermesProvider(MemoryProvider):
             worker = self._summary_worker
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=_SUMMARY_SHUTDOWN_JOIN_TIMEOUT)
-        if worker is not None and worker.is_alive():
-            logger.warning(
-                "V3HermesProvider shutdown deferred: summary worker still running; "
-                "pending markers retained"
-            )
         while True:
             try:
                 self._summary_queue.get_nowait()
@@ -1048,12 +1165,28 @@ class V3HermesProvider(MemoryProvider):
         with self._summary_lock:
             self._summary_enqueued_jobs.clear()
         with self._init_lock:
+            with self._summary_lock:
+                worker_still_active = (
+                    worker is not None
+                    and self._summary_worker is worker
+                    and worker.is_alive()
+                )
+                if worker_still_active:
+                    self._shutdown_deferred = True
+            if worker_still_active:
+                logger.warning(
+                    "V3HermesProvider shutdown deferred: summary worker still running; "
+                    "runtime binding and pending markers retained"
+                )
+                return
+            with self._summary_lock:
+                self._shutdown_deferred = False
+                if self._summary_worker is worker:
+                    self._summary_worker = None
             if not self._release_runtime_binding():
                 logger.warning("V3HermesProvider shutdown retained Runtime binding for retry")
                 return
             self._init_skip_reason = "shutdown"
-        if worker is None or not worker.is_alive():
-            self._summary_worker = None
         logger.info("V3HermesProvider shutdown")
 
     def on_session_switch(

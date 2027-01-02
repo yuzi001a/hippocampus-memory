@@ -236,6 +236,8 @@ def handle_v3_delete(args: dict, **kw) -> str:
                     "durable_store": "explicit_memories",
                     "already_archived": True,
                     "message": "explicit memory already archived (no-op)",
+                    "derived_propagation": archive_result.derived_propagation,
+                    "derived_receipt": archive_result.derived_receipt,
                 }, ensure_ascii=False)
             if archive_result.archived:
                 return json.dumps({
@@ -253,6 +255,17 @@ def handle_v3_delete(args: dict, **kw) -> str:
                 "source_id": source_id,
                 "durable_store": "explicit_memories",
                 "error": str(archive_result.error or "explicit memory archive failed"),
+            }, ensure_ascii=False)
+
+        if actor is not None and not getattr(actor, "unrestricted", False):
+            return json.dumps({
+                "success": False,
+                "mode": "scope_ownership_conflict",
+                "source_id": source_id,
+                "durable_store": "explicit_memories",
+                "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "error": ERR_SCOPE_OWNERSHIP_CONFLICT,
             }, ensure_ascii=False)
 
         # ── Step 4: explicit_memories 0 行 → 走 legacy fallback ──

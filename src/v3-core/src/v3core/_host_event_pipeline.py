@@ -64,8 +64,8 @@ class SnapshotClassification:
     reliable_fps: set[tuple[str, str, str, str]] = field(default_factory=set)
     reliable_user_fps: set[tuple[str, str, str, str]] = field(default_factory=set)
     reliable_session_fps: set[tuple[str, str, str]] = field(default_factory=set)
-    provider_user_ts_epochs: dict[tuple[str, str], list[float]] = field(default_factory=dict)
-    provider_user_digests: set[tuple[str, str]] = field(default_factory=set)
+    provider_user_ts_epochs: dict[tuple[str, str], list[tuple[float, str]]] = field(default_factory=dict)
+    provider_user_digests: dict[tuple[str, str], str] = field(default_factory=dict)
     last_real_user_idx: int = -1
 
 
@@ -158,11 +158,11 @@ def classify_snapshot(
                 scan_user_digest = content_digest(content)
                 result.last_real_user_idx = idx
                 if is_provider_event_key(key, reliable):
-                    result.provider_user_digests.add((row_host, scan_user_digest))
+                    result.provider_user_digests[(row_host, scan_user_digest)] = key
                     if parsed_ts is not None:
                         result.provider_user_ts_epochs.setdefault(
                             (row_host, scan_user_digest), []
-                        ).append(parsed_ts.timestamp())
+                        ).append((parsed_ts.timestamp(), key))
         elif kind in _assistant_delivery.BOUNDARY_KINDS:
             scan_anchor = f"b:{key}"
             scan_user_digest = ""

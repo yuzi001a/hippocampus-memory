@@ -160,10 +160,10 @@ def test_classify_snapshot_builds_rows_and_fingerprints_in_single_pass():
     # Provider user digests and timestamp epochs recorded for u1 and u2
     d_u1 = v3core._assistant_content_digest("First question")
     d_u2 = v3core._assistant_content_digest("Second question")
-    assert ("hermes", d_u1) in snap.provider_user_digests
-    assert ("hermes", d_u2) in snap.provider_user_digests
+    assert snap.provider_user_digests[("hermes", d_u1)] == "u1"
+    assert snap.provider_user_digests[("hermes", d_u2)] == "u2"
     assert snap.provider_user_ts_epochs[("hermes", d_u1)] == [
-        datetime(2026, 10, 4, 2, 0, 0, tzinfo=timezone.utc).timestamp()
+        (datetime(2026, 10, 4, 2, 0, 0, tzinfo=timezone.utc).timestamp(), "u1")
     ]
 
     # Reliable assistant fingerprints recorded for a1 (under u:u1) and a2 (under b:b1),

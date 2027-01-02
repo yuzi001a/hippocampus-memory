@@ -319,6 +319,44 @@ def test_ddl_has_the_required_query_indexes():
         r"ON\s+public\.derived_memory_invalidations\s*\(\s*canonical_qa_id\s*\)",
         body,
     ), "缺按 canonical_qa_id 的索引"
+    # partial index on rebuilt_from_memory_id
+    assert re.search(
+        r"ON\s+public\.derived_memory_invalidations\s*\(\s*rebuilt_from_memory_id\s*\)"
+        r"\s+WHERE\s+rebuilt_from_memory_id\s+IS\s+NOT\s+NULL",
+        body,
+    ), "缺按 rebuilt_from_memory_id 的部分索引"
+
+
+def test_rebuilt_from_memory_id_column_and_upgrade_mirror_parity():
+    for variant, text in _variants(ARTIFACT).items():
+        body = _body(text)
+        assert re.search(r"\brebuilt_from_memory_id\s+TEXT\s*(,|\n|\))", body), (
+            f"{variant} {ARTIFACT} 缺可空字段 rebuilt_from_memory_id TEXT"
+        )
+        assert not re.search(r"\brebuilt_from_memory_id\s+TEXT\s+NOT\s+NULL", body), (
+            f"{variant} {ARTIFACT} 的 rebuilt_from_memory_id 必须允许 NULL"
+        )
+
+    root_upg = (_ROOT_SCHEMA / "upgrade_v0_2.sql").read_bytes()
+    pkg_upg = (_PKG_SCHEMA / "upgrade_v0_2.sql").read_bytes()
+    assert root_upg == pkg_upg, "upgrade_v0_2.sql 根副本与打包副本必须逐字节一致"
+    assert root_upg.count(bytes([13])) == 0, "upgrade_v0_2.sql 必须是 LF-only"
+
+    for variant, text in _variants("upgrade_v0_2.sql").items():
+        body = _body(text)
+        assert re.search(
+            r"ALTER\s+TABLE\s+public\.derived_memory_invalidations\s+"
+            r"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+rebuilt_from_memory_id\s+TEXT",
+            body,
+            re.IGNORECASE,
+        ), f"{variant} upgrade_v0_2.sql 缺幂等 ADD COLUMN rebuilt_from_memory_id"
+        assert re.search(
+            r"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+\w+\s+"
+            r"ON\s+public\.derived_memory_invalidations\s*\(\s*rebuilt_from_memory_id\s*\)\s+"
+            r"WHERE\s+rebuilt_from_memory_id\s+IS\s+NOT\s+NULL",
+            body,
+            re.IGNORECASE,
+        ), f"{variant} upgrade_v0_2.sql 缺幂等部分索引 rebuilt_from_memory_id"
 
 
 def test_artifact_is_additive_and_idempotent():
