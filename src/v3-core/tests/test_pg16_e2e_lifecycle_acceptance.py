@@ -1743,12 +1743,20 @@ def test_pg16_confidence_gated_abstention_and_temporal_freshness(tmp_path: Path,
                 f"stale={hit_by_mid[stale_mem_id]}"
             )
 
-            # 2. Confidence-gated abstention:
-            #    (a) The 180d ancient memory decays below min_rrf_score=0.005 so abstention drops it
-            #        when abstention_enabled=True, whereas disabling abstention admits it.
-            assert ancient_mem_id not in rank_by_mid, (
-                f"expected confidence-gated abstention to drop below-threshold ancient memory "
+            # 2. Confidence-gated abstention (#274 decoupled pre-decay confidence from post-decay ranking):
+            #    (a) The genuinely matching 180d ancient memory decays below min_rrf_score=0.005 post-decay,
+            #        yet remains admitted behind fresh (1h) and stale (10d) memories because its pre-decay
+            #        confidence passed.
+            assert ancient_mem_id in rank_by_mid, (
+                f"expected pre-decay confidence (#274) to keep matching ancient memory "
                 f"({ancient_mem_id}); hits={fresh_hits}"
+            )
+            assert rank_by_mid[fresh_mem_id] < rank_by_mid[stale_mem_id] < rank_by_mid[ancient_mem_id], (
+                f"expected strict recency ordering fresh < stale < ancient; hits={fresh_hits}"
+            )
+            ancient_score = float(hit_by_mid[ancient_mem_id].get("score", hit_by_mid[ancient_mem_id].get("rrf_score", 0.0)))
+            assert fresh_score > stale_score > ancient_score and ancient_score < 0.005, (
+                f"expected fresh > stale > ancient (<0.005); scores={(fresh_score, stale_score, ancient_score)}"
             )
             cfg_no_abs = {
                 **cfg,

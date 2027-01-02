@@ -1116,7 +1116,9 @@ def _collect_abstention_check(cfg: Any = None) -> dict[str, Any]:
             "min_rerank_score": float(abs_cfg["min_rerank_score"]),
             "min_rrf_score": float(abs_cfg["min_rrf_score"]),
             "min_vector_cosine": float(abs_cfg["min_vector_cosine"]),
+            "min_keyword_score": float(abs_cfg["min_keyword_score"]),
             "min_claim_lex_score": float(abs_cfg["min_claim_lex_score"]),
+            "rerank_single_candidate": bool(abs_cfg["rerank_single_candidate"]),
         }
     except Exception as e:
         return {"error": _safe_err(e)[:160]}
@@ -1153,10 +1155,13 @@ def sanitize_abstention_check(raw: Any) -> dict[str, Any]:
         "min_rerank_score",
         "min_rrf_score",
         "min_vector_cosine",
+        "min_keyword_score",
         "min_claim_lex_score",
     ):
         if k in raw:
             out[k] = float(raw[k])
+    if "rerank_single_candidate" in raw:
+        out["rerank_single_candidate"] = bool(raw["rerank_single_candidate"])
     return out
 
 
