@@ -1640,3 +1640,238 @@ class TestLegacySink:
         ]:
             method = getattr(sink, fn)
             method(*args)  # must not raise
+
+
+# ===========================================================================
+# 13. Forwarding, pre-execution fallback, and rerank score mapping regressions
+# ===========================================================================
+
+
+class TestRecallV2ForwardingFallbackAndRerankMapping:
+    def test_omitted_rerank_top_n_not_forwarded_and_plan_defaults_to_10(self) -> None:
+        received: list[dict[str, Any]] = []
+
+        def _legacy_with_default_10(
+            query: str,
+            *,
+            card_index: Any = None,
+            pg: Any = None,
+            q_emb: Any = None,
+            limit: int = 10,
+            pg_was_connected: bool = False,
+            config: Any = None,
+            sqlite_store: Any = None,
+            core: Any = None,
+            rerank_top_n: Any = 10,
+            rerank_cfg: Any = None,
+            deadline: Any = None,
+            include_keyword: bool = True,
+            include_card_vector: bool = False,
+            include_message_vector: bool = False,
+            include_effective: bool = False,
+            include_topic: bool = True,
+            include_yin: bool = True,
+            include_notes: bool = True,
+            trace: Any = None,
+        ) -> tuple[list[RecallHit], bool]:
+            received.append({"query": query, "rerank_top_n": rerank_top_n})
+            return [_hit(source_id="c1")], False
+
+        fake = _FakeRecall(hits=[_hit(source_id="c1")])
+        engine_fake = RecallV2Engine(recall_fn=fake)
+        res_fake = engine_fake.recall(
+            "hi",
+            rerank_cfg={"endpoint": "http://rerank.example/v1"},
+            include_keyword=True,
+        )
+        assert "rerank_top_n" not in fake.calls[0]["kwargs"]
+        assert res_fake.query_plan is not None
+        assert res_fake.query_plan.rerank_enabled is True
+
+        engine_default = RecallV2Engine(recall_fn=_legacy_with_default_10)
+        res_default = engine_default.recall(
+            "hi",
+            rerank_cfg={"endpoint": "http://rerank.example/v1"},
+            include_keyword=True,
+        )
+        assert received == [{"query": "hi", "rerank_top_n": 10}]
+        assert res_default.query_plan is not None
+        assert res_default.query_plan.rerank_enabled is True
+
+    @pytest.mark.parametrize(
+        ("explicit_top_n", "expected_enabled"),
+        [(None, False), (0, False), (25, True)],
+    )
+    def test_explicit_rerank_top_n_forwarded_and_reflected_in_plan(
+        self, explicit_top_n: Any, expected_enabled: bool
+    ) -> None:
+        fake = _FakeRecall(hits=[_hit(source_id="c1")])
+        engine = RecallV2Engine(recall_fn=fake)
+        res = engine.recall(
+            "hi",
+            rerank_cfg={"endpoint": "http://rerank.example/v1"},
+            rerank_top_n=explicit_top_n,
+            include_keyword=True,
+        )
+        assert "rerank_top_n" in fake.calls[0]["kwargs"]
+        assert fake.calls[0]["kwargs"]["rerank_top_n"] is explicit_top_n
+        assert res.query_plan is not None
+        assert res.query_plan.rerank_enabled is expected_enabled
+
+    def test_caller_supplied_trace_forwarded_and_trace_out_untouched(self) -> None:
+        fake = _FakeRecall(hits=[_hit(source_id="c1")])
+        engine = RecallV2Engine(recall_fn=fake)
+        caller_sink = object()
+        trace_out: list[Any] = []
+
+        res = engine.recall("hi", trace=caller_sink, trace_out=trace_out)
+
+        assert res.trace_attached is True
+        assert fake.calls[0]["kwargs"].get("trace") is caller_sink
+        assert trace_out == []
+
+    def test_caller_supplied_trace_dropped_when_callable_rejects_trace(self) -> None:
+        impl = _make_rejects_trace_recall(hits=[_hit(source_id="c1")])
+        engine = RecallV2Engine(recall_fn=impl)
+        caller_sink = object()
+        trace_out: list[Any] = []
+
+        res = engine.recall("hi", trace=caller_sink, trace_out=trace_out)
+
+        assert res.trace_attached is False
+        assert len(impl.calls) == 1
+        assert "trace" not in impl.calls[0]["kwargs"]
+        assert trace_out == []
+
+    def test_caller_supplied_trace_dropped_when_signature_uninspectable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = _FakeRecall(hits=[_hit(source_id="c1")])
+        engine = RecallV2Engine(recall_fn=fake)
+        caller_sink = object()
+
+        def _uninspectable(_obj: Any) -> Any:
+            raise ValueError("no signature found")
+
+        monkeypatch.setattr(inspect, "signature", _uninspectable)
+
+        res = engine.recall("hi", trace=caller_sink)
+
+        assert res.trace_attached is False
+        assert len(fake.calls) == 1
+        assert "trace" not in fake.calls[0]["kwargs"]
+
+    def test_pre_execution_fallback_passes_query_to_strict_signature(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from v3core.recall_v2 import engine as engine_mod
+
+        calls: list[dict[str, Any]] = []
+
+        def _strict_recall_pool(
+            query: str,
+            *,
+            card_index: Any = None,
+            pg: Any = None,
+            q_emb: Any = None,
+            limit: int = 10,
+            pg_was_connected: bool = False,
+            config: Any = None,
+            sqlite_store: Any = None,
+            core: Any = None,
+            rerank_top_n: Any = 10,
+            rerank_cfg: Any = None,
+            deadline: Any = None,
+        ) -> tuple[list[RecallHit], bool]:
+            calls.append({"query": query, "rerank_top_n": rerank_top_n, "limit": limit})
+            return [_hit(source_id="fallback-hit")], False
+
+        def _boom(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("pre-execution exploded")
+
+        monkeypatch.setattr(engine_mod.adapters, "build_query_context", _boom)
+
+        engine = RecallV2Engine(recall_fn=_strict_recall_pool)
+        res = engine.recall("strict-query", limit=5, max_chars=500, trace=object())
+
+        assert calls == [{"query": "strict-query", "rerank_top_n": 10, "limit": 5}]
+        assert res.fallback_used is True
+        assert res.trace_attached is False
+        assert [h.source_id for h in res.hits] == ["fallback-hit"]
+
+    def test_pre_execution_fallback_drops_optional_kwargs_when_uninspectable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from v3core.recall_v2 import engine as engine_mod
+
+        fake = _FakeRecall(hits=[_hit(source_id="fallback-hit")])
+
+        def _boom(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("pre-execution exploded")
+
+        def _uninspectable(_obj: Any) -> Any:
+            raise ValueError("no signature")
+
+        monkeypatch.setattr(engine_mod.adapters, "build_query_context", _boom)
+        monkeypatch.setattr(inspect, "signature", _uninspectable)
+
+        engine = RecallV2Engine(recall_fn=fake)
+        res = engine.recall("strict-query", max_chars=500, trace=object())
+
+        assert len(fake.calls) == 1
+        assert fake.calls[0]["args"] == ("strict-query",)
+        assert "trace" not in fake.calls[0]["kwargs"]
+        assert "max_chars" not in fake.calls[0]["kwargs"]
+        assert res.fallback_used is True
+        assert res.trace_attached is False
+
+    def test_hit_to_candidate_maps_rerank_score_and_pre_rerank_cosine(self) -> None:
+        reranked = _hit(source_id="c1", cosine=0.91, rrf_score=0.13)
+        reranked.pre_rerank_cosine = 0.42
+        reranked.rerank_score = 0.91
+
+        cand = hit_to_candidate(reranked, lane="vector")
+        assert cand.raw_score == 0.42
+        assert cand.fusion_score == 0.13
+        assert cand.rerank_score == 0.91
+        assert [(s.stage, s.value) for s in cand.score_history] == [
+            ("raw", 0.42),
+            ("fusion", 0.13),
+            ("rerank", 0.91),
+        ]
+
+    def test_hit_to_candidate_zero_rerank_score_and_zero_pre_rerank_cosine(self) -> None:
+        reranked_zero = _hit(source_id="c1", cosine=0.0, rrf_score=0.0)
+        reranked_zero.pre_rerank_cosine = 0.0
+        reranked_zero.rerank_score = 0.0
+
+        cand = hit_to_candidate(reranked_zero, lane="vector")
+        assert cand.rerank_score == 0.0
+        assert cand.raw_score is None
+        assert [(s.stage, s.value) for s in cand.score_history] == [("rerank", 0.0)]
+
+        reranked_zero_with_raw = _hit(source_id="c2", cosine=0.0, rrf_score=0.0)
+        reranked_zero_with_raw.pre_rerank_cosine = 0.55
+        reranked_zero_with_raw.rerank_score = 0.0
+
+        cand2 = hit_to_candidate(reranked_zero_with_raw, lane="vector")
+        assert cand2.rerank_score == 0.0
+        assert cand2.raw_score == 0.55
+        assert [(s.stage, s.value) for s in cand2.score_history] == [
+            ("raw", 0.55),
+            ("rerank", 0.0),
+        ]
+
+    def test_hit_to_candidate_unreranked_keeps_cosine_as_raw_score(self) -> None:
+        unreranked = _hit(source_id="c1", cosine=0.63, rrf_score=0.11)
+        assert unreranked.rerank_score is None
+        assert unreranked.pre_rerank_cosine is None
+
+        cand = hit_to_candidate(unreranked, lane="vector")
+        assert cand.raw_score == 0.63
+        assert cand.fusion_score == 0.11
+        assert cand.rerank_score is None
+        assert [(s.stage, s.value) for s in cand.score_history] == [
+            ("raw", 0.63),
+            ("fusion", 0.11),
+        ]
