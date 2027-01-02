@@ -328,12 +328,37 @@ def build_lane_b_writer_and_reader(
         def commit(self) -> Any:
             return self._c.commit()
 
+        def rollback(self) -> Any:
+            return self._c.rollback()
+
+    class _LiveLease:
+        """Minimal PgLease-compatible wrapper around the shared lab connection."""
+
+        def __init__(self, c: Any) -> None:
+            self._conn = _ConnAdapter(c)
+
+        @property
+        def connection(self) -> _ConnAdapter:
+            return self._conn
+
+        def close(self) -> None:
+            # Keep the underlying lab connection open across leases, matching
+            # lane_a._Lease.close().
+            pass
+
+        def __enter__(self) -> "_LiveLease":
+            return self
+
+        def __exit__(self, *exc: Any) -> bool:
+            self.close()
+            return False
+
     class _LivePool:
         def __init__(self, c: Any) -> None:
             self._c = c
 
-        def lease(self, timeout: float | int | None = None, **_: Any) -> _ConnAdapter:
-            return _ConnAdapter(self._c)
+        def lease(self, timeout: float | int | None = None, **_: Any) -> _LiveLease:
+            return _LiveLease(self._c)
 
     pool = _LivePool(conn)
     embed_cfg = {

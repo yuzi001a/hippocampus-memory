@@ -80,7 +80,7 @@ def _translate(sql: str) -> str:
     out = _PG_CAST_VECTOR.sub("", out)
     out = _PG_CAST_JSONB.sub("", out)
     out = _PG_CAST_TEXTARRAY.sub("'[]'", out)
-    out = _PG_NOW.sub("datetime('now')", out)
+    out = _PG_NOW.sub("lane_a_now()", out)
     out = _PG_SCHEMA.sub("", out)
     # Convert all pg ``%s`` placeholders to sqlite ``?``. Order matters:
     # we do this AFTER stripping the type-suffix casts so we don't
@@ -365,6 +365,18 @@ class _SqliteFakePool:
     def __init__(self) -> None:
         self._conn = sqlite3.connect(":memory:")
         self._conn.row_factory = sqlite3.Row
+        # Deterministic monotonic clock for NOW() so ORDER BY created_at DESC
+        # never depends on whether a wall-clock second ticks mid-run.
+        self._now_seq = 0
+
+        def _lane_a_now() -> str:
+            self._now_seq += 1
+            secs, micros = divmod(self._now_seq, 1_000_000)
+            hours, rem = divmod(secs, 3600)
+            mins, s = divmod(rem, 60)
+            return f"2026-01-01 {hours:02d}:{mins:02d}:{s:02d}.{micros:06d}"
+
+        self._conn.create_function("lane_a_now", 0, _lane_a_now)
         # JSON1 is enabled by default in modern SQLite.
         self._lock = threading.RLock()
         self._init_schema()

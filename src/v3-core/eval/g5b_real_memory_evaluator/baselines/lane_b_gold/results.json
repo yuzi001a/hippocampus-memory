@@ -1,0 +1,734 @@
+{
+  "version": "g5b-v1",
+  "source": "gold_scenarios[25]",
+  "lane": "b",
+  "scenarios": [
+    {
+      "scenario_id": "G5b-UP-001",
+      "category": "USER_PREFERENCE",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "NOT_RETRIEVED",
+      "unsupported": false,
+      "elapsed_ms": 40.569063999690115,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "dark mode editor",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1,
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.4689520001411438,
+          "failure_label": "NOT_RETRIEVED"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-UP-101",
+      "category": "USER_PREFERENCE",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "NOT_RETRIEVED",
+      "unsupported": false,
+      "elapsed_ms": 21.476465999614447,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "tmux terminal",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1,
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.4398240000009537,
+          "failure_label": "NOT_RETRIEVED"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-PD-001",
+      "category": "PROJECT_DECISION",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 22.577339000068605,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "psycopg3",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_f07d97c9d06e7fc391a8eae50b5fca60b27f8dc08273f05445b613cf7d284b59"
+          ],
+          "must_recall_hit_ranks": [
+            1,
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.5138019998557866,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-PD-101",
+      "category": "PROJECT_DECISION",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "NOT_RETRIEVED",
+      "unsupported": false,
+      "elapsed_ms": 23.57821600046009,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "ruff lint",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1,
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.0174429998733103,
+          "failure_label": "NOT_RETRIEVED"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-SC-001",
+      "category": "SESSION_CONTINUITY",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 25.285623000003397,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "repro_bug",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_f4188191b6e3963676b9371851a36f0e03c974fec6fdb8206f60b3a2b1035749"
+          ],
+          "must_recall_hit_ranks": [
+            1,
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 2.091378999873996,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-SC-101",
+      "category": "SESSION_CONTINUITY",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "NOT_RETRIEVED",
+      "unsupported": false,
+      "elapsed_ms": 12.361169999931008,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "rerank score carryover",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.2134569995105267,
+          "failure_label": "NOT_RETRIEVED"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-SF-001",
+      "category": "STABLE_FACT",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 11.358966999687254,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "Asia/Shanghai",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_2a30dbad962f72949655ec1e4eff2fc24f08d6c72be04ea66d9fba4cd79d0327"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.4298650003038347,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-SF-101",
+      "category": "STABLE_FACT",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 11.081541999708861,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "default locale",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_91697006a99957cb60984561418f9879cbc92cea93e4f622a033d9cab312e91f"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.4562299996614456,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-CU-001",
+      "category": "CONFLICT_UPDATE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 24.19972599996254,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "team lead",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_3620202298c692b61fef4aaee8ddd453cdde5bba1ee0c1eedd68fefbdb75ae6b"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.9896899997256696,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-CU-101",
+      "category": "CONFLICT_UPDATE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 23.783261999953538,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "primary region",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_9af12709247892aea5257d2311c1d793920291cd69a14385c64e70ff5ddb2061"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 3.3058179998770356,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-DT-001",
+      "category": "DISTRACTOR",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 49.071549999993294,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "production postgres",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_c9b17f64f8f72d18c3513392c1a7822d6e7e63b2ff0607771b2435b8b8c8901a"
+          ],
+          "must_recall_hit_ranks": [
+            -1,
+            -1,
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.7389090000651777,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-DT-101",
+      "category": "DISTRACTOR",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 36.786660999991,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "lab pg port",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_f5e691fde0f6e7d11e815ed8a9b9e1c3a1b3b302e0329270443ac80b550c1832"
+          ],
+          "must_recall_hit_ranks": [
+            1,
+            -1,
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.7747750002890825,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-NR-001",
+      "category": "NEGATIVE_RECALL",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 24.039657999761403,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "production postgres",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_3b69af846ec532a0cdfbd2a122e845513fa06d84078c4fb3b4dfdfca9215ff86",
+            "mem_c9b17f64f8f72d18c3513392c1a7822d6e7e63b2ff0607771b2435b8b8c8901a"
+          ],
+          "must_recall_hit_ranks": [
+            -1,
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 2.0176919996738434,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-NR-101",
+      "category": "NEGATIVE_RECALL",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "NOT_RETRIEVED",
+      "unsupported": false,
+      "elapsed_ms": 25.467246000189334,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "production postgres host",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1,
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.3688749996945262,
+          "failure_label": "NOT_RETRIEVED"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-AR-001",
+      "category": "ARCHIVE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 32.07820100011304,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "retain archive copies",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.1439139996655285,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-AR-002",
+      "category": "ARCHIVE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 13.13070199964568,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "immutable log",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_60d740e0a07c05ae58fe82c0f8898f0a3a690ce4aede2de3d870d771a2e566b2"
+          ],
+          "must_recall_hit_ranks": [],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.4747569998726249,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-AR-101",
+      "category": "ARCHIVE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 30.563554000109434,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "current team size",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_10adab341bf75473c1e9a37b9327e7bc135a8fca58027ef850749cad2596ce9d"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.4866159996017814,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-LD-001",
+      "category": "LONG_DISTANCE",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "NOT_RETRIEVED",
+      "unsupported": false,
+      "elapsed_ms": 13.493997000157833,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "incident root cause",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.5401819995604455,
+          "failure_label": "NOT_RETRIEVED"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-LD-102",
+      "category": "LONG_DISTANCE",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "NOT_RETRIEVED",
+      "unsupported": false,
+      "elapsed_ms": 328.5013489997946,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "needle token SLA",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1,
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.7060449998825788,
+          "failure_label": "NOT_RETRIEVED"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-MR-001",
+      "category": "MULTI_RELEVANT",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 24.856751000043005,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "team size",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_58f5a9f0edca308caeb8c6baa0b8973279a7e4654f756ed04b9426aa43da9729",
+            "mem_e77caac11178567a8b6432cf261a6660813a04d80a8bf288696a65de93af0cc3",
+            "mem_10adab341bf75473c1e9a37b9327e7bc135a8fca58027ef850749cad2596ce9d"
+          ],
+          "must_recall_hit_ranks": [
+            2,
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 2.46741299983114,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-MR-101",
+      "category": "MULTI_RELEVANT",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "NOT_RETRIEVED",
+      "unsupported": false,
+      "elapsed_ms": 38.70146600017324,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "postgres database",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1,
+            -1,
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.934314999729395,
+          "failure_label": "NOT_RETRIEVED"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-AMB-001",
+      "category": "AMBIGUOUS",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "NOT_RETRIEVED",
+      "unsupported": false,
+      "elapsed_ms": 33.20251499954611,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "user enjoys",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1,
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 2.19298700010404,
+          "failure_label": "NOT_RETRIEVED"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-AMB-101",
+      "category": "AMBIGUOUS",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 23.480545999947935,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "fast",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_a1c9b1029828f181950d7821f5ceb210fc5b94b6c668e281fcde64eb7656395e",
+            "mem_6952142652b3ba4491fc5a9081cee7473687a5c96c188e6db3e1fd3219d69f82"
+          ],
+          "must_recall_hit_ranks": [
+            2,
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 2.1662740004248917,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-TU-001",
+      "category": "TEMPORAL_UPDATE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 24.5477959997952,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "current deploy",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_9c0cd49e6829f65c720cf949c3bee76f2d1569940fee70acdea8771074b0b48a"
+          ],
+          "must_recall_hit_ranks": [
+            -1,
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 3.6407429995015264,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-TU-101",
+      "category": "TEMPORAL_UPDATE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 25.154966000001878,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "current deploy tool",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [
+            "mem_017aeafdd826e33f537d0b4d622a14dfe6a98498e6dbc63403cc5f0e7d0c249f"
+          ],
+          "must_recall_hit_ranks": [
+            -1,
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.8560799998231232,
+          "failure_label": "PASS"
+        }
+      ]
+    }
+  ]
+}
