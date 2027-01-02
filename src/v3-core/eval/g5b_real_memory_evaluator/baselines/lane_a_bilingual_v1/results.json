@@ -1,0 +1,635 @@
+{
+  "version": "g5b-v1",
+  "source": "scenarios_bilingual_v1",
+  "lane": "a",
+  "scenarios": [
+    {
+      "scenario_id": "G5b-BI-UP-001",
+      "category": "USER_PREFERENCE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 18.750383000122383,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "用户偏好用什么语言写代码评审意见？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_up_001_review_lang",
+            "mem_bi_up_001_distractor"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 3.6326369997113943,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-UP-002",
+      "category": "USER_PREFERENCE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 5.726316000102088,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "运行 pytest 单测时推荐什么命令行参数和 uv 环境？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_up_002_pytest",
+            "mem_bi_up_001_review_lang",
+            "mem_bi_up_001_distractor"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 3.59071799996309,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-PD-001",
+      "category": "PROJECT_DECISION",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 5.10352799994871,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "ActiveMemoryWriter 和 RecallV2Engine 的 scope isolation 决策是什么？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_pd_001_scope",
+            "mem_bi_up_001_distractor",
+            "mem_bi_up_001_review_lang",
+            "mem_bi_up_002_pytest"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 3.1654819999821484,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-PD-002",
+      "category": "PROJECT_DECISION",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 5.021772000007331,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "PrefetchDeadline 超时后 prefetch_to_context_block 应该怎么处理？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_pd_002_deadline",
+            "mem_bi_pd_001_scope",
+            "mem_bi_up_001_distractor",
+            "mem_bi_up_002_pytest",
+            "mem_bi_up_001_review_lang"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 3.4974660000298172,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-SC-001",
+      "category": "SESSION_CONTINUITY",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 3.6330130002461374,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "上次排查 RecallV2Engine 的 rrf_k 参数后决定下一步先做什么？",
+          "expected_lane": "passive",
+          "actual_lane": "passive",
+          "returned_memory_ids": [
+            "turn_bi_sc_001_rrf",
+            "turn_bi_sc_001_ack"
+          ],
+          "must_recall_hit_ranks": [
+            1,
+            2
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 1.2704040000680834,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-SC-002",
+      "category": "SESSION_CONTINUITY",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "RANKED_TOO_LOW",
+      "unsupported": false,
+      "elapsed_ms": 8.310203999979421,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "M03 派生记忆失效协议和 test_m03_recall_suppression 的要求是什么？",
+          "expected_lane": "hybrid",
+          "actual_lane": "hybrid",
+          "returned_memory_ids": [
+            "mem_bi_sc_002_explicit",
+            "mem_bi_pd_001_scope",
+            "mem_bi_pd_002_deadline",
+            "mem_bi_sc_001_explicit",
+            "mem_bi_up_001_distractor",
+            "topic_bi_sc_002_m03",
+            "turn_bi_sc_001_ack"
+          ],
+          "must_recall_hit_ranks": [
+            6
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 6.5546110002323985,
+          "failure_label": "RANKED_TOO_LOW"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-SF-001",
+      "category": "STABLE_FACT",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 6.192077999934554,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "评测脚本可以修改 schema/*.sql 吗？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_sf_001_schema",
+            "mem_bi_up_002_pytest",
+            "mem_bi_sc_001_explicit",
+            "mem_bi_up_001_review_lang",
+            "mem_bi_pd_002_deadline"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 4.7639819998294115,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-SF-002",
+      "category": "STABLE_FACT",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 6.4811960000079125,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "pgvector 默认使用什么向量模型和维度？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_sf_002_embed",
+            "mem_bi_up_001_distractor",
+            "mem_bi_sc_002_explicit",
+            "mem_bi_pd_001_scope",
+            "mem_bi_up_002_pytest"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 5.155136000132188,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-TU-001",
+      "category": "TEMPORAL_UPDATE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 24.018028000136837,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "当前实验数据库端口和 dbname 是多少？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_tu_001_new",
+            "mem_bi_sc_002_explicit",
+            "mem_bi_pd_001_scope",
+            "mem_bi_up_001_distractor",
+            "mem_bi_pd_002_deadline"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 5.931376999709755,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-TU-002",
+      "category": "TEMPORAL_UPDATE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 9.031526000006124,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "最新规范的离线向量缓存目录在哪里？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_tu_002_new",
+            "mem_bi_sf_002_embed",
+            "mem_bi_pd_001_scope",
+            "mem_bi_up_001_distractor",
+            "mem_bi_up_001_review_lang"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 6.17989099980332,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-AR-001",
+      "category": "ARCHIVE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 9.021865000016987,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "当前 MCP 网关地址是什么？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_ar_001_active",
+            "mem_bi_pd_002_deadline",
+            "mem_bi_tu_001_new",
+            "mem_bi_pd_001_scope",
+            "mem_bi_sc_001_explicit"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 6.435639000264928,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-AR-002",
+      "category": "ARCHIVE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 9.589666000101715,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "当前启用的检索开关是哪些？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_ar_002_active",
+            "mem_bi_ar_001_active",
+            "mem_bi_tu_001_new",
+            "mem_bi_sf_002_embed",
+            "mem_bi_up_001_review_lang"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 6.991322000045329,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-NR-001",
+      "category": "NEGATIVE_RECALL",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 1.680129999993369,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "川菜麻婆豆腐应该放多少花椒和豆瓣酱？",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 0.3668440002948046,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-NR-002",
+      "category": "NEGATIVE_RECALL",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 1.4803959999699146,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "火星探测车着陆器太阳能板倾角参数是多少？",
+          "expected_lane": "keyword",
+          "actual_lane": "keyword",
+          "returned_memory_ids": [],
+          "must_recall_hit_ranks": [
+            -1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 0.2939639997202903,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-DT-001",
+      "category": "DISTRACTOR",
+      "passed": false,
+      "pipeline_status": "FAIL",
+      "failure_label": "RANKED_TOO_LOW",
+      "unsupported": false,
+      "elapsed_ms": 10.855188000015914,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "test_p0b4_deterministic_ranking 验证什么行为？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_nr_002_code",
+            "mem_bi_dt_001_p0b4",
+            "mem_bi_ar_001_active",
+            "mem_bi_nr_001_code",
+            "mem_bi_dt_001_m03"
+          ],
+          "must_recall_hit_ranks": [
+            2
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 8.682960000121966,
+          "failure_label": "RANKED_TOO_LOW"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-DT-002",
+      "category": "DISTRACTOR",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 11.61145900003612,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "packages/pi-adapter 的 live-pg16.smoke.mjs 需要哪个环境变量？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_dt_002_pi",
+            "mem_bi_nr_001_code",
+            "mem_bi_dt_002_dsh",
+            "mem_bi_up_001_review_lang",
+            "mem_bi_sf_002_embed"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 9.411282999906689,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-MR-001",
+      "category": "MULTI_RELEVANT",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 13.177843000041321,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "LongMemEval 离线评测的数据集 SHA-256 校验和 dev/heldout 划分规范是什么？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_mr_001_split",
+            "mem_bi_mr_001_sha",
+            "mem_bi_tu_002_new",
+            "mem_bi_sf_001_schema",
+            "mem_bi_dt_002_dsh"
+          ],
+          "must_recall_hit_ranks": [
+            2,
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 10.487950999988243,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-MR-002",
+      "category": "MULTI_RELEVANT",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 14.803548999829218,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "统一消融报告需要输出哪些指标（Recall@10、NDCG@10）以及离线评测依赖要求？",
+          "expected_lane": "hybrid",
+          "actual_lane": "hybrid",
+          "returned_memory_ids": [
+            "mem_bi_mr_002_explicit",
+            "mem_bi_mr_001_split",
+            "mem_bi_nr_001_code",
+            "mem_bi_dt_002_pi",
+            "mem_bi_tu_002_new",
+            "topic_bi_mr_002_ablation",
+            "topic_bi_sc_002_m03",
+            "turn_bi_sc_001_ack",
+            "turn_bi_sc_001_rrf"
+          ],
+          "must_recall_hit_ranks": [
+            1,
+            6
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 12.719755999976769,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-CU-001",
+      "category": "CONFLICT_UPDATE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 12.904273999854922,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "main 分支合并前的 CI 检查规则是什么？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_cu_001_fixed",
+            "mem_bi_mr_001_split",
+            "mem_bi_mr_002_explicit",
+            "mem_bi_ar_002_active",
+            "mem_bi_ar_001_active"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 11.057236000197008,
+          "failure_label": "PASS"
+        }
+      ]
+    },
+    {
+      "scenario_id": "G5b-BI-CU-002",
+      "category": "CONFLICT_UPDATE",
+      "passed": true,
+      "pipeline_status": "PASS",
+      "failure_label": "PASS",
+      "unsupported": false,
+      "elapsed_ms": 13.469047000166029,
+      "notes": "",
+      "per_query": [
+        {
+          "query_id": "Q1",
+          "text": "评测日志对 DSN 密码和 API Key 有什么脱敏规则？",
+          "expected_lane": "auto",
+          "actual_lane": "auto",
+          "returned_memory_ids": [
+            "mem_bi_cu_002_fixed",
+            "mem_bi_mr_001_split",
+            "mem_bi_pd_002_deadline",
+            "mem_bi_sf_001_schema",
+            "mem_bi_tu_002_new"
+          ],
+          "must_recall_hit_ranks": [
+            1
+          ],
+          "must_not_recall_violations": [],
+          "archived_returned": [],
+          "elapsed_ms": 11.551242999965325,
+          "failure_label": "PASS"
+        }
+      ]
+    }
+  ]
+}
