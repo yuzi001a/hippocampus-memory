@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from . import _safe_err
+
 logger = logging.getLogger("v3core.session_checkpoint")
 
 _CHECKPOINT_DIR_NAME = "session_checkpoints"
@@ -335,9 +337,9 @@ def _local_path_for(state_dir: str | Path, session_id: str) -> Path:
 
 
 def _read_local_list(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
     try:
+        if not path.is_file():
+            return []
         raw = json.loads(path.read_text(encoding="utf-8"))
         return raw if isinstance(raw, list) else []
     except Exception:
@@ -684,16 +686,23 @@ def list_checkpoints(
 
     if state_dir is not None:
         with _LOCAL_LOCK:
-            if not all_sessions:
-                raw_items = _read_local_list(_local_path_for(state_dir, sid))
-            else:
-                cp_dir = Path(state_dir) / _CHECKPOINT_DIR_NAME
-                raw_items = []
-                if cp_dir.is_dir():
-                    for fp in sorted(cp_dir.glob("*.json")):
-                        raw_items.extend(_read_local_list(fp))
+            raw_items: list[Any] = []
+            try:
+                if not all_sessions:
+                    raw_items = _read_local_list(_local_path_for(state_dir, sid))
+                else:
+                    cp_dir = Path(state_dir) / _CHECKPOINT_DIR_NAME
+                    if cp_dir.is_dir():
+                        for fp in sorted(cp_dir.glob("*.json")):
+                            raw_items.extend(_read_local_list(fp))
+            except Exception as exc:
+                logger.warning("session_checkpoint local list failed: %s", _safe_err(exc))
+                return []
             filtered: list[dict[str, Any]] = []
             for item in raw_items:
+                if not isinstance(item, dict):
+                    logger.warning("session_checkpoint skipping malformed local record: non-dict entry")
+                    continue
                 if proj and str(item.get("project_id") or "") != proj:
                     continue
                 if ag and str(item.get("agent_id") or "") != ag:
@@ -706,7 +715,19 @@ def list_checkpoints(
                     key=lambda d: (str(d.get("created_at") or ""), str(d.get("checkpoint_id") or "")),
                     reverse=True,
                 )
-                return [SessionCheckpoint.from_dict(d) for d in filtered[:lim]]
+                results: list[SessionCheckpoint] = []
+                for d in filtered:
+                    try:
+                        results.append(SessionCheckpoint.from_dict(d))
+                    except Exception as exc:
+                        logger.warning(
+                            "session_checkpoint skipping malformed local record: %s",
+                            _safe_err(exc),
+                        )
+                        continue
+                    if len(results) >= lim:
+                        break
+                return results
     return []
 
 

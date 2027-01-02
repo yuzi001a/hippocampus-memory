@@ -519,3 +519,300 @@ def test_non_test_mode_livebuffer_writer_ignores_later_test_mode_toggle(tmp_path
     finally:
         buf.shutdown(timeout=1.0)
 
+
+def test_missing_pg_outage_deduplicates_fallback_writes_and_clears_on_recovery(tmp_path):
+    """During a multi-cycle pg=None outage, each turn is written to turns.md once and cleared on recovery."""
+    pg = _FlakyPg(fail_mode=False)
+    cfg = {
+        "basePath": str(tmp_path),
+        "ingest": {
+            "live_buffer": {
+                "batch": 4,
+                "flush_sec": 30.0,
+                "redrive_base_backoff_sec": 0.05,
+                "redrive_max_backoff_sec": 0.1,
+                "redrive_reconcile_sec": 0.1,
+                "redrive_jitter_ratio": 0.0,
+            }
+        },
+    }
+    buf = LiveBuffer(pg=None, config=cfg)
+    buf._embed_cfg = {}
+    allow_reconnect = {"ok": False}
+
+    def _fake_reconnect() -> bool:
+        if allow_reconnect["ok"]:
+            buf._pg = pg
+            return True
+        return False
+
+    buf._try_reconnect = _fake_reconnect  # type: ignore[method-assign]
+    try:
+        assert buf.enqueue("s-dedup", "m-1", "first outage turn", "user", "1", host="dsh") is True
+        assert buf.enqueue("s-dedup", "m-2", "second outage turn", "assistant", "1", host="dsh") is True
+
+        pending_dir = tmp_path / "j" / "pending_live_buffer"
+        assert _wait_until(
+            lambda: len(buf._backoff_schedule) == 2 and all(
+                e["attempts"] >= 1 for e in buf._backoff_schedule.values()
+            ),
+            timeout=5.0,
+        )
+
+        # Snapshot disk marker bytes and mtimes before additional retry cycles
+        pending_files = sorted(pending_dir.glob("*.json"))
+        assert len(pending_files) == 2
+        before_snapshot = {
+            p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in pending_files
+        }
+
+        # Let multiple backoff cycles run while PG remains unavailable
+        assert _wait_until(
+            lambda: len(buf._backoff_schedule) == 2 and all(
+                e["attempts"] >= 3 for e in buf._backoff_schedule.values()
+            ),
+            timeout=5.0,
+        )
+
+        # Pending markers must remain byte-for-byte unchanged
+        after_snapshot = {
+            p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in sorted(pending_dir.glob("*.json"))
+        }
+        assert after_snapshot == before_snapshot
+
+        # Each turn must appear exactly once in turns.md
+        fallback_path = tmp_path / "j" / "_lost" / "s-dedup" / "turns.md"
+        assert fallback_path.is_file()
+        fb_text = fallback_path.read_text(encoding="utf-8")
+        assert fb_text.count("(m-1)") == 1
+        assert fb_text.count("(m-2)") == 1
+        assert fb_text.count("first outage turn") == 1
+        assert fb_text.count("second outage turn") == 1
+        with buf._pending_jobs_lock:
+            assert len(buf._fallback_written_jobs) == 2
+
+        # Reconnect succeeds -> pending markers drain and _fallback_written_jobs is cleared
+        allow_reconnect["ok"] = True
+        assert _wait_until(
+            lambda: len(pg.inserted) == 2 and list(pending_dir.glob("*.json")) == [],
+            timeout=5.0,
+        )
+        assert sorted(r[0] for r in pg.inserted) == [
+            "live/s-dedup/m-1",
+            "live/s-dedup/m-2",
+        ]
+        with buf._pending_jobs_lock:
+            assert buf._fallback_written_jobs == set()
+    finally:
+        buf.shutdown(timeout=1.0)
+
+
+def test_direct_write_fallback_dedup_boundary_rows_and_failure_retry(tmp_path, monkeypatch):
+    """Direct _write_fallback calls preserve boundaries, dedup per job_id, and do not mark failed writes."""
+    cfg = {"basePath": str(tmp_path)}
+    buf = LiveBuffer(pg=None, config=cfg)
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    try:
+        boundary_item = (
+            "s-direct", "bnd-1", "", "host_event:ASYNC_BOUNDARY",
+            "1", None, [], [], "hermes", "", "", ("", "", ""),
+        )
+        plain_empty_item = (
+            "s-direct", "empty-1", "", "user",
+            "1", None, [], [], "hermes", "", "", ("", "", ""),
+        )
+        normal_item = (
+            "s-direct", "norm-1", "hello fallback", "user",
+            "2", None, [], [], "hermes", "", "", ("", "", ""),
+        )
+        retry_item = (
+            "s-direct", "retry-1", "written after transient io error", "user",
+            "3", None, [], [], "hermes", "", "", ("", "", ""),
+        )
+
+        # Duplicate items in one batch and repeated calls write each job_id once
+        buf._write_fallback([boundary_item, boundary_item, plain_empty_item, normal_item])
+        buf._write_fallback([boundary_item, normal_item])
+
+        fallback_path = tmp_path / "j" / "_lost" / "s-direct" / "turns.md"
+        assert fallback_path.is_file()
+        fb_text = fallback_path.read_text(encoding="utf-8")
+        assert fb_text.count("## host_event:ASYNC_BOUNDARY (bnd-1)") == 1
+        assert fb_text.count("## user (norm-1)") == 1
+        assert "empty-1" not in fb_text
+
+        # Simulate disk write failure: job_id must NOT be recorded in _fallback_written_jobs
+        real_open = open
+
+        def _failing_open(path, *args, **kwargs):
+            if str(path).endswith("turns.md"):
+                raise OSError("simulated disk full")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", _failing_open)
+        buf._write_fallback([retry_item])
+        retry_jid = buf._live_job_id(retry_item)
+        with buf._pending_jobs_lock:
+            assert retry_jid not in buf._fallback_written_jobs
+
+        # Once I/O recovers, retry_item writes cleanly
+        monkeypatch.setattr("builtins.open", real_open)
+        buf._write_fallback([retry_item])
+        fb_text_after = fallback_path.read_text(encoding="utf-8")
+        assert fb_text_after.count("## user (retry-1)") == 1
+        with buf._pending_jobs_lock:
+            assert retry_jid in buf._fallback_written_jobs
+
+        # _ack_live_item discards job_id from _fallback_written_jobs
+        buf._ack_live_item(retry_item)
+        with buf._pending_jobs_lock:
+            assert retry_jid not in buf._fallback_written_jobs
+    finally:
+        buf.shutdown(timeout=0.2)
+
+
+def test_enqueue_marker_failure_fallback_not_duplicated_on_subsequent_outage_flush(tmp_path, monkeypatch):
+    """When enqueue falls back due to marker failure, subsequent _flush outage retries do not duplicate turns.md."""
+    cfg = {
+        "basePath": str(tmp_path),
+        "ingest": {
+            "live_buffer": {
+                "redrive_base_backoff_sec": 0.05,
+                "redrive_max_backoff_sec": 0.1,
+                "redrive_reconcile_sec": 0.1,
+                "redrive_jitter_ratio": 0.0,
+            }
+        },
+    }
+    buf = LiveBuffer(pg=None, config=cfg)
+    buf._embed_cfg = {}
+    monkeypatch.setattr(buf, "_persist_live_item", lambda item: False)
+    monkeypatch.setattr(buf, "_try_reconnect", lambda: False)
+    try:
+        assert buf.enqueue("s-enq-fb", "m-fb-1", "marker failed payload", "user", "1", host="dsh") is True
+        assert _wait_until(
+            lambda: len(buf._backoff_schedule) == 1 and all(
+                e["attempts"] >= 2 for e in buf._backoff_schedule.values()
+            ),
+            timeout=5.0,
+        )
+        fallback_path = tmp_path / "j" / "_lost" / "s-enq-fb" / "turns.md"
+        assert fallback_path.is_file()
+        fb_text = fallback_path.read_text(encoding="utf-8")
+        assert fb_text.count("(m-fb-1)") == 1
+        assert fb_text.count("marker failed payload") == 1
+    finally:
+        buf.shutdown(timeout=1.0)
+
+
+def test_attribution_conflict_clears_fallback_written_jobs(tmp_path, monkeypatch):
+    """AttributionConflictError cleanup discards job_id from _fallback_written_jobs."""
+    from v3core.pg_store import AttributionConflictError
+
+    class _ConflictPg:
+        def insert_message(self, source_id: str, content: str, embedding=None, metadata=None):
+            raise AttributionConflictError("scope mismatch")
+
+    cfg = {"basePath": str(tmp_path)}
+    buf = LiveBuffer(pg=_ConflictPg(), config=cfg)
+    buf._embed_cfg = {}
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    try:
+        item = ("s-conf", "m-conf-1", "conflict payload", "user", "1", None, None, None, "dsh", "", "", ("global", "", ""))
+        buf._write_fallback([item])
+        jid = buf._live_job_id(item)
+        with buf._pending_jobs_lock:
+            assert jid in buf._fallback_written_jobs
+
+        buf._flush(batch_size=1, items=[item])
+        with buf._pending_jobs_lock:
+            assert jid not in buf._fallback_written_jobs
+            assert jid not in buf._pending_jobs
+    finally:
+        buf.shutdown(timeout=0.2)
+
+
+def test_v3config_redrive_config_parity_and_roundtrip(tmp_path, monkeypatch):
+    """V3Config and raw dict produce identical LiveBuffer _redrive_* settings and preserve them on round-trip."""
+    from v3core.config_model import IngestConfig, from_legacy_dict
+
+    # Default IngestConfig fields match LIVE_REDRIVE_* constants
+    default_ingest = IngestConfig()
+    assert default_ingest.live_buffer_redrive_base_backoff_sec == 1.0
+    assert default_ingest.live_buffer_redrive_max_backoff_sec == 60.0
+    assert default_ingest.live_buffer_redrive_reconcile_sec == 5.0
+    assert default_ingest.live_buffer_redrive_jitter_ratio == 0.2
+
+    raw_cfg = {
+        "basePath": str(tmp_path),
+        "ingest": {
+            "cron": "0 3 * * *",
+            "live_buffer": {
+                "batch": 12,
+                "flush_sec": 15.0,
+                "redrive_base_backoff_sec": 2.5,
+                "redrive_max_backoff_sec": 45.0,
+                "redrive_reconcile_sec": 3.5,
+                "redrive_jitter_ratio": 0.35,
+            },
+        },
+    }
+    v3_cfg = from_legacy_dict(raw_cfg)
+    assert v3_cfg.ingest.live_buffer_redrive_base_backoff_sec == pytest.approx(2.5)
+    assert v3_cfg.ingest.live_buffer_redrive_max_backoff_sec == pytest.approx(45.0)
+    assert v3_cfg.ingest.live_buffer_redrive_reconcile_sec == pytest.approx(3.5)
+    assert v3_cfg.ingest.live_buffer_redrive_jitter_ratio == pytest.approx(0.35)
+
+    # to_legacy_dict() and _ingest_legacy() preserve all four redrive_* values
+    legacy_full = v3_cfg.to_legacy_dict()["ingest"]["live_buffer"]
+    legacy_ingest = v3_cfg._ingest_legacy()["live_buffer"]
+    for lb_dict in (legacy_full, legacy_ingest):
+        assert lb_dict["redrive_base_backoff_sec"] == pytest.approx(2.5)
+        assert lb_dict["redrive_max_backoff_sec"] == pytest.approx(45.0)
+        assert lb_dict["redrive_reconcile_sec"] == pytest.approx(3.5)
+        assert lb_dict["redrive_jitter_ratio"] == pytest.approx(0.35)
+
+    # Round-trip through to_legacy_dict() -> from_legacy_dict()
+    roundtripped = from_legacy_dict(v3_cfg.to_legacy_dict())
+    assert roundtripped.ingest == v3_cfg.ingest
+
+    # LiveBuffer initialized with V3Config matches LiveBuffer initialized with raw dict
+    buf_dict = LiveBuffer(pg=None, config=raw_cfg)
+    buf_typed = LiveBuffer(pg=None, config=v3_cfg)
+    try:
+        assert buf_typed._batch == buf_dict._batch == 12
+        assert buf_typed._flush_sec == buf_dict._flush_sec == pytest.approx(15.0)
+        assert buf_typed._redrive_base_backoff_sec == buf_dict._redrive_base_backoff_sec == pytest.approx(2.5)
+        assert buf_typed._redrive_max_backoff_sec == buf_dict._redrive_max_backoff_sec == pytest.approx(45.0)
+        assert buf_typed._redrive_reconcile_sec == buf_dict._redrive_reconcile_sec == pytest.approx(3.5)
+        assert buf_typed._redrive_jitter_ratio == buf_dict._redrive_jitter_ratio == pytest.approx(0.35)
+    finally:
+        buf_dict.shutdown(timeout=0.2)
+        buf_typed.shutdown(timeout=0.2)
+
+    # Bounds clamping parity for out-of-range / invalid values
+    clamped_raw = {
+        "basePath": str(tmp_path),
+        "ingest": {
+            "live_buffer": {
+                "redrive_base_backoff_sec": 10.0,
+                "redrive_max_backoff_sec": 2.0,      # < base -> clamped to 10.0
+                "redrive_reconcile_sec": 0.01,       # < 0.05 -> clamped to 0.05
+                "redrive_jitter_ratio": 0.9,         # > 0.5  -> clamped to 0.5
+            },
+        },
+    }
+    clamped_v3 = from_legacy_dict(clamped_raw)
+    buf_c_dict = LiveBuffer(pg=None, config=clamped_raw)
+    buf_c_typed = LiveBuffer(pg=None, config=clamped_v3)
+    try:
+        assert buf_c_typed._redrive_base_backoff_sec == buf_c_dict._redrive_base_backoff_sec == pytest.approx(10.0)
+        assert buf_c_typed._redrive_max_backoff_sec == buf_c_dict._redrive_max_backoff_sec == pytest.approx(10.0)
+        assert buf_c_typed._redrive_reconcile_sec == buf_c_dict._redrive_reconcile_sec == pytest.approx(0.05)
+        assert buf_c_typed._redrive_jitter_ratio == buf_c_dict._redrive_jitter_ratio == pytest.approx(0.5)
+    finally:
+        buf_c_dict.shutdown(timeout=0.2)
+        buf_c_typed.shutdown(timeout=0.2)
+
+

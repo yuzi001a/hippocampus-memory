@@ -570,6 +570,7 @@ def test_serve_do_get_and_do_post_scrub_404_and_500(caplog):
     # 8a. GET 404 scrubs query string
     h_get_404 = handler_cls.__new__(handler_cls)
     h_get_404.path = "/unknown/route?api_key=sk-get-404&token=tok-get-404"
+    h_get_404.headers = {"Host": "127.0.0.1:8787"}
     sent: list[tuple[int, dict]] = []
     h_get_404._send_json = lambda code, payload: sent.append((code, payload))
     h_get_404.do_GET()
@@ -582,6 +583,7 @@ def test_serve_do_get_and_do_post_scrub_404_and_500(caplog):
     # 8b. GET 500 scrubs path query string, DSN, bearer token, and home path
     h_get_500 = handler_cls.__new__(handler_cls)
     h_get_500.path = "/status?api_key=sk-get-500"
+    h_get_500.headers = {"Host": "127.0.0.1:8787"}
     sent.clear()
     h_get_500._send_json = lambda code, payload: sent.append((code, payload))
     caplog.clear()
@@ -597,7 +599,7 @@ def test_serve_do_get_and_do_post_scrub_404_and_500(caplog):
     # 8c. POST 404 scrubs query string
     h_post_404 = handler_cls.__new__(handler_cls)
     h_post_404.path = "/missing/post?password=Post404Pass"
-    h_post_404.headers = {"Content-Type": "application/json"}
+    h_post_404.headers = {"Host": "127.0.0.1:8787", "Content-Type": "application/json"}
     h_post_404._read_body = lambda: {"k": "v"}
     sent.clear()
     h_post_404._send_json = lambda code, payload: sent.append((code, payload))
@@ -608,7 +610,7 @@ def test_serve_do_get_and_do_post_scrub_404_and_500(caplog):
     # 8d. POST 500 scrubs path query string and traceback secrets
     h_post_500 = handler_cls.__new__(handler_cls)
     h_post_500.path = "/events?token=post-500-tok"
-    h_post_500.headers = {"Content-Type": "application/json"}
+    h_post_500.headers = {"Host": "127.0.0.1:8787", "Content-Type": "application/json"}
     h_post_500._read_body = lambda: {"k": "v"}
 
     def _boom_events(_body):

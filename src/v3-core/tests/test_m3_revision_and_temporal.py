@@ -141,13 +141,13 @@ def test_verify_revision_proposal_covers_all_six_outcomes_and_guards():
 
     v_stale = verify_revision_proposal(
         RevisionProposal(
-            claim_text="X",
-            quote="X",
+            claim_text="Dune 改用绿线",
+            quote="改用绿线",
             proposal_kind="effective_change",
             target_claim_ids=("c_1",),
             expected_target_versions={"c_1": "2026-11-01T00:00:00+00:00"},
         ),
-        utterances=[SourceUtterance(qa_id=19, role="user", text="X")],
+        utterances=[SourceUtterance(qa_id=19, role="user", text="Dune 改用绿线。")],
         active_claims=active,
     )
     assert v_stale.allowed is False and v_stale.reason_code == "CONCURRENT_REVISION_CONFLICT"
@@ -489,6 +489,109 @@ def test_verify_revision_proposal_rejects_empty_auto_and_cross_scope_utterances(
     )
     assert v_same_scope.allowed is True
     assert v_same_scope.outcome == "create_effective_version"
+
+
+def test_verify_revision_proposal_enforces_substantive_quotes_and_fails_closed_on_missing_scope():
+    active = [
+        TopicClaim(
+            claim_id="c_1",
+            text="Dune 走红线，端口 6000",
+            kind="decision",
+            evidence_qa_ids=[10],
+            updated_at="2026-12-01T00:00:00+00:00",
+        )
+    ]
+
+    # 1. Single-character, punctuation-only, and short (<4 alnum) non-CJK quotes must be rejected.
+    rejected_quotes = [
+        ("X", "Switch to X immediately."),
+        ("1", "Use port 1 now."),
+        ("红", "Dune 改走红线。"),
+        ("红。", "Dune 改走红。"),
+        (".", "Use port 6100."),
+        ("。", "改用绿线。"),
+        ("...", "Use port 6100..."),
+        ("!?-", "Switch now!?-"),
+        ("abc", "Use abc mode."),
+        ("123", "Port 123."),
+    ]
+    for idx, (quote, text) in enumerate(rejected_quotes, start=30):
+        v = verify_revision_proposal(
+            RevisionProposal(
+                claim_text="Dune 改用新配置",
+                quote=quote,
+                proposal_kind="effective_change",
+                target_claim_ids=("c_1",),
+            ),
+            utterances=[SourceUtterance(qa_id=idx, role="user", text=text)],
+            active_claims=active,
+        )
+        assert v.allowed is False, f"expected reject for quote={quote!r}"
+        assert v.outcome == "reject"
+        assert v.reason_code == "QUOTE_ROLE_UNVERIFIED"
+        assert v.verified_quote is False
+
+    # 2. Short valid 2-char CJK phrases and 4-char Latin/numeric tokens remain accepted.
+    accepted_quotes = [
+        ("红线", "Dune 切回红线。"),
+        ("6100", "Switch port to 6100."),
+        ("port", "Update port configuration."),
+    ]
+    for idx, (quote, text) in enumerate(accepted_quotes, start=50):
+        v = verify_revision_proposal(
+            RevisionProposal(
+                claim_text="Dune 更新配置",
+                quote=quote,
+                proposal_kind="effective_change",
+                target_claim_ids=("c_1",),
+            ),
+            utterances=[SourceUtterance(qa_id=idx, role="user", text=text)],
+            active_claims=active,
+        )
+        assert v.allowed is True, f"expected accept for quote={quote!r}"
+        assert v.outcome == "create_effective_version"
+        assert v.verified_quote is True
+
+    # 3. Unscoped SourceUtterance(scope=None) against scoped project/agent/session targets -> fail closed.
+    scoped_targets = [
+        (
+            ReadContext(project_id="mine"),
+            MemoryScope(scope="project", project_id="mine"),
+        ),
+        (
+            ReadContext(agent_id="ag-a"),
+            MemoryScope(scope="agent", agent_id="ag-a"),
+        ),
+        (
+            ReadContext(session_id="sess-1"),
+            MemoryScope(scope="session", session_id="sess-1"),
+        ),
+    ]
+    for idx, (actor, target_scope) in enumerate(scoped_targets, start=60):
+        v_missing_scope = verify_revision_proposal(
+            RevisionProposal(
+                claim_text="Dune 改用绿线",
+                quote="改用绿线",
+                proposal_kind="effective_change",
+                target_claim_ids=("c_1",),
+                actor=actor,
+                target_scope=target_scope,
+            ),
+            utterances=[
+                SourceUtterance(
+                    qa_id=idx,
+                    role="user",
+                    text="Dune 改用绿线。",
+                    scope=None,
+                )
+            ],
+            active_claims=active,
+        )
+        assert v_missing_scope.allowed is False
+        assert v_missing_scope.outcome == "reject"
+        assert v_missing_scope.reason_code == "SCOPE_OWNERSHIP_CONFLICT"
+        assert v_missing_scope.authorized is False
+        assert v_missing_scope.verified_quote is True
 
 
 def test_verify_retiring_note_forwards_scope_actor_and_is_import():

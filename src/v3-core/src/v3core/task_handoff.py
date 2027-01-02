@@ -565,7 +565,7 @@ def assemble_task_handoff(
                                 "reason": "older_than_newer_event_or_decision",
                             }
                         )
-                if latest_status != "verified_done":
+                if not cp_older and latest_status != "verified_done":
                     for q in list(_attr(checkpoint, "open_questions", ()) or ()):
                         open_items.append(str(q))
                     for nxt in list(_attr(checkpoint, "next_steps", ()) or ()):
@@ -576,8 +576,38 @@ def assemble_task_handoff(
                                 "requires_current_authorization": True,
                             }
                         )
-                for ref in list(_attr(checkpoint, "evidence_refs", ()) or ()):
-                    evidence_refs.append(str(ref))
+                    for ref in list(_attr(checkpoint, "evidence_refs", ()) or ()):
+                        evidence_refs.append(str(ref))
+                else:
+                    stale_reason = (
+                        "older_than_newer_event_or_decision"
+                        if cp_older
+                        else "task_verified_done"
+                    )
+                    for q in list(_attr(checkpoint, "open_questions", ()) or ()):
+                        superseded_cp_fields.append(
+                            {
+                                "field": "open_questions",
+                                "value": str(q),
+                                "reason": stale_reason,
+                            }
+                        )
+                    for nxt in list(_attr(checkpoint, "next_steps", ()) or ()):
+                        superseded_cp_fields.append(
+                            {
+                                "field": "next_steps",
+                                "value": str(nxt),
+                                "reason": stale_reason,
+                            }
+                        )
+                    for ref in list(_attr(checkpoint, "evidence_refs", ()) or ()):
+                        superseded_cp_fields.append(
+                            {
+                                "field": "evidence_refs",
+                                "value": str(ref),
+                                "reason": stale_reason,
+                            }
+                        )
 
     eff_project = str(getattr(read_context, "project_id", "") or "").strip()
     if not eff_project:

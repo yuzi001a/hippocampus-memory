@@ -1034,3 +1034,236 @@ def test_run_mcp_http_sigterm_graceful_shutdown_and_non_main_thread(monkeypatch)
     )
     assert events2 == ["core.initialize", "server.serve_forever", "server.server_close", "core.shutdown"]
 
+
+def test_pinned_session_header_conflict_checks_and_unpinned_injection():
+    class _RecordingCore(_FakeCore):
+        def __init__(self):
+            super().__init__()
+            self.prefetch_calls = []
+
+        def prefetch(self, query, limit=5, **kwargs):
+            self.prefetch_calls.append((query, limit, kwargs))
+            return super().prefetch(query, limit, **kwargs)
+
+    core = _RecordingCore()
+    reg = MCPTokenRegistry.from_definitions(
+        [
+            {
+                "token_id": "pinned_sess_client",
+                "token": "tok-pinned-sess",
+                "harness": "codex",
+                "machine_id": "m1",
+                "project_id": "proj_a",
+                "agent_id": "agent_a",
+                "session_id": "sess_pinned",
+                "permission_tier": "scoped_write",
+            },
+            {
+                "token_id": "unpinned_sess_client",
+                "token": "tok-unpinned-sess",
+                "harness": "codex",
+                "machine_id": "m2",
+                "project_id": "proj_a",
+                "agent_id": "agent_b",
+                "permission_tier": "scoped_write",
+            },
+        ],
+        config={},
+    )
+    pinned_entry = reg.authenticate("tok-pinned-sess")
+    unpinned_entry = reg.authenticate("tok-unpinned-sess")
+    assert pinned_entry is not None
+    assert unpinned_entry is not None
+
+    # Unit checks for _check_header_identity_conflicts
+    assert mcp_http._check_header_identity_conflicts(
+        {"X-Hippocampus-Session": "sess_pinned"}, pinned_entry.identity
+    ) == ""
+    assert mcp_http._check_header_identity_conflicts(
+        {"X-Hippocampus-Session": "   "}, pinned_entry.identity
+    ) == ""
+    assert "conflicts" in mcp_http._check_header_identity_conflicts(
+        {"X-Hippocampus-Session": "sess_other"}, pinned_entry.identity
+    )
+    assert "conflicts" in mcp_http._check_header_identity_conflicts(
+        {"X-Hippocampus-Session": ["sess_pinned", "sess_other"]}, pinned_entry.identity
+    )
+    assert mcp_http._check_header_identity_conflicts(
+        {"X-Hippocampus-Session": "sess_any"}, unpinned_entry.identity
+    ) == ""
+
+    # Direct dispatcher call rejects conflicting header_session on pinned token
+    disp = mcp_http.MCPStreamableHTTPDispatcher(core)
+    status, resp, _ = disp.handle_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_recall",
+                "arguments": {"query": "hello", "include_checkpoint": False},
+            },
+        },
+        entry=pinned_entry,
+        header_session="sess_other",
+    )
+    assert status == 403
+    assert isinstance(resp, dict)
+    assert "conflicts" in resp.get("error", "")
+    assert core.prefetch_calls == []
+
+    # Direct dispatcher call allows matching or whitespace-only header_session on pinned token
+    for hdr_val in ("sess_pinned", "   ", ""):
+        status, resp, _ = disp.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_recall",
+                    "arguments": {"query": "hello", "include_checkpoint": False},
+                },
+            },
+            entry=pinned_entry,
+            header_session=hdr_val,
+        )
+        assert status == 200
+        assert resp["result"]["isError"] is False
+        assert core.prefetch_calls[-1][2]["read_context"].session_id == "sess_pinned"
+
+    # HTTP loopback checks
+    handler_cls = build_mcp_http_handler(core, reg, bind_host="127.0.0.1", dispatcher=disp)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    recall_body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "memory_recall",
+            "arguments": {"query": "hello", "include_checkpoint": False},
+        },
+    })
+    try:
+        # 1) Single conflicting X-Hippocampus-Session -> HTTP 403
+        st, _, data = _raw_http_req(
+            port,
+            "POST",
+            "/mcp",
+            [
+                f"Host: 127.0.0.1:{port}",
+                "Authorization: Bearer tok-pinned-sess",
+                "Content-Type: application/json",
+                "X-Hippocampus-Session: sess_other",
+            ],
+            recall_body,
+        )
+        assert st == 403
+        assert "conflicts" in json.loads(data)["error"]
+
+        # 2) Duplicate X-Hippocampus-Session (matching first, conflicting second) -> HTTP 403
+        st, _, data = _raw_http_req(
+            port,
+            "POST",
+            "/mcp",
+            [
+                f"Host: 127.0.0.1:{port}",
+                "Authorization: Bearer tok-pinned-sess",
+                "Content-Type: application/json",
+                "X-Hippocampus-Session: sess_pinned",
+                "X-Hippocampus-Session: sess_other",
+            ],
+            recall_body,
+        )
+        assert st == 403
+        assert "conflicts" in json.loads(data)["error"]
+
+        # 3) Duplicate X-Hippocampus-Session (empty first, conflicting second) -> HTTP 403
+        st, _, data = _raw_http_req(
+            port,
+            "POST",
+            "/mcp",
+            [
+                f"Host: 127.0.0.1:{port}",
+                "Authorization: Bearer tok-pinned-sess",
+                "Content-Type: application/json",
+                "X-Hippocampus-Session:   ",
+                "X-Hippocampus-Session: sess_other",
+            ],
+            recall_body,
+        )
+        assert st == 403
+
+        # 4) Matching and whitespace-only X-Hippocampus-Session -> HTTP 200
+        for ok_hdr in ("X-Hippocampus-Session: sess_pinned", "X-Hippocampus-Session:    "):
+            st, _, data = _raw_http_req(
+                port,
+                "POST",
+                "/mcp",
+                [
+                    f"Host: 127.0.0.1:{port}",
+                    "Authorization: Bearer tok-pinned-sess",
+                    "Content-Type: application/json",
+                    ok_hdr,
+                ],
+                recall_body,
+            )
+            assert st == 200
+            parsed = json.loads(data)
+            assert parsed["result"]["isError"] is False
+            assert core.prefetch_calls[-1][2]["read_context"].session_id == "sess_pinned"
+
+        # 5) Unpinned token retains X-Hippocampus-Session header injection into tool call args
+        st, _, data = _raw_http_req(
+            port,
+            "POST",
+            "/mcp",
+            [
+                f"Host: 127.0.0.1:{port}",
+                "Authorization: Bearer tok-unpinned-sess",
+                "Content-Type: application/json",
+                "X-Hippocampus-Session: sess_dynamic_42",
+            ],
+            recall_body,
+        )
+        assert st == 200
+        assert json.loads(data)["result"]["isError"] is False
+        assert core.prefetch_calls[-1][2]["read_context"].session_id == "sess_dynamic_42"
+
+        # 6) Unpinned token also injects X-Hippocampus-Session into memory_remember
+        rem_body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {
+                    "category": "facts",
+                    "title": "Dynamic session fact",
+                    "content": "Captured in dynamic session",
+                    "scope": "session",
+                },
+            },
+        })
+        st, _, data = _raw_http_req(
+            port,
+            "POST",
+            "/mcp",
+            [
+                f"Host: 127.0.0.1:{port}",
+                "Authorization: Bearer tok-unpinned-sess",
+                "Content-Type: application/json",
+                "X-Hippocampus-Session: sess_dynamic_99",
+            ],
+            rem_body,
+        )
+        assert st == 200
+        assert json.loads(data)["result"]["isError"] is False
+        assert core.store_calls[-1][3]["provenance"]["session_id"] == "sess_dynamic_99"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+

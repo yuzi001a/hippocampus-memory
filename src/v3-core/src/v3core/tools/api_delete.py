@@ -231,6 +231,23 @@ def handle_v3_delete(args: dict, **kw) -> str:
                     "error": "explicit memory: hard delete is not permitted (use soft archive)",
                 }, ensure_ascii=False)
             if archive_result.already_archived:
+                if core is not None and archive_result.derived_propagation == "applied":
+                    notify = getattr(core, "_notify_topic_recall_invalidation", None)
+                    if callable(notify):
+                        try:
+                            notify()
+                        except Exception:
+                            pass
+                    req_rebuild = getattr(core, "_request_derived_rebuild_async", None)
+                    if callable(req_rebuild):
+                        try:
+                            req_rebuild(
+                                reason="memory_archive",
+                                coalesce=True,
+                                wake_pending=True,
+                            )
+                        except Exception:
+                            pass
                 return json.dumps({
                     "success": True,
                     "mode": "already_archived",
@@ -242,6 +259,23 @@ def handle_v3_delete(args: dict, **kw) -> str:
                     "derived_receipt": archive_result.derived_receipt,
                 }, ensure_ascii=False)
             if archive_result.archived:
+                if core is not None:
+                    notify = getattr(core, "_notify_topic_recall_invalidation", None)
+                    if callable(notify):
+                        try:
+                            notify()
+                        except Exception:
+                            pass
+                    req_rebuild = getattr(core, "_request_derived_rebuild_async", None)
+                    if callable(req_rebuild):
+                        try:
+                            req_rebuild(
+                                reason="memory_archive",
+                                coalesce=True,
+                                wake_pending=True,
+                            )
+                        except Exception:
+                            pass
                 return json.dumps({
                     "success": True,
                     "mode": "archived",
@@ -257,6 +291,17 @@ def handle_v3_delete(args: dict, **kw) -> str:
                 "source_id": source_id,
                 "durable_store": "explicit_memories",
                 "error": str(archive_result.error or "explicit memory archive failed"),
+            }, ensure_ascii=False)
+
+        if actor is not None and not getattr(actor, "unrestricted", False):
+            return json.dumps({
+                "success": False,
+                "mode": "scope_ownership_conflict",
+                "source_id": source_id,
+                "durable_store": "explicit_memories",
+                "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "error": ERR_SCOPE_OWNERSHIP_CONFLICT,
             }, ensure_ascii=False)
 
         # ── Step 4: explicit_memories 0 行 → 走 legacy fallback ──

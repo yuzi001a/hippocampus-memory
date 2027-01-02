@@ -23,6 +23,7 @@ CLI: python -m v3core mcp [--profile Z]
 """
 from __future__ import annotations
 import logging
+import signal
 import sys
 import traceback
 from typing import Any
@@ -34,6 +35,10 @@ from .reliability.redaction import (
 )
 
 logger = logging.getLogger("v3core.mcp_server")
+
+
+class _SigTermReceived(BaseException):
+    """Internal BaseException used to unwind stdio mcp.run() on SIGTERM."""
 
 
 # ── 暴露的 13 个工具名 (与 v3hermes.__init__.get_tool_schemas() 的 exposed 集合一致) ──
@@ -289,14 +294,38 @@ def run_mcp(
     # 注意: 不要 print 到 stdout — 会污染 JSON-RPC 流 (stdio transport).
     # 启动信息走 logger (stderr).
 
-    # 3. 阻塞运行 stdio
+    # 3. 阻塞运行 stdio (注册 SIGTERM 处理器, 确保宿主终止时执行 core.shutdown())
+    sigterm_received = False
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        nonlocal sigterm_received
+        if sigterm_received:
+            return
+        sigterm_received = True
+        logger.info("收到 SIGTERM, 准备关闭…")
+        raise _SigTermReceived()
+
+    prev_sigterm: Any = None
+    sigterm_registered = False
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        sigterm_registered = True
+    except (ValueError, OSError, AttributeError) as e:
+        logger.warning("SIGTERM handler 注册跳过: %s", _safe_err(e))
+
     try:
         mcp.run(transport="stdio")
-    except KeyboardInterrupt:
-        logger.info("收到 KeyboardInterrupt, 准备关闭…")
+    except (_SigTermReceived, KeyboardInterrupt):
+        if not sigterm_received:
+            logger.info("收到 KeyboardInterrupt, 准备关闭…")
     except Exception as e:
         logger.error("MCP server 运行异常: %s\n%s", _safe_err(e), sanitize_traceback())
     finally:
+        if sigterm_registered:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError, AttributeError):
+                pass
         try:
             core.shutdown()
         except Exception as e:
