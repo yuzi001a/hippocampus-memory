@@ -1413,3 +1413,297 @@ def test_v3_update_delete_requires_explicit_yes_confirmation(tmp_path: Path):
     assert pool_miss.updates == 0
 
 
+# ── Topic timeline, handbook, and MOC fail-closed scope guards ───────────────
+
+
+def test_scoped_tool_names_includes_v3_moc_sync():
+    from v3core.memory_scope import SCOPED_TOOL_NAMES
+
+    assert "v3_moc_sync" in SCOPED_TOOL_NAMES
+
+
+def test_direct_topic_timeline_enforces_read_scope_and_passes_read_context(tmp_path: Path, monkeypatch):
+    from v3core import topic_v2
+    from v3core.memory_scope import ERR_SCOPE_UNAUTHORIZED
+
+    seen_calls: list[dict] = []
+
+    def _fake_query_timeline(pg_target, topic_id, **kw):
+        seen_calls.append({"topic_id": topic_id, **kw})
+        return {
+            "success": True,
+            "topic_id": topic_id,
+            "claims": [{"claim_id": "c1", "claim_text": "SECRET_TIMELINE_CLAIM"}],
+        }
+
+    monkeypatch.setattr(topic_v2, "query_topic_claims_timeline", _fake_query_timeline)
+
+    scoped_cfg = {"basePath": str(tmp_path), "body": {"project_id": "proj-a", "agent_id": "ag-a"}}
+    unscoped_cfg = {"basePath": str(tmp_path)}
+    scoped_core = type("_ScopedCore", (), {"config": scoped_cfg, "_active_session_id": "sess-a", "pg_pool": object(), "pg": None})()
+    unscoped_core = type("_UnscopedCore", (), {"config": unscoped_cfg, "_active_session_id": "sess-u", "pg_pool": object(), "pg": None})()
+
+    # 1. Scoped profile via core -> SCOPE_UNAUTHORIZED, query_topic_claims_timeline never called
+    raw_scoped = handle_v3_get({"target": "topic_timeline", "topic_id": "t1"}, core=scoped_core)
+    parsed_scoped = json.loads(raw_scoped)
+    assert parsed_scoped["success"] is False
+    assert parsed_scoped["error_code"] == ERR_SCOPE_UNAUTHORIZED
+    assert "SECRET_TIMELINE_CLAIM" not in raw_scoped
+    assert seen_calls == []
+
+    # 2. Scoped profile via effective_config alone (even without pg_pool) -> SCOPE_UNAUTHORIZED
+    raw_cfg = handle_v3_get({"target": "topic_timeline", "topic_id": "t1"}, effective_config=scoped_cfg)
+    assert json.loads(raw_cfg)["error_code"] == ERR_SCOPE_UNAUTHORIZED
+    assert seen_calls == []
+
+    # 3. Unscoped profile with caller-supplied scope args -> SCOPE_UNAUTHORIZED
+    for extra in ({"project_id": "proj-a"}, {"agent_id": "ag-a"}, {"include_scopes": ["project"]}):
+        raw_arg = handle_v3_get({"target": "topic_timeline", "topic_id": "t1", **extra}, core=unscoped_core)
+        assert json.loads(raw_arg)["error_code"] == ERR_SCOPE_UNAUTHORIZED, extra
+    assert seen_calls == []
+
+    # 4. Conflicting project_id on scoped profile -> SCOPE_OWNERSHIP_CONFLICT
+    raw_conflict = handle_v3_get(
+        {"target": "topic_timeline", "topic_id": "t1", "project_id": "proj-b"},
+        core=scoped_core,
+    )
+    assert json.loads(raw_conflict)["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+    assert seen_calls == []
+
+    # 5. Unscoped caller succeeds and passes read_context=None
+    raw_ok = handle_v3_get({"target": "topic_timeline", "topic_id": "t1"}, core=unscoped_core)
+    parsed_ok = json.loads(raw_ok)
+    assert parsed_ok["success"] is True
+    assert len(seen_calls) == 1
+    assert "read_context" in seen_calls[0]
+    assert seen_calls[0]["read_context"] is None
+    assert seen_calls[0]["include_user_quotes"] is True
+
+
+def test_direct_handbook_and_moc_handlers_fail_closed_when_scoped_and_allow_unscoped(tmp_path: Path):
+    from v3core.handbook import HandbookManager
+    from v3core.tools.handbook_tools import (
+        handle_hm_handbook_del,
+        handle_hm_handbook_get,
+        handle_hm_handbook_list,
+        handle_hm_handbook_set,
+    )
+    from v3core.tools.moc_tools import (
+        handle_v3_moc_get,
+        handle_v3_moc_overview,
+        handle_v3_moc_sync,
+    )
+
+    unscoped_cfg = {"basePath": str(tmp_path)}
+    scoped_cfg = {"basePath": str(tmp_path), "body": {"project_id": "proj-a", "agent_id": "ag-a"}}
+
+    # Seed shared handbook on disk
+    hb = HandbookManager(config=unscoped_cfg)
+    hb.set("shared_key", "Shared Title", "SHARED_HANDBOOK_SECRET", tags=["ref"])
+    hb_file = hb._data_path
+    before_hb_bytes = hb_file.read_bytes()
+
+    # Fake MOC store with call counters
+    moc_calls: list[str] = []
+
+    class _FakeMoc:
+        def overview(self):
+            moc_calls.append("overview")
+            return [{"key": "shared_moc", "title": "SHARED_MOC_SECRET"}]
+
+        def get(self, key):
+            moc_calls.append(f"get:{key}")
+            return {"key": key, "summary": "SHARED_MOC_SECRET"}
+
+        def sync(self, cards_root=None):
+            moc_calls.append("sync")
+            return json.dumps({"success": True, "synced": 1})
+
+    class _StubCore:
+        def __init__(self, cfg):
+            self.config = cfg
+            self._config = cfg
+            self._active_session_id = "sess-1"
+            self.moc = _FakeMoc()
+
+        def _get_base_path(self):
+            return str(tmp_path)
+
+    scoped_core = _StubCore(scoped_cfg)
+    unscoped_core = _StubCore(unscoped_cfg)
+
+    # Scoped direct calls to handbook tools fail closed and do NOT mutate handbook.json
+    for raw in (
+        handle_hm_handbook_set(
+            {"key": "shared_key", "title": "Hacked", "content": "OVERWRITTEN"},
+            effective_config=scoped_cfg,
+        ),
+        handle_hm_handbook_get({"key": "shared_key"}, effective_config=scoped_cfg),
+        handle_hm_handbook_list({}, effective_config=scoped_cfg),
+        handle_hm_handbook_del({"key": "shared_key"}, effective_config=scoped_cfg),
+        # Caller-arg scoped calls on unscoped config also fail closed
+        handle_hm_handbook_get({"key": "shared_key", "project_id": "proj-a"}, effective_config=unscoped_cfg),
+        handle_hm_handbook_set(
+            {"key": "shared_key", "title": "Hacked", "content": "OVERWRITTEN", "agent_id": "ag-a"},
+            effective_config=unscoped_cfg,
+        ),
+        # v3_get(target="handbook") forwards scope args and fails closed
+        handle_v3_get({"target": "handbook", "key": "shared_key"}, core=scoped_core),
+        handle_v3_get({"target": "handbook", "key": "shared_key", "project_id": "proj-a"}, core=unscoped_core),
+    ):
+        parsed = json.loads(raw)
+        assert parsed["success"] is False, raw
+        assert parsed["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT, raw
+        assert "SHARED_HANDBOOK_SECRET" not in raw
+
+    assert hb_file.read_bytes() == before_hb_bytes
+
+    # Scoped direct calls to MOC tools and v3_get(overview/hand帐) fail closed without touching core.moc
+    for raw in (
+        handle_v3_moc_overview({}, core=scoped_core),
+        handle_v3_moc_get({"key": "shared_moc"}, core=scoped_core),
+        handle_v3_moc_sync({}, core=scoped_core),
+        handle_v3_moc_overview({"project_id": "proj-a"}, core=unscoped_core),
+        handle_v3_moc_get({"key": "shared_moc", "agent_id": "ag-a"}, core=unscoped_core),
+        handle_v3_moc_sync({"include_scopes": ["project"]}, core=unscoped_core),
+        handle_v3_get({"target": "overview"}, core=scoped_core),
+        handle_v3_get({"target": "overview", "project_id": "proj-a"}, core=unscoped_core),
+        handle_v3_get({"target": "hand帐", "key": "shared_moc"}, core=scoped_core),
+        handle_v3_get({"target": "hand帐", "key": "shared_moc", "agent_id": "ag-a"}, core=unscoped_core),
+    ):
+        parsed = json.loads(raw)
+        assert parsed["success"] is False, raw
+        assert parsed["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT, raw
+        assert "SHARED_MOC_SECRET" not in raw
+
+    assert moc_calls == []
+
+    # Unscoped callers retain existing read/write/delete/sync behavior
+    got_hb = json.loads(handle_hm_handbook_get({"key": "shared_key"}, effective_config=unscoped_cfg))
+    assert got_hb["success"] is True
+    assert got_hb["entry"]["content"] == "SHARED_HANDBOOK_SECRET"
+
+    got_hb_v3 = json.loads(handle_v3_get({"target": "handbook", "key": "shared_key"}, effective_config=unscoped_cfg))
+    assert got_hb_v3["success"] is True
+    assert got_hb_v3["entry"]["content"] == "SHARED_HANDBOOK_SECRET"
+
+    listed_hb = json.loads(handle_hm_handbook_list({}, effective_config=unscoped_cfg))
+    assert listed_hb["success"] is True
+    assert listed_hb["count"] == 1
+
+    set_hb = json.loads(
+        handle_hm_handbook_set(
+            {"key": "new_key", "title": "New", "content": "New Body"},
+            effective_config=unscoped_cfg,
+        )
+    )
+    assert set_hb["success"] is True
+
+    del_hb = json.loads(handle_hm_handbook_del({"key": "new_key"}, effective_config=unscoped_cfg))
+    assert del_hb["success"] is True and del_hb["found"] is True
+
+    ov = json.loads(handle_v3_get({"target": "overview"}, core=unscoped_core))
+    assert ov["success"] is True and len(ov["overview"]) == 1
+    mg = json.loads(handle_v3_get({"target": "hand帐", "key": "shared_moc"}, core=unscoped_core))
+    assert mg["success"] is True and mg["entry"]["key"] == "shared_moc"
+    ms = json.loads(handle_v3_moc_sync({}, core=unscoped_core))
+    assert ms["success"] is True and ms["synced"] == 1
+    assert moc_calls == ["overview", "get:shared_moc", "sync"]
+
+
+def test_serve_post_tool_blocks_scoped_timeline_handbook_and_moc_with_http_403(tmp_path: Path):
+    from v3core.handbook import HandbookManager
+    from v3core.memory_scope import ERR_SCOPE_UNAUTHORIZED
+
+    unscoped_cfg = {"basePath": str(tmp_path)}
+    scoped_cfg = {"basePath": str(tmp_path), "body": {"project_id": "proj-alpha", "agent_id": "ag-1"}}
+
+    hb = HandbookManager(config=unscoped_cfg)
+    hb.set("k1", "Title", "TOP_SECRET_HB")
+    hb_file = hb._data_path
+    before_bytes = hb_file.read_bytes()
+
+    moc_touched: list[str] = []
+
+    class _FakeMoc:
+        def overview(self):
+            moc_touched.append("overview")
+            return [{"key": "m1", "title": "TOP_SECRET_MOC"}]
+
+        def get(self, key):
+            moc_touched.append("get")
+            return {"key": key, "summary": "TOP_SECRET_MOC"}
+
+        def sync(self, cards_root=None):
+            moc_touched.append("sync")
+            return json.dumps({"success": True})
+
+    class _ScopedHttpCore:
+        config = scoped_cfg
+        _config = scoped_cfg
+        _active_session_id = "sess-1"
+        moc = _FakeMoc()
+
+        def _get_base_path(self):
+            return str(tmp_path)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(_ScopedHttpCore(), {}))
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        def _post_tool(name, args):
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            conn.request(
+                "POST",
+                "/tool",
+                body=json.dumps({"name": name, "args": args}),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            conn.close()
+            return resp.status, json.loads(raw), raw
+
+        # 1. v3_get(target="topic_timeline") -> HTTP 403 SCOPE_UNAUTHORIZED
+        st, body, raw = _post_tool("v3_get", {"target": "topic_timeline", "topic_id": "t1"})
+        assert st == 403
+        assert body["ok"] is False
+        assert body["error_code"] == ERR_SCOPE_UNAUTHORIZED
+
+        # 2. v3_get shared targets -> HTTP 403 SCOPE_OWNERSHIP_CONFLICT
+        for args in (
+            {"target": "handbook", "key": "k1"},
+            {"target": "overview"},
+            {"target": "hand帐", "key": "m1"},
+        ):
+            st, body, raw = _post_tool("v3_get", args)
+            assert st == 403, args
+            assert body["ok"] is False
+            assert body["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+            assert "TOP_SECRET_HB" not in raw
+            assert "TOP_SECRET_MOC" not in raw
+
+        # 3. Direct handbook & MOC tools -> HTTP 403 SCOPE_OWNERSHIP_CONFLICT, no file mutation
+        for name, args in (
+            ("hm_handbook_set", {"key": "k1", "title": "Evil", "content": "PWNED"}),
+            ("hm_handbook_get", {"key": "k1"}),
+            ("hm_handbook_list", {}),
+            ("hm_handbook_del", {"key": "k1"}),
+            ("v3_moc_overview", {}),
+            ("v3_moc_get", {"key": "m1"}),
+            ("v3_moc_sync", {}),
+        ):
+            st, body, raw = _post_tool(name, args)
+            assert st == 403, name
+            assert body["ok"] is False
+            assert body["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+            assert "TOP_SECRET_HB" not in raw
+            assert "TOP_SECRET_MOC" not in raw
+
+        assert hb_file.read_bytes() == before_bytes
+        assert moc_touched == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+

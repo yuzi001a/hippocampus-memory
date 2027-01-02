@@ -159,13 +159,21 @@ def handle_v3_get(args: dict, **kw) -> str:
             return handle_v3_search(search_args, **kw)
         elif target == "overview":
             from .moc_tools import handle_v3_moc_overview
-            return handle_v3_moc_overview({}, **kw)
+            moc_args = {}
+            for k in ("project_id", "agent_id", "session_id", "include_scopes"):
+                if k in args:
+                    moc_args[k] = args[k]
+            return handle_v3_moc_overview(moc_args, **kw)
         elif target == "hand帐":
             key = args.get("key", "")
             if not key:
                 return json.dumps({"success": False, "error": "key required for hand帐 mode"}, ensure_ascii=False)
             from .moc_tools import handle_v3_moc_get
-            return handle_v3_moc_get({"key": key}, **kw)
+            moc_args = {"key": key}
+            for k in ("project_id", "agent_id", "session_id", "include_scopes"):
+                if k in args:
+                    moc_args[k] = args[k]
+            return handle_v3_moc_get(moc_args, **kw)
         elif target == "prefetch":
             from . import handle_v3_prefetch
             return handle_v3_prefetch({
@@ -186,7 +194,11 @@ def handle_v3_get(args: dict, **kw) -> str:
             if not key:
                 return json.dumps({"success": False, "error": "key required for handbook mode"}, ensure_ascii=False)
             from .handbook_tools import handle_hm_handbook_get
-            return handle_hm_handbook_get({"key": key}, **kw)
+            hb_args = {"key": key}
+            for k in ("project_id", "agent_id", "session_id", "include_scopes"):
+                if k in args:
+                    hb_args[k] = args[k]
+            return handle_hm_handbook_get(hb_args, **kw)
         elif target == "hm":
             source_id = args.get("source_id", "")
             if not source_id:
@@ -218,8 +230,58 @@ def _handle_topic_timeline(args: dict, **kw) -> str:
     """Handle ``v3_get(target='topic_timeline')`` via ``topic_v2.query_topic_claims_timeline``."""
     from ..config import _resolve_data_dir
     from ..topic_v2 import query_topic_claims_timeline
-    from ..memory_scope import recall_read_context
+    from ..memory_scope import (
+        ERR_SCOPE_UNAUTHORIZED,
+        ScopeEnforcementError,
+        enforce_read_scope,
+        limits_recall,
+        recall_read_context,
+    )
+    from ._scope import current_scope
     from .memory_correction import resolve_scope
+
+    core = kw.get("core")
+    init_cfg = kw.get("effective_config")
+    if init_cfg is None and core is not None:
+        init_cfg = getattr(core, "config", None) or getattr(core, "_config", None)
+    if init_cfg is None:
+        init_cfg = current_scope()
+    active_sid = str(
+        (getattr(core, "_active_session_id", "") if core is not None else "") or ""
+    ).strip()
+
+    def _resolve_timeline_scope(target_cfg):
+        return enforce_read_scope(
+            target_cfg,
+            session_id=str((args or {}).get("session_id") or "").strip(),
+            active_session_id=active_sid,
+            project_id=str((args or {}).get("project_id") or ""),
+            agent_id=str((args or {}).get("agent_id") or ""),
+            include_scopes=(args or {}).get("include_scopes"),
+        )
+
+    try:
+        resolved = _resolve_timeline_scope(init_cfg)
+    except ScopeEnforcementError as exc:
+        return json.dumps(
+            {
+                "success": False,
+                "error_code": exc.error_code,
+                "error": exc.message,
+                "claims": [],
+            },
+            ensure_ascii=False,
+        )
+    if limits_recall(resolved.read_context):
+        return json.dumps(
+            {
+                "success": False,
+                "error_code": ERR_SCOPE_UNAUTHORIZED,
+                "error": "unauthorized historical topic read",
+                "claims": [],
+            },
+            ensure_ascii=False,
+        )
 
     topic_id = str(args.get("topic_id") or "").strip()
     if not topic_id:
@@ -234,6 +296,29 @@ def _handle_topic_timeline(args: dict, **kw) -> str:
             {"success": False, "error_code": "SCOPE_UNAVAILABLE", "error": _safe_err(exc)},
             ensure_ascii=False,
         )
+    if init_cfg is None and cfg is not None:
+        try:
+            resolved = _resolve_timeline_scope(cfg)
+        except ScopeEnforcementError as exc:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error_code": exc.error_code,
+                    "error": exc.message,
+                    "claims": [],
+                },
+                ensure_ascii=False,
+            )
+        if limits_recall(resolved.read_context):
+            return json.dumps(
+                {
+                    "success": False,
+                    "error_code": ERR_SCOPE_UNAUTHORIZED,
+                    "error": "unauthorized historical topic read",
+                    "claims": [],
+                },
+                ensure_ascii=False,
+            )
     pg_target = pool if pool is not None else pg
     if pg_target is None and cfg is not None:
         has_pg = bool(
@@ -248,13 +333,18 @@ def _handle_topic_timeline(args: dict, **kw) -> str:
     res = query_topic_claims_timeline(
         pg_target,
         topic_id,
-        include_user_quotes=cfg is not None and recall_read_context(cfg) is None,
+        include_user_quotes=(
+            cfg is not None
+            and not limits_recall(resolved.read_context)
+            and recall_read_context(cfg) is None
+        ),
         as_of=args.get("as_of"),
         known_at=args.get("known_at"),
         from_ts=args.get("from_ts"),
         to_ts=args.get("to_ts"),
         basis=str(args.get("basis") or "recorded"),
         state_dir=state_dir,
+        read_context=resolved.read_context,
     )
     return json.dumps(res, ensure_ascii=False)
 
