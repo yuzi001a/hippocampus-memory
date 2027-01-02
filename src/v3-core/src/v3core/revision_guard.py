@@ -48,6 +48,9 @@ _EXPLICIT_DATE_CUE_RE = re.compile(
     re.I,
 )
 _WS_RE = re.compile(r"\s+")
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_MIN_CJK_QUOTE_CHARS = 2
+_MIN_NON_CJK_QUOTE_ALNUM = 4
 
 
 def is_misstatement_reason(reason: Any) -> bool:
@@ -123,11 +126,22 @@ def _claim_text(claim: Any) -> str:
     return str(_claim_attr(claim, "text", "") or _claim_attr(claim, "claim_text", "") or "")
 
 
+def _is_substantive_quote(q_norm: str) -> bool:
+    """Return True when a normalized quote has enough CJK or alphanumeric content."""
+    if not q_norm:
+        return False
+    cjk_count = len(_CJK_CHAR_RE.findall(q_norm))
+    if cjk_count >= _MIN_CJK_QUOTE_CHARS:
+        return True
+    non_cjk_alnum = sum(1 for ch in q_norm if ch.isalnum() and not _CJK_CHAR_RE.match(ch))
+    return non_cjk_alnum >= _MIN_NON_CJK_QUOTE_ALNUM
+
+
 def _verify_quote_in_role(
     quote: str, utterances: Sequence[SourceUtterance], expected_role: str
 ) -> tuple[bool, SourceUtterance | None]:
     q_norm = _norm_ws(quote)
-    if not q_norm:
+    if not _is_substantive_quote(q_norm):
         return False, None
     exp_role = str(expected_role or "user").strip().lower()
     for utt in utterances:
@@ -210,8 +224,16 @@ def verify_revision_proposal(
             utterances[0],
         )
 
-    # 2b. Source-vs-target scope isolation (fail-closed on mismatch or malformed scope).
-    if proposal.target_scope is not None and matched_utt is not None and matched_utt.scope is not None:
+    # 2b. Source-vs-target scope isolation (fail-closed on missing, malformed, or mismatched scope).
+    if proposal.target_scope is not None and matched_utt is not None:
+        if matched_utt.scope is None:
+            return RevisionVerdict(
+                allowed=False,
+                outcome="reject",
+                reason_code="SCOPE_OWNERSHIP_CONFLICT",
+                verified_quote=verified_quote,
+                authorized=False,
+            )
         try:
             src_owner = matched_utt.scope.owner_key()
             dst_owner = proposal.target_scope.owner_key()

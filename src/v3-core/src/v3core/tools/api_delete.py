@@ -257,6 +257,17 @@ def handle_v3_delete(args: dict, **kw) -> str:
                 "error": str(archive_result.error or "explicit memory archive failed"),
             }, ensure_ascii=False)
 
+        if actor is not None and not getattr(actor, "unrestricted", False):
+            return json.dumps({
+                "success": False,
+                "mode": "scope_ownership_conflict",
+                "source_id": source_id,
+                "durable_store": "explicit_memories",
+                "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "code": ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "error": ERR_SCOPE_OWNERSHIP_CONFLICT,
+            }, ensure_ascii=False)
+
         # ── Step 4: explicit_memories 0 行 → 走 legacy fallback ──
         # ── 主路径: SQLite 归档/删除 ──
         sqlite_mode = ""
