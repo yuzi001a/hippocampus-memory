@@ -120,8 +120,20 @@ class _FakeCursor:
             return "BEGIN"
         if s.startswith(("SAVEPOINT ", "ROLLBACK TO SAVEPOINT ", "RELEASE SAVEPOINT ")):
             return "SAVEPOINT"
+        if s.startswith("SELECT TO_REGCLASS"):
+            return "to_regclass"
+        if "INSERT INTO PUBLIC.TOPIC_ENTRIES" in s:
+            return "insert_topic_entry"
+        if "FROM PUBLIC.TOPIC_ENTRIES" in s:
+            return "read_topic_entries"
+        if "INSERT INTO PUBLIC.EMBEDDING_FAILURES" in s:
+            return "upsert_embedding_failure"
+        if "UPDATE PUBLIC.EMBEDDING_FAILURES" in s:
+            return "resolve_embedding_failure"
         if "INSERT INTO PUBLIC.TOPICS" in s:
             return "insert_topic"
+        if "UPDATE PUBLIC.TOPICS" in s:
+            return "update_topic"
         if "UPDATE PUBLIC.DERIVED_MEMORY_INVALIDATIONS" in s:
             return "update_invalidation"
         if "FROM PUBLIC.DERIVED_MEMORY_INVALIDATIONS" in s:
@@ -150,7 +162,7 @@ class _FakeCursor:
 
     def execute(self, sql: str, params: Any = ()) -> None:
         self.sql = sql
-        self.params = tuple(params or ())
+        self.params = params if isinstance(params, dict) else tuple(params or ())
         self._one, self._many, self.rowcount = None, [], -1
         op = self._op(sql)
         self._guard(op)
@@ -222,10 +234,51 @@ class _FakeCursor:
                 self._many = [(r["derived_id"],) for r in rows]
                 return
             self._many = [tuple(r.get(c) for c in SIDECAR_COLS) for r in rows]
+        elif op == "to_regclass":
+            tbl = p[0]
+            if tbl == "public.topic_entries":
+                self._one = ("public.topic_entries",) if conn._db.has_topic_entries else (None,)
+            else:
+                self._one = (tbl,)
+        elif op == "read_topic_entries":
+            tid = p[0]
+            seqs = [e["seq"] for e in conn._db.topic_entries if e["topic_id"] == tid]
+            self._one = (max(seqs) if seqs else 0,)
+        elif op == "insert_topic_entry":
+            entry = {
+                "topic_id": p[0],
+                "seq": p[1],
+                "source": p[2],
+                "question": p[3],
+                "answer": p[4],
+                "source_qa_id": None,
+            }
+            conn._record_undo_entry()
+            conn._db.topic_entries.append(entry)
+            self.rowcount = 1
+        elif op == "upsert_embedding_failure":
+            key = (p["entity_table"], p["entity_id"], p["phase"])
+            conn._db.embedding_failures[key] = dict(p)
+            self.rowcount = 1
+        elif op == "resolve_embedding_failure":
+            changed = 0
+            for key, row in conn._db.embedding_failures.items():
+                if key[0] == p["entity_table"] and key[1] == p["entity_id"]:
+                    if "phase" not in p or key[2] == p["phase"]:
+                        row["resolved_at"] = _T1
+                        row["resolution"] = p["resolution"]
+                        changed += 1
+            self.rowcount = changed
         elif op == "read_topics":
             row = conn.topics.get(p[0])
             if row is not None:
-                self._one = tuple(row.get(c) for c in TOPIC_COLS)
+                if "HAS_EMBEDDING" in s:
+                    self._one = (
+                        tuple(row.get(c) for c in TOPIC_COLS)
+                        + (row.get("embedding") is not None, row.get("embed_model") or "")
+                    )
+                else:
+                    self._one = tuple(row.get(c) for c in TOPIC_COLS)
         elif op == "insert_topic":
             tid = p[0]
             if tid in conn.topics:
@@ -233,12 +286,27 @@ class _FakeCursor:
                 self.rowcount = 0
                 return
             conn._record_undo("topics", tid)
+            emb = p[6] if len(p) > 6 else None
+            embed_model = p[7] if len(p) > 7 else ""
             conn.topics[tid] = {
                 "topic_id": tid, "title": p[1], "summary": p[2], "body": p[3],
                 "keywords": list(p[4] or []), "note_ref": p[5],
+                "embedding": emb, "embed_model": embed_model,
                 "status": "active", "created_at": _T0, "updated_at": _T0,
             }
             self._one = (tid,)
+            self.rowcount = 1
+        elif op == "update_topic":
+            emb, fp, tid = p[0], p[1], p[2]
+            row = conn.topics.get(tid)
+            if row is None or row.get("embedding") is not None:
+                self.rowcount = 0
+                return
+            conn._record_undo("topics", tid)
+            row["embedding"] = emb
+            if fp:
+                row["embed_model"] = fp
+            row["updated_at"] = _T1
             self.rowcount = 1
         elif op == "update_invalidation":
             has_rebuilt_from = "REBUILT_FROM_MEMORY_ID" in s
@@ -317,6 +385,12 @@ class _FakeConn:
         cur = table.get(key, _MISSING)
         store[key] = dict(cur) if isinstance(cur, dict) else cur
 
+    def _record_undo_entry(self) -> None:
+        if self._snapshot is None:
+            return
+        if "topic_entries_len" not in self._snapshot:
+            self._snapshot["topic_entries_len"] = len(self._db.topic_entries)
+
     def _txn(self, op: str) -> None:
         if op == "BEGIN":
             if (
@@ -339,7 +413,10 @@ class _FakeConn:
         elif op == "ROLLBACK":
             self._db.rollbacks += 1
             if self._snapshot is not None:
-                for kind, store in self._snapshot.items():
+                if "topic_entries_len" in self._snapshot:
+                    del self._db.topic_entries[self._snapshot["topic_entries_len"]:]
+                for kind in ("topics", "invalidations"):
+                    store = self._snapshot.get(kind, {})
                     table = self._table(kind)
                     for key, prior in store.items():
                         if prior is _MISSING:
@@ -414,7 +491,10 @@ class _FakeDb:
         self.streams: dict = {}
         self.qa: dict = {}
         self.topics: dict = {}
+        self.topic_entries: list = []
+        self.embedding_failures: dict = {}
         self.invalidations: dict = {}
+        self.has_topic_entries: bool = True
         self.missing_invalidations = missing_invalidations
         self.missing_rebuilt_from_column: bool = False
         self.autocommit = autocommit
@@ -594,13 +674,20 @@ def test_M03_rebuild_public_api_is_locked():
     sig = inspect.signature(mod.rebuild_topic)
     assert list(sig.parameters) == [
         "pg", "correction_id", "invalidation_id", "dry_run", "provider",
+        "embed_cfg", "embed_fn", "embed_model",
     ]
-    for name in ("correction_id", "invalidation_id", "dry_run", "provider"):
+    for name in (
+        "correction_id", "invalidation_id", "dry_run", "provider",
+        "embed_cfg", "embed_fn", "embed_model",
+    ):
         assert sig.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
     assert sig.parameters["correction_id"].default is None
     assert sig.parameters["invalidation_id"].default is None
     assert sig.parameters["dry_run"].default is False
     assert sig.parameters["provider"].default is None
+    assert sig.parameters["embed_cfg"].default is None
+    assert sig.parameters["embed_fn"].default is None
+    assert sig.parameters["embed_model"].default == ""
 
 
 def test_M03_rebuild_id_rule_is_deterministic_and_recomputable():
@@ -1060,16 +1147,13 @@ def test_M03_rebuild_module_never_deletes_or_writes_raw_tables():
         assert f"INSERT INTO {raw_table}" not in code, raw_table
         assert f"UPDATE {raw_table}" not in code, raw_table
 
-    # exactly ONE INSERT (the new artifact) and ONE UPDATE (the sidecar).
-    # The SQL lives in f-strings, so the AST extractor yields the literal
-    # fragments and the interpolated names separately.
-    assert code.count("INSERT INTO") == 1
-    assert "INSERT INTO " in code
+    # Only derived-table INSERTs (new topic + topic_entries lineage) and
+    # derived-table UPDATEs (sidecar state + rebuilt topic embedding backfill).
+    assert code.count("INSERT INTO") == 2
     assert "_TOPICS_TABLE" in code
-    assert code.count("UPDATE ") == 1
-    assert "UPDATE " in code
+    assert "_TOPIC_ENTRIES_TABLE" in code
+    assert code.count("UPDATE ") == 2
     assert "_INVALIDATION_TABLE" in code
-    # the only INSERT/UPDATE targets are those two tables
     assert "PUBLIC.TOPICS" in code or "public.topics" in code
 
 
@@ -1318,4 +1402,434 @@ def test_M03_write_rebuilt_falls_back_on_42703_missing_rebuilt_from_memory_id():
     assert sidecar["replacement_derived_id"] == receipt["new_derived_id"]
     assert sidecar["replacement_memory_id"] == REPLACEMENT_MEMORY
     assert "rebuilt_from_memory_id" not in sidecar
+
+
+# ── inline embedding, deduplicated recovery, fault injection & cache invalidation ──
+
+
+def test_M03_rebuild_embeds_inline_before_txn_and_inserts_topic_entries():
+    """Rebuild computes topic embedding BEFORE opening the FOR UPDATE transaction,
+    persists embedding + embed_model on T2, and inserts a lineage topic_entries row."""
+    db, _seed = _ab_db()
+    provider = _StubProvider()
+    embed_calls: list[tuple[str, bool]] = []
+
+    def _embed_fn(text: str) -> list[float]:
+        # Must execute OUTSIDE the write transaction.
+        embed_calls.append((text, db.conn._txn_open))
+        return [0.25, 0.75, 0.0]
+
+    receipt = _rebuild(
+        db,
+        correction_id=CORRECTION_ID,
+        provider=provider,
+        embed_fn=_embed_fn,
+        embed_model="test-embed-v1",
+    )
+
+    t2 = _mod().rebuilt_topic_id(OLD_TOPIC, CORRECTION_ID)
+    assert receipt["status"] == "REBUILD_APPLIED", receipt
+    assert receipt["success"] is True
+    assert receipt["embedding_status"] == "ok"
+    assert len(embed_calls) == 1
+    assert embed_calls[0][1] is False, "embedding must run outside PG write transaction"
+    assert "<!-- m03-rebuild-lineage:" not in embed_calls[0][0]
+
+    row = db.topics[t2]
+    assert row["embedding"] == "[0.25,0.75,0.0]"
+    assert row["embed_model"] == "test-embed-v1"
+
+    entries = [e for e in db.topic_entries if e["topic_id"] == t2]
+    assert len(entries) == 1
+    assert entries[0]["seq"] == 1
+    assert entries[0]["source"] == f"rebuild://{CORRECTION_ID}"
+    assert entries[0]["source_qa_id"] is None
+
+
+def test_M03_rebuild_skips_topic_entries_when_table_absent():
+    """When public.topic_entries does not exist, rebuild succeeds without inserting."""
+    db, _seed = _ab_db()
+    db.has_topic_entries = False
+
+    receipt = _rebuild(
+        db,
+        correction_id=CORRECTION_ID,
+        provider=_StubProvider(),
+        embed_fn=lambda _t: [1.0, 0.0],
+        embed_model="m1",
+    )
+
+    assert receipt["status"] == "REBUILD_APPLIED", receipt
+    assert receipt["success"] is True
+    assert db.topic_entries == []
+
+
+def test_M03_deduplicated_retry_reconciles_sidecar_and_backfills_embedding():
+    """When T2 already exists with embedding=NULL while sidecar.replacement_derived_id
+    is still NULL, rebuild_topic advances sidecar under FOR UPDATE and backfills embedding."""
+    db, seed = _ab_db()
+    t2 = _mod().rebuilt_topic_id(OLD_TOPIC, CORRECTION_ID)
+    # Pre-insert T2 with NULL embedding and leave sidecar replacement_derived_id=NULL.
+    db.topics[t2] = {
+        "topic_id": t2,
+        "title": "Pre-existing rebuilt topic",
+        "summary": "Rebuilt summary",
+        "body": "Rebuilt body from B",
+        "keywords": ["deploy"],
+        "note_ref": f"rebuild://{CORRECTION_ID}",
+        "embedding": None,
+        "embed_model": "",
+        "status": "active",
+        "created_at": _T0,
+        "updated_at": _T0,
+    }
+    inv_id = _sidecar_id(CORRECTION_ID, "topic", OLD_TOPIC)
+    assert db.invalidations[inv_id]["replacement_derived_id"] is None
+
+    provider = _StubProvider()
+    embed_seen: list[bool] = []
+
+    def _embed_fn(_text: str) -> list[float]:
+        embed_seen.append(db.conn._txn_open)
+        return [0.5, 0.5]
+
+    # dry_run must stay completely side-effect free.
+    dry = _rebuild(
+        db,
+        correction_id=CORRECTION_ID,
+        dry_run=True,
+        provider=provider,
+        embed_fn=_embed_fn,
+        embed_model="backfill-model",
+    )
+    assert dry["status"] == "REBUILD_DEDUPLICATED"
+    assert db.invalidations[inv_id]["replacement_derived_id"] is None
+    assert db.topics[t2]["embedding"] is None
+    assert embed_seen == []
+
+    # Real retry reconciles sidecar and backfills embedding outside txn.
+    receipt = _rebuild(
+        db,
+        correction_id=CORRECTION_ID,
+        provider=provider,
+        embed_fn=_embed_fn,
+        embed_model="backfill-model",
+    )
+    assert receipt["status"] == "REBUILD_DEDUPLICATED", receipt
+    assert receipt["success"] is True
+    assert receipt["new_derived_id"] == t2
+    assert receipt["embedding_status"] == "ok"
+    assert provider.calls == [], "deduplicated retry must not re-invoke LLM provider"
+    assert embed_seen == [False], "backfill embedding must run outside transaction"
+
+    sidecar = db.invalidations[inv_id]
+    assert sidecar["state"] == "rebuilt"
+    assert sidecar["replacement_derived_id"] == t2
+    assert sidecar["rebuilt_from_memory_id"] == REPLACEMENT_MEMORY
+
+    assert db.topics[t2]["embedding"] == "[0.5,0.5]"
+    assert db.topics[t2]["embed_model"] == "backfill-model"
+
+
+def test_M03_embedding_failure_during_rebuild_commits_and_records_failure_marker():
+    """An embedding outage records a durable failure marker in embedding_failures,
+    commits T2 and the sidecar, and reports degraded embedding status truthfully."""
+    db, _seed = _ab_db()
+    before_memories = deepcopy(db.memories)
+
+    def _failing_embed(_text: str) -> list[float]:
+        raise TimeoutError("embedding provider timed out")
+
+    receipt = _rebuild(
+        db,
+        correction_id=CORRECTION_ID,
+        provider=_StubProvider(),
+        embed_fn=_failing_embed,
+        embed_model="outage-model",
+    )
+
+    t2 = _mod().rebuilt_topic_id(OLD_TOPIC, CORRECTION_ID)
+    assert receipt["status"] == "REBUILD_APPLIED", receipt
+    assert receipt["success"] is True
+    assert receipt["new_derived_id"] == t2
+    assert receipt["embedding_status"] == "degraded"
+    assert receipt["embedding_outcome"]["marker_recorded"] is True
+    assert receipt["embedding_outcome"]["retryable"] is True
+
+    # Topic and sidecar still committed; correction memories untouched.
+    assert t2 in db.topics
+    assert db.topics[t2]["embedding"] is None
+    sidecar = db.invalidations[_sidecar_id(CORRECTION_ID, "topic", OLD_TOPIC)]
+    assert sidecar["state"] == "rebuilt"
+    assert sidecar["replacement_derived_id"] == t2
+    assert db.memories == before_memories
+
+    # Durable failure marker recorded in public.embedding_failures.
+    marker = db.embedding_failures.get(("topics", t2, "derived_rebuild"))
+    assert marker is not None
+    assert marker["retryable"] is True
+    assert marker["model_fingerprint"] == "outage-model"
+
+
+def test_M03_rebuild_tool_invalidates_recall_caches_post_commit(monkeypatch):
+    """handle_v3_rebuild invokes both core._notify_topic_recall_invalidation and
+    invalidate_recall_caches on committed non-dry-run receipts, skips dry_run/failed,
+    and stays fail-open if cache callbacks raise."""
+    from v3core import revision_guard
+
+    db, _seed = _ab_db()
+    notify_calls: list[str] = []
+    cache_calls: list[Any] = []
+
+    class _TrackingCore(_FakeCore):
+        def _notify_topic_recall_invalidation(self) -> None:
+            notify_calls.append("notified")
+
+    core = _TrackingCore(db)
+    monkeypatch.setattr(
+        revision_guard,
+        "invalidate_recall_caches",
+        lambda target: cache_calls.append(target) or {},
+    )
+
+    # 1. dry_run=True -> MUST NOT invalidate
+    dry_res = json.loads(
+        _tool().handle_v3_rebuild(
+            {"correction_id": CORRECTION_ID, "dry_run": True},
+            core=core,
+            rebuild_provider=_StubProvider(),
+        )
+    )
+    assert dry_res["success"] is True
+    assert notify_calls == []
+    assert cache_calls == []
+
+    # 2. Failed receipt -> MUST NOT invalidate
+    fail_res = json.loads(
+        _tool().handle_v3_rebuild(
+            {"correction_id": CORRECTION_ID},
+            core=core,
+            rebuild_provider=lambda _ctx: "",
+        )
+    )
+    assert fail_res["success"] is False
+    assert notify_calls == []
+    assert cache_calls == []
+
+    # 3. Committed rebuild -> MUST invalidate both
+    ok_res = json.loads(
+        _tool().handle_v3_rebuild(
+            {"correction_id": CORRECTION_ID},
+            core=core,
+            rebuild_provider=_StubProvider(),
+            embed_fn=lambda _t: [1.0, 0.0],
+            embed_model="tool-embed",
+        )
+    )
+    assert ok_res["success"] is True
+    assert ok_res["status"] == "REBUILD_APPLIED"
+    assert len(notify_calls) == 1
+    assert cache_calls == [db]
+
+    # 4. Deduplicated retry -> MUST invalidate both
+    dedup_res = json.loads(
+        _tool().handle_v3_rebuild(
+            {"correction_id": CORRECTION_ID},
+            core=core,
+            rebuild_provider=_StubProvider(),
+        )
+    )
+    assert dedup_res["success"] is True
+    assert dedup_res["status"] == "REBUILD_DEDUPLICATED"
+    assert len(notify_calls) == 2
+    assert len(cache_calls) == 2
+
+    # 5. Fail-open when cache hooks raise
+    def _boom_notify() -> None:
+        raise RuntimeError("notify boom")
+
+    core._notify_topic_recall_invalidation = _boom_notify  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        revision_guard,
+        "invalidate_recall_caches",
+        lambda _target: (_ for _ in ()).throw(RuntimeError("cache boom")),
+    )
+    fail_open_res = json.loads(
+        _tool().handle_v3_rebuild(
+            {"correction_id": CORRECTION_ID},
+            core=core,
+            rebuild_provider=_StubProvider(),
+        )
+    )
+    assert fail_open_res["success"] is True
+    assert fail_open_res["status"] == "REBUILD_DEDUPLICATED"
+
+
+def test_M03_propagate_tool_invalidates_recall_caches_post_commit(monkeypatch):
+    """handle_v3_propagate invokes both core._notify_topic_recall_invalidation and
+    invalidate_recall_caches on committed non-dry-run receipts, skips dry_run/failed,
+    and stays fail-open if cache callbacks raise."""
+    from v3core import derived_invalidation as di
+    from v3core import revision_guard
+    from v3core.tools.derived_propagation_tool import handle_v3_propagate
+
+    db, _seed = _ab_db()
+    notify_calls: list[str] = []
+    cache_calls: list[Any] = []
+
+    class _TrackingCore(_FakeCore):
+        def _notify_topic_recall_invalidation(self) -> None:
+            notify_calls.append("notified")
+
+    core = _TrackingCore(db)
+    monkeypatch.setattr(
+        revision_guard,
+        "invalidate_recall_caches",
+        lambda target: cache_calls.append(target) or {},
+    )
+
+    next_receipt: dict[str, Any] = {}
+    monkeypatch.setattr(
+        di,
+        "propagate_correction",
+        lambda target, *, correction_id, dry_run=False: dict(next_receipt),
+    )
+
+    # 1. dry_run=True -> MUST NOT invalidate
+    next_receipt = {
+        "success": True,
+        "status": di.PROPAGATION_APPLIED,
+        "correction_id": CORRECTION_ID,
+    }
+    dry_res = json.loads(
+        handle_v3_propagate({"correction_id": CORRECTION_ID, "dry_run": True}, core=core)
+    )
+    assert dry_res["success"] is True
+    assert notify_calls == []
+    assert cache_calls == []
+
+    # 2. Failed receipt -> MUST NOT invalidate
+    next_receipt = {
+        "success": False,
+        "status": di.PROPAGATION_FAILED,
+        "correction_id": CORRECTION_ID,
+    }
+    fail_res = json.loads(
+        handle_v3_propagate({"correction_id": CORRECTION_ID}, core=core)
+    )
+    assert fail_res["success"] is False
+    assert notify_calls == []
+    assert cache_calls == []
+
+    # 3. Committed APPLIED receipt -> MUST invalidate both
+    next_receipt = {
+        "success": True,
+        "status": di.PROPAGATION_APPLIED,
+        "correction_id": CORRECTION_ID,
+    }
+    ok_res = json.loads(
+        handle_v3_propagate({"correction_id": CORRECTION_ID}, core=core)
+    )
+    assert ok_res["success"] is True
+    assert len(notify_calls) == 1
+    assert cache_calls == [db]
+
+    # 4. Committed DEDUPLICATED replay -> MUST invalidate both
+    next_receipt = {
+        "success": True,
+        "status": di.PROPAGATION_DEDUPLICATED,
+        "correction_id": CORRECTION_ID,
+    }
+    dedup_res = json.loads(
+        handle_v3_propagate({"correction_id": CORRECTION_ID}, core=core)
+    )
+    assert dedup_res["success"] is True
+    assert len(notify_calls) == 2
+    assert len(cache_calls) == 2
+
+    # 5. Fail-open when cache hooks raise
+    def _boom_notify() -> None:
+        raise RuntimeError("notify boom")
+
+    core._notify_topic_recall_invalidation = _boom_notify  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        revision_guard,
+        "invalidate_recall_caches",
+        lambda _target: (_ for _ in ()).throw(RuntimeError("cache boom")),
+    )
+    fail_open_res = json.loads(
+        handle_v3_propagate({"correction_id": CORRECTION_ID}, core=core)
+    )
+    assert fail_open_res["success"] is True
+    assert fail_open_res["status"] == di.PROPAGATION_DEDUPLICATED
+
+
+def test_M03_rebuild_embed_cfg_uses_embed_for_write_policy_and_records_failure(monkeypatch):
+    """When embed_cfg is provided, rebuild routes through embed_for_write with
+    DURABLE_WRITE_EMBED_POLICY, persists embedding/embed_model on success, and
+    records a durable failure marker while still committing on provider outage."""
+    from v3core import embed_failures as ef
+    from v3core.embedding import (
+        DURABLE_WRITE_EMBED_POLICY,
+        EmbeddingCallError,
+        EmbedErrorClass,
+    )
+
+    seen_policies: list[Any] = []
+    embed_cfg = {"model": "test-embed-model", "_fingerprint": "fp-test-embed-1"}
+
+    # 1. Success path
+    db_ok, _ = _ab_db()
+
+    def _ok_call_embedding(text, cfg, *, cache=False, policy=None, stats=None):
+        seen_policies.append(policy)
+        if isinstance(stats, dict):
+            stats["attempts"] = 1
+            stats["elapsed"] = 0.01
+        return [0.6, 0.8]
+
+    monkeypatch.setattr(ef, "call_embedding", _ok_call_embedding)
+    ok_receipt = _rebuild(
+        db_ok,
+        correction_id=CORRECTION_ID,
+        provider=_StubProvider(),
+        embed_cfg=embed_cfg,
+    )
+    t2 = _mod().rebuilt_topic_id(OLD_TOPIC, CORRECTION_ID)
+    assert ok_receipt["status"] == "REBUILD_APPLIED", ok_receipt
+    assert ok_receipt["embedding_status"] == "ok"
+    assert seen_policies == [DURABLE_WRITE_EMBED_POLICY]
+    assert db_ok.topics[t2]["embedding"] == "[0.6,0.8]"
+    assert db_ok.topics[t2]["embed_model"] == "fp-test-embed-1"
+
+    # 2. Fault-injection path
+    db_fail, _ = _ab_db()
+
+    def _fail_call_embedding(text, cfg, *, cache=False, policy=None, stats=None):
+        raise EmbeddingCallError(
+            "simulated timeout outage",
+            error_class=EmbedErrorClass.TIMEOUT,
+            attempts=2,
+            elapsed=0.2,
+            policy=policy or DURABLE_WRITE_EMBED_POLICY,
+            status=503,
+            model="test-embed-model",
+            fingerprint="fp-test-embed-1",
+        )
+
+    monkeypatch.setattr(ef, "call_embedding", _fail_call_embedding)
+    fail_receipt = _rebuild(
+        db_fail,
+        correction_id=CORRECTION_ID,
+        provider=_StubProvider(),
+        embed_cfg=embed_cfg,
+    )
+    assert fail_receipt["status"] == "REBUILD_APPLIED", fail_receipt
+    assert fail_receipt["success"] is True
+    assert fail_receipt["embedding_status"] == "degraded"
+    assert fail_receipt["embedding_outcome"]["marker_recorded"] is True
+    assert fail_receipt["embedding_outcome"]["error_class"] == EmbedErrorClass.TIMEOUT.value
+    assert db_fail.topics[t2]["embedding"] is None
+    assert ("topics", t2, "derived_rebuild") in db_fail.embedding_failures
+
 
