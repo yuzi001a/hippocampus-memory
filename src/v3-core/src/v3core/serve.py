@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -707,7 +708,76 @@ class _Handler(BaseHTTPRequestHandler):
             profile_scoped = resolved.profile_scoped
             read_ctx = resolved.read_context
 
-            from ._deadline import PrefetchDeadline, foreground_signal_enabled, resolve_internal_prefetch_budget
+            from ._deadline import (
+                PrefetchDeadline,
+                PrefetchDeadlineExceeded,
+                foreground_signal_enabled,
+                resolve_internal_prefetch_budget,
+            )
+
+            def _accepts_kwarg(fn: Any, kw: str) -> bool:
+                try:
+                    sig = inspect.signature(fn)
+                except (TypeError, ValueError):
+                    return False
+                for p in sig.parameters.values():
+                    if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kw:
+                        return True
+                return False
+
+            _t0 = time.monotonic()
+            _raw_trace = None
+            _trace_sink = None
+            _char_budget = 10000
+            _host_val = str(
+                getattr(read_ctx, "host", "")
+                or getattr(configured, "host", "")
+                or body.get("host")
+                or ""
+            ).strip()
+            try:
+                from .delivery_baseline import create_delivery_trace
+                from .injector import _read_max_chars
+
+                _char_budget = _read_max_chars(self.core)
+                _trace_limit = int(body.get("limit") or 5) if read_ctx is not None else 8
+                _raw_trace, _trace_sink = create_delivery_trace(
+                    max_chars=_char_budget,
+                    limit=_trace_limit,
+                )
+            except Exception:
+                _raw_trace = None
+                _trace_sink = None
+
+            def _record_delivery(
+                *,
+                delivered_chars: int,
+                timed_out: bool = False,
+                timeout_context: str = "",
+            ) -> None:
+                try:
+                    from .delivery_baseline import (
+                        build_receipt_from_trace,
+                        get_delivery_baseline_tracker,
+                    )
+
+                    _derived_status = getattr(self.core, "_derived_context_status", None) or {}
+                    _rec = build_receipt_from_trace(
+                        _raw_trace,
+                        session_id=str(session_id or ""),
+                        entry_point="http_prefetch",
+                        host=_host_val,
+                        scope_mode="scoped" if read_ctx is not None else "unscoped",
+                        char_budget=_char_budget,
+                        delivered_chars=delivered_chars,
+                        derived_context_status=_derived_status,
+                        timed_out=timed_out,
+                        timeout_context=timeout_context,
+                        elapsed_ms=(time.monotonic() - _t0) * 1000.0,
+                    )
+                    get_delivery_baseline_tracker().record(_rec)
+                except Exception:
+                    pass
 
             opts = {}
             if foreground_signal_enabled():
@@ -715,26 +785,56 @@ class _Handler(BaseHTTPRequestHandler):
                     budget_s=resolve_internal_prefetch_budget(getattr(self.core, "config", None)), foreground=True,
                 )
             hits: list[Any] = []
-            if read_ctx is not None:
-                if not callable(getattr(self.core, "prefetch", None)):
-                    raise ScopeEnforcementError(
-                        "scoped prefetch is unavailable",
-                        error_code=ERR_SCOPE_VALIDATION_FAILED,
-                        http_status=500,
-                    )
-                try:
-                    hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx, **opts) or []
-                    from .prefetch import format_scoped_recall
-                    block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
-                except TypeError as exc:
-                    logger.warning("prefetch scoped invocation failed: %s", _safe_err(exc))
-                    raise ScopeEnforcementError(
-                        _safe_err(exc),
-                        error_code=ERR_SCOPE_VALIDATION_FAILED,
-                        http_status=500,
-                    ) from exc
-            else:
-                block = self.core.prefetch_to_context_block(query, session_id, **opts)
+            try:
+                if read_ctx is not None:
+                    if not callable(getattr(self.core, "prefetch", None)):
+                        raise ScopeEnforcementError(
+                            "scoped prefetch is unavailable",
+                            error_code=ERR_SCOPE_VALIDATION_FAILED,
+                            http_status=500,
+                        )
+                    try:
+                        prefetch_opts = dict(opts)
+                        if _trace_sink is not None and _accepts_kwarg(self.core.prefetch, "trace"):
+                            prefetch_opts["trace"] = _trace_sink
+                        hits = self.core.prefetch(
+                            query,
+                            limit=int(body.get("limit") or 5),
+                            read_context=read_ctx,
+                            **prefetch_opts,
+                        ) or []
+                        from .prefetch import format_scoped_recall
+                        fmt_opts = (
+                            {"trace": _trace_sink}
+                            if (_trace_sink is not None and _accepts_kwarg(format_scoped_recall, "trace"))
+                            else {}
+                        )
+                        block = format_scoped_recall(
+                            hits,
+                            config=getattr(self.core, "config", None),
+                            **fmt_opts,
+                        )
+                    except TypeError as exc:
+                        logger.warning("prefetch scoped invocation failed: %s", _safe_err(exc))
+                        raise ScopeEnforcementError(
+                            _safe_err(exc),
+                            error_code=ERR_SCOPE_VALIDATION_FAILED,
+                            http_status=500,
+                        ) from exc
+                else:
+                    ctx_opts = dict(opts)
+                    if _trace_sink is not None and _accepts_kwarg(self.core.prefetch_to_context_block, "trace"):
+                        ctx_opts["trace"] = _trace_sink
+                    block = self.core.prefetch_to_context_block(query, session_id, **ctx_opts)
+            except PrefetchDeadlineExceeded as _pde:
+                _record_delivery(
+                    delivered_chars=0,
+                    timed_out=True,
+                    timeout_context=str(getattr(_pde, "context", "") or ""),
+                )
+                raise
+
+            _record_delivery(delivered_chars=len(block or ""))
 
             if not include_diagnostics:
                 self._send_json(200, {"ok": True, "block": block})

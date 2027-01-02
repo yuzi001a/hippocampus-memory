@@ -2093,6 +2093,12 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                     "kind": h.kind,
                     "content_preview": (h.content_preview or "")[:200],
                 }
+                rerank_score = getattr(h, "rerank_score", None)
+                if rerank_score is not None:
+                    d["rerank_score"] = float(rerank_score)
+                pre_rerank_cosine = getattr(h, "pre_rerank_cosine", None)
+                if pre_rerank_cosine is not None:
+                    d["pre_rerank_cosine"] = float(pre_rerank_cosine)
                 t_intent = getattr(h, "temporal_intent", None)
                 if t_intent:
                     d["temporal_intent"] = str(t_intent)

@@ -86,7 +86,7 @@ class RecallHit:
     pre_rerank_cosine: float | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "source_id": self.source_id,
             "title": self.title,
             "content_preview": self.content_preview,
@@ -99,6 +99,11 @@ class RecallHit:
             "created_at": self.created_at,
             "content": self.content,
         }
+        if self.rerank_score is not None:
+            out["rerank_score"] = float(self.rerank_score)
+        if self.pre_rerank_cosine is not None:
+            out["pre_rerank_cosine"] = float(self.pre_rerank_cosine)
+        return out
 
 
 @dataclass

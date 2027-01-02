@@ -74,6 +74,19 @@ def _sanitize_m2_shadow(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def _sanitize_abstention(raw: Any) -> dict[str, Any] | None:
+    """Keep only PII-free booleans and non-negative counts from abstention_metadata."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "dropped_count": max(0, int(raw.get("dropped_count", 0) or 0)),
+        "surviving_count": max(0, int(raw.get("surviving_count", 0) or 0)),
+        "abstained": bool(raw.get("abstained", False)),
+        "rerank_ran": bool(raw.get("rerank_ran", False)),
+    }
+
+
 @dataclass
 class DeliveryReceipt:
     """Sanitized delivery receipt for a single host context assembly call."""
@@ -99,6 +112,7 @@ class DeliveryReceipt:
     degraded_reasons: list[str] = field(default_factory=list)
     elapsed_ms: float = 0.0
     m2_shadow: dict[str, Any] | None = None
+    abstention: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         budget = max(0, int(self.char_budget))
@@ -129,6 +143,8 @@ class DeliveryReceipt:
         }
         if self.m2_shadow is not None:
             out["m2_shadow"] = dict(self.m2_shadow)
+        if self.abstention is not None:
+            out["abstention"] = dict(self.abstention)
         return out
 
 
@@ -184,8 +200,10 @@ def build_receipt_from_trace(
             if isinstance(shadow_diffs, dict)
             else None
         )
+        abstention = _sanitize_abstention(getattr(trace, "abstention_metadata", None))
     else:
         m2_shadow = None
+        abstention = None
 
     sanitized_derived = _sanitize_derived_status(derived_context_status)
     degraded_reasons: list[str] = []
@@ -219,6 +237,7 @@ def build_receipt_from_trace(
         degraded_reasons=degraded_reasons,
         elapsed_ms=max(0.0, float(elapsed_ms or 0.0)),
         m2_shadow=m2_shadow,
+        abstention=abstention,
     )
 
 
@@ -263,6 +282,8 @@ class DeliveryBaselineTracker:
                 "timeout_count": 0,
                 "degraded_count": 0,
                 "derived_suspensions_count": 0,
+                "abstained_count": 0,
+                "abstention_dropped_total": 0,
                 "avg_delivered_chars": 0.0,
                 "max_delivered_chars": 0,
                 "avg_budget_utilization": 0.0,
@@ -286,6 +307,8 @@ class DeliveryBaselineTracker:
         util_sum = 0.0
         util_n = 0
         derived_susp = 0
+        abstained_count = 0
+        abstention_dropped_total = 0
         m2_n = 0
         m2_changed = 0
         m2_deduped = 0
@@ -304,6 +327,10 @@ class DeliveryBaselineTracker:
                 util_n += 1
             if any(v.get("suspended") for v in r.derived_context_status.values()):
                 derived_susp += 1
+            if isinstance(r.abstention, dict):
+                if r.abstention.get("abstained"):
+                    abstained_count += 1
+                abstention_dropped_total += max(0, int(r.abstention.get("dropped_count", 0) or 0))
             if isinstance(r.m2_shadow, dict):
                 m2_n += 1
                 if r.m2_shadow.get("changed"):
@@ -322,6 +349,8 @@ class DeliveryBaselineTracker:
             "timeout_count": sum(1 for r in items if r.timed_out),
             "degraded_count": sum(1 for r in items if r.degraded),
             "derived_suspensions_count": derived_susp,
+            "abstained_count": abstained_count,
+            "abstention_dropped_total": abstention_dropped_total,
             "avg_delivered_chars": round(sum(chars_list) / count, 2),
             "max_delivered_chars": max(chars_list),
             "avg_budget_utilization": round(util_sum / util_n, 4) if util_n else 0.0,
