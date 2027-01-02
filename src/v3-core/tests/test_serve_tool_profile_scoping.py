@@ -272,7 +272,7 @@ def test_get_checkpoints_with_limit_enforces_profile_scope_and_rejects_conflicts
     assert err_a["ok"] is False
     assert err_a["error_code"] == "SCOPE_OWNERSHIP_CONFLICT"
 
-    # Unscoped profile continues to work normally and sees all checkpoints.
+    # Unscoped profile continues to work normally and sees only unscoped checkpoints (excludes private scoped ones).
     unscoped_cfg = from_legacy_dict({
         "mode": "local",
         "basePath": str(tmp_path),
@@ -281,12 +281,7 @@ def test_get_checkpoints_with_limit_enforces_profile_scope_and_rejects_conflicts
     unscoped_core = V3Core(effective_config=unscoped_cfg)
     code_u, payload_u = _invoke_handler(unscoped_core, "GET", "/checkpoints?session_id=*&limit=20")
     assert code_u == 200
-    assert {c["checkpoint_id"] for c in payload_u["checkpoints"]} == {
-        "cp_alpha_1",
-        "cp_alpha_2",
-        "cp_beta_1",
-        "cp_unscoped",
-    }
+    assert {c["checkpoint_id"] for c in payload_u["checkpoints"]} == {"cp_unscoped"}
 
 
 def test_post_prefetch_profile_scoped_never_falls_back_to_unscoped_on_type_error(monkeypatch):

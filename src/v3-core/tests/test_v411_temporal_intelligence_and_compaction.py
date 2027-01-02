@@ -549,7 +549,9 @@ def test_session_checkpoint_list_delete_prune_local_and_tools(tmp_path):
         state_dir=tmp_path,
     )
 
-    all_cps = list_checkpoints("*", state_dir=tmp_path, limit=20)
+    unscoped_cps = list_checkpoints("*", state_dir=tmp_path, limit=20)
+    assert len(unscoped_cps) == 4
+    all_cps = list_checkpoints("*", state_dir=tmp_path, limit=20, unrestricted=True)
     assert len(all_cps) == 5
     proj_cps = list_checkpoints("*", state_dir=tmp_path, limit=20, project_id="proj_x", scope="project")
     assert [c.checkpoint_id for c in proj_cps] == ["cp_b_0"]
@@ -579,9 +581,12 @@ def test_session_checkpoint_list_delete_prune_local_and_tools(tmp_path):
     assert apply_prune["pruned_count"] == 2
     assert [c.checkpoint_id for c in list_checkpoints("sess_a", state_dir=tmp_path, limit=10)] == ["cp_a_3", "cp_a_2"]
 
-    del_res = delete_checkpoint("cp_b_0", state_dir=tmp_path)
+    # Unscoped delete cannot remove a project-scoped checkpoint; matching scope can.
+    unscoped_del = delete_checkpoint("cp_b_0", state_dir=tmp_path)
+    assert unscoped_del["success"] is True and unscoped_del["deleted"] is False
+    del_res = delete_checkpoint("cp_b_0", state_dir=tmp_path, project_id="proj_x")
     assert del_res["success"] is True and del_res["deleted"] is True
-    assert list_checkpoints("sess_b", state_dir=tmp_path, limit=10) == []
+    assert list_checkpoints("sess_b", state_dir=tmp_path, limit=10, project_id="proj_x") == []
 
     # Wire check through v3_get / v3_manage using a minimal core stub
     class _CoreStub:
