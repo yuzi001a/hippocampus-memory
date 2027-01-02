@@ -15,7 +15,11 @@ if _CORE_ROOT not in sys.path:
     sys.path.insert(0, _CORE_ROOT)
 
 from v3core import V3Core
-from v3core.claim_recall import DEFAULT_MIN_CLAIM_LEX_SCORE, select_relevant_claims
+from v3core.claim_recall import (
+    DEFAULT_MIN_CLAIM_LEX_SCORE,
+    TemporalIntent,
+    select_relevant_claims,
+)
 from v3core.config_model import (
     PrefetchConfig,
     from_legacy_dict,
@@ -167,6 +171,48 @@ def test_select_relevant_claims_rejects_zero_overlap_bonus_only_claims():
     # Relevant query selects matching claim and rejects non-overlapping claim.
     matched = select_relevant_claims("How does PostgreSQL connection pool handle leases?", claims)
     assert [c["claim_id"] for c in matched] == ["c_1"]
+
+    # Latest intent with zero lexical overlap still returns empty list under default floor.
+    assert select_relevant_claims("What is our current espresso roast?", claims) == []
+
+    # Partial below-floor overlap (0 < lex_score < 0.05) on normal/latest queries is rejected.
+    filler = " ".join(f"unmatchedtok{i}" for i in range(25))
+    assert (
+        select_relevant_claims(
+            f"leases {filler}", claims, min_lex_score=DEFAULT_MIN_CLAIM_LEX_SCORE
+        )
+        == []
+    )
+    assert (
+        select_relevant_claims(
+            f"current leases {filler}", claims, min_lex_score=DEFAULT_MIN_CLAIM_LEX_SCORE
+        )
+        == []
+    )
+
+    # Empty and whitespace-only queries stay rejected even if temporal_intent is passed.
+    assert (
+        select_relevant_claims(
+            "   ",
+            claims,
+            temporal_intent=TemporalIntent(
+                mode="time_range",
+                from_ts="2026-12-01T00:00:00+00:00",
+                to_ts="2026-12-31T23:59:59+00:00",
+            ),
+            min_lex_score=DEFAULT_MIN_CLAIM_LEX_SCORE,
+        )
+        == []
+    )
+    assert (
+        select_relevant_claims(
+            "",
+            claims,
+            temporal_intent=TemporalIntent(mode="historical"),
+            min_lex_score=DEFAULT_MIN_CLAIM_LEX_SCORE,
+        )
+        == []
+    )
 
 
 def _make_state(
