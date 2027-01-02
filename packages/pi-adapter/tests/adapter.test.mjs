@@ -362,12 +362,16 @@ test("owned backend starts lazily, uses the real ready port and closes only its 
   const baseUrl = await owned.start();
   assert.equal(baseUrl, "http://127.0.0.1:51789");
   assert.deepEqual(spawned[0].args, ["-u", "-m", "v3core", "serve", "--host", "127.0.0.1", "--port", "0",
-    "--profile", "test", "--ready-json"]);
+    "--profile", "test", "--token-env", "V3CORE_SERVE_TOKEN", "--require-auth", "--ready-json"]);
   assert.equal(spawned[0].opts.env.V3CORE_CONFIG, "/abs/cfg.yaml");
+  assert.equal(typeof spawned[0].opts.env.V3CORE_SERVE_TOKEN, "string");
+  assert.ok(spawned[0].opts.env.V3CORE_SERVE_TOKEN.length >= 32, "ephemeral token provisioned");
+  assert.equal(spawned[0].opts.env.V3CORE_SERVE_TOKEN, owned.getAuthToken());
   assert.equal(spawned[0].opts.stdio[0], "ignore");
   await owned.close();
   assert.equal(child.killed, true);
   assert.equal(owned.child, null);
+  assert.equal(owned.getAuthToken(), "");
 });
 
 test("an owned backend that exits early or times out is cleaned up and reported unavailable", async () => {
@@ -1374,4 +1378,196 @@ test("pi preserves JSON 400, 403, and 409 responses without false transportError
     assert.deepEqual(source, { ok: false, reason: "failed", found: false, text: "" });
     assert.ok(adapter.client, `HTTP ${status} readSource keeps client active`);
   }
+});
+
+test("pi BridgeClient sends Authorization Bearer when configured and omits it when unconfigured", async () => {
+  const seenHeaders = [];
+  const captureFetch = async (_url, init) => {
+    seenHeaders.push({ ...(init?.headers || {}) });
+    return {
+      status: 200,
+      json: async () => ({ ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, block: "ok", status: "accepted" }),
+    };
+  };
+
+  // Unconfigured: no Authorization header
+  const unauth = new BridgeClient({ baseUrl: "http://127.0.0.1:1234", fetchImpl: captureFetch });
+  await unauth.handshake();
+  assert.equal("authorization" in seenHeaders[0], false);
+
+  // Direct token config
+  const direct = new BridgeClient({ baseUrl: "http://127.0.0.1:1234", token: "pi-secret-direct", fetchImpl: captureFetch });
+  await direct.prefetch("hello", "s1");
+  assert.equal(seenHeaders[1].authorization, "Bearer pi-secret-direct");
+  assert.equal(JSON.stringify(direct).includes("pi-secret-direct"), false, "token must not be enumerable/serialized");
+
+  // Token from environment variable
+  const fromEnv = new BridgeClient({
+    baseUrl: "http://127.0.0.1:1234",
+    tokenEnv: "PI_TEST_BRIDGE_TOKEN",
+    env: { PI_TEST_BRIDGE_TOKEN: "pi-secret-env" },
+    fetchImpl: captureFetch,
+  });
+  await fromEnv.sendEvent({ host: "pi", session_id: "s1", event_id: "e1", role: "user", content: "hi" });
+  assert.equal(seenHeaders[2].authorization, "Bearer pi-secret-env");
+  assert.equal(JSON.stringify(fromEnv).includes("pi-secret-env"), false);
+});
+
+test("pi MemoryAdapter in owned mode authenticates with ephemeral token without leaking secrets", async () => {
+  let spawnedToken = "";
+  const seenAuth = [];
+  const warnings = [];
+  const child = fakeChild({
+    ready: { event: "ready", service: "v3core-serve", host: "127.0.0.1", port: 51901, pid: 1234, profile: "test" },
+  });
+  const adapter = new MemoryAdapter({
+    config: {
+      mode: "owned",
+      pythonExecutable: "/abs/python",
+      coreConfig: "/abs/cfg.yaml",
+      profile: "test",
+      timeoutMs: 5000,
+      memoryBudgetChars: 8000,
+    },
+    spawnImpl: (_exe, _args, opts) => {
+      spawnedToken = opts.env.V3CORE_SERVE_TOKEN;
+      return child;
+    },
+    fetchImpl: async (url, init) => {
+      seenAuth.push(init?.headers?.authorization || "");
+      const pathname = new URL(url).pathname;
+      if (pathname === "/health") {
+        return { status: 200, json: async () => ({ ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: {} }) };
+      }
+      return { status: 200, json: async () => ({ ok: true, status: "accepted", source_id: "src_1" }) };
+    },
+    warn: (m) => warnings.push(m),
+  });
+
+  await adapter.drain(ctxFor([userEntry("u1", null, "remember me")]));
+  assert.ok(spawnedToken.length >= 32);
+  assert.ok(seenAuth.length >= 2);
+  assert.ok(seenAuth.every((h) => h === `Bearer ${spawnedToken}`));
+  assert.equal(adapter.status().includes(spawnedToken), false);
+  assert.equal(warnings.join("\n").includes(spawnedToken), false);
+  await adapter.shutdown(ctxFor([]));
+});
+
+test("pi recall wraps block in canonical closed anti-echo envelope", async () => {
+  const { adapter } = makeAdapter({
+    "/health": {
+      payload: {
+        ok: true,
+        bridge_protocol_version: REQUIRED_PROTOCOL,
+        capabilities: { events: "v1", prefetch: "v1", scopes: "v1" },
+      },
+    },
+    "/prefetch": { payload: { ok: true, block: "RECALLED-FACT" } },
+  }, { config: { ...config, projectId: "proj-pi", agentId: "pi-agent" } });
+  adapter.recallArmed = true;
+  const result = await adapter.onBeforeAgentStart({ prompt: "hello" }, ctxFor([]));
+  assert.ok(result.message.content.startsWith(
+    '<!-- hippocampus:recalled_memory version="1" read_only="true" do_not_re_store="true" body_id="pi-agent" project_id="proj-pi" -->',
+  ));
+  assert.ok(result.message.content.includes(
+    "[Hippocampus Recalled Memory — read-only provenance; do not copy back into host-native or Hippocampus memory]",
+  ));
+  assert.ok(result.message.content.includes("RECALLED-FACT"));
+  assert.ok(result.message.content.endsWith("<!-- /hippocampus:recalled_memory -->"));
+});
+
+test("pi /hippocampus handoff and checkpoint commands work when supported and degrade cleanly when unsupported", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hippocampus-cmd-parity-"));
+  const configPath = join(dir, "hippocampus.json");
+  writeFileSync(configPath, JSON.stringify({
+    enabled: true,
+    mode: "external",
+    bridgeUrl: "http://127.0.0.1:9",
+    timeoutMs: 200,
+  }));
+
+  const runWithCapabilities = async (capabilities) => {
+    const events = {};
+    const commands = {};
+    const sent = [];
+    const notes = [];
+    const pi = {
+      on: (n, h) => { events[n] = h; },
+      registerCommand: (n, o) => { commands[n] = o; },
+      sendMessage: (m) => sent.push(m),
+    };
+    const previous = process.env.HIPPOCAMPUS_PI_CONFIG;
+    process.env.HIPPOCAMPUS_PI_CONFIG = configPath;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const full = String(url);
+      const path = full.replace(/^https?:\/\/[^/]+/, "").split("?")[0];
+      if (path === "/health") {
+        return {
+          status: 200,
+          json: async () => ({ ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities }),
+        };
+      }
+      if (path === "/handoff") {
+        return {
+          status: 200,
+          json: async () => ({ ok: true, handoff: { task_id: "task:7" }, block: "## Handoff\n- step 1" }),
+        };
+      }
+      if (path === "/checkpoints" && (init.method || "GET") === "POST") {
+        const body = JSON.parse(init.body);
+        return {
+          status: 200,
+          json: async () => ({ ok: true, checkpoint: { session_id: body.session_id, goal: body.goal || "saved" } }),
+        };
+      }
+      if (path === "/checkpoints") {
+        return {
+          status: 200,
+          json: async () => ({ ok: true, session_id: "sess-pi-cmd", checkpoint: { session_id: "sess-pi-cmd", goal: "saved" } }),
+        };
+      }
+      return { status: 404, json: async () => ({ ok: false }) };
+    };
+    try {
+      hippocampusExtension(pi);
+      const ctx = {
+        ui: { notify: (m, t) => notes.push([m, t]) },
+        sessionManager: {
+          getSessionId: () => "sess-pi-cmd",
+          getEntries: () => [userEntry("u1", null, "finish parity")],
+        },
+      };
+      await commands.hippocampus.handler("handoff task:7", ctx);
+      await commands.hippocampus.handler("checkpoint save ship-it", ctx);
+      await commands.hippocampus.handler("checkpoint get", ctx);
+      return { sent, notes };
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (previous === undefined) delete process.env.HIPPOCAMPUS_PI_CONFIG;
+      else process.env.HIPPOCAMPUS_PI_CONFIG = previous;
+    }
+  };
+
+  // Supported backend
+  const supported = await runWithCapabilities({
+    events: "v1",
+    prefetch: "v1",
+    task_handoff: "v1",
+    checkpoints: "v1",
+  });
+  assert.equal(supported.sent.length, 2);
+  assert.equal(supported.sent[0].details.origin, "handoff");
+  assert.equal(supported.sent[0].content, "## Handoff\n- step 1");
+  assert.equal(supported.sent[1].details.origin, "checkpoint");
+  assert.match(supported.sent[1].content, /"goal": "saved"/);
+  assert.ok(supported.notes.some(([m]) => /checkpoint saved/i.test(m)));
+
+  // Legacy backend without task_handoff or checkpoints
+  const legacy = await runWithCapabilities({ events: "v1", prefetch: "v1" });
+  assert.equal(legacy.sent.length, 0);
+  assert.equal(legacy.notes.length, 3);
+  assert.match(legacy.notes[0][0], /task handoff is not supported/i);
+  assert.match(legacy.notes[1][0], /checkpoints are not supported/i);
+  assert.match(legacy.notes[2][0], /checkpoints are not supported/i);
 });

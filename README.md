@@ -4,10 +4,12 @@
 
 ### Give an agent a past.
 
-**Long-term memory for AI agents — local-first, source-traceable, and built to survive new sessions.**
+**Local-first, source-traceable long-term memory for AI agents — powered by PostgreSQL + pgvector, built for multi-agent isolation and universal MCP access.**
 
-[![Status](https://img.shields.io/badge/status-public%20alpha-orange)](docs/STATUS.md)
+[![Release](https://img.shields.io/badge/release-v4.27.1-blue)](https://github.com/yuzi001a/hippocampus-memory/releases/tag/v4.27.1)
+[![Status](https://img.shields.io/badge/status-public%20beta-brightgreen)](docs/STATUS.md)
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20MIT-blue)](LICENSE)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20Streamable%20HTTP-purple)](docs/FUTURE-UNIVERSAL-MCP-GATEWAY.md)
 [![DSH](https://img.shields.io/badge/DeepSeek%20Harness-auto%20memory-success)](packages/dsh-adapter/README.md)
 [![pi](https://img.shields.io/badge/pi-auto%20memory-success)](packages/pi-adapter/README.md)
 
@@ -76,11 +78,22 @@ The memory engine is separate from the host integration. Thin adapters connect a
 
 | Agent host | Experience today |
 | --- | --- |
-| **DeepSeek Harness (DSH)** | **Automatic memory.** Captures user/assistant messages and recalls relevant memory into the current turn. |
-| **pi** | **Automatic memory.** Captures persisted messages and recalls once per user input. |
-| **Hermes Agent** | Existing provider/tool integration through `v3-hermes-plugin`. |
+| **MCP Clients** (Claude Code, Codex, Cursor, Antigravity) | **Scoped MCP Gateway.** `stdio` and zero-dependency Streamable HTTP (`2025-03-26` / `2025-06-18`) exposing 7 focused tools (`memory_recall`, `memory_remember`, `memory_correct`, `memory_checkpoint`, `memory_handoff`, `memory_timeline`, `memory_status`) with Bearer token-pinned identity and permission tiers (`read_only` / `scoped_write` / `full`). |
+| **DeepSeek Harness (DSH)** | **Automatic memory.** Captures user/assistant messages and recalls relevant memory into the current turn with handshake scope gating and transport backoff. |
+| **pi** | **Automatic memory.** Captures persisted messages and recalls once per user input with handshake scope gating and transport backoff. |
+| **Hermes Agent** | Provider/tool integration through `v3-hermes-plugin` with hardened lifecycle guards. |
 
 The current tested versions and exact evidence boundaries live in [STATUS.md](docs/STATUS.md).
+
+---
+
+## Core capabilities in v4.27.1
+
+- **Strict multi-project & multi-agent isolation (fail-closed)** — scoped readers never leak default unscoped history, cross-project records, or colliding `session_id` checkpoints/memories.
+- **Centralized anti-echo & zero-PII log redaction** — `v3core.anti_echo` strips unclosed envelopes fail-closed and rejects recaptured memories across write paths (`ECHO_RECAPTURE_REJECTED`); centralized redaction masks DSNs, bearer tokens, secrets, and OS home-directory paths across logs and error responses.
+- **Source-preserving Topic V2 & derived invalidation** — structured claim dossiers with `effective_at` timelines, post-commit cache invalidation, and M03 propagation that blocks superseded or invalidated topics from resurrecting.
+- **Cross-session Checkpoints & Task Handoff** — structured session continuity that separates verified task progress from stale open questions or background memory.
+- **One-command history import & crash-resilient redrive** — idempotent local imports plus a background disk outbox sweep that automatically retries failed QA writes after PostgreSQL outages without restarting the host.
 
 ---
 
@@ -107,29 +120,30 @@ The import is idempotent, keeps source provenance, requires no LLM or embedding 
 ## The idea in one picture
 
 ```text
-              your agent
-          DSH · pi · Hermes
-                 │
-        real conversation events
-                 │
-                 ▼
-          ┌───────────────┐
-          │  Hippocampus  │
-          │               │
-          │  remember     │
-          │  retrieve     │
-          │  trace source │
-          └───────┬───────┘
-                  │
-          ┌───────┴────────┐
-          │                │
-          ▼                ▼
-    durable sources   revisable memory
-    what happened     what it may mean
-          │                │
-          └───────┬────────┘
-                  ▼
-           future sessions
+                        your agents
+      MCP (Claude Code · Codex · Cursor · Antigravity)
+                    DSH · pi · Hermes
+                            │
+               real conversation / MCP calls
+                            │
+                            ▼
+                     ┌───────────────┐
+                     │  Hippocampus  │
+                     │               │
+                     │  remember     │
+                     │  retrieve     │
+                     │  trace source │
+                     └───────┬───────┘
+                             │
+                     ┌───────┴────────┐
+                     │                │
+                     ▼                ▼
+               durable sources   revisable memory
+               what happened     what it may mean
+                     │                │
+                     └───────┬────────┘
+                             ▼
+                      future sessions
 ```
 
 The important split is simple:
@@ -142,14 +156,19 @@ That distinction is the foundation of the project.
 
 ## Try it
 
-Hippocampus is currently a **public alpha**. The install path is explicit rather than polished into a one-line installer yet.
+Hippocampus is in **public beta (`v4.27.1`)** with cross-platform CI (Linux/PG16+pgvector, Node 22, Windows, macOS) and versioned release wheels attached to [GitHub Releases](https://github.com/yuzi001a/hippocampus-memory/releases/tag/v4.27.1).
 
 **1. Install the core**
 
 Follow [the installation guide](docs/INSTALL.md).
 
-**2. Pick your agent**
+**2. Connect your agent**
 
+- **Universal MCP Gateway** (Claude Code / Codex / Cursor / Antigravity):
+  ```bash
+  v3-core mcp --transport stdio                               # single local host
+  v3-core mcp --transport http --host 127.0.0.1 --port 39091  # shared Streamable HTTP server
+  ```
 - [DeepSeek Harness adapter](packages/dsh-adapter/README.md)
 - [pi adapter](packages/pi-adapter/README.md)
 - [Hermes plugin](src/v3-hermes-plugin/README.md)
@@ -201,7 +220,7 @@ Read the longer story in [Why Hippocampus](docs/WHY_HIPPOCAMPUS.md).
 
 ## Where the project is now
 
-**Done:** durable core · install/bootstrap · shared bridge · pi automatic memory · DSH automatic memory · source trace · reliability hardening · one-click history import · explicit correction · derived-memory correction propagation · late-assistant QA derivation recovery.
+**Done (`v4.27.1`):** durable PostgreSQL + pgvector core · universal Scoped MCP Gateway (`stdio` & Streamable HTTP) · pi & DSH automatic memory · Hermes plugin · multi-project/agent fail-closed isolation · centralized anti-echo & error/log redaction · Topic V2 & M03 derived invalidation · cross-session checkpoints & task handoff · one-command history import · crash-resilient outbox redrive · 6-stage PG16 E2E acceptance suite.
 
 The [proposed roadmap (中文)](docs/MEMORY-ROADMAP.zh-CN.md) starts with cross-session task evaluation and covers repeated evidence, automatic correction and isolation across hosts. The [research notes (中文)](docs/MEMORY-RESEARCH.zh-CN.md) explain the design choices and their limits.
 
@@ -233,9 +252,9 @@ Benchmark score is not treated as a substitute for real product behavior. Protoc
 
 ---
 
-## Public alpha
+## Public beta
 
-Hippocampus is under active development. Current first-party integration evidence is still Windows-heavy, package/distribution UX is being simplified, and not every internal experimental memory path is part of the supported surface.
+Hippocampus `v4.27.1` is under active development with full automated CI across Linux (PostgreSQL 16 + pgvector + Node 22), Windows, and macOS. Self-hosted setup is still developer-oriented, and not every internal experimental memory path is part of the supported surface.
 
 Claims on this page are intentionally narrower than “everything the repository can theoretically do.”
 

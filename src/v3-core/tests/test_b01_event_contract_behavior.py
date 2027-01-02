@@ -148,13 +148,15 @@ def test_events_missing_identity_is_400():
 def test_events_payload_preserves_identity_fields_for_core():
     """host/turn/parent 等字段要传进 sync_turn（G4：身份先保留）。"""
     core = _FakeCore(receipt={"ok": True, "events": {"e1": "accepted"}})
+    core.config = {"body": {"project_id": "p1", "agent_id": "a1"}}
     buffer: dict = {}
     server, port = _serve(core, buffer)
     try:
-        _post(port, "/events", {"host": "synthetic-pi", "session_id": "s",
+        status, _ = _post(port, "/events", {"host": "synthetic-pi", "session_id": "s",
                                 "event_id": "e1", "role": "user", "content": "hi",
                                 "turn_id": "7", "project_id": "p1", "agent_id": "a1",
                                 "parent_event_id": "e0", "branch_id": "b1"})
+        assert status == 200
         assert core.calls and core.calls[-1][2] == "synthetic-pi"
         msg = buffer["s"][0]
         assert msg["host"] == "synthetic-pi" and msg["turn_id"] == "7"

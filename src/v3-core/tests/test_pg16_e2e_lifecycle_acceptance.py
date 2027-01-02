@@ -63,10 +63,14 @@ from v3core.embedding import build_embed_cfg, call_embedding  # noqa: E402
 from v3core.importers.auto_import import import_auto  # noqa: E402
 from v3core.importers.qa_pairing import QAPair, emit_qa_pairs  # noqa: E402
 from v3core.ingest import LiveBuffer  # noqa: E402
+from v3core.mcp_gateway import MCPCallerIdentity, MCPGateway  # noqa: E402
 from v3core.pg_pool import PgPool  # noqa: E402
 from v3core.pg_store import PgEmbedStore  # noqa: E402
+from v3core.serve import _dispatch_tool  # noqa: E402
 from v3core.tools.api_get import handle_v3_get  # noqa: E402
+from v3core.tools.embedding_backfill import backfill_table  # noqa: E402
 from v3core.tools.search import handle_v3_search  # noqa: E402
+from v3core.topic_v2 import consolidate_pg_incremental  # noqa: E402
 
 _REAL_CONNECT = psycopg2.connect
 _PREFIX = "e2e6s_"
@@ -299,6 +303,7 @@ def _cleanup_tracked(conn, tracker: _LifecycleTracker) -> None:
                 (session_ids,),
             )
         cur.execute("DELETE FROM public.conversation_stream WHERE session_id LIKE %s", (like_prefix,))
+        cur.execute("DELETE FROM public.topic_v2_state WHERE state_key = %s", ("default",))
 
     conn.commit()
 
@@ -366,9 +371,28 @@ def _assert_zero_leaked_rows(conn, tracker: _LifecycleTracker) -> None:
         assert cur.fetchone()[0] == 0
 
 
+def _strip_rebuild_lineage(text: str) -> str:
+    """Remove trailing m03-rebuild-lineage HTML provenance comments from rebuilt topic bodies."""
+    return re.sub(r"<!--\s*m03-rebuild-lineage:.*?(?:-->|$)", "", text, flags=re.DOTALL)
+
+
 def _collect_text_blobs(items: Any) -> str:
     """Flatten read-surface response payloads into a single searchable text blob."""
-    return json.dumps(items, ensure_ascii=False)
+    raw = json.dumps(items, ensure_ascii=False)
+    return _strip_rebuild_lineage(raw)
+
+
+def _collect_source_ids(items: Any) -> set[str]:
+    """Extract all source_id / id fields from a list of hit dicts."""
+    ids: set[str] = set()
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                for key in ("source_id", "id", "topic_id", "memory_id"):
+                    val = item.get(key)
+                    if val:
+                        ids.add(str(val))
+    return ids
 
 
 def test_pg16_six_stage_memory_lifecycle_acceptance(tmp_path: Path, monkeypatch):
@@ -399,16 +423,13 @@ def test_pg16_six_stage_memory_lifecycle_acceptance(tmp_path: Path, monkeypatch)
     sess = f"{_PREFIX}hermes_conv_1"
     u_event_id = f"{_PREFIX}ev_u1"
     a_event_id = f"{_PREFIX}ev_a1"
-    t1_id = f"{_PREFIX}topic_initial"
     t_obs_id = f"{_PREFIX}topic_obsolete"
-    claim_id = f"{_PREFIX}claim_initial"
     mem_a_id = f"{_PREFIX}mem_initial"
     mem_obs_id = f"{_PREFIX}mem_obsolete"
 
     tracker = _LifecycleTracker(
         session_ids={sess},
-        topic_ids={t1_id, t_obs_id},
-        claim_ids={claim_id},
+        topic_ids={t_obs_id},
         memory_ids={mem_a_id, mem_obs_id},
     )
 
@@ -583,37 +604,50 @@ def test_pg16_six_stage_memory_lifecycle_acceptance(tmp_path: Path, monkeypatch)
                 qa_after_import = cur.fetchall()
                 assert qa_after_import == [(qa_id, f"qa_sync/hermes/{sess}/{u_event_id}")]
 
-            # ── STAGE 3: Correction (create explicit memory -> correct) ────
-            t1_title = f"{_PREFIX}{domain_anchor}_initial_topic"
-            t1_summary = f"Initial architecture summary: {initial_fact}"
-            t1_body = f"Detailed notes: {initial_fact} for {query_text}"
-            t1_vec = call_embedding(f"{t1_title} {t1_summary} {t1_body}", embed_cfg, cache=False)
+            # ── STAGE 3: Correction (Topic V2 consolidation + explicit memory correct) ─
+            # Stop core1's background topic worker so our deterministic Stage 3
+            # consolidate_pg_incremental call does not contend on the advisory lock.
+            if hasattr(core1, "_stop_topic_v2_worker"):
+                core1._stop_topic_v2_worker(timeout=2.0)
+
+            # Seed the Topic V2 watermark just before qa_id so consolidate_pg_incremental
+            # processes our newly persisted QA row through the production Topic V2 writer.
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO public.topic_v2_state (state_key, last_qa_id, topic_count, updated_at) "
+                    "VALUES ('default', %s, 0, NOW()) "
+                    "ON CONFLICT (state_key) DO UPDATE SET last_qa_id = EXCLUDED.last_qa_id, updated_at = NOW()",
+                    (qa_id - 1,),
+                )
+            conn.commit()
+
+            topic_state_dir = tmp_path / "topic_v2_state"
+            topic_state_dir.mkdir(parents=True, exist_ok=True)
+            consolidation_res = consolidate_pg_incremental(
+                store1,
+                embed_fn=lambda text: call_embedding(text, embed_cfg, cache=False),
+                llm_fn=None,
+                state_dir=topic_state_dir,
+                dry_run=False,
+                embed_model=str(embed_cfg.get("model") or ""),
+                backfill_history=False,
+            )
+            assert consolidation_res["processed_qas"] >= 1, consolidation_res
+            assert consolidation_res["upserted_topics"] >= 1, consolidation_res
 
             with conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO public.topics "
-                    "(topic_id, title, summary, body, keywords, status, embedding) "
-                    "VALUES (%s, %s, %s, %s, ARRAY[%s, 'storage'], 'active', %s::vector)",
-                    (t1_id, t1_title, t1_summary, t1_body, domain_anchor, _vec_literal(t1_vec)),
+                    "SELECT e.topic_id, e.claim_id "
+                    "FROM public.topic_claim_evidence e "
+                    "WHERE e.qa_id = %s "
+                    "ORDER BY e.topic_id, e.claim_id LIMIT 1",
+                    (qa_id,),
                 )
-                cur.execute(
-                    "INSERT INTO public.topic_entries (topic_id, source_qa_id, question, answer) "
-                    "VALUES (%s, %s, %s, %s)",
-                    (t1_id, qa_id, user_msg, asst_msg),
-                )
-                cur.execute(
-                    "INSERT INTO public.topic_claims "
-                    "(claim_id, topic_id, claim_text, kind, status, replaced_by_claim_id) "
-                    "VALUES (%s, %s, %s, 'fact', 'active', '')",
-                    (claim_id, t1_id, initial_fact),
-                )
-                cur.execute(
-                    "INSERT INTO public.topic_claim_evidence "
-                    "(topic_id, claim_id, qa_id, relation) "
-                    "VALUES (%s, %s, %s, 'supports')",
-                    (t1_id, claim_id, qa_id),
-                )
-            conn.commit()
+                ev_row = cur.fetchone()
+                assert ev_row is not None, "consolidate_pg_incremental must create topic_claim_evidence for qa_id"
+                t1_id, claim_id = str(ev_row[0]), str(ev_row[1])
+                tracker.topic_ids.add(t1_id)
+                tracker.claim_ids.add(claim_id)
 
             writer = ActiveMemoryWriter(pool=pool1, embed_cfg=embed_cfg)
             created_a = writer.create(
@@ -742,12 +776,23 @@ def test_pg16_six_stage_memory_lifecycle_acceptance(tmp_path: Path, monkeypatch)
             assert t2_id and t2_id != t1_id
             tracker.topic_ids.add(t2_id)
 
-            # Index the rebuilt topic with deterministic local embedding for pgvector/TopicRecall
-            t2_vec = call_embedding(f"{t2_title} {t2_summary} {t2_body}", embed_cfg, cache=False)
+            # Index the rebuilt topic via the canonical embedding backfill pipeline
+            backfill_stats = backfill_table(
+                conn,
+                "topics",
+                embed_cfg=embed_cfg,
+                apply=True,
+                limit=500,
+            )
+            assert backfill_stats.repaired >= 1, backfill_stats.as_dict()
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE public.topics SET embedding = %s::vector WHERE topic_id = %s",
-                    (_vec_literal(t2_vec), t2_id),
+                    "SELECT embedding IS NOT NULL FROM public.topics WHERE topic_id = %s",
+                    (t2_id,),
+                )
+                has_emb_row = cur.fetchone()
+                assert has_emb_row is not None and has_emb_row[0] is True, (
+                    f"backfill_table did not populate embedding for rebuilt topic {t2_id}"
                 )
                 cur.execute(
                     "SELECT state, replacement_derived_id FROM public.derived_memory_invalidations "
@@ -791,8 +836,10 @@ def test_pg16_six_stage_memory_lifecycle_acceptance(tmp_path: Path, monkeypatch)
                 assert qa_res.sources[0].session_source == "feishu"
                 assert claim_res.source_status == er.RESOLVE_OK, claim_res
 
-            # ── Read parity across prefetch, v3_search, v3_get(search) ────
+            # ── Read parity across all 5 read surfaces ────────────────────
+            # 1. core2.prefetch
             prefetch_hits = core2.prefetch(query_text, limit=5)
+            # 2. handle_v3_search
             search_res = json.loads(
                 handle_v3_search(
                     {"query": query_text, "limit": 5},
@@ -801,6 +848,7 @@ def test_pg16_six_stage_memory_lifecycle_acceptance(tmp_path: Path, monkeypatch)
                     core=core2,
                 )
             )
+            # 3. handle_v3_get(target='search')
             get_search_res = json.loads(
                 handle_v3_get(
                     {"target": "search", "query": query_text, "limit": 5},
@@ -809,21 +857,63 @@ def test_pg16_six_stage_memory_lifecycle_acceptance(tmp_path: Path, monkeypatch)
                     core=core2,
                 )
             )
+            # 4. MCP memory_recall via MCPGateway
+            mcp_identity = MCPCallerIdentity(
+                harness="mcp-e2e",
+                machine_id="pg16-ci",
+                permission_tier="full",
+                allow_unscoped=True,
+            )
+            mcp_gateway = MCPGateway(core2, mcp_identity)
+            mcp_recall_res = json.loads(
+                mcp_gateway.call_tool(
+                    "memory_recall",
+                    {"query": query_text, "limit": 5, "format": "envelope"},
+                )
+            )
+            # 5. v3_prefetch via serve._dispatch_tool
+            v3_prefetch_raw = _dispatch_tool(
+                core2,
+                "v3_prefetch",
+                {"query": query_text, "limit": 5, "format": "json"},
+            )
+            v3_prefetch_hits = json.loads(v3_prefetch_raw)
 
             assert search_res["success"] is True, search_res
             assert get_search_res["success"] is True, get_search_res
             assert search_res["results"], search_res
             assert get_search_res["results"] == search_res["results"]
+            assert mcp_recall_res["success"] is True, mcp_recall_res
+            assert mcp_recall_res["read_only"] is True
+            assert mcp_recall_res["do_not_re_store"] is True
+            assert mcp_recall_res["hit_count"] >= 1, mcp_recall_res
+            assert isinstance(v3_prefetch_hits, list) and v3_prefetch_hits, v3_prefetch_hits
 
             prefetch_blob = _collect_text_blobs(prefetch_hits)
             search_blob = _collect_text_blobs(search_res["results"])
             get_search_blob = _collect_text_blobs(get_search_res["results"])
+            mcp_recall_blob = _collect_text_blobs(
+                {
+                    "items": mcp_recall_res["items"],
+                    "envelope_text": mcp_recall_res["envelope_text"],
+                }
+            )
+            v3_prefetch_blob = _collect_text_blobs(v3_prefetch_hits)
 
-            for surface_name, blob in (
-                ("prefetch", prefetch_blob),
-                ("v3_search", search_blob),
-                ("v3_get(target='search')", get_search_blob),
+            for surface_name, raw_items, blob in (
+                ("prefetch", prefetch_hits, prefetch_blob),
+                ("v3_search", search_res["results"], search_blob),
+                ("v3_get(target='search')", get_search_res["results"], get_search_blob),
+                ("mcp:memory_recall", mcp_recall_res["items"], mcp_recall_blob),
+                ("serve:v3_prefetch", v3_prefetch_hits, v3_prefetch_blob),
             ):
+                returned_ids = _collect_source_ids(raw_items)
+                assert t1_id not in returned_ids and f"topic_{t1_id}" not in returned_ids, (
+                    f"{surface_name} returned invalidated topic {t1_id} in source_ids={returned_ids}"
+                )
+                assert t_obs_id not in returned_ids and f"topic_{t_obs_id}" not in returned_ids, (
+                    f"{surface_name} returned archived topic {t_obs_id} in source_ids={returned_ids}"
+                )
                 assert corrected_fact in blob, (
                     f"{surface_name} missing corrected fact; got: {blob[:500]}"
                 )
@@ -838,14 +928,20 @@ def test_pg16_six_stage_memory_lifecycle_acceptance(tmp_path: Path, monkeypatch)
         finally:
             importers.install_pool(prev_importer_pool)
             emb_mod._EMBED_CACHE.clear()
-            if core1 is not None and core1._qa_flush_timer is not None:
-                core1._qa_flush_timer.cancel()
+            if core1 is not None:
+                if hasattr(core1, "_stop_topic_v2_worker"):
+                    core1._stop_topic_v2_worker(timeout=1.0)
+                if core1._qa_flush_timer is not None:
+                    core1._qa_flush_timer.cancel()
             if buf1 is not None:
                 buf1.shutdown(timeout=0.5)
             if pool1 is not None:
                 pool1.shutdown()
-            if core2 is not None and core2._qa_flush_timer is not None:
-                core2._qa_flush_timer.cancel()
+            if core2 is not None:
+                if hasattr(core2, "_stop_topic_v2_worker"):
+                    core2._stop_topic_v2_worker(timeout=1.0)
+                if core2._qa_flush_timer is not None:
+                    core2._qa_flush_timer.cancel()
             if pool2 is not None:
                 pool2.shutdown()
             _cleanup_tracked(conn, tracker)

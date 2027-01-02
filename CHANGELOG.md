@@ -7,6 +7,35 @@
 
 ---
 
+## [4.27.1] - 2027-01-02
+
+- **热修复：已有数据库执行 `upgrade_v0_2.sql` 的建索引顺序缺陷**：
+  - 修复老库（`derived_memory_invalidations` 表已存在但尚无 `rebuilt_from_memory_id` 列）执行 `hippocampus upgrade --apply` 时因 `CREATE TABLE IF NOT EXISTS` 为空操作、导致部分索引先于 `ADD COLUMN IF NOT EXISTS` 执行而触发 `UndefinedColumn` 回滚的问题；
+  - 将 `ALTER TABLE public.derived_memory_invalidations ADD COLUMN IF NOT EXISTS rebuilt_from_memory_id TEXT;` 前置到 `derived_memory_invalidations.sql`（根副本与打包副本逐字节 LF 一致）的部分索引创建语句之前，并在 `test_m03_derived_invalidation_schema.py` 新增顺序回归测试。
+
+## [4.27.0] - 2027-01-02
+
+- **Public Beta 里程碑与版本统一**：统一 GitHub Release Tag（`v4.27.0`）与 `v3-core` / `v3-hermes-plugin` 包版本，告别长期停留在 `v0.2.8` 的旧标签。本版完整汇入 `#169`–`#220` 共 45 个可靠性、安全、性能与测试加固 PR。
+- **零静默丢记忆与故障自愈**：
+  - 修复历史导入 SQL 注释 `%` 转义导致 0 写入、多 profile 路由错库等 P0 问题；
+  - 修复 DSH/pi 正常用户消息被误判丢弃、以及迟到助手回复的 `fb:`/`ts:` 影子锚点丢失（改用 `find_reliable_user_event_id` 锚定规范 provider `event_id`）；
+  - 新增后台 flush worker 磁盘 outbox 定时重放（`_sweep_pending_qa_markers`，每 15 秒扫盘补发失败的 QA 标记，无需重启插件），并按 `job_id` 去重 LiveBuffer 兜底落盘与接入 `IngestConfig`；
+  - 统一实时与历史导入 QA 的规范来源身份，防止重复 QA 干扰纠错定位。
+- **多项目强隔离、统一防回声与权限加固**：
+  - 新增零依赖 `v3core.anti_echo` 统一防回声引擎：覆盖宿主召回横幅检测，未闭合标签 fail-closed 截断到文末，并在 `V3Core` / `serve.py` / `mcp_gateway` / `api_manage` / `store` / `write_tool` 全写入口拦截回声再写入（`ECHO_RECAPTURE_REJECTED`）；
+  - 补齐 `session` 级记录跨项目/跨 Agent 的对称归属校验（`session_scope_sql_predicate`）；
+  - 封堵 scoped 调用方访问 `topic_timeline` / `handbook` / `MOC`、共享 checkpoint 以及旧版 `delete_card` 兜底路径的越权口子，并修复 `v3_update(action="delete")` 强制显式 `yes=True` 确认；
+  - 强化 MCP 锁定 `session_id` 冲突拒绝、`serve.py` 本地 HTTP Bridge 的 Host/Origin 校验、`revision_guard` 实质引文与 fail-closed scope 门槛；
+  - 归档/纠错/主题纠错提交后联动清理召回缓存并请求派生重建，合并主题前（及事务内）拦截已失效源主题（`ERR_SOURCE_TOPIC_INVALIDATED`）；任务交接过滤已验证或过期的 checkpoint 字段。
+- **高并发稳定性、宿主稳健性与全局日志脱敏**：
+  - `recall_pool` 新增单飞快照刷新（`_SnapshotInFlight` + 单调 `write_seq`/`invalidation_epoch`）、单次租约压制读取、共享 `TopicRecall.match`、`deadline` 全链路传播；向量召回省掉多余事务并在超时时非阻塞关闭后台线程池、通过回调安全释放预留名额；`PgPool` 释放/销毁连接移出条件锁；
+  - `v3core.serve` 新增 64 并发上限（503）、10 秒 socket 超时（408）与两阶段优雅排空；`mcp_http` 新增 32 并发上限（503）与严格 chunked/Content-Length 超时读取（408/413/400），损坏本地 checkpoint 记录容错跳过；
+  - `v3hermes` 加固生命周期防死锁、延迟释放与冷启动预算扣除；`pi-adapter` 与 `dsh-adapter` 握手期前置拦截不支持 `capabilities.scopes` 的服务端，并将 5xx 与读体超时统一归类为传输错误以触发退避和重连；
+  - 新增集中式 `format_safe_exception`、`sanitize_traceback`、`mask_home_paths` 与 `RedactingLogFilter`，覆盖 20 个核心模块防止密钥、DSN 与 OS 用户名泄漏到日志或错误响应。
+- **跨平台 CI 与 PG16 端到端验收**：
+  - 新增 6 阶段真实 PG16+pgvector 全生命周期端到端测试（实时写入、历史导入、纠错、归档、重建、重启）；
+  - CI 工作流补充 `main` 分支 push 触发且不互相取消，Linux/PG16/Node、Windows、macOS 全平台打包与冒烟测试全绿。
+
 ## [4.26.1] - 2026-12-23
 
 - **Streamable HTTP MCP Gateway 传输与多宿主共享大脑（零新核心依赖）**：

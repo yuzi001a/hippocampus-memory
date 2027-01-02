@@ -125,6 +125,32 @@ def handle_v3_propagate(args: dict, **kw) -> str:
             derived_propagation=_di.DERIVED_PROPAGATION_PENDING,
         )
 
+    if (
+        not dry_run
+        and receipt.get("success") is True
+        and receipt.get("status") in (_di.PROPAGATION_APPLIED, _di.PROPAGATION_DEDUPLICATED)
+    ):
+        core = kw.get("core")
+        if core is not None:
+            notify = getattr(core, "_notify_topic_recall_invalidation", None)
+            if callable(notify):
+                try:
+                    notify()
+                except Exception as exc:  # noqa: BLE001 - fail-open post-commit hook
+                    logger.warning(
+                        "derived_propagation _notify_topic_recall_invalidation 失败 (非阻塞): %s",
+                        _safe_err(exc)[:120],
+                    )
+        try:
+            from ..revision_guard import invalidate_recall_caches
+
+            invalidate_recall_caches(target)
+        except Exception as exc:  # noqa: BLE001 - fail-open post-commit hook
+            logger.warning(
+                "derived_propagation invalidate_recall_caches 失败 (非阻塞): %s",
+                _safe_err(exc)[:120],
+            )
+
     # The receipt's own truthful verdict is the answer — its status, counts and
     # derived_propagation are copied through verbatim, never re-derived.
     payload = dict(receipt)

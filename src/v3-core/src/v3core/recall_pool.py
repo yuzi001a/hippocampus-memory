@@ -4219,6 +4219,8 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
                                     _drop_sid = _qa_hit_ids.get(int(_inv_qa_id))
                                     if _drop_sid and _drop_sid in hits:
                                         hits.pop(_drop_sid, None)
+                                        _qa_boost_sig.pop(_drop_sid, None)
+                                        _delivery_boost_sig.pop(_drop_sid, None)
                                         _probe(trace, 'drop', _drop_sid, 'M03_INVALIDATED', stage='suppression')
             except PrefetchDeadlineExceeded:
                 raise
@@ -4352,7 +4354,10 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
     try:
         if _qa_boost_sig:
             _boost_thr = max(3, int(_total_qa * 0.01))
-            _boost_sids = [sid for sid, (mf, lc) in _qa_boost_sig.items() if mf <= 3 or lc >= 2]
+            _boost_sids = [
+                sid for sid, (mf, lc) in _qa_boost_sig.items()
+                if sid in hits and (mf <= 3 or lc >= 2)
+            ]
             # P0-B4 deterministic-ordering: ``_qa_boost_sig`` is a dict keyed by
             # source_id, so ``_boost_sids[:2]`` used to inherit PYTHONHASHSEED
             # iteration order whenever two candidates tied on rrf_score and the
@@ -4372,19 +4377,22 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
                         except Exception:
                             pass
                         break
+    except Exception as _qa_boost_err:
+        logger.debug("exact QA boost failed: %s", _safe_err(_qa_boost_err)[:160])
 
-        # B6 (2026-10-17): the same admission guarantee, extended to assistant
-        # deliveries under the same evidence rule (rare term, or >=2 low-frequency
-        # terms).  Measured failure this fixes: a natural-language query whose
-        # delivery was the only row holding the answer reached fused position 12
-        # (score 0.007812) against a cut of 0.021952, because eight QA rows that
-        # matched only generic terms ('the'/'what'/'was') each collected two votes
-        # while the delivery collected one half-weight vote.  Capped at ONE
-        # delivery so the two QA guarantees above are never crowded out.
+    # B6 (2026-10-17): the same admission guarantee, extended to assistant
+    # deliveries under the same evidence rule (rare term, or >=2 low-frequency
+    # terms).  Measured failure this fixes: a natural-language query whose
+    # delivery was the only row holding the answer reached fused position 12
+    # (score 0.007812) against a cut of 0.021952, because eight QA rows that
+    # matched only generic terms ('the'/'what'/'was') each collected two votes
+    # while the delivery collected one half-weight vote.  Capped at ONE
+    # delivery so the two QA guarantees above are never crowded out.
+    try:
         if _delivery_boost_sig:
             _delivery_boost_sids = [
                 _sid for _sid, (_mf, _lc) in _delivery_boost_sig.items()
-                if _mf <= 3 or _lc >= 2
+                if _sid in hits and (_mf <= 3 or _lc >= 2)
             ]
             _delivery_boost_sids.sort(
                 key=lambda _s: (-hits[_s].rrf_score, _stable_sid_key(hits, _s))
@@ -4401,8 +4409,8 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
                         except Exception:
                             pass
                         break
-    except Exception:
-        pass
+    except Exception as _delivery_boost_err:
+        logger.debug("exact delivery boost failed: %s", _safe_err(_delivery_boost_err)[:160])
 
     # P0-B4-A: capture the pre-fusion union/admission order before the final
     # fused-score sort. This is not a cross-lane rank; the per-lane ranks above

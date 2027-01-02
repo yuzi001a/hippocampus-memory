@@ -222,12 +222,15 @@ class TestAlphaBootstrapSQL:
         assert "embedding_failures.sql" in doctor_section, (
             "doctor 的 packaged SQL 检查未包含 embedding_failures.sql"
         )
-        # The live required-table probe is a separate loop further down the file;
-        # anchor on it directly instead of assuming it shares the doctor block.
-        req_start = body.index('for table in ("explicit_memories"')
+        # The live required-table probe derives directly from schema_contract.load_contract().required_tables().
+        req_start = body.index("for table in _schema_contract.load_contract().required_tables()")
         req_end = body.index('information_schema.tables', req_start)
-        assert '"embedding_failures"' in body[req_start:req_end], (
-            "doctor 的 live required_tables 未包含 embedding_failures"
+        assert "required_tables()" in body[req_start:req_end], (
+            "doctor 的 live required_tables 必须来自 schema_contract.load_contract().required_tables()"
+        )
+        from v3core import schema_contract as _sc
+        assert "embedding_failures" in _sc.load_contract().required_tables(), (
+            "schema_contract.load_contract().required_tables() 未包含 embedding_failures"
         )
         # Sanity: the helper really resolves the artifact from the package and
         # its decoded text is the canonical DDL. Compare decoded text (the

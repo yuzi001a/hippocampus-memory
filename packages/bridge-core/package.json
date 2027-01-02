@@ -1,0 +1,20 @@
+{
+  "name": "@hippocampus-memory/bridge-core",
+  "version": "0.1.0",
+  "description": "Shared zero-dependency B01.1 HTTP bridge transport, event status classification, and canonical anti-echo envelope formatting for Hippocampus JS host adapters.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./src/client.js",
+    "./events": "./src/events.js",
+    "./anti-echo": "./src/anti-echo.js"
+  },
+  "files": [
+    "src"
+  ]
+}

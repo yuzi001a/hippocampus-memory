@@ -10,10 +10,12 @@
 // a DSH turn.
 import { randomUUID } from "node:crypto";
 
+import { wrapAntiEchoEnvelope } from "./bridge.js";
 import { RECALL_SOURCE_KIND, userQueryOf } from "./mapping.js";
 
 export const RECALL_NOTE = "[hippocampus memory — recalled context, not a new user fact]";
 const DEFAULT_MAX_LATCHED = 10000;
+const DEFAULT_WARN_THROTTLE_MS = 5000;
 
 function messageIdOf(session, turn) { return `${sessionIdOf(session)}\u0000${String(turn)}`; }
 function sessionIdOf(session) {
@@ -22,14 +24,23 @@ function sessionIdOf(session) {
 }
 
 export class RecallLatch {
-  constructor({ warn = () => {}, maxLatched = DEFAULT_MAX_LATCHED, onTransportError = null } = {}) {
+  constructor({
+    warn = () => {},
+    maxLatched = DEFAULT_MAX_LATCHED,
+    warnThrottleMs = DEFAULT_WARN_THROTTLE_MS,
+    now = Date.now,
+    onTransportError = null,
+  } = {}) {
     this.warn = warn;
     this.maxLatched = Number.isInteger(maxLatched) && maxLatched > 0 ? maxLatched : DEFAULT_MAX_LATCHED;
+    this.warnThrottleMs = Number.isInteger(warnThrottleMs) && warnThrottleMs >= 0
+      ? warnThrottleMs
+      : DEFAULT_WARN_THROTTLE_MS;
+    this.now = typeof now === "function" ? now : Date.now;
     this.onTransportError = typeof onTransportError === "function" ? onTransportError : null;
     this.latched = new Set();
-    // One warning per failure class for the life of the host session: a
-    // memory backend that is down must not print once per turn.
-    this.warned = new Set();
+    // Throttled warnings per failure class; cleared on recovery when a recall succeeds.
+    this.lastWarnAt = new Map();
     this.lastDiagnostics = null;
   }
 
@@ -42,10 +53,16 @@ export class RecallLatch {
     this.latched.add(key);
   }
 
-  #warnOnce(class_, message) {
-    if (this.warned.has(class_)) return;
-    this.warned.add(class_);
+  #warnThrottled(class_, message) {
+    const current = this.now();
+    const last = this.lastWarnAt.get(class_);
+    if (last !== undefined && current - last < this.warnThrottleMs) return;
+    this.lastWarnAt.set(class_, current);
     this.warn(message);
+  }
+
+  resetWarnings() {
+    this.lastWarnAt.clear();
   }
 
   // Returns the additive UserMessage, or undefined for "inject nothing".
@@ -78,18 +95,18 @@ export class RecallLatch {
       // unexpected throw is contained here. No error text is ever printed.
       this.lastDiagnostics = null;
       this.onTransportError?.();
-      this.#warnOnce("recall-failed", "hippocampus: recall unavailable; continuing without memory context");
+      this.#warnThrottled("recall-failed", "hippocampus: recall unavailable; continuing without memory context");
       return undefined;
     }
     this.lastDiagnostics = result?.diagnostics || null;
     if (!result?.ok) {
       if (result?.transportError) this.onTransportError?.();
-      this.#warnOnce("recall-failed", "hippocampus: recall unavailable; continuing without memory context");
+      this.#warnThrottled("recall-failed", "hippocampus: recall unavailable; continuing without memory context");
       return undefined;
     }
     const block = typeof result.block === "string" ? result.block : "";
     if (!block.trim()) {
-      this.#warnOnce("no-block", "hippocampus: no memory to recall for this turn");
+      this.#warnThrottled("no-block", "hippocampus: no memory to recall for this turn");
       return undefined;
     }
 
@@ -97,15 +114,24 @@ export class RecallLatch {
     if (block.length > budget) {
       // Refuse the whole injection: a substring would misrepresent what was
       // recalled, and a silently trimmed block is a lie about the memory.
-      this.#warnOnce("over-budget",
+      this.#warnThrottled("over-budget",
         `hippocampus: recalled block exceeds the injection budget (${block.length} > ${budget} chars); skipped`);
       return undefined;
     }
 
+    const wrapped = wrapAntiEchoEnvelope(block, {
+      bodyId: prefetchOptions?.agentId || "",
+      projectId: prefetchOptions?.projectId || "",
+    });
+    if (!wrapped) return undefined;
+
+    // Recall succeeded: clear latched warnings so a future outage warns promptly.
+    this.resetWarnings();
+
     return {
       id: randomUUID(),
       role: "user",
-      content: [{ type: "text", text: `${RECALL_NOTE}\n\n${block}` }],
+      content: [{ type: "text", text: wrapped }],
       source: {
         kind: RECALL_SOURCE_KIND,
         form: "recall",

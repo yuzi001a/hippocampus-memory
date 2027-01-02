@@ -214,7 +214,13 @@ class _PgCleanupRegistry:
     delivery_source_ids: set[str] = field(default_factory=set)
     checkpoint_ids: set[str] = field(default_factory=set)
     checkpoint_session_ids: set[str] = field(default_factory=set)
+    qa_ids: set[int] = field(default_factory=set)
     schemas: set[str] = field(default_factory=set)
+
+    def track_qa(self, *qa_ids: int | None) -> None:
+        for qid in qa_ids:
+            if qid is not None:
+                self.qa_ids.add(int(qid))
 
     def track_topic(self, *topic_ids: str | None) -> None:
         for tid in topic_ids:
@@ -269,6 +275,24 @@ def _table_exists(cur: Any, table_name: str) -> bool:
     return bool(row and row[0])
 
 
+def _reset_topic_v2_scoped(cur: Any) -> None:
+    """Scoped reset of Topic V2 prefix rows and the default state watermark."""
+    cur.execute(
+        "DELETE FROM public.topic_claim_evidence WHERE topic_id LIKE %s OR topic_id = %s",
+        (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
+    )
+    cur.execute(
+        "DELETE FROM public.topic_claims WHERE topic_id LIKE %s OR topic_id = %s",
+        (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
+    )
+    cur.execute("DELETE FROM public.topic_entries WHERE topic_id LIKE %s", (_TOPIC_PREFIX + "%",))
+    cur.execute(
+        "DELETE FROM public.topics WHERE topic_id LIKE %s OR topic_id = %s",
+        (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
+    )
+    cur.execute("DELETE FROM public.topic_v2_state WHERE state_key = %s", ("default",))
+
+
 def _cleanup_pg_rows(pool: PgPool, registry: _PgCleanupRegistry | None = None) -> None:
     tracked_topics = sorted(registry.topic_ids) if registry else []
     tracked_memories = sorted(registry.memory_ids) if registry else []
@@ -277,25 +301,31 @@ def _cleanup_pg_rows(pool: PgPool, registry: _PgCleanupRegistry | None = None) -
     tracked_delivery_sources = sorted(registry.delivery_source_ids) if registry else []
     tracked_checkpoint_ids = sorted(registry.checkpoint_ids) if registry else []
     tracked_checkpoint_sessions = sorted(registry.checkpoint_session_ids) if registry else []
+    tracked_qa_ids = sorted(registry.qa_ids) if registry else []
     tracked_schemas = sorted(registry.schemas) if registry else []
 
     with pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute(
-            "DELETE FROM public.topic_claim_evidence WHERE topic_id LIKE %s OR topic_id = %s",
-            (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
-        )
-        cur.execute(
-            "DELETE FROM public.topic_claims WHERE topic_id LIKE %s OR topic_id = %s",
-            (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
-        )
-        cur.execute("DELETE FROM public.topic_entries WHERE topic_id LIKE %s", (_TOPIC_PREFIX + "%",))
-        cur.execute(
-            "DELETE FROM public.topics WHERE topic_id LIKE %s OR topic_id = %s",
-            (_TOPIC_PREFIX + "%", _LEGACY_TOPIC_ID),
-        )
-        cur.execute("DELETE FROM public.topic_v2_state")
+        if tracked_qa_ids:
+            if _table_exists(cur, "qa_embedding_chunks"):
+                cur.execute(
+                    "DELETE FROM public.qa_embedding_chunks WHERE qa_id = ANY(%s)",
+                    (tracked_qa_ids,),
+                )
+            cur.execute(
+                "DELETE FROM public.topic_claim_evidence WHERE qa_id = ANY(%s)",
+                (tracked_qa_ids,),
+            )
+            cur.execute(
+                "DELETE FROM public.topic_entries WHERE source_qa_id = ANY(%s)",
+                (tracked_qa_ids,),
+            )
+            cur.execute(
+                "DELETE FROM public.qa_pairs WHERE id = ANY(%s)",
+                (tracked_qa_ids,),
+            )
+        _reset_topic_v2_scoped(cur)
         cur.execute("DELETE FROM public.observation_notes WHERE version LIKE %s", (_NOTE_PREFIX + "%",))
         cur.execute("DELETE FROM public.yin WHERE version LIKE %s", (_NOTE_PREFIX + "%",))
         cur.execute("DELETE FROM public.yin_paragraphs WHERE yin_version LIKE %s", (_NOTE_PREFIX + "%",))
@@ -2168,7 +2198,7 @@ def test_pg_pr71_fresh_install_first_conversation_and_late_answer_never_lost(
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute("DELETE FROM public.topic_v2_state")
+        cur.execute("DELETE FROM public.topic_v2_state WHERE state_key = %s", ("default",))
         lease.connection.commit()
 
     # 1. Fresh install: startup pins baseline BEFORE turn #1 arrives
@@ -2199,7 +2229,7 @@ def test_pg_pr71_fresh_install_first_conversation_and_late_answer_never_lost(
     # 2. Existing install with pre-existing qa1: new state_dir2 pins baseline at qa1 BEFORE qa2 arrives
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
-        cur.execute("DELETE FROM public.topic_v2_state")
+        cur.execute("DELETE FROM public.topic_v2_state WHERE state_key = %s", ("default",))
         lease.connection.commit()
     state_existing = tmp_path / "existing_state"
     boot_existing = ensure_topic_v2_baseline_watermark(pg_store, state_dir=state_existing)
@@ -2302,10 +2332,7 @@ def test_pg_pr71_r2_v3core_pg_recovery_and_late_merge_past_grace_window(
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.topic_v2_state")
+        _reset_topic_v2_scoped(cur)
         lease.connection.commit()
 
     # 1. V3Core transient PG outage during init -> recovers before turn #1
@@ -2498,10 +2525,7 @@ def test_pg_pr71_r3_races_baseline_before_flush_and_concurrent_late_merge(
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.topic_v2_state")
+        _reset_topic_v2_scoped(cur)
         lease.connection.commit()
 
     qa_hist = _insert_qa(
@@ -2855,10 +2879,7 @@ def test_pg_pr71_r4_local_state_migrated_to_pg_and_late_merge_persists(
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.topic_v2_state")
+        _reset_topic_v2_scoped(cur)
         lease.connection.commit()
 
     qa_old_empty = _insert_qa(
@@ -2983,7 +3004,7 @@ def test_pg_pr71_r4_local_state_migrated_to_pg_and_late_merge_persists(
         assert list(cur.fetchone()[0]) == []
 
         # Zero-row safety on real PG when default row is deleted while baseline_checked is stale True
-        cur.execute("DELETE FROM public.topic_v2_state")
+        cur.execute("DELETE FROM public.topic_v2_state WHERE state_key = %s", ("default",))
         lease.connection.commit()
 
     remember_zero = {"n": 0}
@@ -3018,10 +3039,7 @@ def test_pg_pr71_r5_local_reprocess_queue_migrated_to_pg(
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.topic_v2_state")
+        _reset_topic_v2_scoped(cur)
         lease.connection.commit()
 
     # Part A: migration via _ensure_topic_v2_baseline()
@@ -3138,10 +3156,7 @@ def test_pg_pr71_r5_local_reprocess_queue_migrated_to_pg(
     # Part B: direct consolidate_pg_incremental() without prior baseline call
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.topic_v2_state")
+        _reset_topic_v2_scoped(cur)
         lease.connection.commit()
 
     qa_pending2 = _insert_qa(
@@ -3241,10 +3256,7 @@ def test_pg_pr72_multihop_supersedes_kind_and_dead_letter_and_degraded_recall(
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.topic_v2_state")
+        _reset_topic_v2_scoped(cur)
         lease.connection.commit()
 
     data_dir = tmp_path / "pr72_pg"
@@ -3474,10 +3486,7 @@ def test_pg_dead_letter_inspect_retry_and_health_recovery(
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.topic_v2_state")
+        _reset_topic_v2_scoped(cur)
         lease.connection.commit()
 
     data_dir = tmp_path / "dl_ops_pg"
@@ -3580,10 +3589,7 @@ def test_pg16_topic_v2_stale_backlog_fallback_poll_and_cli_health(
     with pg_pool.lease() as lease:
         cur = lease.connection.cursor()
         cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.topic_v2_state")
+        _reset_topic_v2_scoped(cur)
         lease.connection.commit()
 
     data_dir = tmp_path / "soak_wake_pg16"
@@ -3765,21 +3771,8 @@ def test_pg16_phase2_m03_topic_v2_correct_and_delivery_vector(
     from v3core.tools.topic_correct import handle_v3_topic_correct
     from v3core.topic_v2 import ensure_topic_v2_baseline_watermark
 
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (_QA_PREFIX + "%",))
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.topic_entries")
-        cur.execute("DELETE FROM public.topic_v2_state")
-        cur.execute("DELETE FROM public.derived_memory_invalidations")
-        cur.execute("DELETE FROM public.memory_relations")
-        cur.execute("DELETE FROM public.explicit_memories")
-        cur.execute("DELETE FROM public.assistant_deliveries WHERE host = %s", ("p2_host",))
-        lease.connection.commit()
-
     pg_cleanup_registry.track_delivery(host="p2_host")
+    _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
     try:
         data_dir = tmp_path / "phase2_pg16"
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -3959,12 +3952,8 @@ def test_pg16_v441_delivery_backfill_and_health_visibility(
     from v3core.reliability.models import STATUS_OK, STATUS_WARN
     from v3core.tools.health import handle_v3_health
 
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("DELETE FROM public.assistant_deliveries")
-        lease.connection.commit()
-
     pg_cleanup_registry.track_delivery(host="p441_host")
+    _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
     try:
         dg = DeliveryGroup(
             trigger_event_id="ev_441_1",
@@ -4050,15 +4039,7 @@ def test_pg16_phase3a_m04_interval_and_topic_claims_effective_at(
     from v3core.tools.api_get import handle_v3_get
     from v3core.tools.topic_correct import handle_v3_topic_correct
 
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.derived_memory_invalidations")
-        cur.execute("DELETE FROM public.memory_relations")
-        cur.execute("DELETE FROM public.explicit_memories")
-        lease.connection.commit()
+    _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
     try:
         # 1) M04-2 interval query on real PG16
@@ -4183,13 +4164,9 @@ def test_pg16_phase3b_session_checkpoints_and_crl_hooks(
     from v3core.config_model import V3Config
     from v3core.injector import MemoryInjector
 
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("DELETE FROM public.session_checkpoints")
-        lease.connection.commit()
-
     pg_cleanup_registry.track_checkpoint(session_id="pg_sess_1")
     pg_cleanup_registry.track_checkpoint(session_id="pg_sess_2")
+    _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
     try:
         cfg = V3Config(mode="local", base_path=str(tmp_path), pg=None)
         core = V3Core(effective_config=cfg, pg_pool=pg_pool)
@@ -4253,15 +4230,9 @@ def test_pg16_phase4_shared_brain_and_configurable_dim(
     from v3core.session_checkpoint import SessionCheckpoint, load_latest_checkpoint, save_checkpoint
     from v3core.vector_dim import render_ddl_for_vector_dim
 
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("DELETE FROM public.session_checkpoints")
-        cur.execute("DELETE FROM public.memory_relations")
-        cur.execute("DELETE FROM public.explicit_memories")
-        lease.connection.commit()
-
     pg_cleanup_registry.track_checkpoint(checkpoint_id="cp_pg4_proj", session_id="hermes-win-1")
     pg_cleanup_registry.track_schema("phase4_dim768")
+    _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
     try:
         # 1) Advisory lock
         with pg_advisory_lock(pg_pool, "v3core:phase4:test") as acquired:
@@ -4427,7 +4398,11 @@ def test_pg_create_deduplicates_only_within_the_same_owner(pg_pool: PgPool):
 
 
 def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
-    pg_pool: PgPool, pg_store: PgEmbedStore, tmp_path: Path, monkeypatch,
+    pg_pool: PgPool,
+    pg_store: PgEmbedStore,
+    pg_cleanup_registry: _PgCleanupRegistry,
+    tmp_path: Path,
+    monkeypatch,
 ):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -4464,52 +4439,63 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
         with urlopen(req, timeout=5) as reply:
             return json.load(reply)
 
-    with pg_pool.lease() as lease:
-        with lease.connection.cursor() as cur:
-            for project, count, vector, created_at in (
-                ("project_a", 6, project_a_vector, ts - timedelta(days=1)),
-                ("project_b", 45, _vec_literal(target_vector), ts),
-            ):
-                cur.executemany(
-                    """
-                    INSERT INTO public.explicit_memories
-                        (memory_id, category, title, content, provenance, embedding, embed_model, created_at)
-                    VALUES (%s, 'note', %s, %s, %s::jsonb, %s::vector, 'test', %s)
-                    """,
-                    [(f"{prefix}{project}_{i}", f"{query} {project} {i}", f"source {project} {i} {passage}",
-                      json.dumps({"scope": "project", "project_id": project}), vector, created_at)
-                     for i in range(count)],
-                )
-            cur.execute(
-                """
-                INSERT INTO public.explicit_memories (memory_id, category, title, content, provenance)
-                VALUES (%s, 'note', %s, 'ambiguous old correction', %s::jsonb)
-                """,
-                (f"{prefix}legacy", query, json.dumps({"corrected_from": f"{prefix}project_b_0"})),
-            )
-            cur.execute(
-                "INSERT INTO public.topics (topic_id, title, body) VALUES (%s, %s, %s)",
-                (f"{prefix}mixed_topic", query, f"{query} mixed project_a and project_b topic"),
-            )
-        lease.connection.commit()
-    qa_ids = [
-        _insert_qa(pg_pool, source_id=f"{_QA_PREFIX}scoped_{project}", session_id=project,
-                   turn_id=1, question=query, answer=f"old QA attributed to {project}", ts=ts)
-        for project in ("project_a", "project_b")
+    seeded_memory_ids = [
+        *(f"{prefix}project_a_{i}" for i in range(6)),
+        *(f"{prefix}project_b_{i}" for i in range(45)),
+        f"{prefix}legacy",
     ]
-    with pg_pool.lease() as lease:
-        with lease.connection.cursor() as cur:
-            cur.execute(
-                "INSERT INTO public.topic_claims (topic_id, claim_id, claim_text) VALUES (%s, %s, %s)",
-                (f"{prefix}mixed_topic", f"{prefix}mixed_claim", "mixed project evidence"),
-            )
-            cur.executemany(
-                "INSERT INTO public.topic_claim_evidence (topic_id, claim_id, qa_id) VALUES (%s, %s, %s)",
-                [(f"{prefix}mixed_topic", f"{prefix}mixed_claim", qa_id) for qa_id in qa_ids],
-            )
-        lease.connection.commit()
+    mixed_topic_id = f"{prefix}mixed_topic"
+    pg_cleanup_registry.track_memory(*seeded_memory_ids)
+    pg_cleanup_registry.track_topic(mixed_topic_id)
+    _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
     try:
+        with pg_pool.lease() as lease:
+            with lease.connection.cursor() as cur:
+                for project, count, vector, created_at in (
+                    ("project_a", 6, project_a_vector, ts - timedelta(days=1)),
+                    ("project_b", 45, _vec_literal(target_vector), ts),
+                ):
+                    cur.executemany(
+                        """
+                        INSERT INTO public.explicit_memories
+                            (memory_id, category, title, content, provenance, embedding, embed_model, created_at)
+                        VALUES (%s, 'note', %s, %s, %s::jsonb, %s::vector, 'test', %s)
+                        """,
+                        [(f"{prefix}{project}_{i}", f"{query} {project} {i}", f"source {project} {i} {passage}",
+                          json.dumps({"scope": "project", "project_id": project}), vector, created_at)
+                         for i in range(count)],
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO public.explicit_memories (memory_id, category, title, content, provenance)
+                    VALUES (%s, 'note', %s, 'ambiguous old correction', %s::jsonb)
+                    """,
+                    (f"{prefix}legacy", query, json.dumps({"corrected_from": f"{prefix}project_b_0"})),
+                )
+                cur.execute(
+                    "INSERT INTO public.topics (topic_id, title, body) VALUES (%s, %s, %s)",
+                    (mixed_topic_id, query, f"{query} mixed project_a and project_b topic"),
+                )
+            lease.connection.commit()
+        qa_ids = [
+            _insert_qa(pg_pool, source_id=f"{_QA_PREFIX}scoped_{project}", session_id=project,
+                       turn_id=1, question=query, answer=f"old QA attributed to {project}", ts=ts)
+            for project in ("project_a", "project_b")
+        ]
+        pg_cleanup_registry.track_qa(*qa_ids)
+        with pg_pool.lease() as lease:
+            with lease.connection.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO public.topic_claims (topic_id, claim_id, claim_text) VALUES (%s, %s, %s)",
+                    (mixed_topic_id, f"{prefix}mixed_claim", "mixed project evidence"),
+                )
+                cur.executemany(
+                    "INSERT INTO public.topic_claim_evidence (topic_id, claim_id, qa_id) VALUES (%s, %s, %s)",
+                    [(mixed_topic_id, f"{prefix}mixed_claim", qa_id) for qa_id in qa_ids],
+                )
+            lease.connection.commit()
+
         with ThreadingHTTPServer(("127.0.0.1", 0), Reranker) as reranker:
             rerank_thread = Thread(target=reranker.serve_forever, daemon=True)
             rerank_thread.start()
@@ -4593,15 +4579,13 @@ def test_pg_scoped_prefetch_filters_before_ranking_and_outbound_http(
                 reranker.shutdown()
                 rerank_thread.join(timeout=5)
     finally:
-        with pg_pool.lease() as lease:
-            with lease.connection.cursor() as cur:
-                cur.execute("DELETE FROM public.explicit_memories WHERE left(memory_id, %s) = %s",
-                            (len(prefix), prefix))
-            lease.connection.commit()
+        _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
 
 def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
-    pg_pool: PgPool, tmp_path: Path
+    pg_pool: PgPool,
+    pg_cleanup_registry: _PgCleanupRegistry,
+    tmp_path: Path,
 ):
     """PG16 integration test for v4.8.0 + v4.9.0:
     1) DM01/DM04 stay ok via Topic V2 freshness when last_observer_ts is stale;
@@ -4635,52 +4619,51 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
     from v3core.tools.topic_correct import handle_v3_topic_correct
     from v3core.topic_v2 import inspect_topic_hygiene, query_topic_claims_timeline
 
-    # Seed QA row + bloated topic with active & superseded claims + NULL explicit_memory
-    with pg_pool.lease() as lease:
-        cur = lease.connection.cursor()
-        cur.execute("DELETE FROM public.topic_claim_evidence")
-        cur.execute("DELETE FROM public.topic_claims")
-        cur.execute("DELETE FROM public.topics")
-        cur.execute("DELETE FROM public.derived_memory_invalidations")
-        cur.execute("DELETE FROM public.memory_relations")
-        cur.execute("DELETE FROM public.explicit_memories")
-        cur.execute("DELETE FROM public.yin_paragraphs")
-        cur.execute(
-            "INSERT INTO public.qa_pairs (id, source_id, session_id, question, answer) "
-            "VALUES (9001, 'qa_v490_9001', 's_v490', '旧方案是什么', '旧方案是直接重连') "
-            "ON CONFLICT (id) DO NOTHING"
-        )
-        cur.execute(
-            "INSERT INTO public.topics (topic_id, title, summary, body, status, last_observer_ts, updated_at) "
-            "VALUES ('t_v490_bloat', 'PgPool 连接池', '连接池治理', '旧正文：直接重连', 'active', '2020-01-01T00:00:00+00:00', NOW()) "
-            "ON CONFLICT (topic_id) DO UPDATE SET last_observer_ts='2020-01-01T00:00:00+00:00', updated_at=NOW(), status='active'"
-        )
-        cur.execute(
-            "INSERT INTO public.topic_v2_state (state_key, last_qa_id, topic_count, updated_at) "
-            "VALUES ('default', 9001, 1, NOW()) "
-            "ON CONFLICT (state_key) DO UPDATE SET last_qa_id=9001, updated_at=NOW()"
-        )
-        cur.execute(
-            "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status, effective_at) "
-            "VALUES "
-            "('cl_v490_old', 't_v490_bloat', '直接重连单连接', 'decision', 'superseded', '2026-10-01T00:00:00+00:00'), "
-            "('cl_v490_new', 't_v490_bloat', '先排空队列再重建连接池', 'decision', 'active', '2026-12-01T00:00:00+00:00') "
-            "ON CONFLICT (claim_id) DO UPDATE SET claim_text=EXCLUDED.claim_text, status=EXCLUDED.status, effective_at=EXCLUDED.effective_at"
-        )
-        cur.execute(
-            "INSERT INTO public.topic_claim_evidence (claim_id, topic_id, qa_id, relation) "
-            "VALUES ('cl_v490_new', 't_v490_bloat', 9001, 'supports') "
-            "ON CONFLICT DO NOTHING"
-        )
-        cur.execute(
-            "INSERT INTO public.explicit_memories (memory_id, category, title, content, tags, status, provenance) "
-            "VALUES ('mem_null_v480', 'fact', '缺失向量探针', 'PgPool 必须先排空队列', ARRAY['pg'], 'active', '{\"source_qa_id\": 9001}'::jsonb) "
-            "ON CONFLICT (memory_id) DO NOTHING"
-        )
-        lease.connection.commit()
+    # Register all custom IDs in _PgCleanupRegistry before seeding inside try/finally
+    pg_cleanup_registry.track_topic("t_v490_bloat")
+    pg_cleanup_registry.track_memory("mem_null_v480")
+    pg_cleanup_registry.track_qa(9001, 9002)
+    _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
-    # 1) DM01/DM04 stay OK via Topic V2 freshness + MW05 detects NULL explicit_memory
     try:
+        # Seed QA row + bloated topic with active & superseded claims + NULL explicit_memory
+        with pg_pool.lease() as lease:
+            cur = lease.connection.cursor()
+            cur.execute(
+                "INSERT INTO public.qa_pairs (id, source_id, session_id, question, answer) "
+                "VALUES (9001, 'qa_v490_9001', 's_v490', '旧方案是什么', '旧方案是直接重连') "
+                "ON CONFLICT (id) DO NOTHING"
+            )
+            cur.execute(
+                "INSERT INTO public.topics (topic_id, title, summary, body, status, last_observer_ts, updated_at) "
+                "VALUES ('t_v490_bloat', 'PgPool 连接池', '连接池治理', '旧正文：直接重连', 'active', '2020-01-01T00:00:00+00:00', NOW()) "
+                "ON CONFLICT (topic_id) DO UPDATE SET last_observer_ts='2020-01-01T00:00:00+00:00', updated_at=NOW(), status='active'"
+            )
+            cur.execute(
+                "INSERT INTO public.topic_v2_state (state_key, last_qa_id, topic_count, updated_at) "
+                "VALUES ('default', 9001, 1, NOW()) "
+                "ON CONFLICT (state_key) DO UPDATE SET last_qa_id=9001, updated_at=NOW()"
+            )
+            cur.execute(
+                "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status, effective_at) "
+                "VALUES "
+                "('cl_v490_old', 't_v490_bloat', '直接重连单连接', 'decision', 'superseded', '2026-10-01T00:00:00+00:00'), "
+                "('cl_v490_new', 't_v490_bloat', '先排空队列再重建连接池', 'decision', 'active', '2026-12-01T00:00:00+00:00') "
+                "ON CONFLICT (claim_id) DO UPDATE SET claim_text=EXCLUDED.claim_text, status=EXCLUDED.status, effective_at=EXCLUDED.effective_at"
+            )
+            cur.execute(
+                "INSERT INTO public.topic_claim_evidence (claim_id, topic_id, qa_id, relation) "
+                "VALUES ('cl_v490_new', 't_v490_bloat', 9001, 'supports') "
+                "ON CONFLICT DO NOTHING"
+            )
+            cur.execute(
+                "INSERT INTO public.explicit_memories (memory_id, category, title, content, tags, status, provenance) "
+                "VALUES ('mem_null_v480', 'fact', '缺失向量探针', 'PgPool 必须先排空队列', ARRAY['pg'], 'active', '{\"source_qa_id\": 9001}'::jsonb) "
+                "ON CONFLICT (memory_id) DO NOTHING"
+            )
+            lease.connection.commit()
+
+        # 1) DM01/DM04 stay OK via Topic V2 freshness + MW05 detects NULL explicit_memory
         with pg_pool.lease() as lease:
             svc = HealthService(base_path=tmp_path)
             checks: list = []
@@ -4757,6 +4740,7 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
             provenance={"source_qa_id": "9001"},
         )
         assert m0.success is True
+        pg_cleanup_registry.track_memory(m0.memory_id)
         c1 = writer.correct(
             m0.memory_id,
             "修订策略 v2：先排空队列",
@@ -4765,6 +4749,8 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
             effective_at="2026-12-02T00:00:00+00:00",
         )
         assert c1["success"] is True
+        pg_cleanup_registry.track_memory(c1.get("new_memory_id"))
+        pg_cleanup_registry.track_correction((c1.get("relation") or {}).get("correction_id"))
         reader = ActiveMemoryReader(pool=pg_pool)
         iv = reader.read_version(
             m0.memory_id,
@@ -4920,22 +4906,7 @@ def test_pg16_v480_v490_recall_hygiene_claims_and_uncovered_e2e(
         finally:
             warm_pool.shutdown(timeout=5.0)
     finally:
-        with pg_pool.lease() as lease:
-            cur = lease.connection.cursor()
-            cur.execute("DELETE FROM public.topic_claim_evidence")
-            cur.execute("DELETE FROM public.topic_claims")
-            cur.execute("DELETE FROM public.topics")
-            cur.execute("DELETE FROM public.topic_v2_state")
-            cur.execute("DELETE FROM public.derived_memory_invalidations")
-            cur.execute("DELETE FROM public.memory_relations")
-            cur.execute("DELETE FROM public.explicit_memories")
-            # An unconsumed correction outlives the card it invalidates. Only
-            # remove this fixture's events, not other topics' pending work.
-            cur.execute("SELECT to_regclass('public.yin_topic_revisions')")
-            if cur.fetchone()[0]:
-                cur.execute("DELETE FROM public.yin_topic_revisions WHERE topic_id = 't_v490_bloat'")
-            cur.execute("DELETE FROM public.qa_pairs WHERE id IN (9001, 9002)")
-            lease.connection.commit()
+        _cleanup_pg_rows(pg_pool, registry=pg_cleanup_registry)
 
 
 def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
@@ -5265,10 +5236,7 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
         with pg_pool.lease() as lease:
             cur = lease.connection.cursor()
             cur.execute("DELETE FROM public.session_checkpoints WHERE session_id = 'sess_pg_v411'")
-            cur.execute("DELETE FROM public.topic_claim_evidence")
-            cur.execute("DELETE FROM public.topic_claims")
-            cur.execute("DELETE FROM public.topics")
-            cur.execute("DELETE FROM public.topic_v2_state")
+            _reset_topic_v2_scoped(cur)
             cur.execute("DELETE FROM public.qa_pairs WHERE source_id LIKE %s", (f"{_QA_PREFIX}v411_%",))
             lease.connection.commit()
 

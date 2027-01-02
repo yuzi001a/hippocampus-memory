@@ -513,3 +513,38 @@ def test_doctor_static_report_still_builds_with_the_new_include(capsys):
         assert "not present in the installed package" in w, w
     # nothing in the report claims the artifact file itself is missing
     assert sql.get(ARTIFACT, {}).get("present") in (None, True), sql.get(ARTIFACT)
+
+
+def test_upgrade_expansion_adds_rebuilt_from_memory_id_before_index():
+    """Existing pre-v4.27.0 databases already have derived_memory_invalidations
+    without rebuilt_from_memory_id, so CREATE TABLE IF NOT EXISTS is a no-op.
+    ALTER TABLE ... ADD COLUMN IF NOT EXISTS must run BEFORE CREATE INDEX."""
+    alter_pat = re.compile(
+        r"ALTER\s+TABLE\s+public\.derived_memory_invalidations\s+"
+        r"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+rebuilt_from_memory_id\s+TEXT",
+        re.IGNORECASE,
+    )
+    index_pat = re.compile(
+        r"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+"
+        r"derived_memory_invalidations_rebuilt_from_memory_id_idx",
+        re.IGNORECASE,
+    )
+
+    for variant, text in _variants(ARTIFACT).items():
+        body = _body(text)
+        m_alter = alter_pat.search(body)
+        m_index = index_pat.search(body)
+        assert m_alter is not None, f"{variant} {ARTIFACT} 缺 ADD COLUMN rebuilt_from_memory_id"
+        assert m_index is not None, f"{variant} {ARTIFACT} 缺 rebuilt_from_memory_id 部分索引"
+        assert m_alter.start() < m_index.start(), (
+            f"{variant} {ARTIFACT}: ADD COLUMN rebuilt_from_memory_id 必须在建索引之前执行"
+        )
+
+    expanded_body = _body(dc._expand_alpha_include(dc._package_sql("upgrade_v0_2.sql")))
+    m_alter = alter_pat.search(expanded_body)
+    m_index = index_pat.search(expanded_body)
+    assert m_alter is not None, "展开后的 upgrade_v0_2.sql 缺 ADD COLUMN rebuilt_from_memory_id"
+    assert m_index is not None, "展开后的 upgrade_v0_2.sql 缺 rebuilt_from_memory_id 部分索引"
+    assert m_alter.start() < m_index.start(), (
+        "展开后的 upgrade_v0_2.sql: ADD COLUMN rebuilt_from_memory_id 必须在建索引之前执行"
+    )

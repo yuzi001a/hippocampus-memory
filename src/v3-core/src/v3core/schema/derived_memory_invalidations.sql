@@ -203,6 +203,12 @@ CREATE INDEX IF NOT EXISTS derived_memory_invalidations_created_at_idx
 CREATE INDEX IF NOT EXISTS derived_memory_invalidations_canonical_qa_id_idx
     ON public.derived_memory_invalidations (canonical_qa_id);
 
+-- Existing-install upgrade guard: CREATE TABLE IF NOT EXISTS above is a no-op
+-- when public.derived_memory_invalidations already exists from pre-v4.27.0,
+-- so ensure rebuilt_from_memory_id exists before creating its partial index.
+ALTER TABLE public.derived_memory_invalidations
+    ADD COLUMN IF NOT EXISTS rebuilt_from_memory_id TEXT;
+
 -- Delayed rebuild lineage lookup: archiving or correcting a later version C
 -- discovers topics rebuilt from C even when replacement_memory_id stays B.
 CREATE INDEX IF NOT EXISTS derived_memory_invalidations_rebuilt_from_memory_id_idx
