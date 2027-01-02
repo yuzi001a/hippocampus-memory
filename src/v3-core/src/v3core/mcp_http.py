@@ -100,27 +100,9 @@ _get_header_values = get_header_values
 
 
 def _check_header_identity_conflicts(headers: Any, identity: MCPCallerIdentity) -> str:
-    if headers is None:
-        return ""
-    for raw_proj in _get_header_values(headers, "X-Hippocampus-Project"):
-        hdr_proj = raw_proj.strip()
-        if hdr_proj and hdr_proj != identity.project_id:
-            return f"X-Hippocampus-Project={hdr_proj!r} conflicts with token project_id"
-    for raw_harness in _get_header_values(headers, "X-Hippocampus-Harness"):
-        hdr_harness = raw_harness.strip().lower()
-        if hdr_harness and hdr_harness != identity.harness:
-            return f"X-Hippocampus-Harness={hdr_harness!r} conflicts with token harness"
-    for raw_agent in _get_header_values(headers, "X-Hippocampus-Agent"):
-        hdr_agent = raw_agent.strip()
-        if hdr_agent and hdr_agent != identity.effective_agent_id:
-            return f"X-Hippocampus-Agent={hdr_agent!r} conflicts with token agent_id"
-    pinned_session = str(identity.session_id or "").strip()
-    if pinned_session:
-        for raw_session in _get_header_values(headers, "X-Hippocampus-Session"):
-            hdr_session = raw_session.strip()
-            if hdr_session and hdr_session != pinned_session:
-                return f"X-Hippocampus-Session={hdr_session!r} conflicts with token session_id"
-    return ""
+    from .http_authz import check_header_identity_conflicts
+
+    return check_header_identity_conflicts(headers, identity, check_mcp_session_id=False)
 
 
 # ── Token-to-Identity Registry ──────────────────────────────────────────────

@@ -738,9 +738,9 @@ def format_scoped_recall(
     return "\n".join(lines)
 
 
-def host_prefetch(core, args: dict, *, session_id: str = "") -> str:
+def host_prefetch(core, args: dict, *, session_id: str = "", effective_config=None) -> str:
     """Shared v3_prefetch tool contract for Hermes and the HTTP bridge."""
-    config = getattr(core, "config", None)
+    config = effective_config if effective_config is not None else getattr(core, "config", None)
     reader = recall_read_context(config, session_id=session_id)
     scope_args = {} if reader is None else {"read_context": reader}
     results = core.prefetch(args.get("query", ""), args.get("limit", 5), **scope_args)
