@@ -278,13 +278,15 @@ def select_effective_evidence(
     abstention_enabled: bool = True,
     min_rerank_score: float = 0.15,
     min_score: float | None = None,
+    require_rerank_score: bool = False,
 ) -> SelectionOutcome:
     """Select effective evidence while deduplicating only provenance-verified duplicates.
 
     - ``invalidated`` and ``withdrawn`` items are always suppressed.
     - ``superseded`` items are suppressed when an active item is available.
     - When ``abstention_enabled`` is True, candidates with
-      ``rerank_score < min_rerank_score`` (or ``score < min_score`` when
+      ``rerank_score < min_rerank_score`` (or ``rerank_score is None`` when
+      ``require_rerank_score`` is True, or ``score < min_score`` when
       ``rerank_score`` is ``None`` and ``min_score`` is provided) are dropped
       with reason ``"below_threshold"``.
     - Source dedupe activates ONLY when ``source_status == "ok"`` and ``source_family``
@@ -319,10 +321,15 @@ def select_effective_evidence(
                 dropped.append((cand, "below_threshold"))
                 below_threshold_count += 1
                 continue
-            if cand.rerank_score is None and min_score is not None and float(cand.score) < float(min_score):
-                dropped.append((cand, "below_threshold"))
-                below_threshold_count += 1
-                continue
+            if cand.rerank_score is None:
+                if require_rerank_score:
+                    dropped.append((cand, "below_threshold"))
+                    below_threshold_count += 1
+                    continue
+                if min_score is not None and float(cand.score) < float(min_score):
+                    dropped.append((cand, "below_threshold"))
+                    below_threshold_count += 1
+                    continue
         surviving.append(cand)
 
     deduped_count = 0

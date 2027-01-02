@@ -282,6 +282,9 @@ def test_explicit_passage_can_use_the_last_rerank_slot(monkeypatch, case):
         rerank_top_n=top_n,
         rerank_cfg={"endpoint": "https://rerank.invalid"},
         limit=topic_count + 2,
+        # Disable abstention so displaced un-reranked tail hits stay in `hits`
+        # for verifying last-slot swap placement across the full fused list.
+        config={"prefetch": {"abstention_enabled": False}},
         telemetry_source="",
         trace=SimpleNamespace(fusion_position=_record_fusion, rerank_evidence=_record_rerank),
     )

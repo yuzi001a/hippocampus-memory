@@ -414,3 +414,269 @@ def test_downstream_layers_omit_recall_block_on_abstention_while_preserving_iden
     assert "[态势概览] ActiveSituation" in ctx_block
     assert "以下为与当前话题相关的过往对话" not in ctx_block
     assert _DEFAULT_RECALL_PREAMBLE not in ctx_block
+
+
+@pytest.mark.parametrize("m2_source_dedupe", [False, True])
+def test_post_rerank_abstention_drops_unreranked_tail_with_realistic_rrf(
+    monkeypatch, m2_source_dedupe
+):
+    """Un-reranked tail hits (rerank_score=None) with realistic RRF >= 0.005 must drop when rerank ran."""
+    monkeypatch.setattr("v3core.rerank.rerank", lambda q, docs, cfg, **kw: [0.02 for _ in docs])
+
+    ranked = [
+        RecallHit(source_id="qa_1", title="T1", content_preview="C1", content="C1", cosine=0.70, rrf_score=0.016393, kind="qa"),
+        RecallHit(source_id="qa_2", title="T2", content_preview="C2", content="C2", cosine=0.68, rrf_score=0.016129, kind="qa"),
+        RecallHit(source_id="qa_3", title="T3", content_preview="C3", content="C3", cosine=0.65, rrf_score=0.015873, kind="qa"),
+        # Un-reranked tail hits beyond rerank_top_n=3 with realistic RRF >= 0.005
+        RecallHit(source_id="qa_4", title="T4", content_preview="C4", content="C4", cosine=0.62, rrf_score=0.015625, kind="qa"),
+        RecallHit(source_id="qa_5", title="T5", content_preview="C5", content="C5", cosine=0.60, rrf_score=0.015385, kind="qa"),
+    ]
+    trace, sink = _make_trace("unrelated query", limit=5)
+    meta = {}
+    state = _make_state(
+        query="unrelated query",
+        ranked=ranked,
+        rerank_top_n=3,
+        rerank_cfg={"endpoint": "http://mock"},
+        limit=5,
+        config={
+            "prefetch": {
+                "abstention_enabled": True,
+                "min_rerank_score": 0.15,
+                "min_rrf_score": 0.005,
+                "min_vector_cosine": 0.30,
+                "m2_source_dedupe": m2_source_dedupe,
+            }
+        },
+        trace=sink,
+        meta=meta,
+    )
+    final, _ = _rerank_select_and_enrich(state)
+    assert final == []
+    assert meta["abstention"] == {
+        "enabled": True,
+        "dropped_count": 5,
+        "surviving_count": 0,
+        "abstained": True,
+        "rerank_ran": True,
+    }
+    drop_pairs = [(de.candidate_id, de.code, de.stage) for de in trace.drop_events]
+    for sid in ("qa_1", "qa_2", "qa_3", "qa_4", "qa_5"):
+        assert (sid, DropReasonCode.BELOW_THRESHOLD, "selection") in drop_pairs
+    assert trace.abstention_metadata["abstained"] is True
+    assert trace.abstention_metadata["dropped_count"] == 5
+
+
+def test_post_rerank_tail_cannot_evict_reranked_hit_in_same_source_dedupe(monkeypatch):
+    """When m2_source_dedupe is enabled, an un-reranked tail hit must not evict a reranked hit from the same source family."""
+    # Reranker scores top-2: note:42 gets 0.85 (passes >= 0.15), qa_other gets 0.02 (drops).
+    # Un-reranked tail hit qa_42 shares source_family="qa:42" with note:42 and is authoritative (kind="qa"),
+    # so without pre-dedupe tail rejection it would evict note:42 as same_source_duplicate.
+    monkeypatch.setattr("v3core.rerank.rerank", lambda q, docs, cfg, **kw: [0.85, 0.02])
+
+    ranked = [
+        RecallHit(
+            source_id="note:42",
+            title="Obs 42",
+            content_preview="Relevant observation",
+            content="Relevant observation",
+            cosine=0.72,
+            rrf_score=0.016393,
+            kind="note",
+            source_qa_range="[42,43)",
+        ),
+        RecallHit(
+            source_id="qa_99",
+            title="Other QA",
+            content_preview="Unrelated QA",
+            content="Unrelated QA",
+            cosine=0.68,
+            rrf_score=0.016129,
+            kind="qa",
+        ),
+        RecallHit(
+            source_id="qa_42",
+            title="QA 42",
+            content_preview="Same family authoritative tail QA",
+            content="Same family authoritative tail QA",
+            cosine=0.65,
+            rrf_score=0.015873,
+            kind="qa",
+        ),
+    ]
+    trace, sink = _make_trace("relevant query", limit=5)
+    meta = {}
+    state = _make_state(
+        query="relevant query",
+        ranked=ranked,
+        rerank_top_n=2,
+        rerank_cfg={"endpoint": "http://mock"},
+        limit=5,
+        config={
+            "prefetch": {
+                "abstention_enabled": True,
+                "min_rerank_score": 0.15,
+                "m2_source_dedupe": True,
+            }
+        },
+        trace=sink,
+        meta=meta,
+    )
+    final, _ = _rerank_select_and_enrich(state)
+    assert [h.source_id for h in final] == ["note:42"]
+    assert meta["abstention"] == {
+        "enabled": True,
+        "dropped_count": 2,
+        "surviving_count": 1,
+        "abstained": False,
+        "rerank_ran": True,
+    }
+    drop_pairs = [(de.candidate_id, de.code, de.stage) for de in trace.drop_events]
+    assert ("qa_99", DropReasonCode.BELOW_THRESHOLD, "selection") in drop_pairs
+    assert ("qa_42", DropReasonCode.BELOW_THRESHOLD, "selection") in drop_pairs
+    assert not any(de.code == DropReasonCode.DUPLICATE for de in trace.drop_events)
+
+
+def test_select_effective_evidence_require_rerank_score_and_abstention_disabled():
+    reranked_note = EvidenceCandidate(
+        source_id="note:42",
+        kind="note",
+        content="reranked note",
+        score=0.80,
+        rerank_score=0.80,
+        source_family="qa:42",
+        source_status="ok",
+        part_key="",
+        validity_status="active",
+        is_authoritative=False,
+    )
+    tail_qa = EvidenceCandidate(
+        source_id="qa_42",
+        kind="qa",
+        content="unreranked tail qa",
+        score=0.0156,
+        rerank_score=None,
+        source_family="qa:42",
+        source_status="ok",
+        part_key="",
+        validity_status="active",
+        is_authoritative=True,
+    )
+    stale_tail = EvidenceCandidate(
+        source_id="qa_stale",
+        kind="qa",
+        content="superseded tail",
+        score=0.015,
+        rerank_score=None,
+        source_family="qa:99",
+        source_status="ok",
+        part_key="",
+        validity_status="superseded",
+        is_authoritative=True,
+    )
+
+    # require_rerank_score=True drops tail_qa before dedupe; stale_tail still drops as superseded first.
+    out_req = select_effective_evidence(
+        [reranked_note, tail_qa, stale_tail],
+        limit=5,
+        dedupe_sources=True,
+        suppress_stale=True,
+        abstention_enabled=True,
+        min_rerank_score=0.15,
+        require_rerank_score=True,
+    )
+    assert [c.source_id for c in out_req.selected] == ["note:42"]
+    assert out_req.below_threshold_count == 1
+    assert [(c.source_id, r) for c, r in out_req.dropped] == [
+        ("qa_42", "below_threshold"),
+        ("qa_stale", "superseded"),
+    ]
+
+    # abstention_enabled=False leaves unscored tail candidates untouched even if require_rerank_score=True.
+    out_off = select_effective_evidence(
+        [tail_qa],
+        limit=5,
+        dedupe_sources=True,
+        suppress_stale=True,
+        abstention_enabled=False,
+        min_rerank_score=0.15,
+        require_rerank_score=True,
+    )
+    assert [c.source_id for c in out_off.selected] == ["qa_42"]
+    assert out_off.below_threshold_count == 0
+
+
+def test_post_rerank_tail_preserved_when_abstention_disabled(monkeypatch):
+    """When abstention_enabled is False, un-reranked tail candidates remain untouched."""
+    monkeypatch.setattr("v3core.rerank.rerank", lambda q, docs, cfg, **kw: [0.02, 0.01])
+
+    ranked = [
+        RecallHit(source_id="qa_1", title="T1", content_preview="C1", content="C1", cosine=0.70, rrf_score=0.016, kind="qa"),
+        RecallHit(source_id="qa_2", title="T2", content_preview="C2", content="C2", cosine=0.68, rrf_score=0.015, kind="qa"),
+        RecallHit(source_id="qa_3", title="T3", content_preview="C3", content="C3", cosine=0.65, rrf_score=0.014, kind="qa"),
+    ]
+    meta = {}
+    state = _make_state(
+        query="unrelated query",
+        ranked=ranked,
+        rerank_top_n=2,
+        rerank_cfg={"endpoint": "http://mock"},
+        limit=5,
+        config={"prefetch": {"abstention_enabled": False, "m2_source_dedupe": True}},
+        meta=meta,
+    )
+    final, _ = _rerank_select_and_enrich(state)
+    assert [h.source_id for h in final] == ["qa_1", "qa_2", "qa_3"]
+    assert meta["abstention"]["abstained"] is False
+    assert meta["abstention"]["dropped_count"] == 0
+
+
+def test_m2_last_slot_rerank_keeps_scored_passage_and_drops_displaced_hit(monkeypatch):
+    """When m2_last_slot_rerank swaps an explicit passage into the shortlist and abstention is active,
+    the swapped-in passage receives a rerank_score and survives while the displaced un-reranked hit drops."""
+    monkeypatch.setattr("v3core.rerank.rerank", lambda q, docs, cfg, **kw: [0.60, 0.90])
+
+    top_hit = RecallHit(source_id="qa_1", title="T1", content_preview="C1", content="C1", cosine=0.80, rrf_score=0.020, kind="qa")
+    displaced_hit = RecallHit(source_id="qa_2", title="T2", content_preview="C2", content="C2", cosine=0.75, rrf_score=0.018, kind="qa")
+    passage_hit = RecallHit(
+        source_id="mem_passage",
+        title="Explicit passage",
+        content_preview="Matched passage",
+        content="Matched passage",
+        cosine=0.70,
+        rrf_score=0.015,
+        kind="active_memory",
+        memory_scope=MemoryScope(scope="global"),
+    )
+    trace, sink = _make_trace("relevant query", limit=5)
+    meta = {}
+    state = _make_state(
+        query="relevant query",
+        ranked=[top_hit, displaced_hit, passage_hit],
+        rerank_top_n=2,
+        rerank_cfg={"endpoint": "http://mock"},
+        limit=5,
+        config={"prefetch": {"abstention_enabled": True, "min_rerank_score": 0.15, "m2_last_slot_rerank": True}},
+        trace=sink,
+        meta=meta,
+    )
+    state.top_explicit_passage_id = "mem_passage"
+
+    final, _ = _rerank_select_and_enrich(state)
+    assert [h.source_id for h in final] == ["mem_passage", "qa_1"]
+    assert all(h.rerank_score is not None for h in final)
+    assert meta["abstention"] == {
+        "enabled": True,
+        "dropped_count": 1,
+        "surviving_count": 2,
+        "abstained": False,
+        "rerank_ran": True,
+    }
+    assert any(
+        de.candidate_id == "qa_2"
+        and de.code == DropReasonCode.BELOW_THRESHOLD
+        and de.stage == "selection"
+        for de in trace.drop_events
+    )
+
+
