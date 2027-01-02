@@ -279,6 +279,12 @@ def main():
     serve_p.add_argument("--host", default="127.0.0.1", help="监听地址 (默认 127.0.0.1)")
     serve_p.add_argument("--port", type=int, default=39090, help="监听端口 (默认 39090)")
     serve_p.add_argument("--profile", default="default", help="V3Core profile (默认 default)")
+    serve_p.add_argument("--tokens-file", default=os.environ.get("V3CORE_SERVE_TOKENS_FILE", ""),
+                         help="HTTP serve 多 token 身份映射文件 (JSON/YAML)")
+    serve_p.add_argument("--token-env", default=os.environ.get("V3CORE_SERVE_TOKEN_ENV", ""),
+                         help="HTTP serve 单 token 环境变量名 (如 V3CORE_SERVE_TOKEN)")
+    serve_p.add_argument("--require-auth", action="store_true",
+                         help="强制启用 Bearer token 认证 (若未指定 --tokens-file/--token-env 则读取 V3CORE_SERVE_TOKEN)")
     serve_p.add_argument("--ready-json", action="store_true",
                          help="绑定成功后向 stdout 打印一条确定性 ready JSON(含实际端口)")
 
@@ -364,8 +370,15 @@ def main():
             )
     elif args.command == "serve":
         from .serve import serve
-        serve(host=args.host, port=args.port, profile=args.profile,
-              ready_json=bool(getattr(args, "ready_json", False)))
+        serve(
+            host=args.host,
+            port=args.port,
+            profile=args.profile,
+            ready_json=bool(getattr(args, "ready_json", False)),
+            token_env=str(getattr(args, "token_env", "") or ""),
+            tokens_file=str(getattr(args, "tokens_file", "") or ""),
+            require_auth=bool(getattr(args, "require_auth", False)),
+        )
     elif args.command == "config":
         if run_config is None:
             print("error: config CLI unavailable (config_cli import failed)", file=sys.stderr)

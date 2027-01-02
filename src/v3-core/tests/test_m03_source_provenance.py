@@ -977,10 +977,14 @@ def test_doctor_inventory_and_live_probe_know_the_m03_artifact():
     assert '"derived_memory_invalidations.sql"' in body[doctor_start:doctor_end], (
         "doctor 的 packaged SQL 检查未包含 derived_memory_invalidations.sql"
     )
-    req_start = body.index('for table in ("explicit_memories"')
+    req_start = body.index("for table in _schema_contract.load_contract().required_tables()")
     req_end = body.index("information_schema.tables", req_start)
-    assert '"derived_memory_invalidations"' in body[req_start:req_end], (
-        "doctor 的 live required_tables 未包含 derived_memory_invalidations"
+    assert "required_tables()" in body[req_start:req_end], (
+        "doctor 的 live required_tables 必须来自 schema_contract.load_contract().required_tables()"
+    )
+    from v3core import schema_contract as _sc
+    assert "derived_memory_invalidations" in _sc.load_contract().required_tables(), (
+        "schema_contract.load_contract().required_tables() 未包含 derived_memory_invalidations"
     )
 
     import importlib

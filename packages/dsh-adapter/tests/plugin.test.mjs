@@ -151,8 +151,9 @@ test("pre-step recall is additive: downstream messages, order and startsRequestS
   assert.equal(decision.messages[0], messages[0], "claimed messages are not replaced, reordered or mutated");
   assert.equal(decision.messages[1].role, "user");
   assert.equal(decision.messages[1].source.kind, "hippocampus");
-  assert.match(decision.messages[1].content[0].text, /hippocampus memory/);
-  assert.ok(!JSON.stringify(messages).includes("hippocampus memory"), "the claimed messages are never mutated");
+  assert.match(decision.messages[1].content[0].text, /^<!-- hippocampus:recalled_memory /);
+  assert.match(decision.messages[1].content[0].text, /<!-- \/hippocampus:recalled_memory -->$/);
+  assert.ok(!JSON.stringify(messages).includes("hippocampus:recalled_memory"), "the claimed messages are never mutated");
   assert.equal(fetchImpl.calls.filter((c) => c.path === "/prefetch").length, 1);
 });
 
@@ -1036,4 +1037,224 @@ test("dsh preserves JSON 400, 403, and 409 responses without false transportErro
     assert.equal(handoff.reason, status === 403 ? "scope-conflict" : "failed");
     assert.match(rt.status(), /^active /, `HTTP ${status} getHandoff keeps handshake active`);
   }
+});
+
+test("dsh BridgeClient sends Authorization Bearer when configured and omits it when unconfigured", async () => {
+  const seenHeaders = [];
+  const captureFetch = async (_url, init) => {
+    seenHeaders.push({ ...(init?.headers || {}) });
+    return {
+      status: 200,
+      json: async () => ({ ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, block: "ok", status: "accepted" }),
+    };
+  };
+
+  const unauth = new BridgeClient({ baseUrl: "http://127.0.0.1:1234", fetchImpl: captureFetch });
+  await unauth.handshake();
+  assert.equal("authorization" in seenHeaders[0], false);
+
+  const direct = new BridgeClient({ baseUrl: "http://127.0.0.1:1234", token: "dsh-secret-direct", fetchImpl: captureFetch });
+  await direct.prefetch("hello", "s1");
+  assert.equal(seenHeaders[1].authorization, "Bearer dsh-secret-direct");
+  assert.equal(JSON.stringify(direct).includes("dsh-secret-direct"), false, "token must not be serialized on client");
+
+  const fromEnv = new BridgeClient({
+    baseUrl: "http://127.0.0.1:1234",
+    tokenEnv: "DSH_TEST_BRIDGE_TOKEN",
+    env: { DSH_TEST_BRIDGE_TOKEN: "dsh-secret-env" },
+    fetchImpl: captureFetch,
+  });
+  await fromEnv.sendEvent({ host: "dsh", session_id: "s1", event_id: "e1", role: "user", content: "hi" });
+  assert.equal(seenHeaders[2].authorization, "Bearer dsh-secret-env");
+  assert.equal(JSON.stringify(fromEnv).includes("dsh-secret-env"), false);
+});
+
+test("dsh config normalization supports token/tokenEnv and createMemoryRuntime forwards Bearer auth without leaking secrets", async () => {
+  const norm = normalizeConfig({
+    enabled: true,
+    mode: "external",
+    bridgeUrl: "http://127.0.0.1:39090/",
+    token: "dsh-overlay-secret",
+    tokenEnv: "V3CORE_SERVE_TOKEN",
+  });
+  assert.equal(norm.ok, true);
+  assert.equal(norm.config.token, "dsh-overlay-secret");
+  assert.equal(norm.config.tokenEnv, "V3CORE_SERVE_TOKEN");
+
+  // Invalid config must never echo token in error result
+  const bad = normalizeConfig({
+    enabled: true,
+    mode: "external",
+    bridgeUrl: "ftp://invalid",
+    token: "dsh-secret-never-echo",
+  });
+  assert.equal(bad.ok, false);
+  assert.equal(JSON.stringify(bad).includes("dsh-secret-never-echo"), false);
+
+  const seenAuth = [];
+  const warnings = [];
+  const rt = createMemoryRuntime({
+    config: norm.config,
+    fetchImpl: async (url, init) => {
+      seenAuth.push(init?.headers?.authorization || "");
+      const pathname = new URL(url).pathname;
+      if (pathname === "/health") {
+        return { status: 200, json: async () => ({ ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: {} }) };
+      }
+      return { status: 200, json: async () => ({ ok: true, status: "accepted" }) };
+    },
+    warn: (m) => warnings.push(m),
+  });
+  rt.onSessionEvent({ id: "sess-auth", header: {} }, userEvent("u1", "hello auth"));
+  await rt.whenIdle();
+  assert.ok(seenAuth.length >= 2);
+  assert.ok(seenAuth.every((h) => h === "Bearer dsh-overlay-secret"));
+  assert.equal(rt.status().includes("dsh-overlay-secret"), false);
+  assert.equal(warnings.join("\n").includes("dsh-overlay-secret"), false);
+});
+
+test("dsh classifies 400/409 permanent rejections by skipping and 403 scope conflicts with capture backoff", async () => {
+  let clock = 1000;
+  let calls = 0;
+  const warnings = [];
+  const fetchImpl = fakeFetch({
+    "/health": HEALTH,
+    "/events": (body) => {
+      calls += 1;
+      if (body.event_id === "bad-400") return { status: 400, payload: { ok: false, status: "rejected", error: "bad payload" } };
+      if (body.event_id === "dup-409") return { status: 409, payload: { ok: false, status: "conflict", error: "conflict" } };
+      if (body.event_id === "scope-403" && calls <= 3) return { status: 403, payload: { ok: false, status: "rejected", error: "scope conflict" } };
+      return ACCEPTED;
+    },
+  });
+  const rt = createMemoryRuntime({
+    config: CONFIG,
+    fetchImpl,
+    warn: (m) => warnings.push(m),
+    handshakeRetryMs: 5000,
+    now: () => clock,
+  });
+  const session = { id: "sess-status", header: {} };
+
+  // 400 and 409 are skipped (marked seen) without tripping backoff.
+  rt.onSessionEvent(session, userEvent("bad-400", "bad"));
+  rt.onSessionEvent(session, userEvent("dup-409", "conflict"));
+  await rt.whenIdle();
+  assert.equal(rt.seen.has("sess-status::bad-400"), true);
+  assert.equal(rt.seen.has("sess-status::dup-409"), true);
+  assert.equal(calls, 2);
+
+  // Re-offering 400/409 does not hit /events again.
+  rt.onSessionEvent(session, userEvent("bad-400", "bad"));
+  await rt.whenIdle();
+  assert.equal(calls, 2);
+
+  // 403 trips capture backoff without marking seen.
+  rt.onSessionEvent(session, userEvent("scope-403", "scoped"));
+  await rt.whenIdle();
+  assert.equal(calls, 3);
+  assert.equal(rt.seen.has("sess-status::scope-403"), false);
+  assert.ok(warnings.some((w) => /scope conflict/i.test(w)));
+
+  // Within backoff window, subsequent event sends are paused.
+  clock += 1000;
+  rt.onSessionEvent(session, userEvent("scope-403", "scoped"));
+  await rt.whenIdle();
+  assert.equal(calls, 3, "capture paused during 403 backoff window");
+
+  // After backoff expires, event is retried and succeeds.
+  clock += 4000;
+  rt.onSessionEvent(session, userEvent("scope-403", "scoped"));
+  await rt.whenIdle();
+  assert.equal(calls, 4);
+  assert.equal(rt.seen.has("sess-status::scope-403"), true);
+});
+
+test("dsh apply() wires dispose teardown drain hook that awaits whenIdle()", async () => {
+  let releaseEvent;
+  const eventGate = new Promise((resolve) => { releaseEvent = resolve; });
+  let completed = false;
+  const fetchImpl = async (url) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "");
+    if (path === "/health") return { status: 200, json: async () => HEALTH.payload };
+    if (path === "/events") {
+      await eventGate;
+      completed = true;
+      return { status: 200, json: async () => ACCEPTED.payload };
+    }
+    return { status: 404, json: async () => ({ ok: false }) };
+  };
+  const ctx = fakeCtx();
+  const rt = apply(ctx, OVERLAY, {
+    loadConfigImpl: () => ({ ok: false, reason: "unreadable" }),
+    createRuntime: (opts) => createMemoryRuntime({ ...opts, fetchImpl }),
+  });
+
+  const disposeHandler = ctx.handlers.get("dispose");
+  assert.equal(typeof disposeHandler, "function", "dispose teardown listener registered");
+
+  ctx.handlers.get("session/event")({ id: "sess-drain", header: {} }, userEvent("u-final", "flush me"));
+  const disposePromise = disposeHandler();
+  assert.equal(completed, false, "dispose waits while capture is still in flight");
+  releaseEvent();
+  await disposePromise;
+  assert.equal(completed, true, "dispose awaited whenIdle() until in-flight capture finished");
+  assert.equal(rt.seen.has("sess-drain::u-final"), true);
+});
+
+test("dsh wires checkpoints (capability-gated) and handoff command in apply()", async () => {
+  const registeredCommands = {};
+  const ctx = {
+    ...fakeCtx(),
+    registerCommand(cmdName, spec) { registeredCommands[cmdName] = spec; },
+  };
+  const fetchImpl = fakeFetch({
+    "/health": {
+      payload: {
+        ok: true,
+        bridge_protocol_version: REQUIRED_PROTOCOL,
+        capabilities: { events: "v1", prefetch: "v1", checkpoints: "v1", task_handoff: "v1" },
+      },
+    },
+    "/checkpoints": (body) => ({
+      payload: { ok: true, checkpoint: { session_id: body.session_id, goal: body.goal || "g1" } },
+    }),
+    "/checkpoints?session_id=sess-cp": {
+      payload: { ok: true, session_id: "sess-cp", checkpoint: { session_id: "sess-cp", goal: "g1" } },
+    },
+    "/handoff?task_id=task%3A42&session_id=sess-cp": {
+      payload: { ok: true, handoff: { task_id: "task:42" }, block: "## Task Handoff\n- finish parity" },
+    },
+  });
+
+  const rt = apply(ctx, OVERLAY, {
+    loadConfigImpl: () => ({ ok: false, reason: "unreadable" }),
+    createRuntime: (opts) => createMemoryRuntime({ ...opts, fetchImpl }),
+  });
+
+  assert.equal(typeof registeredCommands.hippocampus?.handler, "function");
+  const handoffRes = await registeredCommands.hippocampus.handler("handoff task:42", { sessionId: "sess-cp" });
+  assert.equal(handoffRes.ok, true);
+  assert.equal(handoffRes.block, "## Task Handoff\n- finish parity");
+  assert.equal(handoffRes.text, "## Task Handoff\n- finish parity");
+
+  const saveRes = await rt.saveCheckpoint({ sessionId: "sess-cp", goal: "g1" });
+  assert.equal(saveRes.ok, true);
+  assert.equal(saveRes.checkpoint.goal, "g1");
+
+  const getRes = await rt.getCheckpoints({ sessionId: "sess-cp" });
+  assert.equal(getRes.ok, true);
+  assert.equal(getRes.checkpoint.goal, "g1");
+
+  // Degrades cleanly when capabilities.checkpoints / task_handoff are absent.
+  const legacyRt = createMemoryRuntime({
+    config: CONFIG,
+    fetchImpl: fakeFetch({ "/health": HEALTH }),
+  });
+  assert.equal((await legacyRt.saveCheckpoint({ sessionId: "sess-cp", goal: "g1" })).reason, "unsupported");
+  assert.equal((await legacyRt.getCheckpoints({ sessionId: "sess-cp" })).reason, "unsupported");
+  const legacyHandoff = await legacyRt.handleCommand("handoff task:42", { sessionId: "sess-cp" });
+  assert.equal(legacyHandoff.ok, false);
+  assert.equal(legacyHandoff.reason, "unsupported");
+  assert.match(legacyHandoff.text, /not supported/i);
 });

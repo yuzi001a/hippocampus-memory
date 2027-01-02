@@ -385,6 +385,11 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      - name: setup-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: cache-pip
         uses: actions/cache@v4
         with:
@@ -528,11 +533,29 @@ jobs:
                   if pat.search(p.read_text(encoding="utf-8"))
               }
 
+          ALLOWED_PER_TEST_SKIPS: dict[str, str] = {
+              "test_reliability_pg_integration.py::test_legacy_shape_flags_missing_objects": (
+                  "Requires optional HIPPOCAMPUS_RELIABILITY_TEST_DSN_LEGACY legacy-schema DB"
+              ),
+          }
+
+          def testcase_node_id(classname: str, name: str, mod: str) -> str:
+              parts = [p for p in classname.split(".") if p]
+              if mod and mod in parts:
+                  idx = parts.index(mod)
+                  extra = parts[idx + 1 :]
+                  if extra:
+                      return f"{mod}.py::{'::'.join(extra)}::{name}"
+                  return f"{mod}.py::{name}"
+              return f"{classname}::{name}" if classname else name
+
           def verify_report(xml_path: Path, expected_modules: set[str], label: str) -> None:
               if not xml_path.is_file():
                   raise SystemExit(f"[{label}] Missing JUnit XML report: {xml_path}")
               root = ET.parse(xml_path).getroot()
               module_skips: list[str] = []
+              unexpected_test_skips: list[str] = []
+              allowlisted_test_skips: list[str] = []
               executed_modules: set[str] = set()
               for tc in root.iter("testcase"):
                   classname = tc.attrib.get("classname", "")
@@ -549,7 +572,17 @@ jobs:
                       if mod in expected_modules or not mod:
                           module_skips.append(f"{source_ref}: {(skipped.text or skipped.attrib.get('message', '')).strip()}")
                       continue
-                  if skipped is None and mod:
+                  if skipped is not None:
+                      node_id = testcase_node_id(classname, name, mod)
+                      reason = (skipped.text or skipped.attrib.get("message", "")).strip()
+                      if node_id in ALLOWED_PER_TEST_SKIPS:
+                          allowlisted_test_skips.append(
+                              f"{node_id} (allowlisted: {ALLOWED_PER_TEST_SKIPS[node_id]})"
+                          )
+                      else:
+                          unexpected_test_skips.append(f"{node_id}: {reason}")
+                      continue
+                  if mod:
                       executed_modules.add(mod)
 
               if module_skips:
@@ -557,16 +590,43 @@ jobs:
                       f"[{label}] Unexpected module-level skips detected:\n  - "
                       + "\n  - ".join(module_skips)
                   )
+              if unexpected_test_skips:
+                  raise SystemExit(
+                      f"[{label}] Unexpected per-test skips detected (not in ALLOWED_PER_TEST_SKIPS):\n  - "
+                      + "\n  - ".join(unexpected_test_skips)
+                  )
               missing = sorted(expected_modules - executed_modules)
               if missing:
                   raise SystemExit(
                       f"[{label}] Tagged PG suites executed 0 tests (likely skipped): {missing}"
                   )
-              print(f"[{label}] OK: {len(executed_modules)} tagged suites executed with 0 module-level skips.")
+              if allowlisted_test_skips:
+                  print(
+                      f"[{label}] Allowlisted per-test skips:\n  - "
+                      + "\n  - ".join(allowlisted_test_skips)
+                  )
+              print(
+                  f"[{label}] OK: {len(executed_modules)} tagged suites executed with "
+                  f"0 module-level skips and 0 unexpected per-test skips."
+              )
 
           verify_report(Path("/tmp/pg-integration-junit.xml"), tagged_modules("pg_integration"), "pg_integration")
           verify_report(Path("/tmp/pg-schema-upgrade-junit.xml"), tagged_modules("pg_schema_upgrade"), "pg_schema_upgrade")
           PY
+
+      - name: live-dsh-adapter-pg16-smoke
+        working-directory: packages/dsh-adapter
+        env:
+          HIPPOCAMPUS_CI_PG_DSN: "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
+          V3CORE_PYTHON: "python"
+        run: node --test tests/live-pg16.smoke.mjs
+
+      - name: live-pi-adapter-pg16-smoke
+        working-directory: packages/pi-adapter
+        env:
+          HIPPOCAMPUS_CI_PG_DSN: "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
+          V3CORE_PYTHON: "python"
+        run: node --test tests/live-pg16.smoke.mjs
 
   cross-platform-packaging:
     name: packaging-smoke (ubuntu-latest)

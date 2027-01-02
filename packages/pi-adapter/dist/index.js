@@ -7,7 +7,7 @@ import { MemoryAdapter, MEMORY_CUSTOM_TYPE } from "./adapter.js";
 export { MemoryAdapter, mapEntry, textOf } from "./adapter.js";
 export { BridgeClient, OwnedBackend, loadConfig, configPathFor, HOST_ID } from "./bridge.js";
 
-const USAGE = "/hippocampus status | on | off | source <exact-id>";
+const USAGE = "/hippocampus status | on | off | source <exact-id> | handoff [task-id] | checkpoint [save|get]";
 
 function notify(ctx, message, type = "info") {
   try { ctx?.ui?.notify?.(message, type); } catch { /* no UI in print/json modes */ }
@@ -79,6 +79,85 @@ export default function hippocampusExtension(pi) {
         if (!result.found) { notify(ctx, `hippocampus: no stored source for id ${value}`, "warning"); return; }
         pi.sendMessage({ customType: MEMORY_CUSTOM_TYPE, display: true, content: result.text,
           details: { origin: "source", sourceId: value } });
+        return;
+      }
+      if (verb === "handoff") {
+        let sessionId = "";
+        try { sessionId = ctx?.sessionManager?.getSessionId?.() || ""; } catch { sessionId = ""; }
+        const result = await adapter.getHandoff({ taskId: value, sessionId });
+        if (!result.ok) {
+          const message = result.reason === "unsupported"
+            ? "hippocampus: task handoff is not supported by the memory backend"
+            : result.reason === "scopes-unsupported"
+              ? "hippocampus: handoff unavailable (backend does not support scoped memory)"
+              : result.reason === "scope-conflict"
+                ? "hippocampus: handoff unavailable (scope conflict)"
+                : "hippocampus: handoff unavailable (backend did not answer)";
+          notify(ctx, message, "warning");
+          return;
+        }
+        if (!result.block && !result.handoff) {
+          notify(ctx, "hippocampus: no task handoff available");
+          return;
+        }
+        const content = result.block || JSON.stringify(result.handoff, null, 2);
+        pi.sendMessage({
+          customType: MEMORY_CUSTOM_TYPE,
+          display: true,
+          content,
+          details: { origin: "handoff", taskId: value || undefined, handoff: result.handoff },
+        });
+        return;
+      }
+      if (verb === "checkpoint") {
+        const [sub = "get", ...subRest] = rest;
+        const subValue = subRest.join(" ").trim();
+        if (sub === "save") {
+          const result = await adapter.saveCheckpoint({
+            ctx,
+            trigger: "manual",
+            goal: subValue || undefined,
+          });
+          if (!result.ok) {
+            const message = result.reason === "unsupported"
+              ? "hippocampus: checkpoints are not supported by the memory backend"
+              : result.reason === "scopes-unsupported"
+                ? "hippocampus: checkpoint save unavailable (backend does not support scoped memory)"
+                : result.reason === "missing-session"
+                  ? "hippocampus: checkpoint save unavailable (no active session)"
+                  : "hippocampus: checkpoint save failed (backend did not answer)";
+            notify(ctx, message, "warning");
+            return;
+          }
+          notify(ctx, "hippocampus: checkpoint saved");
+          return;
+        }
+        if (sub === "get") {
+          const result = await adapter.getCheckpoints({ ctx });
+          if (!result.ok) {
+            const message = result.reason === "unsupported"
+              ? "hippocampus: checkpoints are not supported by the memory backend"
+              : result.reason === "scopes-unsupported"
+                ? "hippocampus: checkpoint retrieval unavailable (backend does not support scoped memory)"
+                : result.reason === "missing-session"
+                  ? "hippocampus: checkpoint retrieval unavailable (no active session)"
+                  : "hippocampus: checkpoint retrieval failed (backend did not answer)";
+            notify(ctx, message, "warning");
+            return;
+          }
+          if (!result.checkpoint) {
+            notify(ctx, "hippocampus: no checkpoint found for this session");
+            return;
+          }
+          pi.sendMessage({
+            customType: MEMORY_CUSTOM_TYPE,
+            display: true,
+            content: JSON.stringify(result.checkpoint, null, 2),
+            details: { origin: "checkpoint", checkpoint: result.checkpoint },
+          });
+          return;
+        }
+        notify(ctx, `hippocampus: unknown checkpoint subcommand — ${USAGE}`, "warning");
         return;
       }
       notify(ctx, `hippocampus: unknown argument — ${USAGE}`, "warning");

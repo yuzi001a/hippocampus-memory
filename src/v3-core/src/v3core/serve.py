@@ -14,11 +14,23 @@ import sys
 import threading
 import traceback
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Optional
+from http.server import BaseHTTPRequestHandler
+from typing import Any, Mapping, Optional
 
 from . import _safe_err
-from .mcp_http import _get_header_values, _is_allowed_host
+from .http_transport import (
+    BoundedLocalHTTPServer,
+    DEFAULT_MAX_WORKERS,
+    DEFAULT_SHUTDOWN_DRAIN_S,
+    DEFAULT_SOCKET_TIMEOUT_S,
+    SessionTokenBinder,
+    build_ready_payload,
+    check_transport_guards,
+    get_header_values as _get_header_values,
+    has_disallowed_origin as _has_disallowed_origin,
+    is_allowed_host as _is_allowed_host,
+    verify_bearer_token,
+)
 from .reliability.redaction import (
     install_redacting_log_filter,
     sanitize_traceback,
@@ -34,13 +46,7 @@ MAX_BUFFER_SESSIONS = 32
 MAX_BUFFER_EVENTS_PER_SESSION = 500
 BUFFER_IDLE_TTL_S = 6 * 3600
 
-# Bounded HTTP server defaults:
-# - 10s socket timeout matches pi-adapter / dsh-adapter bridge request timeout
-# - 64 concurrent worker threads cap prevents thread/FD exhaustion
-# - 1.0s shutdown drain leaves margin for core.shutdown() before supervisor SIGKILL
-DEFAULT_SOCKET_TIMEOUT_S: float = 10.0
-DEFAULT_MAX_WORKERS: int = 64
-DEFAULT_SHUTDOWN_DRAIN_S: float = 1.0
+DEFAULT_SERVE_TOKEN_ENV: str = "V3CORE_SERVE_TOKEN"
 
 
 # ── 工具 dispatch: v3hermes handle_tool_call 的等价物 ──
@@ -129,11 +135,6 @@ def _check_embed(core) -> bool:
 
 
 # ── HTTP 安全校验 ──
-def _has_disallowed_origin(headers) -> bool:
-    """本地桥接客户端（DSH/pi/CLI）不发 Origin；浏览器跨站请求必带 Origin。"""
-    return any(str(origin or "").strip() for origin in _get_header_values(headers, "Origin"))
-
-
 def _is_json_content_type(headers) -> bool:
     """仅接受 application/json（忽略 charset 等参数），阻断浏览器 text/plain 简单请求 CSRF。"""
     raw = (headers.get("Content-Type") or "") if headers is not None else ""
@@ -149,6 +150,9 @@ class _Handler(BaseHTTPRequestHandler):
     buffer_last_seen: dict[str, float] = {}
     buffer_lock: threading.RLock = threading.RLock()
     bind_host: str = "127.0.0.1"
+    registry: Any = None
+    require_auth: bool = False
+    session_binder: Optional[SessionTokenBinder] = None
     server_version: str = "v3core-serve/1.0"
     timeout: Optional[float] = DEFAULT_SOCKET_TIMEOUT_S
 
@@ -160,7 +164,13 @@ class _Handler(BaseHTTPRequestHandler):
             pass
 
     # ── 工具方法 ──
-    def _send_json(self, status: int, payload: dict) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: dict,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
         try:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         except Exception as e:
@@ -171,6 +181,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
         except OSError:
@@ -205,18 +217,54 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _check_transport_guards(self) -> bool:
         headers = getattr(self, "headers", None)
-        host_values = _get_header_values(headers, "Host")
-        if len(host_values) > 1:
-            self._send_json(403, {"ok": False, "error": "duplicate Host header"})
-            return False
-        host_header = host_values[0] if host_values else ""
-        if not _is_allowed_host(host_header, self.bind_host):
-            self._send_json(403, {"ok": False, "error": "disallowed Host header"})
-            return False
-        if _has_disallowed_origin(headers):
-            self._send_json(403, {"ok": False, "error": "cross-origin requests are not allowed"})
+        err = check_transport_guards(
+            headers,
+            bind_host=self.bind_host,
+            origin_error="cross-origin requests are not allowed",
+        )
+        if err is not None:
+            status, message = err
+            self._send_json(status, {"ok": False, "error": message})
             return False
         return True
+
+    def _authenticate_request(self) -> tuple[bool, Any | None]:
+        """Enforce staged Bearer authentication and optional session-to-token binding."""
+        if self.registry is None and not self.require_auth:
+            return True, None
+        headers = getattr(self, "headers", None)
+        entry, err = verify_bearer_token(headers, self.registry)
+        if err is not None:
+            status, message = err
+            self._send_json(
+                status,
+                {"ok": False, "error": message},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return False, None
+
+        # Optional session-to-token binding when Bearer auth is active.
+        mcp_sid_vals = _get_header_values(headers, "Mcp-Session-Id")
+        hippo_sid_vals = _get_header_values(headers, "X-Hippocampus-Session")
+        bound_sid = ""
+        for val in (*mcp_sid_vals, *hippo_sid_vals):
+            cleaned = str(val or "").strip()
+            if cleaned:
+                bound_sid = cleaned
+                break
+        if bound_sid:
+            identity = getattr(entry, "identity", None)
+            pinned_sid = str(getattr(identity, "session_id", "") or "").strip()
+            if pinned_sid and bound_sid != pinned_sid:
+                self._send_json(403, {"ok": False, "error": "session conflicts with token session_id"})
+                return False, None
+            binder = getattr(self, "session_binder", None)
+            if binder is not None:
+                sess_status, sess_err = binder.bind_or_validate(bound_sid, entry.token_id)
+                if sess_status != 200:
+                    self._send_json(sess_status, {"ok": False, "error": sess_err})
+                    return False, None
+        return True, entry
 
     # ── 路由 ──
     def do_GET(self) -> None:  # noqa: N802
@@ -257,6 +305,9 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(200, payload)
                 return
             if self.path == "/status" or self.path.startswith("/status?"):
+                auth_ok, _ = self._authenticate_request()
+                if not auth_ok:
+                    return
                 self._handle_status()
                 return
             if self.path == "/" or self.path.startswith("/?"):
@@ -277,9 +328,15 @@ class _Handler(BaseHTTPRequestHandler):
                 })
                 return
             if self.path == "/checkpoints" or self.path.startswith("/checkpoints?"):
+                auth_ok, _ = self._authenticate_request()
+                if not auth_ok:
+                    return
                 self._handle_get_checkpoints()
                 return
             if self.path == "/handoff" or self.path.startswith("/handoff?"):
+                auth_ok, _ = self._authenticate_request()
+                if not auth_ok:
+                    return
                 self._handle_get_handoff()
                 return
             self._send_json(404, {"ok": False, "error": f"not found: {sanitize_url(self.path)}"})
@@ -315,6 +372,9 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         try:
             if not self._check_transport_guards():
+                return
+            auth_ok, _ = self._authenticate_request()
+            if not auth_ok:
                 return
             if not _is_json_content_type(self.headers):
                 self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
@@ -440,6 +500,8 @@ class _Handler(BaseHTTPRequestHandler):
         req_agent = str(body.get("agent_id") or "").strip()
         profile_scoped = bool(configured.project_id or configured.agent_id)
         if not profile_scoped:
+            if req_project or req_agent:
+                return bound_host, None, (403, "scope conflicts with the bridge profile")
             return bound_host, None, None
 
         if req_project and req_project != configured.project_id:
@@ -984,158 +1046,46 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
 
-class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+class _BoundedThreadingHTTPServer(BoundedLocalHTTPServer):
     """ThreadingHTTPServer with bounded concurrency and two-phase timed drain."""
 
-    block_on_close = False
-    daemon_threads = True
 
-    _OVERLOAD_BODY = b'{"ok": false, "error": "server busy"}'
-    _OVERLOAD_RESPONSE = (
-        b"HTTP/1.1 503 Service Unavailable\r\n"
-        b"Content-Type: application/json; charset=utf-8\r\n"
-        b"Content-Length: " + str(len(_OVERLOAD_BODY)).encode("ascii") + b"\r\n"
-        b"Cache-Control: no-store\r\n"
-        b"Connection: close\r\n"
-        b"\r\n" + _OVERLOAD_BODY
+def _build_serve_token_registry(
+    core: Any,
+    *,
+    profile: str = "default",
+    token_env: str = "",
+    tokens_file: str = "",
+    require_auth: bool = False,
+):
+    """Resolve optional Bearer token registry for ``v3core serve``."""
+    tf = str(tokens_file or "").strip()
+    te = str(token_env or "").strip()
+    if not tf and not te and not require_auth:
+        return None
+
+    from .mcp_http import MCPTokenRegistry
+    from .memory_scope import ReadContext
+
+    cfg = getattr(core, "config", None) if core is not None else None
+    if tf:
+        return MCPTokenRegistry.load_from_file(tf, config=cfg, profile=profile)
+
+    env_name = te or DEFAULT_SERVE_TOKEN_ENV
+    raw_tok = str(os.environ.get(env_name) or "").strip()
+    if not raw_tok:
+        raise ValueError(
+            f"Bearer authentication is enabled, but env var {env_name!r} is empty and no --tokens-file was provided"
+        )
+    configured = ReadContext.from_config(cfg)
+    profile_scoped = bool(configured.project_id or configured.agent_id)
+    return MCPTokenRegistry.from_single_token(
+        raw_tok,
+        config=cfg,
+        profile=profile,
+        permission_tier="scoped_write" if profile_scoped else "full",
+        allow_unscoped=not profile_scoped,
     )
-
-    def __init__(
-        self,
-        server_address,
-        RequestHandlerClass,
-        bind_and_activate: bool = True,
-        *,
-        max_workers: int = DEFAULT_MAX_WORKERS,
-    ) -> None:
-        if max_workers < 1:
-            raise ValueError(f"max_workers must be >= 1, got {max_workers}")
-        self.max_workers = int(max_workers)
-        self._worker_sem = threading.BoundedSemaphore(self.max_workers)
-        self._active_lock = threading.Lock()
-        self._active_sockets: set[socket.socket] = set()
-        self._active_threads: set[threading.Thread] = set()
-        self._force_closing = False
-        super().__init__(
-            server_address,
-            RequestHandlerClass,
-            bind_and_activate=bind_and_activate,
-        )
-
-    def _reject_overloaded(self, request: socket.socket) -> None:
-        logger.warning(
-            "worker limit reached (%d); rejecting connection with 503",
-            self.max_workers,
-        )
-        try:
-            # Drain any already-buffered request bytes without blocking so the
-            # peer can read the 503 cleanly instead of hitting a TCP RST.
-            request.setblocking(False)
-            try:
-                request.recv(4096)
-            except OSError:
-                pass
-            request.settimeout(0.5)
-            request.sendall(self._OVERLOAD_RESPONSE)
-        except OSError:
-            pass
-        finally:
-            self.shutdown_request(request)
-
-    def process_request(self, request, client_address) -> None:
-        if not self._worker_sem.acquire(blocking=False):
-            self._reject_overloaded(request)
-            return
-        t = threading.Thread(
-            target=self.process_request_thread,
-            args=(request, client_address),
-            daemon=self.daemon_threads,
-        )
-        with self._active_lock:
-            self._active_sockets.add(request)
-            self._active_threads.add(t)
-        try:
-            t.start()
-        except Exception:
-            with self._active_lock:
-                self._active_sockets.discard(request)
-                self._active_threads.discard(t)
-            self._worker_sem.release()
-            self.shutdown_request(request)
-            raise
-
-    def process_request_thread(self, request, client_address) -> None:
-        current = threading.current_thread()
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            with self._active_lock:
-                self._active_sockets.discard(request)
-                self._active_threads.discard(current)
-            self._worker_sem.release()
-
-    def handle_error(self, request, client_address) -> None:
-        if self._force_closing:
-            _, exc, _ = sys.exc_info()
-            if isinstance(exc, OSError):
-                return
-        super().handle_error(request, client_address)
-
-    def drain_active_requests(self, timeout: float = DEFAULT_SHUTDOWN_DRAIN_S) -> int:
-        """Wait up to ``timeout`` seconds for active workers, then force-close
-        any remaining tracked client sockets.
-
-        Returns the number of client sockets that had to be force-closed.
-        """
-        try:
-            timeout_s = max(0.0, float(timeout))
-        except (TypeError, ValueError):
-            timeout_s = DEFAULT_SHUTDOWN_DRAIN_S
-        deadline = time.monotonic() + timeout_s
-
-        # Phase 1: bounded wait for in-flight requests to complete naturally.
-        while True:
-            with self._active_lock:
-                threads = [
-                    t
-                    for t in self._active_threads
-                    if t.is_alive() and t is not threading.current_thread()
-                ]
-            if not threads:
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            for t in threads:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                t.join(timeout=rem)
-
-        # Phase 2: force-close any still-active client sockets.
-        with self._active_lock:
-            remaining_sockets = list(self._active_sockets)
-        if not remaining_sockets:
-            return 0
-
-        self._force_closing = True
-        closed_count = 0
-        for sock in remaining_sockets:
-            closed_count += 1
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
-        logger.warning(
-            "shutdown drain deadline (%.2fs) expired; force-closed %d active client socket(s)",
-            timeout_s,
-            closed_count,
-        )
-        return closed_count
 
 
 def build_handler(
@@ -1143,6 +1093,10 @@ def build_handler(
     msg_buffer=None,
     bind_host: str = "127.0.0.1",
     socket_timeout: Optional[float] = DEFAULT_SOCKET_TIMEOUT_S,
+    *,
+    registry: Any = None,
+    require_auth: bool = False,
+    session_binder: Optional[SessionTokenBinder] = None,
 ):
     """返回一个绑定到指定 core 实例的 Handler 类.
 
@@ -1155,6 +1109,9 @@ def build_handler(
         if socket_timeout <= 0:
             raise ValueError(f"socket_timeout must be > 0 or None, got {socket_timeout}")
 
+    auth_active = registry is not None or bool(require_auth)
+    effective_binder = session_binder if session_binder is not None else (SessionTokenBinder() if auth_active else None)
+
     class BoundHandler(_Handler):
         pass
     BoundHandler.core = core
@@ -1164,6 +1121,9 @@ def build_handler(
     BoundHandler.buffer_last_seen = {}
     BoundHandler.buffer_lock = threading.RLock()
     BoundHandler.bind_host = str(bind_host or "127.0.0.1")
+    BoundHandler.registry = registry
+    BoundHandler.require_auth = bool(require_auth)
+    BoundHandler.session_binder = effective_binder
     BoundHandler.timeout = socket_timeout
     return BoundHandler
 
@@ -1177,6 +1137,9 @@ def serve(
     socket_timeout: Optional[float] = DEFAULT_SOCKET_TIMEOUT_S,
     max_workers: int = DEFAULT_MAX_WORKERS,
     drain_timeout: float = DEFAULT_SHUTDOWN_DRAIN_S,
+    token_env: str = "",
+    tokens_file: str = "",
+    require_auth: bool = False,
 ) -> None:
     """起 HTTP serve 模式 — 阻塞运行直到 KeyboardInterrupt.
 
@@ -1202,11 +1165,40 @@ def serve(
         )
         sys.exit(1)
 
+    try:
+        registry = _build_serve_token_registry(
+            core,
+            profile=profile,
+            token_env=token_env,
+            tokens_file=tokens_file,
+            require_auth=require_auth,
+        )
+    except Exception as e:
+        logger.error("v3core.serve Bearer 认证配置失败: %s", _safe_err(e))
+        try:
+            core.shutdown()
+        except Exception:
+            pass
+        sys.exit(2)
+
+    if registry is None:
+        logger.info(
+            "v3core.serve running in unauthenticated loopback mode "
+            "(deprecated; configure --token-env, --tokens-file, or --require-auth to enforce Bearer auth)"
+        )
+
     # 2. 起 _BoundedThreadingHTTPServer
     #    msg_buffer: per-session 消息缓冲 dict[session_id, list[dict]]，
     #    由 _trim_buffer() 做 TTL/条数/会话数上限裁剪，并由 buffer_lock 保护并发读写。
     msg_buffer: dict[str, list[dict]] = {}
-    handler_cls = build_handler(core, msg_buffer, bind_host=host, socket_timeout=socket_timeout)
+    handler_cls = build_handler(
+        core,
+        msg_buffer,
+        bind_host=host,
+        socket_timeout=socket_timeout,
+        registry=registry,
+        require_auth=bool(require_auth or registry is not None),
+    )
     try:
         server = _BoundedThreadingHTTPServer(
             (host, port),
@@ -1232,16 +1224,17 @@ def serve(
             _handshake = get_bridge_capabilities()
         except Exception:
             _handshake = {}
-        print(json.dumps({
-            "event": "ready",
-            "service": "v3core-serve",
-            "host": host,
-            "port": bound_port,
-            "pid": os.getpid(),
-            "profile": profile,
-            "endpoints": ["GET /health", "GET /status", "POST /events", "POST /prefetch", "POST /tool"],
-            **_handshake,
-        }, ensure_ascii=False), flush=True)
+        ready_payload = build_ready_payload(
+            host=host,
+            port=bound_port,
+            profile=profile,
+            extra={
+                "service": "v3core-serve",
+                "endpoints": ["GET /health", "GET /status", "POST /events", "POST /prefetch", "POST /tool"],
+                **_handshake,
+            },
+        )
+        print(json.dumps(ready_payload, ensure_ascii=False), flush=True)
     logger.info("HTTP 服务已启动: http://%s:%d  (Ctrl+C 退出)", host, bound_port)
     print(f"v3core-serve listening on http://{host}:{bound_port}", flush=True)
     print(f"  GET  /health  → 健康检查", flush=True)

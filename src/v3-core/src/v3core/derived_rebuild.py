@@ -174,6 +174,7 @@ _A_STATE = "historical/superseded"
 _B_STATE = "current"
 
 _TOPICS_TABLE = "public.topics"
+_TOPIC_ENTRIES_TABLE = "public.topic_entries"
 _RELATION_TABLE = "public.memory_relations"
 _EXPLICIT_MEMORIES_TABLE = "public.explicit_memories"
 
@@ -187,6 +188,7 @@ _SIDECAR_COLUMNS = (
 _TOPIC_COLUMNS = (
     "topic_id", "title", "summary", "body", "keywords", "note_ref", "status",
 )
+_TOPIC_READ_COLUMNS = _TOPIC_COLUMNS + ("has_embedding", "embed_model")
 
 _LINEAGE_MARKER_PREFIX = "<!-- m03-rebuild-lineage: "
 _LINEAGE_MARKER_SUFFIX = " -->"
@@ -279,8 +281,10 @@ def _receipt(
     dry_run: bool = False,
     would_rebuild: bool = False,
     error: Optional[str] = None,
+    embedding_status: Optional[str] = None,
+    embedding_outcome: Optional[dict] = None,
 ) -> dict:
-    return {
+    payload = {
         "status": status,
         "success": success,
         "rebuild_state": rebuild_state,
@@ -300,6 +304,11 @@ def _receipt(
         "would_rebuild": bool(would_rebuild),
         "error": error,
     }
+    if embedding_status is not None:
+        payload["embedding_status"] = embedding_status
+    if embedding_outcome is not None:
+        payload["embedding_outcome"] = embedding_outcome
+    return payload
 
 
 def _result(
@@ -313,9 +322,11 @@ def _result(
     lineage: Optional[dict] = None,
     would_rebuild: bool = False,
     error: Optional[str] = None,
+    embedding_status: Optional[str] = None,
+    embedding_outcome: Optional[dict] = None,
 ) -> dict:
     row = row or {}
-    return {
+    payload = {
         "status": status,
         "success": success,
         "rebuild_state": rebuild_state,
@@ -331,6 +342,11 @@ def _result(
         "would_rebuild": bool(would_rebuild),
         "error": error,
     }
+    if embedding_status is not None:
+        payload["embedding_status"] = embedding_status
+    if embedding_outcome is not None:
+        payload["embedding_outcome"] = embedding_outcome
+    return payload
 
 
 # ── reads (sidecar / topic / correction edge) ─────────────────────────────
@@ -383,8 +399,9 @@ def _read_topic(pg: Any, topic_id: str) -> Optional[dict]:
     with _lease(pg) as conn:
         cur = conn.cursor()
         cur.execute(
-            f"SELECT {', '.join(_TOPIC_COLUMNS)} FROM {_TOPICS_TABLE} "
-            f"WHERE topic_id = %s",
+            f"SELECT {', '.join(_TOPIC_COLUMNS)}, "
+            f"(embedding IS NOT NULL) AS has_embedding, embed_model "
+            f"FROM {_TOPICS_TABLE} WHERE topic_id = %s",
             (topic_id,),
         )
         raw = cur.fetchone()
@@ -392,7 +409,12 @@ def _read_topic(pg: Any, topic_id: str) -> Optional[dict]:
         return None
     if isinstance(raw, dict):
         return dict(raw)
-    return dict(zip(_TOPIC_COLUMNS, raw))
+    if len(raw) >= len(_TOPIC_READ_COLUMNS):
+        return dict(zip(_TOPIC_READ_COLUMNS, raw))
+    row = dict(zip(_TOPIC_COLUMNS, raw))
+    row.setdefault("has_embedding", False)
+    row.setdefault("embed_model", "")
+    return row
 
 
 def _read_correction_edge(pg: Any, correction_id: str) -> Optional[dict]:
@@ -672,7 +694,218 @@ def _invoke_provider(provider: Any, context: dict) -> tuple:
     return title, summary, body, keywords, None, None
 
 
+# ── inline embedding (outside PG write transaction) ──────────────────────
+
+
+class _LeasedSideConnection:
+    """Short-lived connection wrapper backed by a pool lease for failure markers."""
+
+    def __init__(self, lease: Any) -> None:
+        self._lease = lease
+        self._conn = lease.connection
+
+    def cursor(self, *args: Any, **kwargs: Any) -> Any:
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self) -> Any:
+        return self._conn.commit()
+
+    def rollback(self) -> Any:
+        return self._conn.rollback()
+
+    def close(self) -> None:
+        self._lease.close()
+
+
+def _embed_failure_conn_factory(pg: Any) -> Any:
+    """Return a short-lived connection factory for durable embedding failure markers."""
+    side = getattr(pg, "open_side_connection", None)
+    if callable(side):
+        return side
+
+    def _open_leased() -> _LeasedSideConnection:
+        lease = _canonical._acquire_lease(*_canonical._lease_slots(pg))
+        return _LeasedSideConnection(lease)
+
+    return _open_leased
+
+
+def _strip_lineage_marker(body: str) -> str:
+    text = str(body or "")
+    idx = text.find(_LINEAGE_MARKER_PREFIX)
+    if idx >= 0:
+        text = text[:idx]
+    return text.strip()
+
+
+def _embedding_text_for_topic(title: str, summary: str, body: str) -> str:
+    parts = [
+        str(p).strip()
+        for p in (title, summary, _strip_lineage_marker(body))
+        if isinstance(p, str) and p.strip()
+    ]
+    return "\n".join(parts)[:1000]
+
+
+def _format_vector_literal(embedding: Any) -> Optional[str]:
+    if not embedding:
+        return None
+    return "[" + ",".join(str(float(x)) for x in embedding) + "]"
+
+
+def _embed_rebuilt_topic(
+    pg: Any,
+    *,
+    topic_id: str,
+    title: str,
+    summary: str,
+    body: str,
+    embed_cfg: Any = None,
+    embed_fn: Any = None,
+    embed_model: str = "",
+    resolve_on_success: bool = False,
+) -> tuple[Optional[list[float]], str, Optional[str], Optional[dict]]:
+    """Compute topic embedding BEFORE opening the write transaction.
+
+    Reuses the canonical ``embed_for_write`` + ``DURABLE_WRITE_EMBED_POLICY``
+    contract (mirroring ``topic_correct._embed_topic_text``) and supports an
+    injectable ``embed_fn`` for deterministic tests. Never raises: an embedding
+    outage records a durable failure marker and returns a degraded/failed status
+    so the rebuilt topic and sidecar commit still succeed.
+    """
+    if embed_fn is None and embed_cfg is None:
+        return None, "", None, None
+
+    txt = _embedding_text_for_topic(title, summary, body)
+    if not txt:
+        return None, str(embed_model or ""), None, None
+
+    conn_factory = _embed_failure_conn_factory(pg)
+
+    if embed_fn is not None:
+        from .embed_failures import EmbedOutcomeStatus, record_embedding_failure
+        from .embedding import DURABLE_WRITE_EMBED_POLICY, classify_embed_error
+
+        fp = str(embed_model or "")
+        try:
+            vec = embed_fn(txt)
+            if vec and isinstance(vec[0], (list, tuple)):
+                vec = vec[0]
+            if vec:
+                return [float(x) for x in vec], fp, EmbedOutcomeStatus.OK.value, None
+            return None, fp, EmbedOutcomeStatus.DEGRADED.value, {
+                "status": EmbedOutcomeStatus.DEGRADED.value,
+                "error_class": "EMPTY_VECTOR",
+                "retryable": True,
+                "marker_recorded": False,
+                "model_fingerprint": fp,
+            }
+        except Exception as exc:  # noqa: BLE001
+            cls = classify_embed_error(exc)
+            status = (
+                EmbedOutcomeStatus.DEGRADED
+                if cls.retryable
+                else EmbedOutcomeStatus.FAILED
+            )
+            recorded = record_embedding_failure(
+                conn_factory=conn_factory,
+                entity_table="topics",
+                entity_id=topic_id,
+                phase="derived_rebuild",
+                error=exc,
+                policy=DURABLE_WRITE_EMBED_POLICY,
+                model=fp,
+                model_fingerprint=fp,
+            )
+            logger.warning(
+                "derived_rebuild embedding %s for %s: class=%s marker_recorded=%s",
+                status.value,
+                topic_id,
+                cls.value,
+                recorded,
+            )
+            from .reliability.redaction import format_safe_exception
+
+            return None, fp, status.value, {
+                "status": status.value,
+                "error_class": cls.value,
+                "retryable": cls.retryable,
+                "marker_recorded": recorded,
+                "detail": format_safe_exception(exc),
+                "model_fingerprint": fp,
+            }
+
+    from .embed_failures import embed_for_write
+    from .embedding import DURABLE_WRITE_EMBED_POLICY
+
+    out = embed_for_write(
+        txt,
+        embed_cfg,
+        entity_table="topics",
+        entity_id=topic_id,
+        phase="derived_rebuild",
+        conn_factory=conn_factory,
+        policy=DURABLE_WRITE_EMBED_POLICY,
+        resolve_on_success=resolve_on_success,
+    )
+    fp = str(
+        out.model_fingerprint
+        or (embed_cfg.get("_fingerprint") if isinstance(embed_cfg, dict) else "")
+        or embed_model
+        or ""
+    )
+    if not out.ok:
+        logger.warning(
+            "derived_rebuild embedding %s for %s: class=%s marker_recorded=%s",
+            out.status.value,
+            topic_id,
+            out.error_class,
+            out.marker_recorded,
+        )
+        return None, fp, out.status.value, out.as_dict()
+    return out.vector, fp, out.status.value, None
+
+
 # ── writes (ONE own transaction) ──────────────────────────────────────────
+
+
+def _pg_table_exists(cur: Any, qualified_name: str) -> bool:
+    """Guard check matching ``topic_correct._pg_table_exists``."""
+    cur.execute("SELECT to_regclass(%s)", (qualified_name,))
+    row = cur.fetchone()
+    return bool(row and row[0])
+
+
+def _insert_topic_lineage_entry(
+    cur: Any,
+    *,
+    topic_id: str,
+    title: str,
+    summary: str,
+    body: str,
+    note_ref: str,
+) -> bool:
+    """Insert a lineage entry into ``public.topic_entries`` when the table exists.
+
+    Leaves ``source_qa_id`` NULL so replaying propagation for the originating
+    correction cannot self-invalidate the newly rebuilt topic.
+    """
+    if not _pg_table_exists(cur, _TOPIC_ENTRIES_TABLE):
+        return False
+    cur.execute(
+        f"SELECT COALESCE(MAX(seq), 0) FROM {_TOPIC_ENTRIES_TABLE} "
+        f"WHERE topic_id = %s",
+        (topic_id,),
+    )
+    next_seq = int((cur.fetchone() or (0,))[0] or 0) + 1
+    answer = (summary or _strip_lineage_marker(body))[:500]
+    cur.execute(
+        f"INSERT INTO {_TOPIC_ENTRIES_TABLE} "
+        f"(topic_id, seq, timestamp, source, question, answer) "
+        f"VALUES (%s, %s, NOW(), %s, %s, %s)",
+        (topic_id, next_seq, note_ref, title, answer),
+    )
+    return True
 
 
 def _update_sidecar_rebuilt(
@@ -727,6 +960,8 @@ def _write_rebuilt(
     pg: Any, *, row: dict, new_topic_id: str, title: str, summary: str,
     body: str, keywords: list, note_ref: str,
     current_memory_id: str,
+    embedding: Optional[list] = None,
+    embed_model: str = "",
 ) -> tuple:
     """Lock rows, re-verify version currency, insert T2 and advance sidecar.
 
@@ -743,6 +978,8 @@ def _write_rebuilt(
     took_txn_ownership = False
     inserted = False
     updated = 0
+    emb_str = _format_vector_literal(embedding)
+    fp = str(embed_model or "")
     try:
         try:
             if getattr(conn, "autocommit", False) is True:
@@ -803,15 +1040,27 @@ def _write_rebuilt(
                     f"""
                     INSERT INTO {_TOPICS_TABLE}
                         (topic_id, title, summary, body, keywords, note_ref,
-                         status, created_at, updated_at)
+                         embedding, embed_model, status, created_at, updated_at)
                     VALUES
-                        (%s, %s, %s, %s, %s, %s, 'active', NOW(), NOW())
+                        (%s, %s, %s, %s, %s, %s, %s::vector, %s, 'active', NOW(), NOW())
                     ON CONFLICT (topic_id) DO NOTHING
                     RETURNING topic_id
                     """,
-                    (new_topic_id, title, summary, body, list(keywords), note_ref),
+                    (
+                        new_topic_id, title, summary, body, list(keywords),
+                        note_ref, emb_str, fp,
+                    ),
                 )
                 inserted = cur.fetchone() is not None
+                if inserted:
+                    _insert_topic_lineage_entry(
+                        cur,
+                        topic_id=new_topic_id,
+                        title=title,
+                        summary=summary,
+                        body=body,
+                        note_ref=note_ref,
+                    )
                 updated = _update_sidecar_rebuilt(
                     cur,
                     invalidation_id=row.get("invalidation_id"),
@@ -844,11 +1093,98 @@ def _write_rebuilt(
     return inserted, updated
 
 
+def _reconcile_deduplicated_rebuild(
+    pg: Any,
+    *,
+    row: dict,
+    new_topic_id: str,
+    current_memory_id: str,
+    reconcile_sidecar: bool = True,
+    embedding: Optional[list] = None,
+    embed_model: str = "",
+) -> tuple[int, int]:
+    """Reconcile sidecar state and/or backfill missing embedding on deduplicated retry.
+
+    Acquires ``FOR UPDATE`` on the sidecar row before advancing it, and only
+    updates ``public.topics`` for ``new_topic_id`` when ``embedding IS NULL``.
+    Never modifies the original topic row or any raw source table.
+    """
+    lease = _canonical._acquire_lease(*_canonical._lease_slots(pg))
+    conn = lease.connection
+    took_txn_ownership = False
+    sidecar_updated = 0
+    topic_updated = 0
+    emb_str = _format_vector_literal(embedding)
+    fp = str(embed_model or "")
+    try:
+        try:
+            if getattr(conn, "autocommit", False) is True:
+                conn.autocommit = False
+                took_txn_ownership = True
+            cur = conn.cursor()
+            cur.execute("BEGIN")
+            try:
+                if reconcile_sidecar:
+                    cur.execute(
+                        f"SELECT state, replacement_derived_id "
+                        f"FROM {_INVALIDATION_TABLE} "
+                        f"WHERE invalidation_id = %s FOR UPDATE",
+                        (row.get("invalidation_id"),),
+                    )
+                    locked_sidecar = cur.fetchone()
+                    if locked_sidecar is not None:
+                        locked_repl = locked_sidecar[1]
+                        if not (isinstance(locked_repl, str) and locked_repl.strip()):
+                            sidecar_updated = _update_sidecar_rebuilt(
+                                cur,
+                                invalidation_id=row.get("invalidation_id"),
+                                new_topic_id=new_topic_id,
+                                current_memory_id=current_memory_id,
+                            )
+                if emb_str is not None:
+                    cur.execute(
+                        f"UPDATE {_TOPICS_TABLE} "
+                        f"SET embedding = %s::vector, "
+                        f"    embed_model = COALESCE(NULLIF(%s, ''), embed_model), "
+                        f"    updated_at = NOW() "
+                        f"WHERE topic_id = %s AND embedding IS NULL",
+                        (emb_str, fp, new_topic_id),
+                    )
+                    topic_updated = cur.rowcount or 0
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception as rollback_exc:  # pragma: no cover
+                    from .reliability.redaction import format_safe_exception
+
+                    logger.warning(
+                        "derived_rebuild 去重恢复事务 rollback 失败: %s",
+                        format_safe_exception(rollback_exc),
+                    )
+                raise
+        finally:
+            if took_txn_ownership:
+                try:
+                    conn.autocommit = True
+                except Exception as restore_exc:  # pragma: no cover
+                    logger.warning(
+                        "恢复 autocommit 基线失败: %r", restore_exc,
+                    )
+            lease.close()
+    except Exception as exc:
+        if _is_missing_table(exc):
+            raise _MissingSidecarTable(str(exc)) from exc
+        raise
+    return sidecar_updated, topic_updated
+
+
 # ── one row ───────────────────────────────────────────────────────────────
 
 
 def _rebuild_one(
     pg: Any, row: dict, *, dry_run: bool, provider: Any,
+    embed_cfg: Any = None, embed_fn: Any = None, embed_model: str = "",
 ) -> dict:
     kind = row.get("derived_kind")
     derived_id = str(row.get("derived_id"))
@@ -882,14 +1218,54 @@ def _rebuild_one(
         )
 
     new_topic_id = rebuilt_topic_id(derived_id, correction_id)
+    has_embedder = embed_fn is not None or embed_cfg is not None
 
     # ── idempotency: an already-rebuilt row returns the SAME artifact ──
     recorded = row.get("replacement_derived_id")
     if isinstance(recorded, str) and recorded.strip():
+        embed_status = None
+        embed_outcome = None
+        if not dry_run and has_embedder:
+            try:
+                existing_recorded = _read_topic(pg, recorded)
+            except Exception:  # noqa: BLE001
+                existing_recorded = None
+            if existing_recorded is not None and not existing_recorded.get("has_embedding"):
+                emb_vec, emb_fp, embed_status, embed_outcome = _embed_rebuilt_topic(
+                    pg,
+                    topic_id=recorded,
+                    title=str(existing_recorded.get("title") or ""),
+                    summary=str(existing_recorded.get("summary") or ""),
+                    body=str(existing_recorded.get("body") or ""),
+                    embed_cfg=embed_cfg,
+                    embed_fn=embed_fn,
+                    embed_model=embed_model,
+                    resolve_on_success=True,
+                )
+                if emb_vec is not None:
+                    try:
+                        _reconcile_deduplicated_rebuild(
+                            pg,
+                            row=row,
+                            new_topic_id=recorded,
+                            current_memory_id=str(row.get("replacement_memory_id") or ""),
+                            reconcile_sidecar=False,
+                            embedding=emb_vec,
+                            embed_model=emb_fp,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        from .reliability.redaction import format_safe_exception
+
+                        logger.warning(
+                            "derived_rebuild 去重回填 embedding 失败 (非阻塞): %s",
+                            format_safe_exception(exc),
+                        )
         return _result(
             status=REBUILD_DEDUPLICATED, success=True,
             rebuild_state=REBUILD_STATE_DEDUPLICATED, row=row,
             new_derived_id=recorded,
+            embedding_status=embed_status,
+            embedding_outcome=embed_outcome,
         )
 
     try:
@@ -911,10 +1287,56 @@ def _rebuild_one(
             error=f"检查 {new_topic_id} 是否已存在失败: {exc!r}",
         )
     if existing is not None:
+        embed_status = None
+        embed_outcome = None
+        if not dry_run:
+            emb_vec: Optional[list[float]] = None
+            emb_fp = ""
+            if has_embedder and not existing.get("has_embedding"):
+                emb_vec, emb_fp, embed_status, embed_outcome = _embed_rebuilt_topic(
+                    pg,
+                    topic_id=new_topic_id,
+                    title=str(existing.get("title") or ""),
+                    summary=str(existing.get("summary") or ""),
+                    body=str(existing.get("body") or ""),
+                    embed_cfg=embed_cfg,
+                    embed_fn=embed_fn,
+                    embed_model=embed_model,
+                    resolve_on_success=True,
+                )
+            reconcile_mem_id = row.get("replacement_memory_id") or ""
+            try:
+                canon = _read_canonical_state(pg, source_memory_id)
+                if canon.get("current_memory_id"):
+                    reconcile_mem_id = str(canon["current_memory_id"])
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                _reconcile_deduplicated_rebuild(
+                    pg,
+                    row=row,
+                    new_topic_id=new_topic_id,
+                    current_memory_id=str(reconcile_mem_id),
+                    reconcile_sidecar=True,
+                    embedding=emb_vec,
+                    embed_model=emb_fp,
+                )
+            except _MissingSidecarTable:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                from .reliability.redaction import format_safe_exception
+
+                return _result(
+                    status=REBUILD_FAILED, success=False,
+                    rebuild_state=REBUILD_STATE_PENDING, row=row,
+                    error=f"去重恢复更新侧车/向量失败: {format_safe_exception(exc)}",
+                )
         return _result(
             status=REBUILD_DEDUPLICATED, success=True,
             rebuild_state=REBUILD_STATE_DEDUPLICATED, row=row,
             new_derived_id=new_topic_id,
+            embedding_status=embed_status,
+            embedding_outcome=embed_outcome,
         )
 
     # ── canonical correction state ──
@@ -1007,11 +1429,26 @@ def _rebuild_one(
     stored_body = f"{body.rstrip()}\n\n{marker}"
     note_ref = f"rebuild://{correction_id}"
 
+    # Compute embedding BEFORE opening the FOR UPDATE write transaction so slow
+    # embedding network calls never hold PostgreSQL row locks.
+    emb_vec, emb_fp, embed_status, embed_outcome = _embed_rebuilt_topic(
+        pg,
+        topic_id=new_topic_id,
+        title=title,
+        summary=summary,
+        body=body,
+        embed_cfg=embed_cfg,
+        embed_fn=embed_fn,
+        embed_model=embed_model,
+        resolve_on_success=False,
+    )
+
     try:
         _write_rebuilt(
             pg, row=row, new_topic_id=new_topic_id, title=title,
             summary=summary, body=stored_body, keywords=keywords,
             note_ref=note_ref, current_memory_id=str(current_id),
+            embedding=emb_vec, embed_model=emb_fp,
         )
     except _MissingSidecarTable:
         raise
@@ -1021,6 +1458,8 @@ def _rebuild_one(
                 status=REBUILD_DEDUPLICATED, success=True,
                 rebuild_state=REBUILD_STATE_DEDUPLICATED, row=row,
                 new_derived_id=exc.existing_derived_id,
+                embedding_status=embed_status,
+                embedding_outcome=embed_outcome,
             )
         return _result(
             status=REBUILD_FAILED, success=False,
@@ -1041,6 +1480,8 @@ def _rebuild_one(
         rebuild_state=REBUILD_STATE_APPLIED, row=row,
         new_derived_id=new_topic_id, generation_context=context,
         lineage=lineage,
+        embedding_status=embed_status,
+        embedding_outcome=embed_outcome,
     )
 
 
@@ -1051,6 +1492,9 @@ def rebuild_topic(
     pg: Any, *, correction_id: Optional[str] = None,
     invalidation_id: Optional[str] = None, dry_run: bool = False,
     provider: Any = None,
+    embed_cfg: Optional[dict] = None,
+    embed_fn: Any = None,
+    embed_model: str = "",
 ) -> dict:
     """Locally rebuild the stale Topic(s) of one committed correction.
 
@@ -1108,7 +1552,10 @@ def rebuild_topic(
     results: list = []
     for row in rows:
         results.append(
-            _rebuild_one(pg, row, dry_run=bool(dry_run), provider=provider)
+            _rebuild_one(
+                pg, row, dry_run=bool(dry_run), provider=provider,
+                embed_cfg=embed_cfg, embed_fn=embed_fn, embed_model=embed_model,
+            )
         )
 
     counts = _empty_counts()
@@ -1168,4 +1615,6 @@ def rebuild_topic(
         dry_run=bool(dry_run),
         would_rebuild=would,
         error=head.get("error"),
+        embedding_status=head.get("embedding_status"),
+        embedding_outcome=head.get("embedding_outcome"),
     )

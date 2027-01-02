@@ -41,6 +41,20 @@ from .reliability.redaction import (
     sanitize_traceback,
 )
 from .bridge_contract import get_bridge_capabilities
+from .http_transport import (
+    BoundedLocalHTTPServer,
+    DEFAULT_SHUTDOWN_DRAIN_S,
+    LOOPBACK_HOSTS,
+    build_ready_payload,
+    check_transport_guards,
+    extract_host_name,
+    get_header_values,
+    hash_secret,
+    is_allowed_host,
+    is_allowed_origin,
+    is_valid_port,
+    verify_bearer_token,
+)
 from .mcp_gateway import (
     DEFAULT_PERMISSION_TIER,
     MCP_TOOL_NAMES,
@@ -76,91 +90,13 @@ _READ_ONLY_DISABLED_TOOLS: frozenset[str] = frozenset({
     "memory_remember",
     "memory_correct",
 })
-_LOOPBACK_HOSTS: frozenset[str] = frozenset({
-    "127.0.0.1",
-    "localhost",
-    "::1",
-    "[::1]",
-})
-
-
-def _hash_secret(raw: str) -> str:
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def _is_valid_port(port_str: str) -> bool:
-    if not port_str or not port_str.isascii() or not port_str.isdigit():
-        return False
-    port = int(port_str)
-    return 1 <= port <= 65535
-
-
-def _extract_host_name(host_header: str) -> str:
-    raw = str(host_header or "").strip().lower()
-    if not raw:
-        return ""
-    if raw.startswith("["):
-        end = raw.find("]")
-        if end == -1:
-            return ""
-        host = raw[: end + 1]
-        suffix = raw[end + 1 :]
-        if not suffix:
-            return host
-        if suffix.startswith(":") and _is_valid_port(suffix[1:]):
-            return host
-        return ""
-    if "]" in raw:
-        return ""
-    colon_count = raw.count(":")
-    if colon_count == 0:
-        return raw
-    if colon_count == 1:
-        host, port_str = raw.split(":", 1)
-        if host and _is_valid_port(port_str):
-            return host
-        return ""
-    return ""
-
-
-def _is_allowed_host(host_header: str, bind_host: str) -> bool:
-    if str(bind_host or "").strip().lower() not in _LOOPBACK_HOSTS:
-        return True
-    if not str(host_header or "").strip():
-        return False
-    return _extract_host_name(host_header) in _LOOPBACK_HOSTS
-
-
-def _is_allowed_origin(origin_header: str, allowed_origins: Sequence[str] = ()) -> bool:
-    origin = str(origin_header or "").strip()
-    if not origin:
-        return True
-    allowset = {str(x).strip() for x in (allowed_origins or ()) if str(x).strip()}
-    return origin in allowset
-
-
-def _get_header_values(headers: Any, name: str) -> list[str]:
-    if headers is None:
-        return []
-    get_all = getattr(headers, "get_all", None)
-    if callable(get_all):
-        values = get_all(name)
-        return [str(v) for v in values if v is not None] if values else []
-    if isinstance(headers, Mapping):
-        target = name.lower()
-        found: list[str] = []
-        for k, v in headers.items():
-            if str(k).lower() == target and v is not None:
-                if isinstance(v, (list, tuple)):
-                    found.extend(str(item) for item in v if item is not None)
-                else:
-                    found.append(str(v))
-        return found
-    get_one = getattr(headers, "get", None)
-    if callable(get_one):
-        val = get_one(name)
-        return [str(val)] if val is not None else []
-    return []
+_LOOPBACK_HOSTS = LOOPBACK_HOSTS
+_hash_secret = hash_secret
+_is_valid_port = is_valid_port
+_extract_host_name = extract_host_name
+_is_allowed_host = is_allowed_host
+_is_allowed_origin = is_allowed_origin
+_get_header_values = get_header_values
 
 
 def _check_header_identity_conflicts(headers: Any, identity: MCPCallerIdentity) -> str:
@@ -635,11 +571,11 @@ class _HTTPBodyError(Exception):
         self.message = str(message)
 
 
-class BoundedMCPHTTPServer(ThreadingHTTPServer):
-    """Stdlib ThreadingHTTPServer with bounded daemon workers and 503 shedding."""
+class BoundedMCPHTTPServer(BoundedLocalHTTPServer):
+    """Stdlib ThreadingHTTPServer with bounded daemon workers, 503 shedding, and timed drain."""
 
-    daemon_threads = True
-    block_on_close = False
+    _OVERLOAD_BODY = _SERVICE_UNAVAILABLE_BODY
+    _OVERLOAD_RESPONSE = _SERVICE_UNAVAILABLE_RESPONSE
 
     def __init__(
         self,
@@ -649,46 +585,12 @@ class BoundedMCPHTTPServer(ThreadingHTTPServer):
         max_workers: int = DEFAULT_MCP_HTTP_MAX_WORKERS,
         bind_and_activate: bool = True,
     ) -> None:
-        workers = int(max_workers)
-        if workers < 1:
-            raise ValueError("max_workers must be >= 1")
-        self.max_workers = workers
-        self._worker_sem = threading.Semaphore(workers)
-        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
-
-    def _reject_saturated(self, request: Any) -> None:
-        try:
-            request.settimeout(1.0)
-            request.sendall(_SERVICE_UNAVAILABLE_RESPONSE)
-        except Exception:
-            pass
-        finally:
-            try:
-                self.shutdown_request(request)
-            except Exception:
-                pass
-
-    def _process_request_bounded(self, request: Any, client_address: Any) -> None:
-        try:
-            self.process_request_thread(request, client_address)
-        finally:
-            self._worker_sem.release()
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._worker_sem.acquire(blocking=False):
-            self._reject_saturated(request)
-            return
-        try:
-            t = threading.Thread(
-                target=self._process_request_bounded,
-                args=(request, client_address),
-                daemon=True,
-            )
-            t.start()
-        except Exception:
-            self._worker_sem.release()
-            self.shutdown_request(request)
-            raise
+        super().__init__(
+            server_address,
+            RequestHandlerClass,
+            bind_and_activate=bind_and_activate,
+            max_workers=max_workers,
+        )
 
 
 class _MCPHTTPHandler(BaseHTTPRequestHandler):
@@ -735,46 +637,28 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _authenticate(self) -> MCPTokenEntry | None:
-        auth_values = _get_header_values(self.headers, "Authorization")
-        if len(auth_values) > 1:
+        entry, err = verify_bearer_token(self.headers, self.registry)
+        if err is not None:
+            status, message = err
             self._send_json(
-                401,
-                {"ok": False, "error": "duplicate Authorization header"},
-                extra_headers={"WWW-Authenticate": "Bearer"},
-            )
-            return None
-        auth = str(auth_values[0] if auth_values else "").strip()
-        if not auth.lower().startswith("bearer "):
-            self._send_json(
-                401,
-                {"ok": False, "error": "missing Bearer token"},
-                extra_headers={"WWW-Authenticate": "Bearer"},
-            )
-            return None
-        raw_token = auth[7:].strip()
-        entry = self.registry.authenticate(raw_token) if self.registry is not None else None
-        if entry is None:
-            self._send_json(
-                401,
-                {"ok": False, "error": "invalid Bearer token"},
+                status,
+                {"ok": False, "error": message},
                 extra_headers={"WWW-Authenticate": "Bearer"},
             )
             return None
         return entry
 
     def _check_transport_guards(self) -> bool:
-        host_values = _get_header_values(self.headers, "Host")
-        if len(host_values) > 1:
-            self._send_json(403, {"ok": False, "error": "duplicate Host header"})
+        err = check_transport_guards(
+            self.headers,
+            bind_host=self.bind_host,
+            allowed_origins=self.allowed_origins,
+            origin_error="disallowed Origin header",
+        )
+        if err is not None:
+            status, message = err
+            self._send_json(status, {"ok": False, "error": message})
             return False
-        host_header = host_values[0] if host_values else ""
-        if not _is_allowed_host(host_header, self.bind_host):
-            self._send_json(403, {"ok": False, "error": "disallowed Host header"})
-            return False
-        for origin in _get_header_values(self.headers, "Origin"):
-            if not _is_allowed_origin(origin, self.allowed_origins):
-                self._send_json(403, {"ok": False, "error": "disallowed Origin header"})
-                return False
         return True
 
     def _send_internal_error(self, method: str, exc: Exception) -> None:
@@ -1073,6 +957,7 @@ def run_mcp_http(
     ready_json: bool = False,
     timeout: float = DEFAULT_MCP_HTTP_TIMEOUT_S,
     max_workers: int = DEFAULT_MCP_HTTP_MAX_WORKERS,
+    drain_timeout: float = DEFAULT_SHUTDOWN_DRAIN_S,
 ) -> None:
     """Initialize V3Core and serve the Streamable HTTP MCP gateway until interrupted."""
     logging.basicConfig(
@@ -1148,21 +1033,18 @@ def run_mcp_http(
 
     actual_port = server.server_address[1]
     if ready_json:
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "transport": "streamable_http",
-                    "host": host,
-                    "port": actual_port,
-                    "endpoint": "/mcp",
-                    "profile": profile,
-                    "token_count": registry.token_count,
-                },
-                ensure_ascii=False,
-            ),
-            flush=True,
+        ready_payload = build_ready_payload(
+            host=host,
+            port=actual_port,
+            profile=profile,
+            extra={
+                "ok": True,
+                "transport": "streamable_http",
+                "endpoint": "/mcp",
+                "token_count": registry.token_count,
+            },
         )
+        print(json.dumps(ready_payload, ensure_ascii=False), flush=True)
 
     shutdown_started = threading.Event()
 
@@ -1195,6 +1077,12 @@ def run_mcp_http(
             server.server_close()
         except Exception:
             pass
+        drain = getattr(server, "drain_active_requests", None)
+        if callable(drain):
+            try:
+                drain(timeout=drain_timeout)
+            except Exception as exc:
+                logger.warning("drain_active_requests() error: %s", _safe_err(exc))
         try:
             core.shutdown()
         except Exception as exc:
