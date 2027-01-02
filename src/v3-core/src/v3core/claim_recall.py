@@ -19,7 +19,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
-from ._deadline import PrefetchDeadlineExceeded, coerce_deadline
+from ._deadline import (
+    DeadlinePoolView,
+    PrefetchDeadlineExceeded,
+    bind_store_deadline,
+    coerce_deadline,
+)
 from .memory_scope import ReadContext, limits_recall
 from .revision_guard import is_misstatement_reason
 from .tokenizer import build_query_tokens
@@ -200,14 +205,29 @@ def classify_temporal_intent(query: str, *, now: datetime | None = None) -> Temp
 
 
 @contextlib.contextmanager
-def _pg_conn(pg: Any):
+def _pg_conn(pg: Any, *, deadline: Any = None):
     if pg is None:
         yield None
         return
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context="claim_recall.pg_conn")
+        pg = bind_store_deadline(pg, bound)
     pool = getattr(pg, "pool", None)
     target = pool if (pool is not None and hasattr(pool, "lease")) else pg
     if hasattr(target, "lease") and callable(getattr(target, "lease")):
-        lease_obj = target.lease()
+        raw_target = target
+        if bound is not None and not isinstance(target, DeadlinePoolView):
+            target = DeadlinePoolView(target, bound)
+        try:
+            lease_obj = target.lease()
+        except TypeError:
+            if target is not raw_target:
+                if bound is not None:
+                    bound.check(context="claim_recall.pg_conn")
+                lease_obj = raw_target.lease()
+            else:
+                raise
         if hasattr(lease_obj, "__enter__") and hasattr(lease_obj, "__exit__"):
             with lease_obj as entered:
                 yield getattr(entered, "connection", entered)
@@ -256,7 +276,7 @@ def fetch_claims_for_topics(
     sup_cap = max(1, int(max_superseded_per_topic))
     allowed_statuses = ("active", "superseded") if include_superseded else ("active",)
     try:
-        with _pg_conn(pg) as conn:
+        with _pg_conn(pg, deadline=bound) as conn:
             if conn is None:
                 return {}
             with conn.cursor() as cur:

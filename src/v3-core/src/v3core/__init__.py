@@ -2010,10 +2010,14 @@ class V3Core:
         include_parent: bool = True,
         project_id: str = "",
         agent_id: str = "",
+        deadline: Any = None,
     ) -> dict[str, Any] | None:
         from .memory_scope import enforce_read_scope
         from .session_checkpoint import load_latest_checkpoint
 
+        bound = coerce_deadline(deadline)
+        if bound is not None:
+            bound.check(context="get_latest_session_checkpoint")
         sid = str(session_id or getattr(self, "_active_session_id", "") or "").strip()
         if not sid:
             return None
@@ -2033,6 +2037,7 @@ class V3Core:
             include_parent=include_parent,
             project_id=resolved.project_id,
             agent_id=resolved.agent_id,
+            deadline=bound,
         )
         return cp.to_dict() if cp is not None else None
 
