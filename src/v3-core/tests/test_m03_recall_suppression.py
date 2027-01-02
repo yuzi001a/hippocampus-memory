@@ -612,3 +612,183 @@ def test_injection_sites_are_wired_to_suppression():
     assert "links, prev_id" in suppression
     # yin SELECT must expose id
     assert "AS cosine, id" in pg_store
+
+
+def test_recall_pool_qa_invalidation_preserves_surviving_qa_and_delivery_boosts(monkeypatch):
+    """Invalidating a rare QA hit must clear its boost signal and never abort
+    +0.5 exact_qa_boost / exact_delivery_boost for surviving hits.
+    """
+    import time
+
+    import v3core.assistant_delivery as assistant_delivery
+    import v3core.recall_pool as rp
+    from v3core.recall_v2 import QueryContext, RecallTrace, build_default_query_plan
+    from v3core.recall_v2.engine import LegacySink
+
+    query = "raretoken"
+    qa_rows = [
+        (101, "2026-08-01T00:00:00+00:00", "raretoken stale question", "raretoken stale answer"),
+        (102, "2026-08-02T00:00:00+00:00", "raretoken valid question", "raretoken valid answer"),
+    ]
+    delivery_rows = [
+        {
+            "source_id": "delivery_201",
+            "content": "raretoken valid assistant delivery",
+            "matched_terms": 1,
+            "matched_term_list": ["raretoken"],
+            "trigger_kind": "proactive",
+            "created_at": "",
+        },
+    ]
+
+    class _QaBoostFakeCursor:
+        def __init__(self, invalidated_qa_ids: set[int]) -> None:
+            self._invalidated_qa_ids = invalidated_qa_ids
+            self._many: list = []
+
+        def execute(self, sql: Any, params: Any = None) -> None:
+            upper = " ".join(str(sql).split()).upper()
+            if "FROM QA_PAIRS" in upper and "COUNT(*)" in upper:
+                self._many = [(100, 102)]
+            elif "SELECT DISTINCT CANONICAL_QA_ID" in upper and "DERIVED_MEMORY_INVALIDATIONS" in upper:
+                requested = params[0] if params else []
+                self._many = [
+                    (qid,) for qid in requested if int(qid) in self._invalidated_qa_ids
+                ]
+            elif "SELECT DERIVED_ID" in upper and "DERIVED_MEMORY_INVALIDATIONS" in upper:
+                self._many = []
+            elif "TO_REGCLASS" in upper and "DERIVED_MEMORY_INVALIDATIONS" in upper:
+                self._many = [("public.derived_memory_invalidations",)]
+            elif "DERIVED_MEMORY_INVALIDATIONS" in upper:
+                self._many = [(1,)]
+            else:
+                self._many = []
+
+        def fetchone(self) -> Optional[tuple]:
+            return self._many[0] if self._many else None
+
+        def fetchall(self) -> list:
+            return list(self._many)
+
+        def __enter__(self) -> "_QaBoostFakeCursor":
+            return self
+
+        def __exit__(self, *_a: Any) -> bool:
+            return False
+
+    class _QaBoostFakeConn:
+        def __init__(self, invalidated_qa_ids: set[int]) -> None:
+            self._invalidated_qa_ids = invalidated_qa_ids
+
+        def cursor(self) -> _QaBoostFakeCursor:
+            return _QaBoostFakeCursor(self._invalidated_qa_ids)
+
+        def get_transaction_status(self) -> int:
+            return 0
+
+        def rollback(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _QaBoostFakeLease:
+        def __init__(self, invalidated_qa_ids: set[int]) -> None:
+            self.connection = _QaBoostFakeConn(invalidated_qa_ids)
+
+        def close(self) -> None:
+            return None
+
+        def __enter__(self) -> _QaBoostFakeConn:
+            return self.connection
+
+        def __exit__(self, *_a: Any) -> bool:
+            self.close()
+            return False
+
+    from v3core.pg_pool import PgPool
+
+    class _QaBoostFakePg:
+        def __init__(self, invalidated_qa_ids: set[int]) -> None:
+            self._invalidated_qa_ids = invalidated_qa_ids
+            self.pool = PgPool(
+                lambda: (_ for _ in ()).throw(RuntimeError("unused factory")),
+                max_connections=3,
+                min_connections=0,
+            )
+
+        def is_connected(self) -> bool:
+            return True
+
+        def lease(self, timeout: Optional[float] = None) -> _QaBoostFakeLease:
+            return _QaBoostFakeLease(self._invalidated_qa_ids)
+
+    monkeypatch.setattr(rp, "_maybe_expand_query", lambda q, *a, **k: q)
+    monkeypatch.setattr(rp, "_active_memory_reader_for", lambda *a, **k: None)
+    monkeypatch.setattr(rp, "_qa_snapshot_load", lambda *a, **k: None)
+    monkeypatch.setattr(
+        rp,
+        "_combined_qa_keyword_lookup",
+        lambda _cur, terms, *_a, **_k: (
+            {str(t).lower(): 2 for t in terms},
+            [list(qa_rows) for _ in terms],
+        ),
+    )
+    monkeypatch.setattr(
+        assistant_delivery,
+        "keyword_delivery_candidates",
+        lambda *_a, **_k: list(delivery_rows),
+    )
+
+    ctx = QueryContext(
+        query_id="q-m03-boost-regression",
+        query_text=query,
+        deadline_monotonic=time.monotonic() + 60.0,
+        budget_ms=60000,
+        limit=10,
+        max_chars=4000,
+    )
+    trace = RecallTrace(
+        query_context=ctx,
+        query_plan=build_default_query_plan(ctx),
+    )
+
+    final, _pg_fail = rp.recall_pool(
+        query,
+        pg=_QaBoostFakePg({101}),
+        include_keyword=True,
+        include_card_vector=False,
+        include_message_vector=False,
+        include_effective=False,
+        include_topic=False,
+        include_yin=False,
+        include_notes=False,
+        config={"recall": {"qa_per_term_min": 10, "qa_freq_limit": 40}},
+        limit=10,
+        trace=LegacySink(trace),
+    )
+
+    by_id = {h.source_id: h for h in final}
+    assert "qa_101" not in by_id, "invalidated QA hit must be suppressed"
+    assert "qa_102" in by_id, "surviving QA hit must be returned"
+    assert "delivery_201" in by_id, "surviving assistant delivery hit must be returned"
+
+    assert by_id["qa_102"].rrf_score >= 0.5, (
+        f"surviving QA hit should receive +0.5 exact_qa_boost, got {by_id['qa_102'].rrf_score}"
+    )
+    assert by_id["delivery_201"].rrf_score >= 0.5, (
+        f"surviving delivery hit should receive +0.5 exact_delivery_boost, got {by_id['delivery_201'].rrf_score}"
+    )
+
+    def _scored_notes(cid: str) -> set[str]:
+        snap = trace.candidate_snapshots.get(cid)
+        assert snap is not None, f"expected trace snapshot for {cid}"
+        return {
+            str(getattr(evt, "note", ""))
+            for evt in snap.events
+            if str(getattr(getattr(evt, "event_type", None), "value", "")) == "SCORED"
+        }
+
+    assert "exact_qa_boost" in _scored_notes("qa_102")
+    assert "exact_delivery_boost" in _scored_notes("delivery_201")
+
