@@ -375,8 +375,16 @@ def test_select_effective_evidence_preserves_post_rerank_and_tail_order():
             source_family="qa:tail", source_status="ok", part_key="", validity_status="active",
         ),
     ]
-    out = select_effective_evidence(cands, limit=3, dedupe_sources=True, suppress_stale=True)
+    out = select_effective_evidence(
+        cands, limit=3, dedupe_sources=True, suppress_stale=True, abstention_enabled=False
+    )
     assert [c.source_id for c in out.selected] == ["qa_new", "qa_old", "qa_tail"]
+
+    # With abstention enabled (default) and reranking having run, the un-reranked tail hit
+    # is dropped fail-closed as below_threshold while reranked order is preserved.
+    out_abs = select_effective_evidence(cands, limit=3, dedupe_sources=True, suppress_stale=True)
+    assert [c.source_id for c in out_abs.selected] == ["qa_new", "qa_old"]
+    assert ("qa_tail", "below_threshold") in [(c.source_id, r) for c, r in out_abs.dropped]
 
 
 def test_select_effective_evidence_preserves_topic_v2_demotion_order():

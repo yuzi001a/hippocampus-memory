@@ -273,15 +273,18 @@ def select_effective_evidence(
     abstention_enabled: bool = True,
     min_rerank_score: float = 0.15,
     min_score: float | None = None,
+    rerank_ran: bool | None = None,
 ) -> SelectionOutcome:
     """Select effective evidence while deduplicating only provenance-verified duplicates.
 
     - ``invalidated`` and ``withdrawn`` items are always suppressed.
     - ``superseded`` items are suppressed when an active item is available.
-    - When ``abstention_enabled`` is True, candidates with
-      ``rerank_score < min_rerank_score`` (or ``score < min_score`` when
-      ``rerank_score`` is ``None`` and ``min_score`` is provided) are dropped
-      with reason ``"below_threshold"``.
+    - When ``abstention_enabled`` is True and reranking ran (either ``rerank_ran=True``
+      or at least one candidate has a non-``None`` ``rerank_score`` when ``rerank_ran``
+      is ``None``), candidates with ``rerank_score is None`` or
+      ``rerank_score < min_rerank_score`` are dropped with reason ``"below_threshold"``.
+      When reranking did not run, candidates with ``score < min_score`` (when
+      ``min_score`` is provided) are dropped with reason ``"below_threshold"``.
     - Source dedupe activates ONLY when ``source_status == "ok"`` and ``source_family``
       is non-empty. Candidates with distinct ``part_key`` values (complementary
       segments of the same source) are preserved.
@@ -291,6 +294,9 @@ def select_effective_evidence(
     dropped: list[tuple[EvidenceCandidate, str]] = []
     surviving: list[EvidenceCandidate] = []
     below_threshold_count = 0
+
+    any_reranked = any(c.rerank_score is not None for c in candidates)
+    effective_rerank_ran = any_reranked if rerank_ran is None else bool(rerank_ran)
 
     has_active = any(str(c.validity_status or "").lower() == "active" for c in candidates)
     active_families = {
@@ -310,14 +316,16 @@ def select_effective_evidence(
             dropped.append((cand, "superseded"))
             continue
         if abstention_enabled:
-            if cand.rerank_score is not None and float(cand.rerank_score) < float(min_rerank_score):
-                dropped.append((cand, "below_threshold"))
-                below_threshold_count += 1
-                continue
-            if cand.rerank_score is None and min_score is not None and float(cand.score) < float(min_score):
-                dropped.append((cand, "below_threshold"))
-                below_threshold_count += 1
-                continue
+            if effective_rerank_ran:
+                if cand.rerank_score is None or float(cand.rerank_score) < float(min_rerank_score):
+                    dropped.append((cand, "below_threshold"))
+                    below_threshold_count += 1
+                    continue
+            else:
+                if min_score is not None and float(cand.score) < float(min_score):
+                    dropped.append((cand, "below_threshold"))
+                    below_threshold_count += 1
+                    continue
         surviving.append(cand)
 
     deduped_count = 0
@@ -364,7 +372,6 @@ def select_effective_evidence(
     for extra in surviving[cap:]:
         dropped.append((extra, "outside_limit"))
 
-    any_reranked = any(c.rerank_score is not None for c in candidates)
     missing_rerank_ids = (
         [c.source_id for c in selected if c.rerank_score is None]
         if any_reranked

@@ -414,3 +414,254 @@ def test_downstream_layers_omit_recall_block_on_abstention_while_preserving_iden
     assert "[态势概览] ActiveSituation" in ctx_block
     assert "以下为与当前话题相关的过往对话" not in ctx_block
     assert _DEFAULT_RECALL_PREAMBLE not in ctx_block
+
+
+@pytest.mark.parametrize("m2_source_dedupe", [False, True])
+def test_rerank_drops_unreranked_tail_and_abstains_when_all_reranked_fail(
+    monkeypatch, m2_source_dedupe
+):
+    monkeypatch.setattr("v3core.rerank.rerank", lambda q, docs, cfg, **kw: [0.02, 0.04])
+
+    trace, sink = _make_trace("unanswerable query", limit=5)
+    meta = {}
+    ranked = [
+        RecallHit(
+            source_id="mem_top1",
+            title="Top 1",
+            content_preview="top 1",
+            content="top 1",
+            cosine=0.75,
+            rrf_score=0.040,
+            kind="qa",
+        ),
+        RecallHit(
+            source_id="mem_top2",
+            title="Top 2",
+            content_preview="top 2",
+            content="top 2",
+            cosine=0.72,
+            rrf_score=0.035,
+            kind="qa",
+        ),
+        RecallHit(
+            source_id="mem_tail3",
+            title="Tail 3",
+            content_preview="tail 3",
+            content="tail 3",
+            cosine=0.68,
+            rrf_score=0.030,
+            kind="qa",
+        ),
+        RecallHit(
+            source_id="mem_tail4",
+            title="Tail 4",
+            content_preview="tail 4",
+            content="tail 4",
+            cosine=0.65,
+            rrf_score=0.025,
+            kind="qa",
+        ),
+    ]
+    state = _make_state(
+        query="unanswerable query",
+        ranked=ranked,
+        rerank_top_n=2,
+        rerank_cfg={"endpoint": "http://mock"},
+        limit=5,
+        config={
+            "prefetch": {
+                "abstention_enabled": True,
+                "min_rerank_score": 0.15,
+                "min_rrf_score": 0.005,
+                "min_vector_cosine": 0.30,
+                "m2_source_dedupe": m2_source_dedupe,
+            }
+        },
+        trace=sink,
+        meta=meta,
+    )
+    final, _ = _rerank_select_and_enrich(state)
+    assert final == []
+    assert meta["abstention"] == {
+        "enabled": True,
+        "dropped_count": 4,
+        "surviving_count": 0,
+        "abstained": True,
+        "rerank_ran": True,
+    }
+    drop_pairs = {(de.candidate_id, de.code, de.stage) for de in trace.drop_events}
+    for sid in ("mem_top1", "mem_top2", "mem_tail3", "mem_tail4"):
+        assert (sid, DropReasonCode.BELOW_THRESHOLD, "selection") in drop_pairs
+
+
+@pytest.mark.parametrize("m2_source_dedupe", [False, True])
+def test_rerank_keeps_qualifying_hits_without_backfilling_unreranked_tail(
+    monkeypatch, m2_source_dedupe
+):
+    monkeypatch.setattr("v3core.rerank.rerank", lambda q, docs, cfg, **kw: [0.82, 0.03])
+
+    trace, sink = _make_trace("partially answerable query", limit=5)
+    meta = {}
+    ranked = [
+        RecallHit(
+            source_id="mem_pass1",
+            title="Pass 1",
+            content_preview="pass 1",
+            content="pass 1",
+            cosine=0.75,
+            rrf_score=0.040,
+            kind="qa",
+        ),
+        RecallHit(
+            source_id="mem_fail2",
+            title="Fail 2",
+            content_preview="fail 2",
+            content="fail 2",
+            cosine=0.72,
+            rrf_score=0.035,
+            kind="qa",
+        ),
+        RecallHit(
+            source_id="mem_tail3",
+            title="Tail 3",
+            content_preview="tail 3",
+            content="tail 3",
+            cosine=0.68,
+            rrf_score=0.030,
+            kind="qa",
+        ),
+        RecallHit(
+            source_id="mem_tail4",
+            title="Tail 4",
+            content_preview="tail 4",
+            content="tail 4",
+            cosine=0.65,
+            rrf_score=0.025,
+            kind="qa",
+        ),
+    ]
+    state = _make_state(
+        query="partially answerable query",
+        ranked=ranked,
+        rerank_top_n=2,
+        rerank_cfg={"endpoint": "http://mock"},
+        limit=5,
+        config={
+            "prefetch": {
+                "abstention_enabled": True,
+                "min_rerank_score": 0.15,
+                "min_rrf_score": 0.005,
+                "min_vector_cosine": 0.30,
+                "m2_source_dedupe": m2_source_dedupe,
+            }
+        },
+        trace=sink,
+        meta=meta,
+    )
+    final, _ = _rerank_select_and_enrich(state)
+    assert [h.source_id for h in final] == ["mem_pass1"]
+    assert meta["abstention"] == {
+        "enabled": True,
+        "dropped_count": 3,
+        "surviving_count": 1,
+        "abstained": False,
+        "rerank_ran": True,
+    }
+    drop_pairs = {(de.candidate_id, de.code, de.stage) for de in trace.drop_events}
+    for sid in ("mem_fail2", "mem_tail3", "mem_tail4"):
+        assert (sid, DropReasonCode.BELOW_THRESHOLD, "selection") in drop_pairs
+
+
+def test_select_effective_evidence_drops_unreranked_tail_only_when_rerank_ran():
+    weak_reranked = EvidenceCandidate(
+        source_id="qa_weak",
+        kind="qa",
+        content="weak reranked",
+        score=0.04,
+        rerank_score=0.04,
+        validity_status="active",
+    )
+    strong_reranked = EvidenceCandidate(
+        source_id="qa_strong",
+        kind="qa",
+        content="strong reranked",
+        score=0.80,
+        rerank_score=0.80,
+        validity_status="active",
+    )
+    tail_unreranked = EvidenceCandidate(
+        source_id="qa_tail",
+        kind="qa",
+        content="unreranked tail",
+        score=0.03,
+        rerank_score=None,
+        validity_status="active",
+    )
+
+    # Auto-detected rerank_ran=True (weak reranked + unreranked tail) -> both dropped.
+    out_all_drop = select_effective_evidence(
+        [weak_reranked, tail_unreranked],
+        limit=5,
+        abstention_enabled=True,
+        min_rerank_score=0.15,
+    )
+    assert out_all_drop.selected == []
+    assert out_all_drop.below_threshold_count == 2
+    assert [(c.source_id, r) for c, r in out_all_drop.dropped] == [
+        ("qa_weak", "below_threshold"),
+        ("qa_tail", "below_threshold"),
+    ]
+
+    # Auto-detected rerank_ran=True (strong reranked + unreranked tail) -> keeps strong, drops tail.
+    out_partial = select_effective_evidence(
+        [strong_reranked, tail_unreranked],
+        limit=5,
+        abstention_enabled=True,
+        min_rerank_score=0.15,
+    )
+    assert [c.source_id for c in out_partial.selected] == ["qa_strong"]
+    assert out_partial.below_threshold_count == 1
+    assert ("qa_tail", "below_threshold") in [(c.source_id, r) for c, r in out_partial.dropped]
+
+    # Explicit rerank_ran=True with only unreranked candidates -> drops all fail-closed.
+    out_explicit_true = select_effective_evidence(
+        [tail_unreranked],
+        limit=5,
+        abstention_enabled=True,
+        min_rerank_score=0.15,
+        rerank_ran=True,
+    )
+    assert out_explicit_true.selected == []
+    assert out_explicit_true.below_threshold_count == 1
+
+    # Reranking did not run (auto-detected False or explicit False) -> preserves unreranked candidate.
+    out_no_rerank = select_effective_evidence(
+        [tail_unreranked],
+        limit=5,
+        abstention_enabled=True,
+        min_rerank_score=0.15,
+    )
+    assert [c.source_id for c in out_no_rerank.selected] == ["qa_tail"]
+    assert out_no_rerank.below_threshold_count == 0
+
+    out_explicit_false = select_effective_evidence(
+        [tail_unreranked],
+        limit=5,
+        abstention_enabled=True,
+        min_rerank_score=0.15,
+        rerank_ran=False,
+    )
+    assert [c.source_id for c in out_explicit_false.selected] == ["qa_tail"]
+    assert out_explicit_false.below_threshold_count == 0
+
+    # Abstention disabled -> preserves unreranked tail even when rerank_ran=True.
+    out_disabled = select_effective_evidence(
+        [weak_reranked, tail_unreranked],
+        limit=5,
+        abstention_enabled=False,
+        min_rerank_score=0.15,
+        rerank_ran=True,
+    )
+    assert [c.source_id for c in out_disabled.selected] == ["qa_weak", "qa_tail"]
+    assert out_disabled.below_threshold_count == 0
+
