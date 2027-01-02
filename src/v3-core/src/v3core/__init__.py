@@ -5610,20 +5610,28 @@ class V3Core:
             _known_reliable_session_fps: set[tuple[str, str, str]] = set(
                 _session_digest_map.get(session_id) or ()
             )
-            _known_provider_user_ts_epochs: dict[tuple[str, str], list[float]] = {
-                k: list(v) for k, v in (_session_provider_u_ts_map.get(session_id) or {}).items()
+            _known_provider_user_ts_epochs: dict[tuple[str, str], list[tuple[float, str]]] = {
+                k: [
+                    (float(item[0]), str(item[1] or ""))
+                    if isinstance(item, tuple)
+                    else (float(item), "")
+                    for item in v
+                ]
+                for k, v in (_session_provider_u_ts_map.get(session_id) or {}).items()
             }
-            _known_provider_user_digests: set[tuple[str, str]] = set(
-                _session_provider_u_digest_map.get(session_id) or ()
-            )
+            _raw_known_pu_dig = _session_provider_u_digest_map.get(session_id)
+            if isinstance(_raw_known_pu_dig, dict):
+                _known_provider_user_digests: dict[tuple[str, str], str] = dict(_raw_known_pu_dig)
+            else:
+                _known_provider_user_digests = {k: "" for k in (_raw_known_pu_dig or ())}
             _known_fallback_fps: dict[tuple[str, str, str, str], str] = dict(
                 _session_fb_fps_map.get(session_id) or {}
             )
         _snapshot_reliable_fps: set[tuple[str, str, str, str]] = set()
         _snapshot_reliable_user_fps: set[tuple[str, str, str, str]] = set()
         _snapshot_reliable_session_fps: set[tuple[str, str, str]] = set()
-        _snapshot_provider_user_ts_epochs: dict[tuple[str, str], list[float]] = {}
-        _snapshot_provider_user_digests: set[tuple[str, str]] = set()
+        _snapshot_provider_user_ts_epochs: dict[tuple[str, str], list[tuple[float, str]]] = {}
+        _snapshot_provider_user_digests: dict[tuple[str, str], str] = {}
         _snapshot_fallback_fps: dict[tuple[str, str, str, str], str] = {}
         _promoted_fallback_fps: set[tuple[str, str, str, str]] = set()
         _scan_anchor = ""
@@ -5652,12 +5660,12 @@ class V3Core:
                     _last_real_user_idx = _sidx
                     if _is_provider_event_key(_skey, _srel):
                         _su_host = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
-                        _snapshot_provider_user_digests.add((_su_host, _scan_user_digest))
+                        _snapshot_provider_user_digests[(_su_host, _scan_user_digest)] = _skey
                         _su_dt = _parse_msg_timestamp(_smsg.get("timestamp"))
                         if _su_dt is not None:
                             _snapshot_provider_user_ts_epochs.setdefault(
                                 (_su_host, _scan_user_digest), []
-                            ).append(_su_dt.timestamp())
+                            ).append((_su_dt.timestamp(), _skey))
             elif _skind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
                 _scan_anchor = f"b:{_skey}"
                 _scan_user_digest = ""
@@ -5671,7 +5679,10 @@ class V3Core:
         _reliable_segment_fps = _known_reliable_fps | _snapshot_reliable_fps
         _reliable_user_fps = _known_reliable_user_fps | _snapshot_reliable_user_fps
         _reliable_session_fps = _known_reliable_session_fps | _snapshot_reliable_session_fps
-        _provider_user_digests_all = _known_provider_user_digests | _snapshot_provider_user_digests
+        _provider_user_digests_all: dict[tuple[str, str], str] = {
+            **_known_provider_user_digests,
+            **_snapshot_provider_user_digests,
+        }
         _segment_anchor = ""
         _segment_user_digest = ""
         _segment_user_content = ""
@@ -5720,54 +5731,101 @@ class V3Core:
                         and cursor_key not in processed_this_call
                     ):
                         _u_suppressed = False
+                        _u_canonical_id = ""
                         _u_dt = _parse_msg_timestamp(msg.get("timestamp"))
                         if key.startswith("ts:") and _u_dt is not None:
                             _u_ep = _u_dt.timestamp()
                             _ep_key = (_row_host, _u_digest)
-                            _u_suppressed = any(
-                                abs(ep - _u_ep) <= 0.01
-                                for ep in (
-                                    *_known_provider_user_ts_epochs.get(_ep_key, ()),
-                                    *_snapshot_provider_user_ts_epochs.get(_ep_key, ()),
-                                )
-                            )
+                            for _cand_ep, _cand_eid in reversed((
+                                *_known_provider_user_ts_epochs.get(_ep_key, ()),
+                                *_snapshot_provider_user_ts_epochs.get(_ep_key, ()),
+                            )):
+                                if abs(_cand_ep - _u_ep) <= 0.01:
+                                    _u_suppressed = True
+                                    _u_canonical_id = str(_cand_eid or "").strip()
+                                    break
                             if not _u_suppressed:
                                 _pg_chk = getattr(self, "_pg", None) or getattr(self, "pg", None)
-                                if _pg_chk is not None and callable(getattr(_pg_chk, "has_reliable_user_message", None)):
-                                    try:
-                                        _u_suppressed = bool(
-                                            _pg_chk.has_reliable_user_message(
+                                if _pg_chk is not None:
+                                    _find_u_fn = getattr(_pg_chk, "find_reliable_user_event_id", None)
+                                    if callable(_find_u_fn):
+                                        try:
+                                            _found_u_eid = _find_u_fn(
                                                 session_id,
                                                 _content,
                                                 host=_row_host,
                                                 timestamp=_u_dt,
                                             )
-                                        )
-                                    except Exception:
-                                        _u_suppressed = False
+                                            _found_u_eid_str = str(_found_u_eid or "").strip()
+                                            if _found_u_eid_str:
+                                                _u_suppressed = True
+                                                _u_canonical_id = _found_u_eid_str
+                                                _snapshot_provider_user_ts_epochs.setdefault(
+                                                    _ep_key, []
+                                                ).append((_u_ep, _u_canonical_id))
+                                                _snapshot_provider_user_digests[_ep_key] = _u_canonical_id
+                                                _provider_user_digests_all[_ep_key] = _u_canonical_id
+                                        except Exception:
+                                            _u_suppressed = False
+                                            _u_canonical_id = ""
+                                    elif callable(getattr(_pg_chk, "has_reliable_user_message", None)):
+                                        try:
+                                            _u_suppressed = bool(
+                                                _pg_chk.has_reliable_user_message(
+                                                    session_id,
+                                                    _content,
+                                                    host=_row_host,
+                                                    timestamp=_u_dt,
+                                                )
+                                            )
+                                        except Exception:
+                                            _u_suppressed = False
                         elif not _reliable and _msg_idx < _last_real_user_idx:
-                            _u_suppressed = (_row_host, _u_digest) in _provider_user_digests_all
+                            _dig_key = (_row_host, _u_digest)
+                            if _dig_key in _provider_user_digests_all:
+                                _u_suppressed = True
+                                _u_canonical_id = str(_provider_user_digests_all.get(_dig_key) or "").strip()
                             if not _u_suppressed:
                                 _pg_chk = getattr(self, "_pg", None) or getattr(self, "pg", None)
-                                if _pg_chk is not None and callable(getattr(_pg_chk, "has_reliable_user_message", None)):
-                                    try:
-                                        _u_suppressed = bool(
-                                            _pg_chk.has_reliable_user_message(
+                                if _pg_chk is not None:
+                                    _find_u_fn = getattr(_pg_chk, "find_reliable_user_event_id", None)
+                                    if callable(_find_u_fn):
+                                        try:
+                                            _found_u_eid = _find_u_fn(
                                                 session_id,
                                                 _content,
                                                 host=_row_host,
                                                 timestamp=None,
                                             )
-                                        )
-                                    except Exception:
-                                        _u_suppressed = False
+                                            _found_u_eid_str = str(_found_u_eid or "").strip()
+                                            if _found_u_eid_str:
+                                                _u_suppressed = True
+                                                _u_canonical_id = _found_u_eid_str
+                                                _snapshot_provider_user_digests[_dig_key] = _u_canonical_id
+                                                _provider_user_digests_all[_dig_key] = _u_canonical_id
+                                        except Exception:
+                                            _u_suppressed = False
+                                            _u_canonical_id = ""
+                                    elif callable(getattr(_pg_chk, "has_reliable_user_message", None)):
+                                        try:
+                                            _u_suppressed = bool(
+                                                _pg_chk.has_reliable_user_message(
+                                                    session_id,
+                                                    _content,
+                                                    host=_row_host,
+                                                    timestamp=None,
+                                                )
+                                            )
+                                        except Exception:
+                                            _u_suppressed = False
                         if _u_suppressed:
+                            _resolved_anchor_id = _u_canonical_id or key
                             _struct_anchor = {
-                                "msg_id": key,
+                                "msg_id": _resolved_anchor_id,
                                 "turn": str(msg.get("turn_id") or ""),
                             }
                             _struct_boundary = False
-                            _segment_anchor = f"u:{key}"
+                            _segment_anchor = f"u:{_resolved_anchor_id}"
                             _segment_user_digest = _u_digest
                             _segment_user_content = _content
                             _segment_is_new_user = False
@@ -5780,12 +5838,33 @@ class V3Core:
                             processed_this_call.add(cursor_key)
                             processed_attributions[cursor_key] = _u_attr
                             continue
+                    _anchor_msg_id = key
+                    if not _is_provider_event_key(key, _reliable):
+                        _u_dt_seen = _parse_msg_timestamp(msg.get("timestamp"))
+                        if key.startswith("ts:") and _u_dt_seen is not None:
+                            _u_ep_seen = _u_dt_seen.timestamp()
+                            _ep_key_seen = (_row_host, _u_digest)
+                            for _cand_ep, _cand_eid in reversed((
+                                *_known_provider_user_ts_epochs.get(_ep_key_seen, ()),
+                                *_snapshot_provider_user_ts_epochs.get(_ep_key_seen, ()),
+                            )):
+                                if abs(_cand_ep - _u_ep_seen) <= 0.01:
+                                    _cand_eid_str = str(_cand_eid or "").strip()
+                                    if _cand_eid_str:
+                                        _anchor_msg_id = _cand_eid_str
+                                    break
+                        elif not _reliable and _msg_idx < _last_real_user_idx:
+                            _cand_eid_str = str(
+                                _provider_user_digests_all.get((_row_host, _u_digest)) or ""
+                            ).strip()
+                            if _cand_eid_str:
+                                _anchor_msg_id = _cand_eid_str
                     _struct_anchor = {
-                        "msg_id": key,
+                        "msg_id": _anchor_msg_id,
                         "turn": str(msg.get("turn_id") or ""),
                     }
                     _struct_boundary = False
-                    _segment_anchor = f"u:{key}"
+                    _segment_anchor = f"u:{_anchor_msg_id}"
                     _segment_user_digest = _u_digest
                     _segment_user_content = _content
                     _segment_is_new_user = (
@@ -6435,15 +6514,28 @@ class V3Core:
                 _cur_pu_ts = _session_provider_u_ts_map.setdefault(session_id, {})
                 if len(_cur_pu_ts) > 512:
                     _cur_pu_ts.clear()
-                for _pu_k, _pu_eps in _snapshot_provider_user_ts_epochs.items():
-                    _dst_eps = _cur_pu_ts.setdefault(_pu_k, [])
-                    for _pu_ep in _pu_eps:
-                        if not any(abs(x - _pu_ep) <= 0.01 for x in _dst_eps):
-                            _dst_eps.append(_pu_ep)
-                    if len(_dst_eps) > 32:
-                        _cur_pu_ts[_pu_k] = _dst_eps[-32:]
+                for _pu_k, _pu_entries in _snapshot_provider_user_ts_epochs.items():
+                    _dst_entries = _cur_pu_ts.setdefault(_pu_k, [])
+                    for _pu_ep, _pu_eid in _pu_entries:
+                        _matched_idx = next(
+                            (
+                                i
+                                for i, _item in enumerate(_dst_entries)
+                                if abs((float(_item[0]) if isinstance(_item, tuple) else float(_item)) - _pu_ep) <= 0.01
+                            ),
+                            None,
+                        )
+                        if _matched_idx is None:
+                            _dst_entries.append((_pu_ep, _pu_eid))
+                        elif _pu_eid:
+                            _dst_entries[_matched_idx] = (_pu_ep, _pu_eid)
+                    if len(_dst_entries) > 32:
+                        _cur_pu_ts[_pu_k] = _dst_entries[-32:]
             if _snapshot_provider_user_digests:
-                _cur_pu_dig = _session_provider_u_digest_map.setdefault(session_id, set())
+                _cur_pu_dig = _session_provider_u_digest_map.get(session_id)
+                if not isinstance(_cur_pu_dig, dict):
+                    _cur_pu_dig = {}
+                    _session_provider_u_digest_map[session_id] = _cur_pu_dig
                 if len(_cur_pu_dig) > 512:
                     _cur_pu_dig.clear()
                 _cur_pu_dig.update(_snapshot_provider_user_digests)

@@ -162,18 +162,47 @@ def test_pg16_has_reliable_user_message():
         )
 
         # Exact timestamp + newline-trimmed content matches provider-ID row
+        assert pg.find_reliable_user_event_id(sid, "重启完成", host="hermes", timestamp=ts_u0) == "1211702"
         assert pg.has_reliable_user_message(sid, "重启完成", host="hermes", timestamp=ts_u0) is True
         # Within 10ms tolerance matches
+        assert pg.find_reliable_user_event_id(
+            sid, "重启完成", host="hermes", timestamp=ts_u0 + timedelta(milliseconds=5)
+        ) == "1211702"
         assert pg.has_reliable_user_message(
             sid, "重启完成", host="hermes", timestamp=ts_u0 + timedelta(milliseconds=5)
         ) is True
         # Outside 10ms tolerance (5s later) does NOT match
+        assert pg.find_reliable_user_event_id(
+            sid, "重启完成", host="hermes", timestamp=ts_u0 + timedelta(seconds=5)
+        ) is None
         assert pg.has_reliable_user_message(
             sid, "重启完成", host="hermes", timestamp=ts_u0 + timedelta(seconds=5)
         ) is False
-        # No timestamp fallback matches recent provider-ID row
+        # No timestamp fallback matches newest recent provider-ID row
+        assert pg.find_reliable_user_event_id(sid, "重启完成", host="hermes", timestamp=None) == "1211702"
         assert pg.has_reliable_user_message(sid, "重启完成", host="hermes", timestamp=None) is True
+        # Host isolation: different host must NOT match
+        assert pg.find_reliable_user_event_id(sid, "重启完成", host="other-host", timestamp=ts_u0) is None
+        assert pg.find_reliable_user_event_id(sid, "重启完成", host="other-host", timestamp=None) is None
+        # Newer matching provider-ID row with same content is returned for timestamp=None
+        ts_u1 = ts_u0 + timedelta(seconds=30)
+        assert pg.insert_message(
+            f"live/{sid}/1211805",
+            "重启完成",
+            metadata={
+                "session_id": sid,
+                "role": "user",
+                "host": "hermes",
+                "event_id": "1211805",
+                "timestamp": ts_u1,
+            },
+        )
+        assert pg.find_reliable_user_event_id(sid, "重启完成", host="hermes", timestamp=None) == "1211805"
+        assert pg.find_reliable_user_event_id(sid, "重启完成", host="hermes", timestamp=ts_u0) == "1211702"
+        assert pg.find_reliable_user_event_id(sid, "重启完成", host="hermes", timestamp=ts_u1) == "1211805"
         # Pure ts: row must NEVER count as a provider-ID user row
+        assert pg.find_reliable_user_event_id(sid, "纯ts消息", host="hermes", timestamp=ts_pure) is None
+        assert pg.find_reliable_user_event_id(sid, "纯ts消息", host="hermes", timestamp=None) is None
         assert pg.has_reliable_user_message(sid, "纯ts消息", host="hermes", timestamp=ts_pure) is False
         assert pg.has_reliable_user_message(sid, "纯ts消息", host="hermes", timestamp=None) is False
     finally:
