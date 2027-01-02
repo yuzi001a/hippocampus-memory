@@ -174,7 +174,8 @@ def test_rerank_pool_gate_runs_for_all_multi_candidate_pools(
     def _fake_rerank_api(query: str, documents: list[str], cfg: dict[str, Any], **kwargs: Any) -> list[float]:
         seen_doc_counts.append(len(documents))
         # Reverse order inside the reranked shortlist so we can verify reranking took effect.
-        return [round(0.1 + 0.01 * idx, 4) for idx in range(len(documents))]
+        # Keep synthetic scores >= default abstention min_rerank_score (0.15).
+        return [round(0.2 + 0.01 * idx, 4) for idx in range(len(documents))]
 
     monkeypatch.setattr(rerank_module, "rerank", _fake_rerank_api)
 
