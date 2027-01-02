@@ -9,21 +9,42 @@ export const REQUIRED_PROTOCOL = "b01.1";
 export const DEFAULT_MEMORY_BUDGET_CHARS = 8000;
 export const DEFAULT_TIMEOUT_MS = 10000;
 
+function resolveBearerToken({ token = "", tokenEnv = "", env = process.env } = {}) {
+  if (typeof token === "string" && token.trim()) return token.trim();
+  if (typeof tokenEnv === "string" && tokenEnv.trim()) {
+    const fromEnv = env?.[tokenEnv.trim()];
+    if (typeof fromEnv === "string" && fromEnv.trim()) return fromEnv.trim();
+  }
+  return "";
+}
+
 export class BridgeClient {
-  constructor({ baseUrl, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = globalThis.fetch } = {}) {
+  #token = "";
+
+  constructor({
+    baseUrl,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    fetchImpl = globalThis.fetch,
+    token = "",
+    tokenEnv = "",
+    env = process.env,
+  } = {}) {
     this.baseUrl = baseUrl;
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
+    this.#token = resolveBearerToken({ token, tokenEnv, env });
   }
 
   // Every call carries an abort deadline: a bridge that accepts a connection
   // and then stalls must never hold a DSH turn open.
   async #request(path, body) {
+    const headers = { "content-type": "application/json" };
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`;
     let response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method: body === undefined ? "GET" : "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(this.timeoutMs),
       });

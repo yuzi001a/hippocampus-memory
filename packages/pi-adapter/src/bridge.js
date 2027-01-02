@@ -4,12 +4,14 @@
 // POST /tool). Nothing here writes memory semantics, and no endpoint,
 // credential or profile is ever hardcoded.
 import { spawn as nodeSpawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 export const HOST_ID = "pi";
 export const REQUIRED_PROTOCOL = "b01.1";
 export const DEFAULT_MEMORY_BUDGET_CHARS = 8000;
+export const OWNED_TOKEN_ENV = "V3CORE_SERVE_TOKEN";
 const DEFAULT_TIMEOUT_MS = 10000;
 const READY_TIMEOUT_MS = 20000;
 const CLOSE_TIMEOUT_MS = 5000;
@@ -37,15 +39,22 @@ export function loadConfig({ env = process.env, cwd = process.cwd(), readFile = 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { ok: false, path, reason: "not-an-object" };
   }
-  if (parsed.enabled !== true) return { ok: false, path, reason: "disabled", config: parsed };
+  if (parsed.enabled !== true) {
+    const safeConfig = { ...parsed };
+    delete safeConfig.token;
+    return { ok: false, path, reason: "disabled", config: safeConfig };
+  }
   const mode = parsed.mode === "owned" ? "owned" : "external";
   const base = { mode, timeoutMs: positiveInt(parsed.timeoutMs, DEFAULT_TIMEOUT_MS),
     memoryBudgetChars: positiveInt(parsed.memoryBudgetChars, DEFAULT_MEMORY_BUDGET_CHARS) };
   if (typeof parsed.projectId === "string" && parsed.projectId.trim()) base.projectId = parsed.projectId.trim();
   if (typeof parsed.agentId === "string" && parsed.agentId.trim()) base.agentId = parsed.agentId.trim();
+  if (typeof parsed.tokenEnv === "string" && parsed.tokenEnv.trim()) base.tokenEnv = parsed.tokenEnv.trim();
   if (mode === "external") {
     if (!isHttpUrl(parsed.bridgeUrl)) return { ok: false, path, reason: "invalid-config", config: base };
-    return { ok: true, path, config: { ...base, bridgeUrl: stripSlash(parsed.bridgeUrl) } };
+    const cfg = { ...base, bridgeUrl: stripSlash(parsed.bridgeUrl) };
+    if (typeof parsed.token === "string" && parsed.token.trim()) cfg.token = parsed.token.trim();
+    return { ok: true, path, config: cfg };
   }
   const owned = { pythonExecutable: parsed.pythonExecutable, coreConfig: parsed.coreConfig,
     profile: typeof parsed.profile === "string" ? parsed.profile.trim() : "" };
@@ -68,20 +77,41 @@ function isHttpUrl(value) {
 }
 function stripSlash(url) { return url.trim().replace(/\/+$/, ""); }
 
+function resolveBearerToken({ token = "", tokenEnv = "", env = process.env } = {}) {
+  if (typeof token === "string" && token.trim()) return token.trim();
+  if (typeof tokenEnv === "string" && tokenEnv.trim()) {
+    const fromEnv = env?.[tokenEnv.trim()];
+    if (typeof fromEnv === "string" && fromEnv.trim()) return fromEnv.trim();
+  }
+  return "";
+}
+
 // ── transport ─────────────────────────────────────────────────────────────
 export class BridgeClient {
-  constructor({ baseUrl, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = globalThis.fetch } = {}) {
+  #token = "";
+
+  constructor({
+    baseUrl,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    fetchImpl = globalThis.fetch,
+    token = "",
+    tokenEnv = "",
+    env = process.env,
+  } = {}) {
     this.baseUrl = baseUrl;
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
+    this.#token = resolveBearerToken({ token, tokenEnv, env });
   }
 
   async #request(path, body) {
+    const headers = { "content-type": "application/json" };
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`;
     let response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method: body === undefined ? "GET" : "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(this.timeoutMs),
       });
@@ -223,6 +253,8 @@ export class BridgeClient {
 // ── owned child lifecycle ─────────────────────────────────────────────────
 // Lazily launched, bounded readiness, released only when this object owns it.
 export class OwnedBackend {
+  #token = null;
+
   constructor({ pythonExecutable, coreConfig, profile, spawnImpl = nodeSpawn,
     env = process.env, readyTimeoutMs = READY_TIMEOUT_MS, closeTimeoutMs = CLOSE_TIMEOUT_MS,
     killGraceMs = undefined } = {}) {
@@ -237,16 +269,22 @@ export class OwnedBackend {
     this.exited = false;
   }
 
+  getAuthToken() {
+    return this.#token || "";
+  }
+
   async start() {
     if (this.child) return this.baseUrl;
     this.closePromise = null;     // a restart begins a fresh lifecycle
     this.exited = false;
+    const token = randomBytes(32).toString("hex");
+    this.#token = token;
     const args = ["-u", "-m", "v3core", "serve", "--host", "127.0.0.1", "--port", "0",
-      "--profile", this.spec.profile, "--ready-json"];
+      "--profile", this.spec.profile, "--token-env", OWNED_TOKEN_ENV, "--require-auth", "--ready-json"];
     let child;
     try {
       child = this.spawnImpl(this.spec.pythonExecutable, args, {
-        env: { ...this.env, V3CORE_CONFIG: this.spec.coreConfig },
+        env: { ...this.env, V3CORE_CONFIG: this.spec.coreConfig, [OWNED_TOKEN_ENV]: token },
         stdio: ["ignore", "pipe", "pipe"],
       });
       this.child = child;
@@ -317,6 +355,7 @@ export class OwnedBackend {
     const child = this.child;
     this.child = null;
     this.baseUrl = null;
+    this.#token = null;
     if (!child) return (this.closePromise = Promise.resolve({ ok: true, reason: "no-child" }));
     this.closePromise = this.#awaitExit(child).then((exited) => {
       if (exited) return { ok: true, reason: "exited", code: child.exitCode };

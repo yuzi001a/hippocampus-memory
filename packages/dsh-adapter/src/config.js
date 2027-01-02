@@ -52,6 +52,8 @@ export function normalizeConfig(parsed) {
   };
   if (typeof parsed.projectId === "string" && parsed.projectId.trim()) config.projectId = parsed.projectId.trim();
   if (typeof parsed.agentId === "string" && parsed.agentId.trim()) config.agentId = parsed.agentId.trim();
+  if (typeof parsed.tokenEnv === "string" && parsed.tokenEnv.trim()) config.tokenEnv = parsed.tokenEnv.trim();
+  if (typeof parsed.token === "string" && parsed.token.trim()) config.token = parsed.token.trim();
   return {
     ok: true,
     config,

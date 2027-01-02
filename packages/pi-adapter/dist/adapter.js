@@ -155,8 +155,15 @@ export class MemoryAdapter {
           }
         }
       }
-      const client = new BridgeClient({ baseUrl, timeoutMs: this.config.timeoutMs,
-        fetchImpl: this.fetchImpl });
+      const authOptions = this.config.mode === "owned"
+        ? { token: this.owned?.getAuthToken?.() || "" }
+        : { token: this.config.token, tokenEnv: this.config.tokenEnv };
+      const client = new BridgeClient({
+        baseUrl,
+        timeoutMs: this.config.timeoutMs,
+        fetchImpl: this.fetchImpl,
+        ...authOptions,
+      });
       const result = await client.handshake();
       const { projectId, agentId } = this.#resolveScope();
       const hasScope = Boolean(projectId || agentId);
