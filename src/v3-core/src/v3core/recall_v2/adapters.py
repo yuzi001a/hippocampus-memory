@@ -253,17 +253,31 @@ def hit_to_candidate(
     )
 
     # Map only the scores we actually have.
-    cosine = getattr(hit, "cosine", None)
-    if cosine is not None:
+    rerank_raw = getattr(hit, "rerank_score", None)
+    rerank_val: Optional[float] = None
+    if rerank_raw is not None:
         try:
-            c = float(cosine)
+            rerank_val = float(rerank_raw)
+        except (TypeError, ValueError):
+            rerank_val = None
+
+    if rerank_val is not None:
+        raw_source = getattr(hit, "pre_rerank_cosine", None)
+        raw_operation = "legacy.pre_rerank_cosine"
+    else:
+        raw_source = getattr(hit, "cosine", None)
+        raw_operation = "legacy.cosine"
+
+    if raw_source is not None:
+        try:
+            c = float(raw_source)
         except (TypeError, ValueError):
             c = 0.0
         if c:
             candidate.raw_score = c
             # Reflect in score_history for transparency.
             candidate.score_history.append(
-                ScoreRecord("raw", c, "legacy.cosine", {})
+                ScoreRecord("raw", c, raw_operation, {})
             )
 
     rrf = getattr(hit, "rrf_score", None)
@@ -277,6 +291,12 @@ def hit_to_candidate(
             candidate.score_history.append(
                 ScoreRecord("fusion", r, "legacy.rrf_score", {})
             )
+
+    if rerank_val is not None:
+        candidate.rerank_score = rerank_val
+        candidate.score_history.append(
+            ScoreRecord("rerank", rerank_val, "legacy.rerank_score", {})
+        )
 
     # Record provenance: primary lane + each extra_lanes entry.
     # The constructor already added one entry for ``lane``; we add extras.

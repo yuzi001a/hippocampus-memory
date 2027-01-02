@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 from typing import Any
 
 from ._deadline import (
@@ -49,12 +50,131 @@ def _resolve_hooks(hooks: Any = None) -> Any:
 
 # Anchor cosine threshold -- below this, anchor is untrusted; go to Path B
 _CHAIN_ANCHOR_THRESHOLD = 0.5
-# Anchor count -- chain mode takes only top-1
-_CHAIN_ANCHOR_TOP_N = 1
+# Anchor count -- default top-2 qualifying anchors for multi-session premise extraction
+_CHAIN_ANCHOR_TOP_N = 2
 # Card count -- how many cards per anchor
 _CHAIN_CARDS_TOP_N = 5
 # Trace count -- how many raw dialogues per card
 _CHAIN_TRACES_PER_CARD = 2
+# Default query weight when blending q_emb and card_emb for Step-3 trace retrieval
+_CHAIN_TRACE_QUERY_WEIGHT = 0.7
+# Bounded premise bonus added to query cosine when ranking merged premise + vector cards
+_CHAIN_PREMISE_BONUS = 0.35
+
+
+def _cosine_similarity(vec_a: Any, vec_b: Any) -> float:
+    """Compute pure-Python cosine similarity between two numeric sequences."""
+    if not vec_a or not vec_b:
+        return 0.0
+    try:
+        a = [float(x) for x in vec_a]
+        b = [float(x) for x in vec_b]
+    except (TypeError, ValueError):
+        return 0.0
+    if len(a) != len(b):
+        return 0.0
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(x * x for x in b))
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
+
+
+def _blend_trace_embedding(
+    q_emb: Any,
+    card_emb: Any,
+    query_weight: float = _CHAIN_TRACE_QUERY_WEIGHT,
+) -> list[float] | None:
+    """Return an L2-normalized weighted blend of ``q_emb`` and ``card_emb``.
+
+    Defaults to 0.7 * q_emb + 0.3 * card_emb. Falls back to ``q_emb`` when
+    ``card_emb`` is missing, zero-norm, or has a mismatched dimension.
+    """
+    if not q_emb:
+        if not card_emb:
+            return None
+        try:
+            c_only = [float(x) for x in card_emb]
+        except (TypeError, ValueError):
+            return None
+        c_norm = math.sqrt(sum(x * x for x in c_only))
+        return [x / c_norm for x in c_only] if c_norm > 0.0 else c_only
+
+    try:
+        q_vec = [float(x) for x in q_emb]
+    except (TypeError, ValueError):
+        return None
+    if not card_emb:
+        return list(q_vec)
+    try:
+        c_vec = [float(x) for x in card_emb]
+    except (TypeError, ValueError):
+        return list(q_vec)
+    if len(c_vec) != len(q_vec):
+        return list(q_vec)
+
+    q_norm = math.sqrt(sum(x * x for x in q_vec))
+    c_norm = math.sqrt(sum(x * x for x in c_vec))
+    if q_norm <= 0.0 or c_norm <= 0.0:
+        return list(q_vec)
+
+    w_q = min(max(float(query_weight), 0.0), 1.0)
+    w_c = 1.0 - w_q
+    blended = [
+        w_q * (qv / q_norm) + w_c * (cv / c_norm)
+        for qv, cv in zip(q_vec, c_vec)
+    ]
+    b_norm = math.sqrt(sum(x * x for x in blended))
+    if b_norm <= 0.0:
+        return list(q_vec)
+    return [x / b_norm for x in blended]
+
+
+def _resolve_anchor_top_n(config: Any, anchor_top_n: int | None = None) -> int:
+    """Resolve Step-1 anchor count from explicit param, prefetch config, or module default."""
+    if anchor_top_n is not None:
+        try:
+            return max(1, int(anchor_top_n))
+        except (TypeError, ValueError):
+            pass
+    if config is not None:
+        raw = None
+        if isinstance(config, dict):
+            pf = config.get("prefetch") or {}
+            if isinstance(pf, dict):
+                raw = pf.get("chain_anchor_top_n")
+                if raw is None:
+                    raw = pf.get("anchor_top_n")
+        else:
+            pf = getattr(config, "prefetch", None)
+            if pf is not None:
+                raw = getattr(pf, "chain_anchor_top_n", None)
+                if raw is None:
+                    raw = getattr(pf, "anchor_top_n", None)
+        if raw is not None:
+            try:
+                return max(1, int(raw))
+            except (TypeError, ValueError):
+                pass
+    return max(1, int(_CHAIN_ANCHOR_TOP_N))
+
+
+def _trace_sort_key(item: dict) -> tuple:
+    """Deterministic sort key for Step-3 traces: (-cosine, source_id, source_qa_id)."""
+    qa_id = item.get("source_qa_id")
+    if qa_id is None:
+        qa_key: tuple[int, int, str] = (2, 0, "")
+    else:
+        try:
+            qa_key = (0, int(qa_id), "")
+        except (TypeError, ValueError):
+            qa_key = (1, 0, str(qa_id))
+    return (
+        -float(item.get("cosine", 0.0)),
+        str(item.get("source_id", "")),
+        qa_key,
+    )
 
 
 def _resolve_topic_v2_mode(config) -> bool:
@@ -311,7 +431,7 @@ def _chain_search_by_embedding(
                         " COALESCE(body, '')"
                         " FROM topics WHERE status='active' AND embedding IS NOT NULL"
                         " AND NOT (topic_id = ANY(%s))"
-                        " ORDER BY embedding <=> %s::vector LIMIT %s"
+                        " ORDER BY embedding <=> %s::vector ASC, topic_id ASC LIMIT %s"
                     )
                     sql_params = (
                         chr(34),
@@ -327,7 +447,7 @@ def _chain_search_by_embedding(
                         " 1 - (embedding <=> %s::vector) AS cosine,"
                         " COALESCE(body, '')"
                         " FROM topics WHERE status='active' AND embedding IS NOT NULL"
-                        " ORDER BY embedding <=> %s::vector LIMIT %s"
+                        " ORDER BY embedding <=> %s::vector ASC, topic_id ASC LIMIT %s"
                     )
                     sql_params = (chr(34), None, None, limit)
             else:
@@ -340,7 +460,7 @@ def _chain_search_by_embedding(
                         " source_qa_id"
                         " FROM topic_entries WHERE embedding IS NOT NULL"
                         " AND (source_qa_id IS NULL OR NOT (source_qa_id = ANY(%s)))"
-                        " ORDER BY embedding <=> %s::vector LIMIT %s"
+                        " ORDER BY embedding <=> %s::vector ASC, topic_id ASC, source_qa_id ASC NULLS LAST LIMIT %s"
                     )
                     sql_params = (chr(34), None, excluded_list, None, limit + len(excluded_list))
                 else:
@@ -350,7 +470,7 @@ def _chain_search_by_embedding(
                         " 1 - (embedding <=> %s::vector) AS cosine,"
                         " source_qa_id"
                         " FROM topic_entries WHERE embedding IS NOT NULL"
-                        " ORDER BY embedding <=> %s::vector LIMIT %s"
+                        " ORDER BY embedding <=> %s::vector ASC, topic_id ASC, source_qa_id ASC NULLS LAST LIMIT %s"
                     )
                     sql_params = (chr(34), None, None, limit)
 
@@ -388,18 +508,24 @@ def _chain_search_by_embedding(
             elif kind == "entry":
                 item["source_qa_id"] = row[4]
         out.append(item)
-        if len(out) >= limit:
-            break
-    return out
+    if kind == "entry":
+        out.sort(key=_trace_sort_key)
+    elif kind == "topic":
+        out.sort(key=lambda x: (-float(x.get("cosine", 0.0)), str(x.get("source_id", ""))))
+    return out[:limit]
 
 
-def _get_topic_embedding(pg, topic_id, *, hooks=None):
+def _get_topic_embedding(pg, topic_id, *, hooks=None, deadline=None):
     """Fetch a topics row embedding -- used by the chain traces stage (2026-08-06)."""
     if pg is None:
         return None
     h = _resolve_hooks(hooks)
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context=f"chain_recall._get_topic_embedding:{topic_id}")
+        pg = bind_store_deadline(pg, bound)
     try:
-        with h._lease_pg_connection(pg) as conn:
+        with h._lease_pg_connection(pg, deadline=bound) as conn:
             if not conn:
                 return None
             with conn.cursor() as cur:
@@ -421,7 +547,8 @@ def chain_recall(query, pg=None, q_emb=None,
                  cards_top_n=_CHAIN_CARDS_TOP_N,
                  traces_per_card=_CHAIN_TRACES_PER_CARD,
                  config=None, core=None, *, deadline=None, hooks=None,
-                 read_context: ReadContext | None = None):
+                 read_context: ReadContext | None = None,
+                 anchor_top_n=None):
     """Path A three-layer diffusion recall -- segment -> bei -> trace.
 
     Args:
@@ -477,13 +604,14 @@ def chain_recall(query, pg=None, q_emb=None,
             suppressed_topic_ids = set(topic_sup.ids)
             suppression_degraded = bool(topic_sup.degraded)
 
-            # Step 1: topics 锚点 top-1 (2026-08-06: 观察者 v2 后 topics 是唯一索引, 旧 v3_effective 退役)
+            # Step 1: topics 锚点 top-K (2026-08-06: 观察者 v2 后 topics 是唯一索引, 旧 v3_effective 退役)
+            resolved_anchor_top_n = _resolve_anchor_top_n(config, anchor_top_n=anchor_top_n)
             eff_hits = _chain_search_by_embedding(
                 pg,
                 q_emb,
                 "topics",
                 "topic",
-                _CHAIN_ANCHOR_TOP_N,
+                resolved_anchor_top_n,
                 hooks=h,
                 suppressed_topic_ids=suppressed_topic_ids,
                 deadline=deadline,
@@ -503,22 +631,36 @@ def chain_recall(query, pg=None, q_emb=None,
                     hooks=h,
                 )
 
-            # Step 1.5: 从 anchor 解析 premise 标注的卡片 ID (e1.py 注入的 HTML 注释)
-            # premise 精确匹配 = 锚定"印里明引用的卡一定召回", cosine=1.0
-            anchor_content = anchor.get("raw_body") or anchor.get("content_preview") or ""
-            premise_ids = h._parse_premise_ids(anchor_content)
-            if suppressed_topic_ids and premise_ids:
-                premise_ids = [pid for pid in premise_ids if str(pid) not in suppressed_topic_ids]
-            premise_cards = h._chain_premise_lookup(pg, premise_ids, cards_top_n, deadline=deadline) if premise_ids else []
+            qualifying_anchors = [
+                hit for hit in eff_hits if hit.get("cosine", 0.0) >= anchor_threshold
+            ]
+
+            # Step 1.5: 从所有满足阈值的锚点解析 premise 标注的卡片 ID (e1.py 注入的 HTML 注释)
+            premise_ids: list[str] = []
+            seen_premise_ids: set[str] = set()
+            for idx, anc in enumerate(qualifying_anchors):
+                if idx > 0 and deadline is not None:
+                    deadline.check(context="chain_recall.extra_anchor_premises")
+                anc_content = anc.get("raw_body") or anc.get("content_preview") or ""
+                for pid in h._parse_premise_ids(anc_content):
+                    pid_str = str(pid)
+                    if pid_str in suppressed_topic_ids or pid_str in seen_premise_ids:
+                        continue
+                    seen_premise_ids.add(pid_str)
+                    premise_ids.append(pid)
+
+            premise_lookup_limit = max(cards_top_n, len(premise_ids))
+            premise_cards = (
+                h._chain_premise_lookup(pg, premise_ids, premise_lookup_limit, deadline=deadline)
+                if premise_ids
+                else []
+            )
             if suppressed_topic_ids and premise_cards:
                 premise_cards = [
                     c for c in premise_cards if str(c.get("source_id", "")) not in suppressed_topic_ids
                 ]
 
-            # Step 2: query embedding -> topics top-N (premise + vector 双路径)
-            # 双路径: premise 命中的卡必在前; 向量召回填补剩余槽位.
-            # 如果 premise 命中 2 张, 这 2 张排在最前, 最多 3 张由向量搜索补齐.
-            # 若 premise 未命中, 行为与原来完全一致 (纯向量搜索).
+            # Step 2: query embedding -> topics top-N (premise + vector 查询相关性合并排序)
             card_hits = _chain_search_by_embedding(
                 pg,
                 q_emb,
@@ -529,12 +671,43 @@ def chain_recall(query, pg=None, q_emb=None,
                 suppressed_topic_ids=suppressed_topic_ids,
                 deadline=deadline,
             )
+            cached_topic_embs: dict[Any, list[float] | None] = {}
             if premise_cards:
-                existing_ids = {c["source_id"] for c in premise_cards}
+                merged_by_id: dict[Any, dict] = {}
                 for vc in card_hits:
-                    if vc["source_id"] not in existing_ids:
-                        premise_cards.append(vc)
-                card_hits = premise_cards[:cards_top_n]
+                    sid = vc["source_id"]
+                    merged_by_id[sid] = dict(vc)
+                for pc in premise_cards:
+                    sid = pc["source_id"]
+                    if sid in merged_by_id:
+                        merged_by_id[sid]["matched_by"] = "premise"
+                    else:
+                        if deadline is not None:
+                            deadline.check(context="chain_recall.premise_embedding")
+                        p_emb = _get_topic_embedding(pg, sid, hooks=h, deadline=deadline)
+                        cached_topic_embs[sid] = p_emb
+                        q_cos = _cosine_similarity(q_emb, p_emb) if p_emb else 0.0
+                        entry = dict(pc)
+                        entry["cosine"] = q_cos
+                        entry["matched_by"] = "premise"
+                        if "raw_body" not in entry and "content" in entry:
+                            entry["raw_body"] = entry["content"]
+                        merged_by_id[sid] = entry
+
+                def _card_rank_score(c: dict) -> float:
+                    base_cos = float(c.get("cosine", 0.0))
+                    bonus = _CHAIN_PREMISE_BONUS if c.get("matched_by") == "premise" else 0.0
+                    return base_cos + bonus
+
+                card_hits = sorted(
+                    merged_by_id.values(),
+                    key=lambda c: (-_card_rank_score(c), str(c.get("source_id", ""))),
+                )[:cards_top_n]
+            else:
+                card_hits = sorted(
+                    card_hits,
+                    key=lambda c: (-float(c.get("cosine", 0.0)), str(c.get("source_id", ""))),
+                )[:cards_top_n]
             if not card_hits:
                 return _chain_fallback_b(query, pg, q_emb, reason="no cards for anchor", config=config, core=core, deadline=deadline, hooks=h)
 
@@ -589,12 +762,17 @@ def chain_recall(query, pg=None, q_emb=None,
             traces = {}
             exclude_qas = sorted(merged_exclude_qas) if merged_exclude_qas else None
             for card in card_hits:
-                card_emb = _get_topic_embedding(pg, card["source_id"], hooks=h)
-                if not card_emb:
+                sid = card["source_id"]
+                if sid in cached_topic_embs:
+                    card_emb = cached_topic_embs[sid]
+                else:
+                    card_emb = _get_topic_embedding(pg, sid, hooks=h, deadline=deadline)
+                trace_emb = _blend_trace_embedding(q_emb, card_emb)
+                if not trace_emb:
                     continue
                 msg_hits = _chain_search_by_embedding(
                     pg,
-                    card_emb,
+                    trace_emb,
                     "topic_entries",
                     "entry",
                     traces_per_card,
@@ -603,7 +781,8 @@ def chain_recall(query, pg=None, q_emb=None,
                     deadline=deadline,
                 )
                 if msg_hits:
-                    traces[card["source_id"]] = msg_hits
+                    msg_hits.sort(key=_trace_sort_key)
+                    traces[sid] = msg_hits[:traces_per_card]
 
             result = {
                 "query": query,

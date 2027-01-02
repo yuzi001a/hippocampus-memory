@@ -31,7 +31,12 @@ from .embedding import call_embedding
 from .topic_store import TopicStore
 from .config import resolve_config, _resolve_data_dir
 from .pg_pool import DEFAULT_LEASE_TIMEOUT
-from ._deadline import PrefetchDeadlineExceeded, coerce_deadline
+from ._deadline import (
+    DeadlinePoolView,
+    PrefetchDeadlineExceeded,
+    coerce_deadline,
+    is_statement_timeout_error,
+)
 from .reliability.redaction import format_safe_exception
 from .memory_scope import (
     _is_real_pg_cursor,
@@ -75,6 +80,14 @@ TOPIC_MATRIX_NAME = "topic_matrix.npz"
 TOPIC_META_NAME = "topic_meta.json"
 CANDIDATE_PROJECTION_VERSION = 2
 
+# Bounds for the public.v3_graph_edges fallback in _load_edges_for_pg so
+# foreground recall loads can never run an unbounded self-join across all
+# graph edges when public.topic_edges is absent or empty.
+GRAPH_FALLBACK_MAX_INPUT_EDGES = 2000
+GRAPH_FALLBACK_MAX_FROM_NODES = 500
+GRAPH_FALLBACK_MAX_GROUP_FANOUT = 32
+GRAPH_FALLBACK_MAX_OUTPUT_EDGES = 1000
+
 
 def _get_pg_conn():
     """从配置获取 PG 连接，失败返回 None"""
@@ -105,7 +118,13 @@ class _ConnLeaseAdapter:
         yield self._conn
 
 
-def resolve_topic_recall(core: Any, embed_cfg: Optional[dict], *, pool: Any = None) -> Any:
+def resolve_topic_recall(
+    core: Any,
+    embed_cfg: Optional[dict],
+    *,
+    pool: Any = None,
+    deadline: Any = None,
+) -> Any:
     """Reuse Runtime ``core.topic_recall_cache``, then legacy ``core._topic_recall``,
     else construct a local ``TopicRecall(embed_cfg, pool=pool)``.
 
@@ -121,7 +140,13 @@ def resolve_topic_recall(core: Any, embed_cfg: Optional[dict], *, pool: Any = No
         if isinstance(cache, _CacheCls):
             getter = getattr(cache, "get_topic_recall", None)
             if callable(getter):
-                tr = getter()
+                if deadline is None:
+                    tr = getter()
+                else:
+                    try:
+                        tr = getter(deadline=deadline)
+                    except TypeError:
+                        tr = getter()
                 if tr is not None:
                     return tr
         tr = getattr(core, "_topic_recall", None)
@@ -129,7 +154,13 @@ def resolve_topic_recall(core: Any, embed_cfg: Optional[dict], *, pool: Any = No
             if not getattr(tr, "_topics", None):
                 ensure = getattr(tr, "_ensure_loaded", None)
                 if callable(ensure):
-                    ensure()
+                    if deadline is None:
+                        ensure()
+                    else:
+                        try:
+                            ensure(deadline=deadline)
+                        except TypeError:
+                            ensure()
             return tr
         if pool is None:
             pool = getattr(core, "pg_pool", None) or getattr(core, "_pg_pool", None)
@@ -162,16 +193,37 @@ class TopicRecall:
         """返回注入的连接池（如有）。"""
         return getattr(self, "_pool", None)
 
+    def _resolve_bound_deadline(self, deadline: Any = None):
+        bound = coerce_deadline(deadline)
+        if bound is not None:
+            return bound
+        pool = getattr(self, "_pool", None)
+        if isinstance(pool, DeadlinePoolView):
+            return pool.deadline
+        return None
+
     @contextlib.contextmanager
-    def lease(self, timeout: float | None = DEFAULT_LEASE_TIMEOUT):
+    def lease(self, timeout: float | None = DEFAULT_LEASE_TIMEOUT, *, deadline: Any = None):
         """获取一个 PostgreSQL 连接 lease 的上下文管理器。
 
         - 若注入了连接池 (_pool): 向池申请 lease, yield lease.connection, 并在 finally 中调用 lease.close()。
         - 若未注入连接池: 调用模块级 _get_pg_conn() 获取临时直连, yield 并在 finally 中关闭非 None 连接。
         """
+        bound = self._resolve_bound_deadline(deadline)
+        if bound is not None:
+            bound.check(context="topic_recall.lease")
         pool = getattr(self, "_pool", None)
         if pool is not None:
-            lease = pool.lease(timeout=timeout)
+            if bound is None:
+                lease = pool.lease(timeout=timeout)
+            else:
+                try:
+                    lease = pool.lease(timeout=timeout, deadline=bound)
+                except TypeError:
+                    try:
+                        lease = pool.lease(timeout=timeout)
+                    except TypeError:
+                        lease = pool.lease()
             try:
                 yield lease.connection
             finally:
@@ -187,29 +239,51 @@ class TopicRecall:
                     except Exception:
                         pass
 
-    def _ensure_loaded(self):
+    def _ensure_loaded(self, *, deadline: Any = None):
         # 锁外快路径 — 已加载直接返回 (冷启动之后的常态)
         if self._topics:
             return
 
+        bound = self._resolve_bound_deadline(deadline)
+        if bound is not None:
+            bound.check(context="topic_recall._ensure_loaded")
+
         # 锁内慢路径 — 跨实例互斥, 三个并发调用方只有一个会真正加载
-        with _LOAD_LOCK:
+        if bound is None:
+            _LOAD_LOCK.acquire()
+        else:
+            remaining = bound.remaining()
+            if remaining <= 0.0:
+                bound.check(context="topic_recall._ensure_loaded lock")
+            if not _LOAD_LOCK.acquire(timeout=remaining):
+                bound.check(context="topic_recall._ensure_loaded lock")
+                raise PrefetchDeadlineExceeded(
+                    f"prefetch internal deadline exceeded waiting for topic_recall _LOAD_LOCK "
+                    f"(remaining={bound.remaining():.3f}s, budget={bound.budget_s!r})",
+                    deadline=bound,
+                    context="topic_recall._ensure_loaded lock",
+                )
+        try:
             # 持锁线程可能已完成加载 — 二次检查
             if self._topics:
                 return
+            if bound is not None:
+                bound.check(context="topic_recall._ensure_loaded after lock")
 
             # 优先尝试 npz 缓存快速恢复 (ms 级)
-            if self._try_load_npz_cache():
+            if self._try_load_npz_cache(deadline=bound):
                 return
 
             # 缓存失效 / 不存在 — 走原 PG / SQLite 全量加载路径
-            self._load_from_source()
+            self._load_from_source(deadline=bound)
 
             # 全量加载成功后落盘 npz 缓存 (供下次冷启动快速恢复)
-            if self._topics:
-                self._save_npz_cache()
+            if self._topics and (bound is None or not bound.is_exceeded()):
+                self._save_npz_cache(deadline=bound)
+        finally:
+            _LOAD_LOCK.release()
 
-    def _try_load_npz_cache(self) -> bool:
+    def _try_load_npz_cache(self, *, deadline: Any = None) -> bool:
         """尝试从 npz 缓存恢复 — 失败返回 False 让上层走全量加载
 
         校验逻辑:
@@ -244,7 +318,7 @@ class TopicRecall:
                 return False
 
             # 与 PG 复合新鲜度水印校验 — 行数、MAX(updated_at) 或有序 (topic_id, updated_at) 指纹变化均失效
-            pg_wm = self._pg_active_watermark()
+            pg_wm = self._pg_active_watermark(deadline=deadline)
             if pg_wm is not None:
                 cached_wm = meta.get("source_watermark")
                 if (
@@ -303,7 +377,7 @@ class TopicRecall:
             logger.warning("topic_recall: npz cache load failed, fallback: %s", _safe_err(e)[:100])
             return False
 
-    def _save_npz_cache(self) -> None:
+    def _save_npz_cache(self, *, deadline: Any = None) -> None:
         """落盘 npz 缓存 (供下次冷启动快速恢复)
 
         文件结构:
@@ -313,6 +387,9 @@ class TopicRecall:
         写文件策略: 先写 .tmp 再 os.replace 原子替换, 避免半写文件被误读.
         """
         if not self._topics:
+            return
+        bound = self._resolve_bound_deadline(deadline)
+        if bound is not None and bound.is_exceeded():
             return
         if self._emb_matrix is None or self._emb_norms is None:
             self._build_matrix()
@@ -332,7 +409,7 @@ class TopicRecall:
             bodies = [t.get("body", "") for t in self._topics]
             watermark = self._pg_watermark
             if watermark is None:
-                watermark = self._pg_active_watermark()
+                watermark = self._pg_active_watermark(deadline=bound)
                 self._pg_watermark = watermark
             meta = {
                 "candidate_projection_version": CANDIDATE_PROJECTION_VERSION,
@@ -397,15 +474,20 @@ class TopicRecall:
             "fingerprint": fingerprint,
         }
 
-    def _pg_active_watermark(self) -> Optional[dict[str, Any]]:
+    def _pg_active_watermark(self, *, deadline: Any = None) -> Optional[dict[str, Any]]:
         """查询 PG topics 表的复合新鲜度水印 (COUNT, MAX(updated_at), ordered fingerprint).
 
         失败返回 None — 调用方应将 None 视为"无法校验"并继续使用缓存.
         """
+        bound = self._resolve_bound_deadline(deadline)
+        if bound is not None:
+            bound.check(context="topic_recall._pg_active_watermark")
         try:
-            with self.lease() as pg:
+            with self.lease(deadline=bound) as pg:
                 if not pg:
                     return None
+                if bound is not None:
+                    bound.check(context="topic_recall._pg_active_watermark query")
                 with pg.cursor() as cur:
                     cur.execute(
                         "SELECT topic_id, updated_at FROM topics "
@@ -416,7 +498,13 @@ class TopicRecall:
                     return self._build_watermark(rows or ())
         except PrefetchDeadlineExceeded:
             raise
-        except Exception:
+        except Exception as exc:
+            if bound is not None and is_statement_timeout_error(exc):
+                raise PrefetchDeadlineExceeded(
+                    f"prefetch internal deadline exceeded during topic watermark query: {exc}",
+                    deadline=bound,
+                    context="topic_recall._pg_active_watermark query",
+                ) from exc
             return None
 
     def _pg_count_active(self):
@@ -427,16 +515,21 @@ class TopicRecall:
         wm = self._pg_active_watermark()
         return int(wm["count"]) if wm is not None else None
 
-    def _load_edges_for_pg(self, cur: Any, pg: Any) -> list:
+    def _load_edges_for_pg(self, cur: Any, pg: Any, *, deadline: Any = None) -> list:
         """Read-only probe for topic edges in PostgreSQL mode (no DDL/migrations).
 
         Checks existing sources in order:
           1. ``public.topic_edges`` (via ``to_regclass``)
-          2. ``public.v3_graph_edges`` + ``public.v3_graph_nodes`` (via ``to_regclass``)
+          2. ``public.v3_graph_edges`` + ``public.v3_graph_nodes`` (via ``to_regclass``),
+             bounded to loaded active topics, capped input rows, capped per-group
+             fanout, and capped output rows.
           3. Local SQLite ``topic_edges`` at ``DB_PATH()`` when present
         """
+        bound = self._resolve_bound_deadline(deadline)
         edges: list = []
         # 1. Existing PG public.topic_edges
+        if bound is not None:
+            bound.check(context="topic_recall._load_edges_for_pg topic_edges")
         try:
             cur.execute("SELECT to_regclass('public.topic_edges')")
             reg = cur.fetchone()
@@ -455,44 +548,91 @@ class TopicRecall:
                 pg.rollback()
             except Exception:
                 pass
+            if bound is not None and is_statement_timeout_error(exc):
+                raise PrefetchDeadlineExceeded(
+                    f"prefetch internal deadline exceeded during topic_edges probe: {exc}",
+                    deadline=bound,
+                    context="topic_recall._load_edges_for_pg topic_edges",
+                ) from exc
             logger.debug("topic_recall: public.topic_edges probe skipped: %s", _safe_err(exc)[:100])
 
-        # 2. Existing PG public.v3_graph_edges + public.v3_graph_nodes
-        try:
-            cur.execute(
-                "SELECT to_regclass('public.v3_graph_edges'), to_regclass('public.v3_graph_nodes')"
-            )
-            reg = cur.fetchone()
-            if reg and len(reg) >= 2 and reg[0] and reg[1]:
-                cur.execute(
-                    "SELECT n1.source_id, n2.source_id, COUNT(*)::float AS weight "
-                    "FROM public.v3_graph_edges e1 "
-                    "JOIN public.v3_graph_edges e2 ON e2.from_node = e1.from_node "
-                    "JOIN public.v3_graph_nodes n1 ON n1.node_id = e1.to_node "
-                    "JOIN public.v3_graph_nodes n2 ON n2.node_id = e2.to_node "
-                    "WHERE e1.edge_type = 'MENTIONS_TOPIC' "
-                    "  AND e2.edge_type = 'MENTIONS_TOPIC' "
-                    "  AND n1.source_table = 'topics' "
-                    "  AND n2.source_table = 'topics' "
-                    "  AND n1.source_id < n2.source_id "
-                    "GROUP BY n1.source_id, n2.source_id"
-                )
-                for r in cur.fetchall() or ():
-                    if r and len(r) >= 2 and r[0] is not None and r[1] is not None:
-                        w = float(r[2]) if len(r) > 2 and r[2] is not None else 0.5
-                        edges.append((r[0], r[1], w))
-                if edges:
-                    return edges
-        except PrefetchDeadlineExceeded:
-            raise
-        except Exception as exc:
+        # 2. Existing PG public.v3_graph_edges + public.v3_graph_nodes (bounded)
+        if bound is not None:
+            bound.check(context="topic_recall._load_edges_for_pg v3_graph_edges")
+        active_topic_ids = [
+            str(t["id"])
+            for t in (self._topics or ())
+            if isinstance(t, dict) and t.get("id") is not None
+        ]
+        if active_topic_ids:
             try:
-                pg.rollback()
-            except Exception:
-                pass
-            logger.debug("topic_recall: v3_graph_edges probe skipped: %s", _safe_err(exc)[:100])
+                cur.execute(
+                    "SELECT to_regclass('public.v3_graph_edges'), to_regclass('public.v3_graph_nodes')"
+                )
+                reg = cur.fetchone()
+                if reg and len(reg) >= 2 and reg[0] and reg[1]:
+                    cur.execute(
+                        "WITH active_nodes AS ("
+                        "  SELECT node_id, source_id "
+                        "  FROM public.v3_graph_nodes "
+                        "  WHERE source_table = 'topics' "
+                        "    AND source_id = ANY(%s)"
+                        "), "
+                        "bounded_edges AS ("
+                        "  SELECT e.from_node, n.source_id "
+                        "  FROM public.v3_graph_edges e "
+                        "  JOIN active_nodes n ON n.node_id = e.to_node "
+                        "  WHERE e.edge_type = 'MENTIONS_TOPIC' "
+                        "  LIMIT %s"
+                        "), "
+                        "bounded_groups AS ("
+                        "  SELECT from_node "
+                        "  FROM bounded_edges "
+                        "  GROUP BY from_node "
+                        "  HAVING COUNT(*) BETWEEN 2 AND %s "
+                        "  LIMIT %s"
+                        ") "
+                        "SELECT e1.source_id, e2.source_id, COUNT(*)::float AS weight "
+                        "FROM bounded_edges e1 "
+                        "JOIN bounded_groups g ON g.from_node = e1.from_node "
+                        "JOIN bounded_edges e2 "
+                        "  ON e2.from_node = e1.from_node "
+                        " AND e1.source_id < e2.source_id "
+                        "GROUP BY e1.source_id, e2.source_id "
+                        "ORDER BY weight DESC, e1.source_id ASC, e2.source_id ASC "
+                        "LIMIT %s",
+                        (
+                            active_topic_ids,
+                            GRAPH_FALLBACK_MAX_INPUT_EDGES,
+                            GRAPH_FALLBACK_MAX_GROUP_FANOUT,
+                            GRAPH_FALLBACK_MAX_FROM_NODES,
+                            GRAPH_FALLBACK_MAX_OUTPUT_EDGES,
+                        ),
+                    )
+                    for r in cur.fetchall() or ():
+                        if r and len(r) >= 2 and r[0] is not None and r[1] is not None:
+                            w = float(r[2]) if len(r) > 2 and r[2] is not None else 0.5
+                            edges.append((r[0], r[1], w))
+                    if edges:
+                        return edges
+            except PrefetchDeadlineExceeded:
+                raise
+            except Exception as exc:
+                try:
+                    pg.rollback()
+                except Exception:
+                    pass
+                if bound is not None and is_statement_timeout_error(exc):
+                    raise PrefetchDeadlineExceeded(
+                        f"prefetch internal deadline exceeded during v3_graph_edges probe: {exc}",
+                        deadline=bound,
+                        context="topic_recall._load_edges_for_pg v3_graph_edges",
+                    ) from exc
+                logger.debug("topic_recall: v3_graph_edges probe skipped: %s", _safe_err(exc)[:100])
 
         # 3. Local SQLite topic_edges fallback (read-only)
+        if bound is not None:
+            bound.check(context="topic_recall._load_edges_for_pg sqlite")
         db = DB_PATH()
         if os.path.exists(db):
             import sqlite3
@@ -517,7 +657,7 @@ class TopicRecall:
                         pass
         return edges
 
-    def _load_from_source(self):
+    def _load_from_source(self, *, deadline: Any = None):
         """全量加载 topics — 包含原 _ensure_loaded 的 PG + SQLite 主体逻辑.
 
         加载流程 (按优先级):
@@ -527,13 +667,18 @@ class TopicRecall:
 
         失败仅记录日志, 不抛异常 — _ensure_loaded 仍会继续到 save cache 步骤.
         """
+        bound = self._resolve_bound_deadline(deadline)
+        if bound is not None:
+            bound.check(context="topic_recall._load_from_source")
         self._pg_watermark = None
         self._edges = []
 
         # 优先从 PG topics 表加载
         try:
-            with self.lease() as pg:
+            with self.lease(deadline=bound) as pg:
                 if pg:
+                    if bound is not None:
+                        bound.check(context="topic_recall._load_from_source query")
                     with pg.cursor() as cur:
                         cur.execute(
                             "SELECT topic_id, title, COALESCE(summary, ''), "
@@ -576,7 +721,7 @@ class TopicRecall:
                                         'body': (body or '')[:500],
                                     })
                             if self._topics:
-                                self._edges = self._load_edges_for_pg(cur, pg)
+                                self._edges = self._load_edges_for_pg(cur, pg, deadline=bound)
                                 logger.info(
                                     "topic_recall: loaded %d topics, %d edges from PG",
                                     len(self._topics),
@@ -588,6 +733,12 @@ class TopicRecall:
         except PrefetchDeadlineExceeded:
             raise
         except Exception as e:
+            if bound is not None and is_statement_timeout_error(e):
+                raise PrefetchDeadlineExceeded(
+                    f"prefetch internal deadline exceeded during PG topic load: {e}",
+                    deadline=bound,
+                    context="topic_recall._load_from_source query",
+                ) from e
             logger.warning("topic_recall PG load failed, fallback: %s", _safe_err(e)[:100])
 
         # 兜底：从 SQLite 加载
@@ -705,7 +856,7 @@ class TopicRecall:
         """
         if query_embedding is None and self._embed_cfg is None:
             return []
-        self._ensure_loaded()
+        self._ensure_loaded(deadline=deadline)
         if not self._topics:
             return []
 
