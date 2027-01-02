@@ -15,6 +15,7 @@ from .memory_scope import (
     is_visible,
     qa_scope_sql_filter,
 )
+from .tokenizer import build_query_tokens, is_stopword
 
 logger = logging.getLogger("v3core.evidence_selection")
 
@@ -22,15 +23,6 @@ ALLOWED_COMPLEMENT_EDGES: frozenset[str] = frozenset(
     {"revision_relation", "authorized_adjacent"}
 )
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*|[\u3400-\u9fff]{2,}")
-_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "the", "and", "for", "with", "that", "this", "from", "what", "when",
-        "where", "which", "who", "why", "how", "are", "was", "were", "can",
-        "could", "should", "would", "not", "yes", "all", "any", "into",
-        "about", "什么", "怎么", "是否", "可以", "能否", "为什么", "哪些", "哪个",
-    }
-)
 _SENTENCE_BREAKS = ("\n", "。", "！", "？", ".", "!", "?", ";", "；")
 
 
@@ -47,24 +39,16 @@ class RerankWindow:
 
 
 def _extract_query_terms(query: str) -> list[str]:
-    """Extract normalized alphanumeric identifiers and CJK terms from query."""
+    """Extract normalized bilingual and code query terms via ``v3core.tokenizer``."""
     seen: set[str] = set()
     terms: list[str] = []
-    for raw in _TOKEN_RE.findall(str(query or "")):
-        low = raw.casefold()
-        if len(low) < 2 or low in _STOPWORDS:
+    for raw in build_query_tokens(str(query or "")):
+        term = raw.strip().casefold()
+        if len(term) < 2 or is_stopword(term):
             continue
-        if low not in seen:
-            seen.add(low)
-            terms.append(low)
-        # Also add 2-char CJK bigrams for long Chinese phrases so partial
-        # matches inside long documents still anchor the window.
-        if len(low) >= 4 and not low.isascii():
-            for i in range(len(low) - 1):
-                bg = low[i : i + 2]
-                if bg not in _STOPWORDS and bg not in seen:
-                    seen.add(bg)
-                    terms.append(bg)
+        if term not in seen:
+            seen.add(term)
+            terms.append(term)
     return terms
 
 
