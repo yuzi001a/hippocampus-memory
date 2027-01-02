@@ -189,6 +189,18 @@ class Session:
 
 
 @dataclass
+class TopicFixture:
+    """One passive-stream topic row associated with a scenario."""
+
+    topic_id: str
+    title: str
+    summary: str = ""
+    body: str = ""
+    keywords: list[str] = field(default_factory=list)
+    status: str = "active"
+
+
+@dataclass
 class Scenario:
     """One top-level scenario record."""
 
@@ -199,6 +211,7 @@ class Scenario:
     queries: list[Query] = field(default_factory=list)
     actions: list[Action] = field(default_factory=list)
     sessions: list[Session] = field(default_factory=list)
+    topics: list[TopicFixture] = field(default_factory=list)
     notes: str = ""
     unsupported: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
@@ -264,9 +277,9 @@ def _query_from_obj(obj: Any, idx: int) -> Query:
     if not isinstance(text, str) or not text:
         raise ScenarioLoadError(f"queries[{idx}].text must be a non-empty string")
     lane = obj.get("lane", "auto")
-    if lane not in ("keyword", "vector", "auto"):
+    if lane not in ("keyword", "vector", "auto", "passive", "hybrid"):
         raise ScenarioLoadError(
-            f"queries[{idx}].lane must be one of keyword|vector|auto"
+            f"queries[{idx}].lane must be one of keyword|vector|auto|passive|hybrid"
         )
     rank_max = obj.get("must_recall_rank_max", 3)
     if not isinstance(rank_max, int) or rank_max < 1:
@@ -380,6 +393,29 @@ def _session_from_obj(obj: Any, idx: int) -> Session:
     return Session(session_id=sid, conversation_turns=turns, notes=notes)
 
 
+def _topic_from_obj(obj: Any, idx: int) -> TopicFixture:
+    if not isinstance(obj, dict):
+        raise ScenarioLoadError(f"topics[{idx}] must be an object")
+    tid = obj.get("topic_id")
+    title = obj.get("title")
+    if not isinstance(tid, str) or not tid:
+        raise ScenarioLoadError(f"topics[{idx}].topic_id must be a non-empty string")
+    if not isinstance(title, str) or not title:
+        raise ScenarioLoadError(f"topics[{idx}].title must be a non-empty string")
+    summary = str(obj.get("summary") or "")
+    body = str(obj.get("body") or "")
+    keywords = _as_str_list(obj.get("keywords"), f"topics[{idx}].keywords")
+    status = str(obj.get("status") or "active")
+    return TopicFixture(
+        topic_id=tid,
+        title=title,
+        summary=summary,
+        body=body,
+        keywords=keywords,
+        status=status,
+    )
+
+
 def scenario_from_dict(obj: dict[str, Any]) -> Scenario:
     """Validate one scenario JSON object and return a Scenario dataclass."""
     if not isinstance(obj, dict):
@@ -426,6 +462,10 @@ def scenario_from_dict(obj: dict[str, Any]) -> Scenario:
         _session_from_obj(x, i)
         for i, x in enumerate(obj.get("sessions") or [])
     ]
+    topics = [
+        _topic_from_obj(x, i)
+        for i, x in enumerate(obj.get("topics") or [])
+    ]
     unsupported = bool(obj.get("unsupported", False))
     notes = obj.get("notes") or ""
     return Scenario(
@@ -436,6 +476,7 @@ def scenario_from_dict(obj: dict[str, Any]) -> Scenario:
         queries=queries,
         actions=actions,
         sessions=sessions,
+        topics=topics,
         notes=notes,
         unsupported=unsupported,
         raw=obj,
@@ -476,6 +517,7 @@ __all__ = [
     "Action",
     "ConversationTurn",
     "Session",
+    "TopicFixture",
     "Scenario",
     "scenario_from_dict",
     "load_scenarios",

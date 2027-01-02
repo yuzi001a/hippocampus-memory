@@ -174,7 +174,11 @@ def _close_quietly(conn: Any) -> None:
         pass
 
 
-def build_lane_b_writer_and_reader(dsn: str | None) -> tuple[Any, Any]:
+def build_lane_b_writer_and_reader(
+    dsn: str | None,
+    *,
+    include_passive_schema: bool = False,
+) -> tuple[Any, Any, Any]:
     """Build writer/reader over a real pgvector database.
 
     Raises ``LaneBDisabled`` when the DSN fails any guard. Never
@@ -272,6 +276,17 @@ def build_lane_b_writer_and_reader(dsn: str | None) -> tuple[Any, Any]:
             ddl = f.read()
         try:
             cur.execute(ddl)
+            if include_passive_schema:
+                passive_schema_path = os.path.normpath(
+                    os.path.join(
+                        os.path.dirname(os.path.abspath(__file__)),
+                        os.pardir,
+                        "production_schema_subset.sql",
+                    )
+                )
+                if os.path.exists(passive_schema_path):
+                    with open(passive_schema_path, "r", encoding="utf-8") as pf:
+                        cur.execute(pf.read())
         except Exception as exc:
             raise LaneBDisabled(
                 "Lane B: schema DDL execute failed: "

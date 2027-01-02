@@ -1,0 +1,312 @@
+[
+  {
+    "question_id": "lme_ci_sse_01",
+    "question_type": "single-session-user",
+    "question": "Which port does the disposable lab PostgreSQL instance listen on?",
+    "answer": "55462",
+    "question_date": "2026-06-15",
+    "haystack_session_ids": ["sess_sse_01_a", "sess_sse_01_b"],
+    "haystack_dates": ["2026-06-01", "2026-06-05"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "We configured the disposable lab PostgreSQL instance on 127.0.0.1 port 55462 with dbname lab_eval."},
+        {"role": "assistant", "content": "Noted: lab PostgreSQL runs on 127.0.0.1:55462 with dbname lab_eval."}
+      ],
+      [
+        {"role": "user", "content": "The frontend documentation site builds with Vite in under three seconds."},
+        {"role": "assistant", "content": "Great, Vite builds are fast."}
+      ]
+    ],
+    "answer_session_ids": ["sess_sse_01_a"]
+  },
+  {
+    "question_id": "lme_ci_sse_02",
+    "question_type": "single-session-assistant",
+    "question": "本地 pgvector 索引默认使用哪个向量模型和维度？",
+    "answer": "bge-m3 1024",
+    "question_date": "2026-06-16",
+    "haystack_session_ids": ["sess_sse_02_a", "sess_sse_02_b"],
+    "haystack_dates": ["2026-06-02", "2026-06-06"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "请确认一下我们本地 pgvector 索引的向量配置。"},
+        {"role": "assistant", "content": "本地 pgvector 索引默认使用 bge-m3 向量模型，向量维度为 1024。"}
+      ],
+      [
+        {"role": "user", "content": "周末我打算去爬山。"},
+        {"role": "assistant", "content": "祝你爬山愉快，注意补水。"}
+      ]
+    ],
+    "answer_session_ids": ["sess_sse_02_a"]
+  },
+  {
+    "question_id": "lme_ci_sse_03",
+    "question_type": "single-session-preference",
+    "question": "What pytest command flags does the maintainer prefer for fast local runs?",
+    "answer": "pytest -q --no-header -p no:cacheprovider",
+    "question_date": "2026-06-17",
+    "haystack_session_ids": ["sess_sse_03_a", "sess_sse_03_b"],
+    "haystack_dates": ["2026-06-03", "2026-06-07"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "For fast local runs I always prefer pytest -q --no-header -p no:cacheprovider inside /tmp/v3venv."},
+        {"role": "assistant", "content": "Got it, I will use pytest -q --no-header -p no:cacheprovider."}
+      ],
+      [
+        {"role": "user", "content": "Please keep changelog entries grouped by release version."},
+        {"role": "assistant", "content": "Understood, changelog entries stay grouped by version."}
+      ]
+    ],
+    "answer_session_ids": ["sess_sse_03_a"]
+  },
+  {
+    "question_id": "lme_ci_msr_01",
+    "question_type": "multi-session",
+    "question": "Which two regression test modules guard deterministic ranking and M03 recall suppression?",
+    "answer": "test_p0b4_deterministic_ranking and test_m03_recall_suppression",
+    "question_date": "2026-06-20",
+    "haystack_session_ids": ["sess_msr_01_a", "sess_msr_01_b", "sess_msr_01_c"],
+    "haystack_dates": ["2026-06-01", "2026-06-04", "2026-06-08"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "Deterministic ranking ties are guarded by test_p0b4_deterministic_ranking."},
+        {"role": "assistant", "content": "Recorded: test_p0b4_deterministic_ranking enforces deterministic ranking."}
+      ],
+      [
+        {"role": "user", "content": "Unrelated note about lunch cafeteria hours."},
+        {"role": "assistant", "content": "Cafeteria closes at 2pm."}
+      ],
+      [
+        {"role": "user", "content": "Derived memory invalidation and recall suppression are guarded by test_m03_recall_suppression."},
+        {"role": "assistant", "content": "Recorded: test_m03_recall_suppression guards M03 recall suppression."}
+      ]
+    ],
+    "answer_session_ids": ["sess_msr_01_a", "sess_msr_01_c"]
+  },
+  {
+    "question_id": "lme_ci_msr_02",
+    "question_type": "multi-session",
+    "question": "离线评测基准的两项核心规范（数据集校验与划分比例）分别是什么？",
+    "answer": "SHA-256 校验与 70/30 dev/heldout 分层划分",
+    "question_date": "2026-06-21",
+    "haystack_session_ids": ["sess_msr_02_a", "sess_msr_02_b", "sess_msr_02_c"],
+    "haystack_dates": ["2026-06-02", "2026-06-05", "2026-06-09"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "离线评测基准的第一条规范：外部原始数据集必须做 SHA-256 校验且禁止提交到 git。"},
+        {"role": "assistant", "content": "已确认：离线评测外部数据集执行 SHA-256 校验。"}
+      ],
+      [
+        {"role": "user", "content": "今天天气晴朗，适合散步。"},
+        {"role": "assistant", "content": "是的，温度很舒适。"}
+      ],
+      [
+        {"role": "user", "content": "离线评测基准的第二条规范：统一按类别做 70/30 的 dev 与 heldout 确定性分层划分。"},
+        {"role": "assistant", "content": "已确认：采用 70/30 dev/heldout 分层划分。"}
+      ]
+    ],
+    "answer_session_ids": ["sess_msr_02_a", "sess_msr_02_c"]
+  },
+  {
+    "question_id": "lme_ci_msr_03",
+    "question_type": "multi-session",
+    "question": "What are the two Node adapter packages tested in product-ci?",
+    "answer": "dsh-adapter and pi-adapter",
+    "question_date": "2026-06-22",
+    "haystack_session_ids": ["sess_msr_03_a", "sess_msr_03_b", "sess_msr_03_c"],
+    "haystack_dates": ["2026-06-03", "2026-06-06", "2026-06-10"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "The adapter-tests job in product-ci runs node --test in packages/dsh-adapter."},
+        {"role": "assistant", "content": "Noted: packages/dsh-adapter is tested in product-ci."}
+      ],
+      [
+        {"role": "user", "content": "The adapter-tests job in product-ci also runs node --test in packages/pi-adapter."},
+        {"role": "assistant", "content": "Noted: packages/pi-adapter is tested in product-ci."}
+      ],
+      [
+        {"role": "user", "content": "Remember to water the office plants on Monday."},
+        {"role": "assistant", "content": "Will remind you on Monday."}
+      ]
+    ],
+    "answer_session_ids": ["sess_msr_03_a", "sess_msr_03_b"]
+  },
+  {
+    "question_id": "lme_ci_ku_01",
+    "question_type": "knowledge-update",
+    "question": "What is the current default ranking_limit for extended LoCoMo evaluation?",
+    "answer": "10",
+    "question_date": "2026-06-25",
+    "haystack_session_ids": ["sess_ku_01_old", "sess_ku_01_new", "sess_ku_01_bg"],
+    "haystack_dates": ["2026-05-01", "2026-06-20", "2026-06-10"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "Previously the LoCoMo evaluation capped ranking_limit at 5 without NDCG@10."},
+        {"role": "assistant", "content": "Recorded old setting: ranking_limit was 5."}
+      ],
+      [
+        {"role": "user", "content": "Update: extended LoCoMo evaluation now supports ranking_limit=10 to measure Recall@10 and NDCG@10."},
+        {"role": "assistant", "content": "Updated: extended LoCoMo evaluation uses ranking_limit=10."}
+      ],
+      [
+        {"role": "user", "content": "Coffee beans are stored in the pantry cabinet."},
+        {"role": "assistant", "content": "Noted."}
+      ]
+    ],
+    "answer_session_ids": ["sess_ku_01_new"],
+    "stale_session_ids": ["sess_ku_01_old"]
+  },
+  {
+    "question_id": "lme_ci_ku_02",
+    "question_type": "knowledge-update",
+    "question": "当前项目的离线向量缓存目录迁移到了哪里？",
+    "answer": "/var/cache/hippo_embed",
+    "question_date": "2026-06-26",
+    "haystack_session_ids": ["sess_ku_02_old", "sess_ku_02_new"],
+    "haystack_dates": ["2026-05-05", "2026-06-22"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "早期版本的离线向量缓存目录放在 /tmp/old_embed_cache。"},
+        {"role": "assistant", "content": "已记录早期路径 /tmp/old_embed_cache。"}
+      ],
+      [
+        {"role": "user", "content": "最新变更：离线向量缓存目录已经迁移到 /var/cache/hippo_embed，旧目录废弃。"},
+        {"role": "assistant", "content": "已更新：当前离线向量缓存目录为 /var/cache/hippo_embed。"}
+      ]
+    ],
+    "answer_session_ids": ["sess_ku_02_new"],
+    "stale_session_ids": ["sess_ku_02_old"]
+  },
+  {
+    "question_id": "lme_ci_ku_03",
+    "question_type": "knowledge-update",
+    "question": "Which host is the current MCP gateway endpoint?",
+    "answer": "mcp-gateway-v3.internal",
+    "question_date": "2026-06-27",
+    "haystack_session_ids": ["sess_ku_03_old", "sess_ku_03_new"],
+    "haystack_dates": ["2026-05-10", "2026-06-23"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "The legacy MCP gateway endpoint used to be legacy-gateway-v1.internal."},
+        {"role": "assistant", "content": "Noted legacy endpoint."}
+      ],
+      [
+        {"role": "user", "content": "We retired the old gateway; the current MCP gateway endpoint is mcp-gateway-v3.internal."},
+        {"role": "assistant", "content": "Updated: current MCP gateway endpoint is mcp-gateway-v3.internal."}
+      ]
+    ],
+    "answer_session_ids": ["sess_ku_03_new"],
+    "stale_session_ids": ["sess_ku_03_old"]
+  },
+  {
+    "question_id": "lme_ci_tr_01",
+    "question_type": "temporal-reasoning",
+    "question": "Which release milestone shipped first: G5b evaluator or Topic V2 consolidator?",
+    "answer": "G5b evaluator",
+    "question_date": "2026-06-28",
+    "haystack_session_ids": ["sess_tr_01_a", "sess_tr_01_b"],
+    "haystack_dates": ["2026-04-10", "2026-05-20"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "On 2026-04-10 we shipped the G5b evaluator milestone with Lane A and Lane B."},
+        {"role": "assistant", "content": "Logged milestone: G5b evaluator shipped on 2026-04-10."}
+      ],
+      [
+        {"role": "user", "content": "On 2026-05-20 we shipped the Topic V2 consolidator milestone."},
+        {"role": "assistant", "content": "Logged milestone: Topic V2 consolidator shipped on 2026-05-20."}
+      ]
+    ],
+    "answer_session_ids": ["sess_tr_01_a", "sess_tr_01_b"]
+  },
+  {
+    "question_id": "lme_ci_tr_02",
+    "question_type": "temporal-reasoning",
+    "question": "数据库迁移演练和性能压测哪一个更早完成？",
+    "answer": "数据库迁移演练",
+    "question_date": "2026-06-29",
+    "haystack_session_ids": ["sess_tr_02_a", "sess_tr_02_b"],
+    "haystack_dates": ["2026-05-01", "2026-05-18"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "2026-05-01 完成了数据库迁移演练并验收通过。"},
+        {"role": "assistant", "content": "已记录 2026-05-01 完成数据库迁移演练。"}
+      ],
+      [
+        {"role": "user", "content": "2026-05-18 完成了高并发性能压测报告。"},
+        {"role": "assistant", "content": "已记录 2026-05-18 完成性能压测。"}
+      ]
+    ],
+    "answer_session_ids": ["sess_tr_02_a", "sess_tr_02_b"]
+  },
+  {
+    "question_id": "lme_ci_tr_03",
+    "question_type": "temporal-reasoning",
+    "question": "How many days elapsed between the schema freeze date and the alpha release tag?",
+    "answer": "14 days",
+    "question_date": "2026-06-30",
+    "haystack_session_ids": ["sess_tr_03_a", "sess_tr_03_b"],
+    "haystack_dates": ["2026-06-01", "2026-06-15"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "Schema freeze took effect on 2026-06-01."},
+        {"role": "assistant", "content": "Noted: schema freeze date is 2026-06-01."}
+      ],
+      [
+        {"role": "user", "content": "We cut the alpha release tag on 2026-06-15."},
+        {"role": "assistant", "content": "Noted: alpha release tag cut on 2026-06-15."}
+      ]
+    ],
+    "answer_session_ids": ["sess_tr_03_a", "sess_tr_03_b"]
+  },
+  {
+    "question_id": "lme_ci_abs_01_abs",
+    "question_type": "single-session-user",
+    "question": "What is the license plate number of the maintainer's electric bicycle?",
+    "answer": "I do not have that information.",
+    "question_date": "2026-07-01",
+    "is_abstention": true,
+    "haystack_session_ids": ["sess_abs_01_a"],
+    "haystack_dates": ["2026-06-01"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "We use PostgreSQL 16 with pgvector for offline memory benchmarks."},
+        {"role": "assistant", "content": "Understood."}
+      ]
+    ],
+    "answer_session_ids": []
+  },
+  {
+    "question_id": "lme_ci_abs_02_abs",
+    "question_type": "abstention",
+    "question": "火星探测车太阳能板在冬至日的额定输出功率是多少瓦？",
+    "answer": "历史对话中未提及该信息。",
+    "question_date": "2026-07-02",
+    "is_abstention": true,
+    "haystack_session_ids": ["sess_abs_02_a"],
+    "haystack_dates": ["2026-06-02"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "Hippocampus 记忆引擎支持双路召回与 RRF 融合。"},
+        {"role": "assistant", "content": "已记录。"}
+      ]
+    ],
+    "answer_session_ids": []
+  },
+  {
+    "question_id": "lme_ci_abs_03_abs",
+    "question_type": "abstention",
+    "question": "Which symphony orchestra performed at the fictional Zephyr Opera House in 1923?",
+    "answer": "Not mentioned in memory.",
+    "question_date": "2026-07-03",
+    "is_abstention": true,
+    "haystack_session_ids": ["sess_abs_03_a"],
+    "haystack_dates": ["2026-06-03"],
+    "haystack_sessions": [
+      [
+        {"role": "user", "content": "ActiveMemoryWriter enforces idempotent writes via canonical memory_id."},
+        {"role": "assistant", "content": "Recorded."}
+      ]
+    ],
+    "answer_session_ids": []
+  }
+]

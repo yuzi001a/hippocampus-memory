@@ -36,6 +36,13 @@ if str(_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(_PKG_ROOT))
 
 
+from eval.unified_metrics import (
+    ALLOWED_SPLITS,
+    p95_latency_ms as _unified_p95_latency_ms,
+    select_split,
+)
+
+
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 _ZH_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 EMBED_DIM = 64
@@ -985,6 +992,7 @@ def _aggregate_profile(profile_name: str, case_results: list[dict[str, Any]]) ->
     false_recall_cases = [r for r in absn if r["false_recall"]]
     avg_chars = round(sum(r["context_chars"] for r in case_results) / total, 1) if total else 0.0
     avg_latency = round(sum(r["latency_ms"] for r in case_results) / total, 2) if total else 0.0
+    p95_latency = round(_unified_p95_latency_ms([r["latency_ms"] for r in case_results]), 2)
     trace_cov = round(sum(1 for r in case_results if r.get("trace_id")) / total, 4) if total else 0.0
 
     return {
@@ -1003,6 +1011,7 @@ def _aggregate_profile(profile_name: str, case_results: list[dict[str, Any]]) ->
         "false_recall_rate": round(len(false_recall_cases) / len(absn), 4) if absn else 0.0,
         "avg_context_chars": avg_chars,
         "avg_latency_ms": avg_latency,
+        "p95_latency_ms": p95_latency,
         "by_category": by_category,
     }
 
@@ -1013,6 +1022,7 @@ def _render_markdown_report(summary: Mapping[str, Any]) -> str:
         "# Topic / Observer Offline Ablation Benchmark (`G0` / `G1` vs `G2`)",
         "",
         f"- Generated UTC: `{summary['timestamp_utc']}`",
+        f"- Split: `{summary.get('split', 'all')}`",
         f"- Scenarios: `{summary['scenario_count']}` across 5 categories",
         "",
         "| Profile | Overall Pass | A->B Evolution | Cross-Session Synth | Correction Residual | Historical Trace | Stale Outranks Current | Stale In Context | False Recall | Avg Context Chars |",
@@ -1035,13 +1045,22 @@ def _render_markdown_report(summary: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def run_ablation(out_dir: str | Path | None = None) -> dict[str, Any]:
+def run_ablation(
+    out_dir: str | Path | None = None,
+    *,
+    split: str = "all",
+) -> dict[str, Any]:
     """Execute all five profiles across every scenario via real ``prefetch_to_context_block``."""
     import v3core.config as v3_config
     import v3core.topic_recall as v3_topic_recall
     from v3core.topic_v2 import TopicConsolidatorV2
 
-    scenarios = build_scenarios()
+    scenarios = select_split(
+        build_scenarios(),
+        split,
+        id_fn=lambda s: s.scenario_id,
+        stratum_fn=lambda s: s.category,
+    )
     orig_cfg_resolver = v3_config._resolve_data_dir
     orig_tr_resolver = v3_topic_recall._resolve_data_dir
 
@@ -1129,6 +1148,7 @@ def run_ablation(out_dir: str | Path | None = None) -> dict[str, Any]:
     summary = {
         "version": "topic-ablation-v2",
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "split": split,
         "scenario_count": len(scenarios),
         "profiles": profile_summaries,
         "cases": all_cases,
@@ -1156,8 +1176,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         required=True,
         help="External output directory for ablation_summary.json and ablation_report.md.",
     )
+    parser.add_argument(
+        "--split",
+        choices=ALLOWED_SPLITS,
+        default="all",
+        help="Deterministic stratified split: all (default), dev (~70%%), or heldout (~30%%).",
+    )
     args = parser.parse_args(argv)
-    summary = run_ablation(out_dir=args.out_dir)
+    summary = run_ablation(out_dir=args.out_dir, split=args.split)
     for pname in PROFILE_ORDER:
         m = summary["profiles"][pname]
         print(

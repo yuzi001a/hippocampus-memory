@@ -71,8 +71,13 @@ from eval.g5b_real_memory_evaluator.gold_scenarios import (  # noqa: E402
     gold_count,
 )
 from eval.g5b_real_memory_evaluator.scenarios import (  # noqa: E402
+    scenarios_bilingual_v1,
     scenarios_v1,
     scenarios_v2,
+)
+from eval.unified_metrics import (  # noqa: E402
+    ALLOWED_SPLITS,
+    select_split,
 )
 
 
@@ -99,13 +104,20 @@ def _scenarios_from_argv(argv: list[str]) -> tuple[list, str]:
     )
     parser.add_argument(
         "--corpus",
-        choices=("v1", "v2", "gold"),
+        choices=("v1", "v2", "gold", "bilingual_v1"),
         default="v1",
         help="In-package corpus to run. 'v1' is the original 40-scenario "
         "baseline (default; preserves the contract pinned by the "
         "existing regression tests). 'v2' is the 86-scenario expanded "
         "corpus. 'gold' is the 25-scenario regression subset. "
+        "'bilingual_v1' is the CN/EN + code-agent scenario corpus. "
         "Ignored when --scenarios is passed.",
+    )
+    parser.add_argument(
+        "--split",
+        choices=ALLOWED_SPLITS,
+        default="all",
+        help="Deterministic stratified split: all (default), dev (~70%%), or heldout (~30%%).",
     )
     parser.add_argument(
         "--lane",
@@ -165,6 +177,9 @@ def _scenarios_from_argv(argv: list[str]) -> tuple[list, str]:
             }
             raw = [corpus_by_id[sid] for sid in GOLD_IDS]
             source_label = f"gold_scenarios[{gold_count()}]"
+        elif args.corpus == "bilingual_v1":
+            raw = scenarios_bilingual_v1.all_scenarios()
+            source_label = "scenarios_bilingual_v1"
         else:  # default: v1 baseline
             raw = scenarios_v1.all_scenarios()
             source_label = "scenarios_v1"
@@ -172,6 +187,14 @@ def _scenarios_from_argv(argv: list[str]) -> tuple[list, str]:
 
     if args.category:
         scenarios = [s for s in scenarios if s.category in args.category]
+
+    if args.split != "all":
+        scenarios = select_split(
+            scenarios,
+            args.split,
+            id_fn=lambda s: s.scenario_id,
+            stratum_fn=lambda s: s.category,
+        )
 
     # Stash parsed args on a global for downstream use.
     global _PARSED_ARGS
@@ -234,6 +257,7 @@ def _write_outputs(
         "version": "g5b-v1",
         "source": source_label,
         "lane": lane,
+        "split": getattr(_PARSED_ARGS, "split", "all"),
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "metrics": {
             "scenario_count": metrics.scenario_count,
@@ -247,7 +271,12 @@ def _write_outputs(
             "hit_at_1": metrics.hit_at_1,
             "hit_at_3": metrics.hit_at_3,
             "hit_at_5": metrics.hit_at_5,
+            "recall_at_5": metrics.recall_at_5,
+            "recall_at_10": metrics.recall_at_10,
             "mrr": metrics.mrr,
+            "ndcg_at_10": metrics.ndcg_at_10,
+            "stale_fact_leakage_rate": metrics.stale_fact_leakage_rate,
+            "abstention_precision": metrics.abstention_precision,
             "false_positives": metrics.false_positives,
             "misses": metrics.misses,
             "archive_violations": metrics.archive_violations,

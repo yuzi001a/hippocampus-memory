@@ -42,6 +42,11 @@ import statistics
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from eval.unified_metrics import (
+    ndcg_at_k,
+    recall_at_k,
+)
+
 
 @dataclass
 class ScenarioResult:
@@ -94,10 +99,18 @@ class MetricsReport:
     p95_latency_ms: float
     per_label_count: dict[str, int]
     per_category_pass_rate: dict[str, float]
+    recall_at_5: float = 0.0
+    recall_at_10: float = 0.0
+    ndcg_at_10: float = 0.0
+    stale_fact_leakage_rate: float = 0.0
+    abstention_precision: float = 0.0
 
 
 def _safe_div(num: float, den: float) -> float:
     return float(num) / float(den) if den else 0.0
+
+
+_STALE_CHECK_CATEGORIES = frozenset({"ARCHIVE", "TEMPORAL_UPDATE", "CONFLICT_UPDATE"})
 
 
 def compute_metrics(
@@ -123,20 +136,20 @@ def compute_metrics(
     billable = scenario_count - unsupported_count
     pass_rate = _safe_div(pass_count, billable)
 
-    # Build a quick lookup of query text → (must_recall, must_not_recall)
+    # Build a quick lookup of (scenario_id, query_id) → original Query
     # when the caller supplied the raw scenario query objects.
-    must_recall_lookup: dict[tuple[str, str], list[str]] = {}
-    must_not_recall_lookup: dict[tuple[str, str], list[str]] = {}
+    query_spec_lookup: dict[tuple[str, str], Any] = {}
     if query_records_by_scenario:
         for sid, recs in query_records_by_scenario.items():
             for q, _qr in recs:
-                key = (sid, q.query_id)
-                must_recall_lookup[key] = list(q.must_recall or [])
-                must_not_recall_lookup[key] = list(q.must_not_recall or [])
+                query_spec_lookup[(sid, q.query_id)] = q
 
-    all_q: list[QueryResult] = []
+    # Pair each QueryResult with its parent ScenarioResult so per-query
+    # lookup is unambiguous even when query_ids repeat across scenarios.
+    all_q: list[tuple[ScenarioResult, QueryResult]] = []
     for r in rs:
-        all_q.extend(r.per_query)
+        for q in r.per_query:
+            all_q.append((r, q))
 
     must_recall_total = 0
     must_recall_hit = 0
@@ -145,44 +158,47 @@ def compute_metrics(
     hit_at_1 = 0
     hit_at_3 = 0
     hit_at_5 = 0
+    recall_at_5_sum = 0.0
+    recall_at_10_sum = 0.0
+    ndcg_at_10_sum = 0.0
     rr_sum = 0.0
-    rr_count = 0
     false_positives = 0
     misses = 0
     archive_violations = 0
+    stale_checked_total = 0
+    stale_leaked_total = 0
+    abstention_total = 0
+    abstention_correct = 0
     pipeline_errors = 0
     latencies: list[float] = []
 
-    for q in all_q:
+    for sr, q in all_q:
         latencies.append(q.elapsed_ms)
-        # Resolve must_recall / must_not_recall from the lookup.
-        key = ("", q.query_id)
-        for sid, recs in (query_records_by_scenario or {}).items():
-            for qq, _ in recs:
-                if qq.query_id == q.query_id:
-                    key = (sid, q.query_id)
+        spec = query_spec_lookup.get((sr.scenario_id, q.query_id))
+        if spec is None and query_records_by_scenario:
+            for sid, recs in query_records_by_scenario.items():
+                for qq, _ in recs:
+                    if qq.query_id == q.query_id:
+                        spec = qq
+                        break
+                if spec is not None:
                     break
-        must_recall = must_recall_lookup.get(key, [])
-        must_not_recall = must_not_recall_lookup.get(key, [])
-        # Per-query pass/fail:
-        #   * ANY must_recall at rank <= must_recall_rank_max is a hit.
-        #   * Any must_not_recall in the returned set is a violation.
-        # We use ANY-of semantics because the scenarios encode the
-        # "correct answer" as the set of memory_ids that, if any
-        # shows up in top-K, means the reader was correct. ALL-of
-        # would require every must_recall to be present, which is
-        # not what the author intends (see e.g. G5b-DT-001 where
-        # the lab and staging fixtures share a topical signature
-        # and the production fixture is the unique answer).
+        must_recall = list(getattr(spec, "must_recall", None) or [])
+        must_not_recall = list(getattr(spec, "must_not_recall", None) or [])
+        expect_empty_recall = bool(getattr(spec, "expect_empty_recall", False))
+
         ranks = q.must_recall_hit_ranks or []
+        returned_ids = list(q.returned_memory_ids or [])
         if must_recall:
             must_recall_total += 1
+            recall_at_5_sum += recall_at_k(returned_ids, must_recall, 5)
+            recall_at_10_sum += recall_at_k(returned_ids, must_recall, 10)
+            ndcg_at_10_sum += ndcg_at_k(returned_ids, must_recall, 10)
             valid_ranks = [r for r in ranks if r is not None and r > 0]
             if valid_ranks:
                 must_recall_hit += 1
                 rr = min(valid_ranks)
                 rr_sum += 1.0 / float(rr)
-                rr_count += 1
                 if any(r <= 1 for r in valid_ranks):
                     hit_at_1 += 1
                 if any(r <= 3 for r in valid_ranks):
@@ -198,6 +214,37 @@ def compute_metrics(
                 false_positives += len(q.must_not_recall_violations)
         if q.archived_returned:
             archive_violations += len(q.archived_returned)
+
+        # Stale-fact leakage rate: queries in archive/temporal/conflict update
+        # scenarios (or any query that actually leaked an archived row).
+        is_stale_check = (
+            sr.category in _STALE_CHECK_CATEGORIES
+            or bool(q.archived_returned)
+            or q.failure_label in ("STALE_MEMORY", "ARCHIVED_MEMORY_RETURNED")
+        )
+        if is_stale_check:
+            stale_checked_total += 1
+            leaked = (
+                bool(q.archived_returned)
+                or bool(q.must_not_recall_violations)
+                or q.failure_label in ("STALE_MEMORY", "ARCHIVED_MEMORY_RETURNED")
+            )
+            if leaked:
+                stale_leaked_total += 1
+
+        # Abstention precision: queries that explicitly expect empty recall
+        # or negative-recall queries with no must_recall targets.
+        is_abstention = expect_empty_recall or (
+            sr.category == "NEGATIVE_RECALL" and not must_recall
+        )
+        if is_abstention:
+            abstention_total += 1
+            if expect_empty_recall:
+                if not returned_ids and not q.raw_error:
+                    abstention_correct += 1
+            elif not q.must_not_recall_violations and not q.raw_error:
+                abstention_correct += 1
+
         if q.raw_error:
             pipeline_errors += 1
 
@@ -240,7 +287,7 @@ def compute_metrics(
         hit_at_1=_safe_div(hit_at_1, must_recall_total),
         hit_at_3=_safe_div(hit_at_3, must_recall_total),
         hit_at_5=_safe_div(hit_at_5, must_recall_total),
-        mrr=_safe_div(rr_sum, rr_count),
+        mrr=_safe_div(rr_sum, must_recall_total),
         false_positives=false_positives,
         misses=misses,
         archive_violations=archive_violations,
@@ -250,6 +297,11 @@ def compute_metrics(
         p95_latency_ms=float(p95_latency),
         per_label_count=per_label,
         per_category_pass_rate=per_cat_rate,
+        recall_at_5=_safe_div(recall_at_5_sum, must_recall_total),
+        recall_at_10=_safe_div(recall_at_10_sum, must_recall_total),
+        ndcg_at_10=_safe_div(ndcg_at_10_sum, must_recall_total),
+        stale_fact_leakage_rate=_safe_div(stale_leaked_total, stale_checked_total),
+        abstention_precision=_safe_div(abstention_correct, abstention_total),
     )
 
 
