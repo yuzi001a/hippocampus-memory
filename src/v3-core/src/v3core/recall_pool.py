@@ -4900,6 +4900,7 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                 suppress_stale=not _is_historical,
                 abstention_enabled=_abs_enabled,
                 min_rerank_score=_min_rerank,
+                rerank_ran=_rerank_ran,
             )
             for _dropped_cand, _drop_reason in _sel_out.dropped:
                 if _drop_reason == "same_source_duplicate":
@@ -4928,8 +4929,8 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
             _pre_cos_raw = getattr(_h, "pre_rerank_cosine", None)
             _pre_cos = float(_pre_cos_raw if _pre_cos_raw is not None else (getattr(_h, "cosine", 0.0) or 0.0))
             _drop_below = False
-            if _rerank_ran and _rr is not None:
-                if float(_rr) < _min_rerank:
+            if _rerank_ran:
+                if _rr is None or float(_rr) < _min_rerank:
                     _drop_below = True
             else:
                 if _rrf < _min_rrf and _pre_cos < _min_vec_cos:
