@@ -35,6 +35,7 @@ import pytest
 
 from v3core import recall_pool as rp
 from v3core.claim_recall import (
+    DEFAULT_MIN_CLAIM_LEX_SCORE,
     classify_temporal_intent,
     enrich_topic_hits_with_claims,
     select_relevant_claims,
@@ -355,6 +356,116 @@ def test_req5_select_relevant_claims_utc_sort_relevance_floor_and_window_penalty
     ]
     sel_mar = select_relevant_claims("What database decision in March 2026?", win_claims, now=ref)
     assert sel_mar[0]["claim_id"] == "c_in_range"
+
+
+def test_req5_temporal_and_historical_zero_overlap_under_default_lex_floor():
+    ref = datetime(2026, 4, 10, 12, 0, 0, tzinfo=timezone.utc)
+    claims = [
+        {
+            "claim_id": "c_march",
+            "claim_text": "Migrated primary ledger to PostgreSQL 16",
+            "kind": "decision",
+            "status": "active",
+            "effective_at": "2026-03-15T12:00:00+00:00",
+            "updated_at": "2026-03-15T12:00:00+00:00",
+            "evidence_qa_ids": [1],
+        },
+        {
+            "claim_id": "c_jan",
+            "claim_text": "Enabled Redis Sentinel for session caching",
+            "kind": "decision",
+            "status": "active",
+            "effective_at": "2026-01-10T08:00:00+00:00",
+            "updated_at": "2026-01-10T08:00:00+00:00",
+            "evidence_qa_ids": [2],
+        },
+        {
+            "claim_id": "c_undated",
+            "claim_text": "Office espresso grinder needs weekly calibration",
+            "kind": "fact",
+            "status": "active",
+            "effective_at": None,
+            "updated_at": None,
+            "evidence_qa_ids": [3],
+        },
+    ]
+
+    # English & Chinese time_range queries with zero lexical overlap under default 0.05 floor:
+    # admit in-window claims only, exclude out-of-window and undated claims.
+    en_range = select_relevant_claims("What happened in March 2026?", claims, now=ref)
+    assert [c["claim_id"] for c in en_range] == ["c_march"]
+
+    zh_range = select_relevant_claims("2026年3月发生了什么？", claims, now=ref)
+    assert [c["claim_id"] for c in zh_range] == ["c_march"]
+
+    # English & Chinese historical queries with zero lexical overlap under default 0.05 floor:
+    # admit dated claims via hist_fallback, exclude undated claims.
+    en_hist = select_relevant_claims("What was the old architecture?", claims, now=ref)
+    assert [c["claim_id"] for c in en_hist] == ["c_march", "c_jan"]
+
+    zh_hist = select_relevant_claims("以前的旧方案是什么？", claims, now=ref)
+    assert [c["claim_id"] for c in zh_hist] == ["c_march", "c_jan"]
+
+    # When at least one claim passes lex_floor on a historical query, hist_fallback must NOT activate.
+    en_hist_matched = select_relevant_claims(
+        "What was the old Redis architecture?", claims, now=ref
+    )
+    assert [c["claim_id"] for c in en_hist_matched] == ["c_jan"]
+
+    # Partial below-floor lexical overlap (0 < lex_score < DEFAULT_MIN_CLAIM_LEX_SCORE):
+    # 1 hit ("ledger") out of 25+ distinct query terms -> lex_score < 0.05.
+    filler = " ".join(f"unmatchedtok{i}" for i in range(25))
+    tr_partial_q = f"March 2026 ledger {filler}"
+    tr_partial_claims = [
+        {
+            "claim_id": "c_in_win_partial",
+            "claim_text": "Primary ledger snapshot archived",
+            "kind": "fact",
+            "status": "active",
+            "effective_at": "2026-03-20T00:00:00+00:00",
+            "updated_at": "2026-03-20T00:00:00+00:00",
+            "evidence_qa_ids": [],
+        },
+        {
+            "claim_id": "c_out_win_partial",
+            "claim_text": "Secondary ledger snapshot archived",
+            "kind": "fact",
+            "status": "active",
+            "effective_at": "2025-11-01T00:00:00+00:00",
+            "updated_at": "2025-11-01T00:00:00+00:00",
+            "evidence_qa_ids": [],
+        },
+    ]
+    tr_partial = select_relevant_claims(
+        tr_partial_q, tr_partial_claims, now=ref, min_lex_score=DEFAULT_MIN_CLAIM_LEX_SCORE
+    )
+    assert [c["claim_id"] for c in tr_partial] == ["c_in_win_partial"]
+
+    hist_partial_q = f"historical ledger {filler}"
+    hist_partial_claims = [
+        {
+            "claim_id": "c_dated_partial",
+            "claim_text": "Primary ledger snapshot archived",
+            "kind": "fact",
+            "status": "active",
+            "effective_at": "2026-01-15T00:00:00+00:00",
+            "updated_at": "2026-01-15T00:00:00+00:00",
+            "evidence_qa_ids": [],
+        },
+        {
+            "claim_id": "c_undated_partial",
+            "claim_text": "Secondary ledger snapshot archived",
+            "kind": "fact",
+            "status": "active",
+            "effective_at": None,
+            "updated_at": "2026-01-15T00:00:00+00:00",
+            "evidence_qa_ids": [],
+        },
+    ]
+    hist_partial = select_relevant_claims(
+        hist_partial_q, hist_partial_claims, now=ref, min_lex_score=DEFAULT_MIN_CLAIM_LEX_SCORE
+    )
+    assert [c["claim_id"] for c in hist_partial] == ["c_dated_partial"]
 
 
 # ── Requirement 6: Fail-closed scoped claim enrichment ───────────────────────

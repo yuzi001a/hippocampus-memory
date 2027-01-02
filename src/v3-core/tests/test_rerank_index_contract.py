@@ -184,7 +184,9 @@ def test_rerank_pool_gate_runs_for_all_multi_candidate_pools(
     state = SimpleNamespace(
         query="test query",
         pg=None,
-        config={},
+        # Disable abstention here so un-reranked tail hits (pool_size > rerank_top_n)
+        # remain visible to verify the rerank pool gate and tail ordering directly.
+        config={"prefetch": {"abstention_enabled": False}},
         read_context=None,
         deadline=None,
         rerank_top_n=rerank_top_n,

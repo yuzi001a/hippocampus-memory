@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -303,6 +304,7 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path == "/health" or self.path.startswith("/health?"):
                 pg_ok = _check_pg(self.core)
                 embed_ok = _check_embed(self.core)
+                cfg = getattr(self.core, "config", None) if self.core is not None else None
                 payload = {
                     "ok": True,
                     "pg": pg_ok,
@@ -316,7 +318,6 @@ class _Handler(BaseHTTPRequestHandler):
                         if (self.core is not None and callable(getattr(self.core, "_get_base_path", None)))
                         else None
                     )
-                    cfg = getattr(self.core, "config", None) if self.core is not None else None
                     live_pending = collect_live_pending_health(base, config=cfg)
                     payload["pending_live_markers"] = live_pending["pending_live_markers"]
                     payload["oldest_pending_live_age_s"] = live_pending["oldest_pending_live_age_s"]
@@ -331,6 +332,15 @@ class _Handler(BaseHTTPRequestHandler):
                     payload.update(get_bridge_capabilities())
                 except Exception as e:
                     logger.warning("/health capability 注入失败: %s", _safe_err(e))
+                try:
+                    from .tools.health import collect_sanitized_recall_observability
+                    obs = collect_sanitized_recall_observability(cfg)
+                    payload["m2"] = obs["m2"]
+                    payload["abstention"] = obs["abstention"]
+                    payload["delivery_baseline"] = obs["delivery_baseline"]
+                    payload["recall_latency"] = obs["recall_latency"]
+                except Exception as e:
+                    logger.warning("/health recall observability 采集失败: %s", _safe_err(e))
                 self._send_json(200, payload)
                 return
             if self.path == "/status" or self.path.startswith("/status?"):
@@ -782,46 +792,204 @@ class _Handler(BaseHTTPRequestHandler):
             profile_scoped = resolved.profile_scoped
             read_ctx = resolved.read_context
 
-            from ._deadline import PrefetchDeadline, foreground_signal_enabled, resolve_internal_prefetch_budget
+            from ._deadline import (
+                PrefetchDeadline,
+                PrefetchDeadlineExceeded,
+                foreground_signal_enabled,
+                resolve_internal_prefetch_budget,
+            )
+
+            def _accepts_kwarg(fn: Any, kw: str) -> bool:
+                try:
+                    sig = inspect.signature(fn)
+                except (TypeError, ValueError):
+                    return False
+                for p in sig.parameters.values():
+                    if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kw:
+                        return True
+                return False
+
+            _t0 = time.monotonic()
+            _raw_trace = None
+            _trace_sink = None
+            _char_budget = 10000
+            _host_val = str(
+                getattr(read_ctx, "host", "")
+                or getattr(configured, "host", "")
+                or body.get("host")
+                or ""
+            ).strip()
+            try:
+                from .delivery_baseline import create_delivery_trace
+                from .injector import _read_max_chars
+
+                _char_budget = _read_max_chars(self.core)
+                _trace_limit = int(body.get("limit") or 5) if read_ctx is not None else 8
+                _raw_trace, _trace_sink = create_delivery_trace(
+                    max_chars=_char_budget,
+                    limit=_trace_limit,
+                )
+            except Exception:
+                _raw_trace = None
+                _trace_sink = None
+
+            def _record_delivery(
+                *,
+                delivered_chars: int,
+                timed_out: bool = False,
+                timeout_context: str = "",
+            ) -> None:
+                try:
+                    from .delivery_baseline import (
+                        build_receipt_from_trace,
+                        get_delivery_baseline_tracker,
+                    )
+
+                    _derived_status = getattr(self.core, "_derived_context_status", None) or {}
+                    _rec = build_receipt_from_trace(
+                        _raw_trace,
+                        session_id=str(session_id or ""),
+                        entry_point="http_prefetch",
+                        host=_host_val,
+                        scope_mode="scoped" if read_ctx is not None else "unscoped",
+                        char_budget=_char_budget,
+                        delivered_chars=delivered_chars,
+                        derived_context_status=_derived_status,
+                        timed_out=timed_out,
+                        timeout_context=timeout_context,
+                        elapsed_ms=(time.monotonic() - _t0) * 1000.0,
+                    )
+                    get_delivery_baseline_tracker().record(_rec)
+                except Exception:
+                    pass
 
             opts = {}
             if foreground_signal_enabled():
                 opts["deadline"] = PrefetchDeadline(
                     budget_s=resolve_internal_prefetch_budget(getattr(self.core, "config", None)), foreground=True,
                 )
-            hits: list[Any] = []
-            if read_ctx is not None:
-                if not callable(getattr(self.core, "prefetch", None)):
-                    raise ScopeEnforcementError(
-                        "scoped prefetch is unavailable",
-                        error_code=ERR_SCOPE_VALIDATION_FAILED,
-                        http_status=500,
-                    )
+            import inspect as _inspect
+
+            def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
                 try:
-                    hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx, **opts) or []
-                    from .prefetch import format_scoped_recall
-                    block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
-                except TypeError as exc:
-                    logger.warning("prefetch scoped invocation failed: %s", _safe_err(exc))
-                    raise ScopeEnforcementError(
-                        _safe_err(exc),
-                        error_code=ERR_SCOPE_VALIDATION_FAILED,
-                        http_status=500,
-                    ) from exc
-            else:
-                block = self.core.prefetch_to_context_block(query, session_id, **opts)
+                    params = _inspect.signature(fn).parameters
+                    return kwarg in params or any(
+                        p.kind is _inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    )
+                except (TypeError, ValueError):
+                    return False
+
+            hits: list[Any] = []
+            recall_meta: dict[str, Any] = {}
+            try:
+                if read_ctx is not None:
+                    if not callable(getattr(self.core, "prefetch", None)):
+                        raise ScopeEnforcementError(
+                            "scoped prefetch is unavailable",
+                            error_code=ERR_SCOPE_VALIDATION_FAILED,
+                            http_status=500,
+                        )
+                    try:
+                        prefetch_opts = dict(opts)
+                        if _trace_sink is not None and _accepts_kwarg(self.core.prefetch, "trace"):
+                            prefetch_opts["trace"] = _trace_sink
+                        if _accepts_kwarg(self.core.prefetch, "recall_meta"):
+                            prefetch_opts["recall_meta"] = recall_meta
+                        hits = self.core.prefetch(
+                            query,
+                            limit=int(body.get("limit") or 5),
+                            read_context=read_ctx,
+                            **prefetch_opts,
+                        ) or []
+                        from .prefetch import format_scoped_recall
+                        fmt_opts = (
+                            {"trace": _trace_sink}
+                            if (_trace_sink is not None and _accepts_kwarg(format_scoped_recall, "trace"))
+                            else {}
+                        )
+                        block = format_scoped_recall(
+                            hits,
+                            config=getattr(self.core, "config", None),
+                            **fmt_opts,
+                        )
+                    except TypeError as exc:
+                        logger.warning("prefetch scoped invocation failed: %s", _safe_err(exc))
+                        raise ScopeEnforcementError(
+                            _safe_err(exc),
+                            error_code=ERR_SCOPE_VALIDATION_FAILED,
+                            http_status=500,
+                        ) from exc
+                else:
+                    ctx_opts = dict(opts)
+                    if _trace_sink is not None and _accepts_kwarg(self.core.prefetch_to_context_block, "trace"):
+                        ctx_opts["trace"] = _trace_sink
+                    if _accepts_kwarg(self.core.prefetch_to_context_block, "recall_meta"):
+                        ctx_opts["recall_meta"] = recall_meta
+                    block = self.core.prefetch_to_context_block(query, session_id, **ctx_opts)
+                    if not recall_meta:
+                        last_meta = getattr(self.core, "_last_recall_meta", None)
+                        if isinstance(last_meta, dict):
+                            recall_meta.update(last_meta)
+                    if isinstance(recall_meta.get("hits"), list):
+                        hits = list(recall_meta["hits"])
+
+                if not recall_meta:
+                    last_meta = getattr(self.core, "_last_recall_meta", None)
+                    if isinstance(last_meta, dict):
+                        recall_meta.update(last_meta)
+            except PrefetchDeadlineExceeded as _pde:
+                _record_delivery(
+                    delivered_chars=0,
+                    timed_out=True,
+                    timeout_context=str(getattr(_pde, "context", "") or ""),
+                )
+                raise
+
+            _record_delivery(delivered_chars=len(block or ""))
 
             if not include_diagnostics:
                 self._send_json(200, {"ok": True, "block": block})
                 return
 
-            references: list[dict[str, str]] = []
+            references: list[dict[str, Any]] = []
             for h in hits:
                 sid = str(getattr(h, "source_id", "") or (h.get("source_id") if isinstance(h, dict) else "") or "")
                 kind = str(getattr(h, "kind", "") or (h.get("kind") if isinstance(h, dict) else "") or "")
                 title = str(getattr(h, "title", "") or (h.get("title") if isinstance(h, dict) else "") or "")
                 if sid:
-                    references.append({"sourceId": sid, "kind": kind or "memory", "label": title})
+                    ref: dict[str, Any] = {"sourceId": sid, "kind": kind or "memory", "label": title}
+                    t_intent = h.get("temporal_intent") if isinstance(h, dict) else getattr(h, "temporal_intent", None)
+                    if t_intent:
+                        ref["temporal_intent"] = str(t_intent)
+                    act_claims = h.get("active_claims") if isinstance(h, dict) else getattr(h, "active_claims", None)
+                    if act_claims:
+                        ref["active_claims"] = list(act_claims)
+                    sup_claims = h.get("superseded_claims") if isinstance(h, dict) else getattr(h, "superseded_claims", None)
+                    if sup_claims:
+                        ref["superseded_claims"] = list(sup_claims)
+                    references.append(ref)
+
+            hit_count = len(hits) if hits else int(recall_meta.get("hit_count") or 0)
+            abstention_meta = (
+                dict(recall_meta["abstention"])
+                if isinstance(recall_meta.get("abstention"), dict)
+                else {
+                    "enabled": False,
+                    "dropped_count": 0,
+                    "surviving_count": hit_count,
+                    "abstained": False,
+                    "rerank_ran": False,
+                }
+            )
+            abstained = bool(abstention_meta.get("abstained"))
+            temporal_mode = str(recall_meta.get("temporal_mode") or "normal")
+            if block.strip():
+                empty_reason = ""
+            elif abstained:
+                empty_reason = "confidence_abstained"
+            else:
+                empty_reason = "no_matching_evidence"
+
             self._send_json(
                 200,
                 {
@@ -834,8 +1002,10 @@ class _Handler(BaseHTTPRequestHandler):
                         "project_id": configured.project_id,
                         "agent_id": configured.agent_id,
                         "block_chars": len(block),
-                        "hit_count": len(hits),
-                        "empty_reason": "" if block.strip() else "no_matching_evidence",
+                        "hit_count": hit_count,
+                        "empty_reason": empty_reason,
+                        "abstention": abstention_meta,
+                        "temporal_mode": temporal_mode,
                     },
                 },
             )

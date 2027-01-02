@@ -2414,6 +2414,61 @@ def test_hermes_prefetch_emits_closed_anti_echo_envelope_and_handle_tool_call_bl
     assert dispatched[0][1]["decisions"] == ["use closed envelope"]
 
 
+def test_hermes_prefetch_logs_distinct_abstention_vs_empty_miss(caplog):
+    """Hermes must log an abstention-specific message on confidence abstention vs generic miss."""
+    class _AbstainingCore:
+        config = {}
+
+        def build_memory_context(self, query, *, session_id="", deadline=None, recall_meta=None):
+            if recall_meta is not None:
+                recall_meta.update({
+                    "temporal_mode": "latest",
+                    "abstention": {
+                        "enabled": True,
+                        "dropped_count": 2,
+                        "surviving_count": 0,
+                        "abstained": True,
+                        "rerank_ran": True,
+                    },
+                })
+            return ""
+
+    class _EmptyMissCore:
+        config = {}
+
+        def build_memory_context(self, query, *, session_id="", deadline=None, recall_meta=None):
+            if recall_meta is not None:
+                recall_meta.update({
+                    "temporal_mode": "normal",
+                    "abstention": {
+                        "enabled": True,
+                        "dropped_count": 0,
+                        "surviving_count": 0,
+                        "abstained": False,
+                        "rerank_ran": False,
+                    },
+                })
+            return ""
+
+    p_abs = _provider(runtime=_runtime(), core=_AbstainingCore())
+    with caplog.at_level(logging.INFO, logger=v3hermes.logger.name):
+        out_abs = p_abs.prefetch("latest status?", session_id="s-abs")
+    assert out_abs == ""
+    assert any("confidence_abstained" in rec.getMessage() for rec in caplog.records)
+    assert not any("未召回任何结果" in rec.getMessage() for rec in caplog.records)
+    assert p_abs._last_recall_meta["abstention"]["abstained"] is True
+
+    caplog.clear()
+    p_miss = _provider(runtime=_runtime(), core=_EmptyMissCore())
+    with caplog.at_level(logging.INFO, logger=v3hermes.logger.name):
+        out_miss = p_miss.prefetch("unknown topic", session_id="s-miss")
+    assert out_miss == ""
+    assert any("未召回任何结果" in rec.getMessage() for rec in caplog.records)
+    assert not any("confidence_abstained" in rec.getMessage() for rec in caplog.records)
+    assert p_miss._last_recall_meta["abstention"]["abstained"] is False
+
+
+
 
 
 

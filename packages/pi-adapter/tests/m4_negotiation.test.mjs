@@ -440,3 +440,86 @@ test("pi negotiates diagnostics, scopes, and task_handoff when advertised", asyn
   assert.equal(handoff.ok, true);
   assert.equal(handoff.handoff.project_id, "proj-a");
 });
+
+test("pi retains abstention and temporal freshness fields in lastRecallDiagnostics and details.diagnostics", async () => {
+  let turn = 0;
+  const fetchImpl = fakeFetch({
+    "/health": {
+      payload: {
+        ok: true,
+        bridge_protocol_version: REQUIRED_PROTOCOL,
+        capabilities: { events: "v1", prefetch: "v1", scopes: "v1", prefetch_diagnostics: "v1" },
+      },
+    },
+    "/prefetch": () => {
+      turn += 1;
+      if (turn === 1) {
+        return {
+          payload: {
+            ok: true,
+            block: "",
+            references: [],
+            diagnostics: {
+              protocol_version: REQUIRED_PROTOCOL,
+              scope_bound: false,
+              project_id: "",
+              agent_id: "",
+              block_chars: 0,
+              hit_count: 0,
+              empty_reason: "confidence_abstained",
+              abstention: { enabled: true, dropped_count: 2, surviving_count: 0, abstained: true, rerank_ran: true },
+              temporal_mode: "latest",
+            },
+          },
+        };
+      }
+      return {
+        payload: {
+          ok: true,
+          block: "Service runs on pg16",
+          references: [{
+            sourceId: "topic_1",
+            kind: "topic",
+            label: "Deployment Status",
+            temporal_intent: "latest",
+            active_claims: [{ claim_id: "c1", claim_text: "Service runs on pg16" }],
+            superseded_claims: [{ claim_id: "c0", claim_text: "Service runs on pg14" }],
+          }],
+          diagnostics: {
+            protocol_version: REQUIRED_PROTOCOL,
+            scope_bound: false,
+            project_id: "",
+            agent_id: "",
+            block_chars: 20,
+            hit_count: 1,
+            empty_reason: "",
+            abstention: { enabled: true, dropped_count: 0, surviving_count: 1, abstained: false, rerank_ran: false },
+            temporal_mode: "latest",
+          },
+        },
+      };
+    },
+  });
+  const adapter = new MemoryAdapter({
+    config: { mode: "external", bridgeUrl: "http://127.0.0.1:9", timeoutMs: 500, memoryBudgetChars: 8000 },
+    fetchImpl,
+  });
+
+  // Turn 1: abstained empty recall populates lastRecallDiagnostics and injects nothing
+  adapter.recallArmed = true;
+  const msg1 = await adapter.onBeforeAgentStart({ prompt: "latest status?" }, ctxFor());
+  assert.equal(msg1, undefined);
+  assert.equal(adapter.lastRecallDiagnostics.empty_reason, "confidence_abstained");
+  assert.equal(adapter.lastRecallDiagnostics.abstention.abstained, true);
+  assert.equal(adapter.lastRecallDiagnostics.temporal_mode, "latest");
+
+  // Turn 2: non-empty recall propagates diagnostics into both lastRecallDiagnostics and details.diagnostics
+  adapter.recallArmed = true;
+  const msg2 = await adapter.onBeforeAgentStart({ prompt: "latest deployment?" }, ctxFor());
+  assert.ok(msg2?.message?.content.includes("Service runs on pg16"));
+  assert.equal(adapter.lastRecallDiagnostics.hit_count, 1);
+  assert.equal(adapter.lastRecallDiagnostics.temporal_mode, "latest");
+  assert.equal(adapter.lastRecallDiagnostics.abstention.abstained, false);
+  assert.deepEqual(msg2.message.details.diagnostics, adapter.lastRecallDiagnostics);
+});
+

@@ -143,6 +143,10 @@ _EXPAND_TRIGGERS = ['具体', '详细', '原文', '原话', '怎么说的', '之
 # 旧设计语义: 旧路径只输出 ~300 字预览, 不输出全文 (全文会让 context block 暴走).
 OLD_PATH_PREVIEW_MAX = 300
 
+# 预算路径下的最小摘要正文字符下限 (须 >= build_rerank_window 的 64 字符下限).
+# 当完整单元超出 max_chars 但剩余正文预算 >= 该下限时, 回退到 query 居中摘要.
+MIN_EXCERPT_BODY_CHARS = 120
+
 
 def _should_expand(query: str, chain: dict) -> bool:
     """判断是否需要展开召回详情
@@ -612,20 +616,53 @@ def prefetch_to_context_block(query: str, limit: int = 5, config: dict | None = 
         candidate_units = selected_units + [unit_lines]
         candidate_lines = _compose_units(candidate_units)
         if len("\n".join(candidate_lines)) > max_chars:
-            # 完整单元放不下 → 跳过并继续尝试后续候选。
-            logger.debug(
-                "prefetch_to_context_block: 跳过超额结果单元 (unit_len=%d, remain=%d)",
-                len("\n".join(unit_lines)),
-                max_chars - len("\n".join(_compose_units(selected_units))),
-            )
-            # B2 (G6B Slice B): record the budget-driven skip on the
-            # trace.  source_id MUST be the result dict's own value.
-            try:
-                _probe(effective_trace, 'drop', r.get("source_id", ""),
-                       'CHAR_BUDGET', stage='injection')
-            except Exception:
-                pass
-            continue
+            # 完整单元放不下 → 优先尝试 query 居中摘要回退, 避免高排名长卡被丢弃。
+            full_body = r.get("content", "") or r.get("content_preview", "")
+            excerpted = False
+            if full_body and len(unit_lines) >= 2:
+                header_line = unit_lines[0]
+                skeleton_len = len(
+                    "\n".join(_compose_units(selected_units + [[header_line, "  "]]))
+                )
+                remaining_body_budget = max_chars - skeleton_len
+                if remaining_body_budget >= MIN_EXCERPT_BODY_CHARS:
+                    from .evidence_selection import build_rerank_window
+                    win = build_rerank_window(
+                        full_body,
+                        query,
+                        max_chars=remaining_body_budget,
+                    )
+                    if win.text:
+                        excerpt_unit_lines = [header_line, f"  {win.text}"]
+                        excerpt_candidate_lines = _compose_units(
+                            selected_units + [excerpt_unit_lines]
+                        )
+                        if len("\n".join(excerpt_candidate_lines)) <= max_chars:
+                            unit_lines = excerpt_unit_lines
+                            excerpted = True
+                            logger.debug(
+                                "prefetch_to_context_block: excerpt_fallback "
+                                "(orig_len=%d, excerpt_len=%d, remain_body=%d, strategy=%s)",
+                                len(full_body),
+                                len(win.text),
+                                remaining_body_budget,
+                                win.strategy,
+                            )
+            if not excerpted:
+                # 完整单元放不下且低于摘要下限/仍超预算 → 跳过并继续尝试后续候选。
+                logger.debug(
+                    "prefetch_to_context_block: 跳过超额结果单元 (unit_len=%d, remain=%d, reason=CHAR_BUDGET)",
+                    len("\n".join(unit_lines)),
+                    max_chars - len("\n".join(_compose_units(selected_units))),
+                )
+                # B2 (G6B Slice B): record the budget-driven skip on the
+                # trace.  source_id MUST be the result dict's own value.
+                try:
+                    _probe(effective_trace, 'drop', r.get("source_id", ""),
+                           'CHAR_BUDGET', stage='injection')
+                except Exception:
+                    pass
+                continue
         selected_units.append(unit_lines)
         # B2 (G6B Slice B): record the successful injection with the
         # newline-joined unit-text length (the lines actually appended).

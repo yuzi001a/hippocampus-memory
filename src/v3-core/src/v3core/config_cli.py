@@ -675,7 +675,11 @@ def add_config_parser(subparsers: Any) -> Any:
         help=(
             "toggle path; supported: e1.enabled, tkg.enabled, "
             "prefetch.enabled, prefetch.dual_path, "
-            "prefetch.include_message_vector"
+            "prefetch.include_message_vector, prefetch.topic_v2_mode, "
+            "prefetch.abstention_enabled, prefetch.m2_shadow_mode, "
+            "prefetch.m2_rerank_window, prefetch.m2_source_dedupe, "
+            "prefetch.m2_bounded_complement, prefetch.m2_last_slot_rerank, "
+            "prefetch.m2_extra_injection_passage, prefetch.m2_qa_tail_reclaim"
         ),
     )
     sett_p.add_argument("value", choices=("on", "off"))

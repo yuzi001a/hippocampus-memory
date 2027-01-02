@@ -19,6 +19,7 @@ All offline — ``tests/conftest.py`` hard-blocks ``psycopg2.connect``.
 """
 from __future__ import annotations
 
+import re
 import pytest
 
 from v3core import schema_contract as sc
@@ -116,27 +117,203 @@ def test_every_required_table_is_reachable_on_an_old_install():
     )
 
 
-def test_every_column_is_reachable_on_an_old_install():
-    """Every DDL column is base (pre-existing) or brought by an upgrade guard.
+def _baseline_columns_for_table(table: str) -> set[str]:
+    """Earliest shipped column set for ``table`` (v0.2 base or post-v0.2 initial)."""
+    if table in sc.V0_2_BASE_COLUMNS:
+        return set(sc.V0_2_BASE_COLUMNS[table])
+    if table in sc.UPGRADE_TABLE_INITIAL_COLUMNS:
+        return set(sc.UPGRADE_TABLE_INITIAL_COLUMNS[table])
+    return set()
 
-    This is the anti-drift gate: adding a column to alpha_bootstrap.sql without
-    a matching ``ADD COLUMN IF NOT EXISTS`` in upgrade_v0_2.sql fails here,
-    instead of shipping a schema existing installs cannot reach.
-    """
-    contract = sc.load_contract()
+
+def _find_unreachable_columns(
+    contract: sc.SchemaContract,
+    *,
+    v0_2_base: dict[str, tuple[str, ...]] | None = None,
+    post_v0_2_base: dict[str, tuple[str, ...]] | None = None,
+) -> dict[str, list[str]]:
+    base_v0_2 = sc.V0_2_BASE_COLUMNS if v0_2_base is None else v0_2_base
+    base_post = (
+        sc.UPGRADE_TABLE_INITIAL_COLUMNS if post_v0_2_base is None else post_v0_2_base
+    )
     unreachable: dict[str, list[str]] = {}
     for table in contract.required_tables():
-        if table in contract.upgrade_created_tables:
-            continue  # CREATE TABLE carries every column
-        base = set(sc.V0_2_BASE_COLUMNS.get(table, ()))
+        if table in base_v0_2:
+            base = set(base_v0_2[table])
+        elif table in base_post:
+            base = set(base_post[table])
+        else:
+            unreachable[table] = list(contract.tables[table].columns)
+            continue
         altered = set(contract.upgrade_added_columns.get(table, ()))
         gap = [c for c in contract.tables[table].columns if c not in base | altered]
         if gap:
             unreachable[table] = gap
+    return unreachable
+
+
+_SQL_COMMENT_RE = re.compile(r"--[^\n]*")
+_SQL_STRING_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
+_ALTER_ADD_COL_RE = re.compile(
+    r"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?public\.(\w+)\s+"
+    r"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+(\w+)",
+    re.I,
+)
+_CREATE_INDEX_STMT_RE = re.compile(
+    r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s+"
+    r"ON\s+public\.(\w+)\s*(.*?);",
+    re.S | re.I,
+)
+_IDENT_TOKEN_RE = re.compile(r"\b[a-z_][a-z0-9_]*\b", re.I)
+_INDEX_KEY_NON_COLUMNS = {
+    "asc", "desc", "nulls", "first", "last", "collate",
+    "vector_cosine_ops", "vector_l2_ops", "vector_ip_ops",
+    "gin_trgm_ops", "jsonb_path_ops", "text_pattern_ops",
+}
+_WHERE_SQL_KEYWORDS = {
+    "and", "or", "not", "is", "null", "true", "false", "in", "between",
+    "like", "ilike", "similar", "to", "escape", "case", "when", "then",
+    "else", "end", "cast", "any", "all", "some", "collate", "exists",
+    "distinct", "from",
+}
+
+
+def _extract_index_columns(index_tail: str) -> tuple[list[str], list[str]]:
+    """Parse (indexed_columns, predicate_columns) from the tail of CREATE INDEX."""
+    tail = index_tail.strip()
+    # Optional USING <method>
+    m_using = re.match(r"USING\s+\w+\s*", tail, re.I)
+    if m_using:
+        tail = tail[m_using.end():]
+    assert tail.startswith("("), f"unexpected CREATE INDEX syntax: {index_tail!r}"
+
+    # Extract balanced key-column list (...)
+    depth = 0
+    close_idx = -1
+    for i, ch in enumerate(tail):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                close_idx = i
+                break
+    assert close_idx != -1, f"unbalanced parentheses in CREATE INDEX: {index_tail!r}"
+
+    key_expr = tail[1:close_idx]
+    rest = tail[close_idx + 1:]
+
+    key_cols: list[str] = []
+    for part in key_expr.split(","):
+        cleaned = _SQL_STRING_LITERAL_RE.sub("", part)
+        for tok in _IDENT_TOKEN_RE.findall(cleaned):
+            low = tok.lower()
+            if low in _INDEX_KEY_NON_COLUMNS:
+                continue
+            if low not in key_cols:
+                key_cols.append(low)
+
+    where_cols: list[str] = []
+    m_where = re.search(r"\bWHERE\b(.*)$", rest, re.S | re.I)
+    if m_where:
+        pred = _SQL_STRING_LITERAL_RE.sub("", m_where.group(1))
+        for tok in _IDENT_TOKEN_RE.findall(pred):
+            low = tok.lower()
+            if low in _WHERE_SQL_KEYWORDS:
+                continue
+            if low not in where_cols:
+                where_cols.append(low)
+
+    return key_cols, where_cols
+
+
+def _find_index_ordering_violations(
+    sql: str,
+    *,
+    initial_columns: dict[str, set[str]] | None = None,
+) -> list[str]:
+    """Walk expanded upgrade SQL in statement order and verify CREATE INDEX ordering.
+
+    Every indexed column and partial-index WHERE predicate column must already be
+    guaranteed either by the table's earliest shipped snapshot or by an earlier
+    ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS`` statement in ``sql``.
+    """
+    clean = _SQL_COMMENT_RE.sub("", sql)
+    if initial_columns is None:
+        available: dict[str, set[str]] = {}
+        for t, cols in sc.V0_2_BASE_COLUMNS.items():
+            available[t] = set(cols)
+        for t, cols in sc.UPGRADE_TABLE_INITIAL_COLUMNS.items():
+            available[t] = set(cols)
+    else:
+        available = {t: set(cols) for t, cols in initial_columns.items()}
+
+    events: list[tuple[int, str, re.Match[str]]] = []
+    for m in _ALTER_ADD_COL_RE.finditer(clean):
+        events.append((m.start(), "alter", m))
+    for m in _CREATE_INDEX_STMT_RE.finditer(clean):
+        events.append((m.start(), "index", m))
+    events.sort(key=lambda item: item[0])
+
+    violations: list[str] = []
+    for _, kind, m in events:
+        if kind == "alter":
+            table, col = m.group(1), m.group(2)
+            available.setdefault(table, set()).add(col)
+            continue
+        idx_name, table, tail = m.group(1), m.group(2), m.group(3)
+        key_cols, where_cols = _extract_index_columns(tail)
+        known = available.get(table, set())
+        missing_keys = [c for c in key_cols if c not in known]
+        missing_where = [c for c in where_cols if c not in known]
+        if missing_keys or missing_where:
+            parts = []
+            if missing_keys:
+                parts.append(f"indexed columns {missing_keys}")
+            if missing_where:
+                parts.append(f"WHERE predicate columns {missing_where}")
+            violations.append(
+                f"{table}.{idx_name}: references unguarded " + " and ".join(parts)
+            )
+    return violations
+
+
+def test_every_column_is_reachable_on_an_old_install():
+    """Every DDL column is in its earliest shipped snapshot or brought by an upgrade guard.
+
+    This is the anti-drift gate for BOTH v0.2 base tables and all post-v0.2
+    upgrade-created tables: adding a column to any table's CREATE TABLE without
+    a matching ``ADD COLUMN IF NOT EXISTS`` in upgrade_v0_2.sql (or its included
+    sidecars) fails here, instead of shipping a schema existing installs cannot
+    reach.
+    """
+    contract = sc.load_contract()
+    unreachable = _find_unreachable_columns(contract)
     assert not unreachable, (
-        "these columns exist in the DDL but neither the v0.2 baseline nor the "
-        f"upgrade provides them: {unreachable}"
+        "these columns exist in the DDL but neither the earliest shipped "
+        f"snapshot nor an ADD COLUMN IF NOT EXISTS guard provides them: {unreachable}"
     )
+
+
+def test_post_v0_2_column_without_guard_fails_reachability_gate():
+    """Negative control: an unguarded new column on a post-v0.2 table is caught."""
+    contract = sc.load_contract()
+    tables = dict(contract.tables)
+    orig = tables["derived_memory_invalidations"]
+    tables["derived_memory_invalidations"] = sc.TableSpec(
+        name=orig.name,
+        columns=orig.columns + ("unguarded_future_col",),
+    )
+    mutated = sc.SchemaContract(
+        version=contract.version,
+        tables=tables,
+        indexes=contract.indexes,
+        upgrade_created_tables=contract.upgrade_created_tables,
+        upgrade_added_columns=contract.upgrade_added_columns,
+        ledger_versions=contract.ledger_versions,
+    )
+    unreachable = _find_unreachable_columns(mutated)
+    assert unreachable == {"derived_memory_invalidations": ["unguarded_future_col"]}
 
 
 def test_v0_2_baseline_contains_no_phantom_columns():
@@ -145,6 +322,70 @@ def test_v0_2_baseline_contains_no_phantom_columns():
         ddl = set(contract.tables[table].columns)
         phantom = [c for c in columns if c not in ddl]
         assert not phantom, f"{table}: baseline names columns the DDL lacks: {phantom}"
+
+
+def test_upgrade_table_initial_columns_cover_all_upgrade_tables_without_phantoms():
+    contract = sc.load_contract()
+    missing_tables = [
+        t for t in contract.upgrade_created_tables
+        if t not in sc.UPGRADE_TABLE_INITIAL_COLUMNS
+    ]
+    assert not missing_tables, (
+        f"post-v0.2 tables missing from UPGRADE_TABLE_INITIAL_COLUMNS: {missing_tables}"
+    )
+    for table, columns in sc.UPGRADE_TABLE_INITIAL_COLUMNS.items():
+        assert table in contract.tables, f"{table}: not present in shipped DDL"
+        ddl = set(contract.tables[table].columns)
+        phantom = [c for c in columns if c not in ddl]
+        assert not phantom, f"{table}: initial snapshot names columns the DDL lacks: {phantom}"
+
+
+def test_every_upgrade_create_index_preceded_by_column_guarantee():
+    """Static DDL ordering gate across expanded upgrade_v0_2.sql (+ qa_embedding_chunks.sql)."""
+    expanded_upgrade = sc._expand_includes(sc._read_artifact(sc.UPGRADE_ARTIFACT))
+    combined = expanded_upgrade + "\n" + sc._read_artifact(sc.QA_CHUNKS_ARTIFACT)
+    index_count = len(_CREATE_INDEX_STMT_RE.findall(_SQL_COMMENT_RE.sub("", expanded_upgrade)))
+    assert index_count >= 44, f"expected >= 44 CREATE INDEX statements, saw {index_count}"
+    violations = _find_index_ordering_violations(combined)
+    assert not violations, (
+        "CREATE INDEX references columns without an earlier snapshot or "
+        f"ADD COLUMN IF NOT EXISTS guard: {violations}"
+    )
+
+
+def test_index_ordering_gate_rejects_index_before_add_column():
+    """Negative control: CREATE INDEX before ADD COLUMN IF NOT EXISTS fails the gate."""
+    bad_key_sql = """
+    CREATE INDEX IF NOT EXISTS derived_memory_invalidations_late_idx
+        ON public.derived_memory_invalidations (late_col);
+    ALTER TABLE public.derived_memory_invalidations
+        ADD COLUMN IF NOT EXISTS late_col TEXT;
+    """
+    violations = _find_index_ordering_violations(bad_key_sql)
+    assert len(violations) == 1
+    assert "derived_memory_invalidations.derived_memory_invalidations_late_idx" in violations[0]
+    assert "late_col" in violations[0]
+
+    bad_where_sql = """
+    CREATE INDEX IF NOT EXISTS session_checkpoints_late_where_idx
+        ON public.session_checkpoints (session_id)
+        WHERE late_flag IS NOT NULL;
+    ALTER TABLE public.session_checkpoints
+        ADD COLUMN IF NOT EXISTS late_flag TEXT;
+    """
+    where_violations = _find_index_ordering_violations(bad_where_sql)
+    assert len(where_violations) == 1
+    assert "late_flag" in where_violations[0]
+
+
+def test_upgrade_guards_topics_created_at():
+    """public.topics must carry an idempotent ADD COLUMN IF NOT EXISTS created_at guard."""
+    upgrade = sc._read_artifact(sc.UPGRADE_ARTIFACT)
+    assert re.search(
+        r"ALTER\s+TABLE\s+public\.topics\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+created_at\b",
+        upgrade,
+        re.I,
+    ), "upgrade_v0_2.sql must guard public.topics.created_at"
 
 
 def test_write_requirements_are_part_of_the_contract():
@@ -171,8 +412,15 @@ def test_diagnostics_are_never_weaker_than_the_writer():
         )
         assert set(columns) <= set(dc._UPGRADE_TABLE_REQUIRED_COLUMNS[table])
 
-    # health canonical tables / ledger revision
+    # health canonical tables / indexes / ledger revision
     assert set(contract.required_tables()) <= set(health.CANONICAL_TABLES)
+    assert set(contract.required_indexes()) == set(health.CANONICAL_INDEXES)
+    assert "only" not in contract.indexes
+    assert len(contract.required_indexes()) >= 44
+    assert len(contract.vector_tables()) >= 10
+    assert "explicit_memories" in contract.vector_tables()
+    assert "qa_embedding_chunks" in contract.vector_tables()
+    assert "observation_embedding_chunks" in contract.vector_tables()
     assert health.EXPECTED_SCHEMA_VERSION == sc.CONTRACT_VERSION
 
     # the write-critical columns specifically
@@ -222,7 +470,7 @@ def test_probe_stale_ledger_with_complete_structure_is_not_migrated():
 
     assert status.ready  # structure is genuinely complete
     assert status.ledger_behind
-    assert status.missing_ledger_versions == ("v0.3", "v0.4")
+    assert status.missing_ledger_versions == ("v0.3", "v0.4", "v0.5")
     assert not status.write_blocked
 
 

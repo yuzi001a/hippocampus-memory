@@ -32,6 +32,18 @@ VALID_STRATEGIES = (
 # 默认注入预算（与 inject.max_chars 配置同步；统一入口最终返回值的总预算）
 DEFAULT_MAX_CHARS = 10000
 
+# STRATEGY_BALANCED: 有非空 query 时为查询召回保留的最低字符占比
+BALANCED_RECALL_FLOOR_RATIO = 0.30
+
+# STRATEGY_BUDGET: 各段落的名义预算占比（总和 1.0）；未用完的预算在最终组装时
+# 按优先级回流给其他合格段落。
+BUDGET_SECTION_SHARES: dict[str, float] = {
+    "identity": 0.35,
+    "situation": 0.20,
+    "checkpoint": 0.15,
+    "recall": 0.30,
+}
+
 
 def _read_max_chars(core) -> int:
     """读取 core 注入预算 inject.max_chars — 兼容 dict / V3Config / 测试 fake。
@@ -177,7 +189,15 @@ class MemoryInjector:
             context = getter(session_id)
         return context if hasattr(context, "injection_dedupe") else None
 
-    def build_context(self, query: str = "", session_id: str = "", *, deadline=None, trace=None) -> str:
+    def build_context(
+        self,
+        query: str = "",
+        session_id: str = "",
+        *,
+        deadline=None,
+        trace=None,
+        recall_meta: dict[str, Any] | None = None,
+    ) -> str:
         """为当前 query 构建统一注入上下文（含总预算 + 首轮注入）。
 
         流程（设计 3.2）：
@@ -290,10 +310,81 @@ class MemoryInjector:
 
         # query recall 位于 identity/situation/checkpoint 之后时，先把会占位的
         # 完整单元和与 recall 的连接符计入内部预算；recall_first 则不预扣。
+        has_query = bool(query and query.strip())
         recall_max_chars = max_chars
-        if self._strategy != STRATEGY_RECALL_FIRST:
+        budget_caps: dict[str, int] = {}
+        recall_floor = 0
+        if self._strategy == STRATEGY_BALANCED:
+            recall_floor = (
+                min(max_chars, max(0, int(max_chars * BALANCED_RECALL_FLOOR_RATIO)))
+                if has_query
+                else 0
+            )
+            pre_recall_limit = (
+                max(0, max_chars - recall_floor - sep_len)
+                if recall_floor > 0
+                else max_chars
+            )
             pre_recall_parts: list[str] = []
             seen_pre_recall: set[str] = set()
+            pre_recall_used = 0
+            for part in (identity, situation, checkpoint_block):
+                if not part or part in seen_pre_recall:
+                    continue
+                sep_cost = sep_len if pre_recall_parts else 0
+                if pre_recall_used + sep_cost + len(part) > pre_recall_limit:
+                    continue
+                pre_recall_parts.append(part)
+                seen_pre_recall.add(part)
+                pre_recall_used += sep_cost + len(part)
+            recall_max_chars = max_chars - pre_recall_used - (sep_len if pre_recall_parts else 0)
+            logger.debug(
+                "build_context: pre_recall (strategy=%s, max_chars=%d, recall_floor=%d, pre_used=%d, recall_max=%d)",
+                self._strategy, max_chars, recall_floor, pre_recall_used, recall_max_chars,
+            )
+        elif self._strategy == STRATEGY_BUDGET:
+            recall_floor = (
+                min(max_chars, max(0, int(max_chars * BUDGET_SECTION_SHARES["recall"])))
+                if has_query
+                else 0
+            )
+            budget_caps = {
+                "identity": max(0, int(max_chars * BUDGET_SECTION_SHARES["identity"])),
+                "situation": max(0, int(max_chars * BUDGET_SECTION_SHARES["situation"])),
+                "checkpoint": max(0, int(max_chars * BUDGET_SECTION_SHARES["checkpoint"])),
+                "recall": recall_floor,
+            }
+            pre_recall_limit = (
+                max(0, max_chars - recall_floor - sep_len)
+                if recall_floor > 0
+                else max_chars
+            )
+            pre_recall_parts = []
+            seen_pre_recall = set()
+            pre_recall_used = 0
+            for sec_name, part in (
+                ("identity", identity),
+                ("situation", situation),
+                ("checkpoint", checkpoint_block),
+            ):
+                if not part or part in seen_pre_recall:
+                    continue
+                if len(part) > budget_caps[sec_name]:
+                    continue
+                sep_cost = sep_len if pre_recall_parts else 0
+                if pre_recall_used + sep_cost + len(part) > pre_recall_limit:
+                    continue
+                pre_recall_parts.append(part)
+                seen_pre_recall.add(part)
+                pre_recall_used += sep_cost + len(part)
+            recall_max_chars = max_chars - pre_recall_used - (sep_len if pre_recall_parts else 0)
+            logger.debug(
+                "build_context: pre_recall (strategy=%s, max_chars=%d, recall_floor=%d, pre_used=%d, recall_max=%d)",
+                self._strategy, max_chars, recall_floor, pre_recall_used, recall_max_chars,
+            )
+        elif self._strategy != STRATEGY_RECALL_FIRST:
+            pre_recall_parts = []
+            seen_pre_recall = set()
             for part in (identity, situation, checkpoint_block):
                 if not part or part in seen_pre_recall:
                     continue
@@ -317,6 +408,8 @@ class MemoryInjector:
                 recall_kwargs["deadline"] = deadline
             if trace is not None:
                 recall_kwargs["trace"] = trace
+            if recall_meta is not None:
+                recall_kwargs["recall_meta"] = recall_meta
             try:
                 recall = self._get_recall(query, **recall_kwargs)
                 if deadline is not None:
@@ -338,49 +431,139 @@ class MemoryInjector:
         # ── 按 strategy 排序 + 按完整单元挑选 + separator-aware 预算
         # 首轮召回永远排在 query recall 之后 (与设计契约一致 — 头部与首轮单元
         # 在最终组装阶段原子加入).
-        parts_ordered = self._order_parts(identity, situation, recall, "")
-        if checkpoint_block:
-            if self._strategy == STRATEGY_RECALL_FIRST:
-                parts_ordered = [recall, checkpoint_block, situation, identity, ""]
-            else:
-                parts_ordered = [identity, situation, checkpoint_block, recall, ""]
         chosen: list[str] = []
         seen_parts: set[str] = set()
         budget = max_chars
         first_round_used = False  # 至少一个首轮内容 unit 已选入最终 chosen 才 True
-        for p in parts_ordered:
-            if not p or p in seen_parts:
-                continue
-            # 完整单元 + separator 开销 同时算入预算
-            sep_cost = sep_len if chosen else 0
-            if sep_cost + len(p) > budget:
-                # 完整单元超过剩余预算 → 整体跳过，不切字符串
+
+        def _record_budget_drop(kind: str) -> None:
+            if trace is not None:
+                _drop_fn = getattr(trace, "drop", None)
+                if callable(_drop_fn):
+                    try:
+                        _drop_fn(kind, "CHAR_BUDGET", stage="injection")
+                    except Exception:
+                        pass
+
+        if self._strategy in (STRATEGY_BALANCED, STRATEGY_BUDGET):
+            recall_fits = bool(recall and len(recall) <= max_chars)
+            if recall and not recall_fits:
                 logger.debug(
-                    "build_context: 跳过超额完整单元 (sep_cost=%d, unit_len=%d, remain_budget=%d)",
-                    sep_cost, len(p), budget,
+                    "build_context: 跳过超额召回块 (strategy=%s, unit_len=%d, max_chars=%d, reason=CHAR_BUDGET)",
+                    self._strategy, len(recall), max_chars,
                 )
-                if trace is not None:
-                    _drop_fn = getattr(trace, "drop", None)
-                    if callable(_drop_fn):
-                        _drop_kind = (
-                            "identity" if p == identity
-                            else "situation" if p == situation
-                            else "checkpoint" if checkpoint_block and p == checkpoint_block
-                            else "recall"
-                        )
-                        try:
-                            _drop_fn(_drop_kind, "CHAR_BUDGET", stage="injection")
-                        except Exception:
-                            pass
-                continue
-            chosen.append(p)
-            seen_parts.add(p)
-            budget -= sep_cost + len(p)
-            if checkpoint_block and p == checkpoint_block and checkpoint_id_candidate:
-                if context is not None:
-                    context.injection_dedupe["last_checkpoint_id"] = checkpoint_id_candidate
+                _record_budget_drop("recall")
+
+            non_recall_budget = (
+                max(0, max_chars - len(recall) - sep_len)
+                if recall_fits
+                else max_chars
+            )
+            non_recall_candidates: list[tuple[str, str]] = []
+            seen_candidates: set[str] = set()
+            for sec_name, part in (
+                ("identity", identity),
+                ("situation", situation),
+                ("checkpoint", checkpoint_block),
+            ):
+                if not part or part in seen_candidates:
+                    continue
+                seen_candidates.add(part)
+                non_recall_candidates.append((sec_name, part))
+
+            selected_flags: dict[str, bool] = {}
+            non_recall_used = 0
+            non_recall_count = 0
+
+            if self._strategy == STRATEGY_BUDGET:
+                # Pass 1: 优先满足各段落名义预算上限，防止超大单段挤占其余段落。
+                for sec_name, part in non_recall_candidates:
+                    cap = budget_caps.get(sec_name, max_chars)
+                    if len(part) > cap:
+                        continue
+                    sep_cost = sep_len if non_recall_count else 0
+                    if non_recall_used + sep_cost + len(part) <= non_recall_budget:
+                        selected_flags[sec_name] = True
+                        non_recall_used += sep_cost + len(part)
+                        non_recall_count += 1
+                # Pass 2: 召回为空/未用满或其余段落有富余时，按优先级回流剩余预算。
+                for sec_name, part in non_recall_candidates:
+                    if selected_flags.get(sec_name):
+                        continue
+                    sep_cost = sep_len if non_recall_count else 0
+                    if non_recall_used + sep_cost + len(part) <= non_recall_budget:
+                        selected_flags[sec_name] = True
+                        non_recall_used += sep_cost + len(part)
+                        non_recall_count += 1
+            else:
+                # STRATEGY_BALANCED: 保留非空 recall 后，剩余预算按优先级分配。
+                for sec_name, part in non_recall_candidates:
+                    sep_cost = sep_len if non_recall_count else 0
+                    if non_recall_used + sep_cost + len(part) <= non_recall_budget:
+                        selected_flags[sec_name] = True
+                        non_recall_used += sep_cost + len(part)
+                        non_recall_count += 1
+
+            for sec_name, part in non_recall_candidates:
+                if selected_flags.get(sec_name):
+                    chosen.append(part)
+                    seen_parts.add(part)
+                    if sec_name == "checkpoint" and checkpoint_id_candidate:
+                        if context is not None:
+                            context.injection_dedupe["last_checkpoint_id"] = checkpoint_id_candidate
+                        else:
+                            self._last_checkpoint_id = checkpoint_id_candidate
                 else:
-                    self._last_checkpoint_id = checkpoint_id_candidate
+                    logger.debug(
+                        "build_context: 跳过超额完整单元 (strategy=%s, unit_len=%d, remain_budget=%d, reason=CHAR_BUDGET)",
+                        self._strategy, len(part), max(0, non_recall_budget - non_recall_used),
+                    )
+                    _record_budget_drop(sec_name)
+
+            if recall_fits and recall not in seen_parts:
+                chosen.append(recall)
+                seen_parts.add(recall)
+
+            used_chars = len("\n\n".join(chosen)) if chosen else 0
+            budget = max(0, max_chars - used_chars)
+            logger.debug(
+                "build_context: assembled (strategy=%s, max_chars=%d, recall_len=%d, used=%d, remain=%d)",
+                self._strategy, max_chars, len(recall) if recall_fits else 0, used_chars, budget,
+            )
+        else:
+            parts_ordered = self._order_parts(identity, situation, recall, "")
+            if checkpoint_block:
+                if self._strategy == STRATEGY_RECALL_FIRST:
+                    parts_ordered = [recall, checkpoint_block, situation, identity, ""]
+                else:
+                    parts_ordered = [identity, situation, checkpoint_block, recall, ""]
+            for p in parts_ordered:
+                if not p or p in seen_parts:
+                    continue
+                # 完整单元 + separator 开销 同时算入预算
+                sep_cost = sep_len if chosen else 0
+                if sep_cost + len(p) > budget:
+                    # 完整单元超过剩余预算 → 整体跳过，不切字符串
+                    logger.debug(
+                        "build_context: 跳过超额完整单元 (sep_cost=%d, unit_len=%d, remain_budget=%d)",
+                        sep_cost, len(p), budget,
+                    )
+                    _drop_kind = (
+                        "identity" if p == identity
+                        else "situation" if p == situation
+                        else "checkpoint" if checkpoint_block and p == checkpoint_block
+                        else "recall"
+                    )
+                    _record_budget_drop(_drop_kind)
+                    continue
+                chosen.append(p)
+                seen_parts.add(p)
+                budget -= sep_cost + len(p)
+                if checkpoint_block and p == checkpoint_block and checkpoint_id_candidate:
+                    if context is not None:
+                        context.injection_dedupe["last_checkpoint_id"] = checkpoint_id_candidate
+                    else:
+                        self._last_checkpoint_id = checkpoint_id_candidate
 
         # ── 首轮单元最终组装: header + 每个 unit 独立按完整预算竞争
         # 1) header 必须搭配至少一个 unit 原子评估 (避免 orphan header 输出);
@@ -850,7 +1033,16 @@ class MemoryInjector:
         self._last_identity_injected = block
         return block
 
-    def _get_recall(self, query: str, session_id: str = "", max_chars: int | None = None, *, deadline=None, trace=None) -> str:
+    def _get_recall(
+        self,
+        query: str,
+        session_id: str = "",
+        max_chars: int | None = None,
+        *,
+        deadline=None,
+        trace=None,
+        recall_meta: dict[str, Any] | None = None,
+    ) -> str:
         """获取事实回忆，并尽量把调用方上下文预算/会话传给旧实现。"""
         deadline = coerce_deadline(deadline)
         if deadline is not None:
@@ -866,6 +1058,8 @@ class MemoryInjector:
                 kwargs["deadline"] = deadline
             if trace is not None:
                 kwargs["trace"] = trace
+            if recall_meta is not None:
+                kwargs["recall_meta"] = recall_meta
 
             # 旧 V3Core 可能只支持其中一个 kwarg；先按真实签名过滤，
             # 避免 TypeError 后把两个上下文参数一起丢掉。

@@ -28,10 +28,12 @@ and non-MCP installs remain completely unaffected.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
 import socket
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, List, Mapping, Optional, Sequence
@@ -493,6 +495,7 @@ MCP_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "session_id": {"type": "string", "description": "Optional session identifier for session-scoped recall and checkpoint lookup."},
                 "include_checkpoint": {"type": "boolean", "description": "Whether to attach the latest visible checkpoint (default true)."},
                 "max_chars": {"type": "integer", "description": "Maximum character budget for formatted recall block (500-20000, default 8000)."},
+                "include_diagnostics": {"type": "boolean", "description": "Whether to include recall diagnostics (empty_reason, abstention, temporal_mode) in envelope/json output (default false)."},
             },
             "required": ["query"],
         },
@@ -693,6 +696,7 @@ class MCPGateway:
         session_id: str = "",
         include_checkpoint: bool = True,
         max_chars: int = 8000,
+        include_diagnostics: bool = False,
     ) -> str:
         q = str(query or "").strip()
         if not q:
@@ -716,13 +720,84 @@ class MCPGateway:
         read_ctx = self.identity.to_read_context(session_id=eff_sid)
         _, _, cfg = self._pool_pg_cfg()
 
+        def _accepts_kwarg(fn: Any, kw: str) -> bool:
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                return False
+            for p in sig.parameters.values():
+                if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kw:
+                    return True
+            return False
+
+        _t0 = time.monotonic()
+        _raw_trace = None
+        _trace_sink = None
         try:
+            from .delivery_baseline import create_delivery_trace
+
+            _raw_trace, _trace_sink = create_delivery_trace(max_chars=budget, limit=lim)
+        except Exception:
+            _raw_trace = None
+            _trace_sink = None
+
+        def _record_delivery(
+            *,
+            delivered_chars: int,
+            timed_out: bool = False,
+            timeout_context: str = "",
+        ) -> None:
+            try:
+                from .delivery_baseline import (
+                    build_receipt_from_trace,
+                    get_delivery_baseline_tracker,
+                )
+
+                _derived_status = getattr(self.core, "_derived_context_status", None) or {}
+                _host_val = str(getattr(self.identity, "harness", "") or "mcp")
+                _rec = build_receipt_from_trace(
+                    _raw_trace,
+                    session_id=eff_sid,
+                    entry_point="mcp_memory_recall",
+                    host=_host_val,
+                    scope_mode="unscoped" if self.identity.is_unscoped else "scoped",
+                    char_budget=budget,
+                    delivered_chars=delivered_chars,
+                    derived_context_status=_derived_status,
+                    timed_out=timed_out,
+                    timeout_context=timeout_context,
+                    elapsed_ms=(time.monotonic() - _t0) * 1000.0,
+                )
+                get_delivery_baseline_tracker().record(_rec)
+            except Exception:
+                pass
+
+        recall_meta: dict[str, Any] = {}
+        try:
+            import inspect as _inspect
+
             prefetch_kwargs: dict[str, Any] = {}
             if read_ctx is not None:
                 prefetch_kwargs["read_context"] = read_ctx
+            if _trace_sink is not None and _accepts_kwarg(self.core.prefetch, "trace"):
+                prefetch_kwargs["trace"] = _trace_sink
+            if _accepts_kwarg(self.core.prefetch, "recall_meta"):
+                prefetch_kwargs["recall_meta"] = recall_meta
             raw_hits = self.core.prefetch(q, lim, **prefetch_kwargs)
             hits = list(raw_hits) if isinstance(raw_hits, Sequence) and not isinstance(raw_hits, (str, bytes)) else []
+            if not recall_meta:
+                _last_meta = getattr(self.core, "_last_recall_meta", None)
+                if isinstance(_last_meta, dict):
+                    recall_meta.update(_last_meta)
         except Exception as exc:
+            from ._deadline import PrefetchDeadlineExceeded
+
+            if isinstance(exc, PrefetchDeadlineExceeded):
+                _record_delivery(
+                    delivered_chars=0,
+                    timed_out=True,
+                    timeout_context=str(getattr(exc, "context", "") or ""),
+                )
             return _json_err(ERR_INTERNAL, f"memory_recall failed: {_safe_err(exc)}")
 
         cp_dict: dict[str, Any] | None = None
@@ -747,7 +822,10 @@ class MCPGateway:
         try:
             from .prefetch import format_scoped_recall
 
-            recalled_block = format_scoped_recall(hits, max_chars=remaining_budget, config=cfg)
+            fmt_kwargs: dict[str, Any] = {"max_chars": remaining_budget, "config": cfg}
+            if _trace_sink is not None and _accepts_kwarg(format_scoped_recall, "trace"):
+                fmt_kwargs["trace"] = _trace_sink
+            recalled_block = format_scoped_recall(hits, **fmt_kwargs)
         except Exception:
             recalled_block = "\n".join(
                 f"- [{h.get('title', '')}] {h.get('content') or h.get('content_preview') or ''}"
@@ -759,10 +837,12 @@ class MCPGateway:
         combined = "\n\n".join(sections)
         envelope_text = wrap_anti_echo_envelope(combined, identity=self.identity) if combined else ""
 
+        _record_delivery(delivered_chars=len(envelope_text))
+
         if fmt == "context":
             return envelope_text
 
-        return _json_ok({
+        payload: dict[str, Any] = {
             "read_only": True,
             "do_not_re_store": True,
             "anti_echo_version": ANTI_ECHO_VERSION,
@@ -773,7 +853,33 @@ class MCPGateway:
             "items": hits,
             "checkpoint": cp_dict,
             "envelope_text": envelope_text,
-        })
+        }
+        if include_diagnostics is True:
+            abstention_meta = (
+                dict(recall_meta["abstention"])
+                if isinstance(recall_meta.get("abstention"), dict)
+                else {
+                    "enabled": False,
+                    "dropped_count": 0,
+                    "surviving_count": len(hits),
+                    "abstained": False,
+                    "rerank_ran": False,
+                }
+            )
+            abstained = bool(abstention_meta.get("abstained"))
+            temporal_mode = str(recall_meta.get("temporal_mode") or "normal")
+            if hits:
+                empty_reason = ""
+            elif abstained:
+                empty_reason = "confidence_abstained"
+            else:
+                empty_reason = "no_matching_evidence"
+            payload["diagnostics"] = {
+                "empty_reason": empty_reason,
+                "abstention": abstention_meta,
+                "temporal_mode": temporal_mode,
+            }
+        return _json_ok(payload)
 
     # ── Tool 2: memory_remember ──────────────────────────────────────────────
 
@@ -1554,7 +1660,13 @@ class MCPGateway:
 
         if include_health:
             try:
-                from .tools.health import handle_v3_health
+                from .tools.health import (
+                    handle_v3_health,
+                    sanitize_abstention_check,
+                    sanitize_delivery_baseline_check,
+                    sanitize_m2_check,
+                    sanitize_recall_latency_check,
+                )
 
                 raw_health = handle_v3_health(
                     {},
@@ -1577,6 +1689,12 @@ class MCPGateway:
                     "scope_rollout_readiness": scope_chk.get("rollout_readiness"),
                     "data_hygiene_status": hygiene_chk.get("status"),
                     "recall_latency_total_ms": stages.get("total_ms"),
+                    "m2": sanitize_m2_check(checks.get("m2")),
+                    "abstention": sanitize_abstention_check(checks.get("abstention")),
+                    "delivery_baseline": sanitize_delivery_baseline_check(
+                        checks.get("delivery_baseline")
+                    ),
+                    "recall_latency": sanitize_recall_latency_check(latency_chk),
                 }
             except Exception as exc:
                 payload["health_error"] = _safe_err(exc)
@@ -1599,6 +1717,7 @@ def build_typed_tool_handlers(
         session_id: str = "",
         include_checkpoint: bool = True,
         max_chars: int = 8000,
+        include_diagnostics: bool = False,
     ) -> str:
         return gateway.memory_recall(
             query=query,
@@ -1607,6 +1726,7 @@ def build_typed_tool_handlers(
             session_id=session_id,
             include_checkpoint=include_checkpoint,
             max_chars=max_chars,
+            include_diagnostics=include_diagnostics,
         )
 
     def memory_remember(

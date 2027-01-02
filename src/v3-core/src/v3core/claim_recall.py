@@ -650,10 +650,15 @@ def select_relevant_claims(
     q_matchers = _compile_claim_term_matchers(q_terms)
     q_bigrams = _cjk_bigrams(q_str)
     lex_floor = max(0.0, float(min_lex_score))
-    if lex_floor > 0.0 and not q_terms and not q_bigrams:
-        return []
     is_temporal = bool(_TEMPORAL_QUERY_RE.search(q_str))
     intent = temporal_intent or classify_temporal_intent(q_str, now=now)
+    if (
+        lex_floor > 0.0
+        and not q_terms
+        and not q_bigrams
+        and (not q_str or intent.mode not in ("time_range", "historical"))
+    ):
+        return []
     if intent.mode in ("time_range", "historical"):
         active = [c for c in active if str(c.get("kind") or "").lower() != "legacy_seed"]
         if not active:
@@ -696,9 +701,6 @@ def select_relevant_claims(
                 bi_hits = len(q_bigrams & c_bi)
                 lex_score = max(lex_score, bi_hits / max(1, len(q_bigrams)))
 
-        if lex_floor > 0.0 and (lex_score <= 0.0 or lex_score < lex_floor):
-            continue
-
         ev_count = len(c.get("evidence_qa_ids") or ())
         ev_bonus = min(0.25, 0.08 * ev_count)
         eff_at = c.get("effective_at")
@@ -734,8 +736,12 @@ def select_relevant_claims(
         entry = (in_window, total_score, recency_dt, str(c.get("claim_id") or ""), dict(c))
 
         # Minimum relevance floor: prevent metadata bonuses from promoting
-        # unrelated (zero-lexical-overlap) claims unless temporally in-window.
-        if has_query_tokens and lex_score <= 0.0:
+        # unrelated (below-floor or zero-lexical-overlap) claims unless
+        # temporally in-window or eligible for historical fallback.
+        below_lex_floor = (lex_floor > 0.0 and lex_score < lex_floor) or (
+            has_query_tokens and lex_score <= 0.0
+        )
+        if below_lex_floor:
             if intent.mode == "time_range" and in_window:
                 scored.append(entry)
             elif intent.mode == "historical" and eff_at:

@@ -31,6 +31,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from importlib import resources
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
@@ -69,6 +70,16 @@ STATUS_SKIP = "skip"
 
 # Minimum supported PostgreSQL major version.
 MIN_PG_MAJOR_VERSION = 16
+
+# Minimum supported pgvector extension version (0.5.0+ required for HNSW indexes).
+MIN_PGVECTOR_VERSION = "0.5.0"
+
+# Connection headroom utilization thresholds for pg_runtime_limits.
+PG_CONN_WARN_RATIO = 0.75
+PG_CONN_FAIL_RATIO = 0.90
+
+# Safe SQL identifier regex for table names derived from schema_contract.
+_SAFE_SQL_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 # Ordered group catalog covering all 16 critical runtime & scope subsystems.
 DOCTOR_GROUPS: tuple[str, ...] = (
@@ -160,6 +171,7 @@ class DoctorContext:
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
         now_ts: float | None = None,
+        require_task_events: bool = False,
     ) -> None:
         self.dsn = dsn
         self.static = bool(static)
@@ -180,6 +192,13 @@ class DoctorContext:
         self.dsh_config_path = dsh_config_path
         self.cwd = Path(cwd) if cwd is not None else Path.cwd()
         self.now_ts = float(now_ts) if now_ts is not None else time.time()
+        env_req_te = str(self.env.get("V3CORE_REQUIRE_TASK_EVENTS") or "").strip().lower()
+        self.require_task_events = bool(require_task_events) or env_req_te in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
 
         # Lazy DB state — shared across all DB-backed checks in one run.
         self._db_attempted = False
@@ -356,18 +375,84 @@ def parse_pg_major_version(
     return None
 
 
-def probe_scope_tables(cur: Any) -> dict[str, Any]:
-    """Read-only probe of scope columns on all scoped tables + ``task_events`` presence.
+def parse_semver_tuple(version: Any) -> tuple[int, ...] | None:
+    """Parse a semantic version string (e.g. ``'0.7.0'``) into a comparable int tuple."""
+    if version is None:
+        return None
+    text = str(version).strip()
+    if not text:
+        return None
+    match = re.match(r"^v?(\d+(?:\.\d+)*)", text, re.I)
+    if not match:
+        return None
+    parts = [int(p) for p in match.group(1).split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
 
-    Checks ``conversation_stream``, ``qa_pairs``, ``explicit_memories``, and
-    ``session_checkpoints`` via ``has_table_scope_columns``, plus
-    ``public.task_events`` table presence.
+
+def _has_jsonb_column(cur: Any, table: str, column: str) -> bool:
+    """Return True only when ``public.<table>.<column>`` exists with type ``jsonb``."""
+    try:
+        cur.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM pg_attribute
+                 WHERE attrelid = to_regclass('public.' || %s)
+                   AND attname = %s
+                   AND format_type(atttypid, atttypmod) = 'jsonb'
+                   AND NOT attisdropped
+            )
+            """,
+            (str(table), str(column)),
+        )
+        row = cur.fetchone()
+        return bool(row and row[0] is True)
+    except Exception:
+        _rollback_quietly(getattr(cur, "connection", None))
+        return False
+
+
+def _load_effective_config_summary(
+    ctx: DoctorContext,
+) -> tuple[str | None, dict[str, Any] | None, bool, str | None]:
+    """Return config summary, falling back to ``ctx.profile_dir / 'config.yaml'`` if present."""
+    cfg_path, cfg_summary, cfg_parse_ok, cfg_parse_detail = ctx.get_config_summary()
+    if cfg_parse_ok and isinstance(cfg_summary, dict):
+        return (cfg_path, cfg_summary, True, cfg_parse_detail)
+    if ctx.profile_dir is not None:
+        candidate = ctx.profile_dir / "config.yaml"
+        if candidate.is_file():
+            try:
+                import yaml  # type: ignore
+                from .distribution_cli import _safe_summary
+
+                raw = yaml.safe_load(candidate.read_text(encoding="utf-8"))
+                if raw is None:
+                    raw = {}
+                if not isinstance(raw, dict):
+                    return (str(candidate), None, False, "config root must be a mapping")
+                return (str(candidate), _safe_summary(raw), True, None)
+            except Exception as exc:
+                return (str(candidate), None, False, f"config parse failed: {type(exc).__name__}")
+    return (cfg_path, cfg_summary, cfg_parse_ok, cfg_parse_detail)
+
+
+def probe_scope_tables(cur: Any) -> dict[str, Any]:
+    """Read-only probe of scope columns on scoped tables, JSONB provenance on
+    ``explicit_memories``, and optional ``public.task_events`` presence.
+
+    Checks ``conversation_stream``, ``qa_pairs``, and ``session_checkpoints``
+    for ``scope``/``project_id``/``agent_id`` via ``has_table_scope_columns``,
+    verifies the JSONB ``provenance`` column on ``explicit_memories``
+    (``schema/explicit_memories.sql``), and probes ``public.task_events`` as
+    optional metadata.
     """
     from .memory_scope import has_table_scope_columns
 
     cs_ready = bool(has_table_scope_columns(cur, "conversation_stream"))
     qa_ready = bool(has_table_scope_columns(cur, "qa_pairs"))
-    em_ready = bool(has_table_scope_columns(cur, "explicit_memories"))
+    em_prov_ready = _has_jsonb_column(cur, "explicit_memories", "provenance")
     sc_ready = bool(has_table_scope_columns(cur, "session_checkpoints"))
 
     task_events_ready = False
@@ -383,11 +468,13 @@ def probe_scope_tables(cur: Any) -> dict[str, Any]:
         "checked": True,
         "conversation_stream_scope": cs_ready,
         "qa_pairs_scope": qa_ready,
-        "explicit_memories_scope": em_ready,
+        "explicit_memories_provenance": em_prov_ready,
+        "explicit_memories_scope": em_prov_ready,
         "session_checkpoints_scope": sc_ready,
         "m1_scope_ready": bool(cs_ready and qa_ready),
-        "all_scope_tables_ready": bool(cs_ready and qa_ready and em_ready and sc_ready),
+        "all_scope_tables_ready": bool(cs_ready and qa_ready and em_prov_ready and sc_ready),
         "task_events_ready": task_events_ready,
+        "task_events_optional": True,
     }
 
 
@@ -705,18 +792,79 @@ def _check_pgvector(ctx: DoctorContext) -> DoctorCheckResult:
         return early
     cur = conn.cursor()
     try:
-        cur.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
-        row = cur.fetchone()
+        try:
+            cur.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+            row = cur.fetchone()
+        except Exception as exc:
+            _rollback_quietly(conn)
+            return DoctorCheckResult(
+                id="pgvector_available",
+                group="database",
+                subsystem="pgvector_extension",
+                status=STATUS_FAIL,
+                detail=f"pgvector extension probe failed: {sanitize_text(str(exc))}",
+                evidence={
+                    "installed": False,
+                    "version": None,
+                    "minimum_version": MIN_PGVECTOR_VERSION,
+                },
+                remediation="Verify pg_extension catalog visibility and pgvector installation.",
+            )
     finally:
         _close_quietly(cur)
     if row and row[0]:
+        version_str = str(row[0]).strip()
+        installed_tuple = parse_semver_tuple(version_str)
+        min_tuple = parse_semver_tuple(MIN_PGVECTOR_VERSION)
+        evidence = {
+            "installed": True,
+            "version": version_str,
+            "minimum_version": MIN_PGVECTOR_VERSION,
+            "meets_minimum": bool(
+                installed_tuple is not None
+                and min_tuple is not None
+                and installed_tuple >= min_tuple
+            ),
+        }
+        if installed_tuple is None:
+            return DoctorCheckResult(
+                id="pgvector_available",
+                group="database",
+                subsystem="pgvector_extension",
+                status=STATUS_WARN,
+                detail=(
+                    f"pgvector extension installed (version={version_str}), "
+                    f"but version could not be parsed against minimum {MIN_PGVECTOR_VERSION}"
+                ),
+                evidence=evidence,
+                remediation=f"Verify installed pgvector version is >= {MIN_PGVECTOR_VERSION}.",
+            )
+        if min_tuple is not None and installed_tuple < min_tuple:
+            return DoctorCheckResult(
+                id="pgvector_available",
+                group="database",
+                subsystem="pgvector_extension",
+                status=STATUS_FAIL,
+                detail=(
+                    f"pgvector version {version_str} is below required minimum "
+                    f"{MIN_PGVECTOR_VERSION} (HNSW support requires >= {MIN_PGVECTOR_VERSION})"
+                ),
+                evidence=evidence,
+                remediation=(
+                    f"Upgrade pgvector extension to >= {MIN_PGVECTOR_VERSION} and run "
+                    "`ALTER EXTENSION vector UPDATE;`."
+                ),
+            )
         return DoctorCheckResult(
             id="pgvector_available",
             group="database",
             subsystem="pgvector_extension",
             status=STATUS_OK,
-            detail=f"pgvector extension installed (version={row[0]})",
-            evidence={"installed": True, "version": str(row[0])},
+            detail=(
+                f"pgvector extension installed (version={version_str}, "
+                f"meets minimum >= {MIN_PGVECTOR_VERSION})"
+            ),
+            evidence=evidence,
         )
     return DoctorCheckResult(
         id="pgvector_available",
@@ -724,7 +872,12 @@ def _check_pgvector(ctx: DoctorContext) -> DoctorCheckResult:
         subsystem="pgvector_extension",
         status=STATUS_FAIL,
         detail="pgvector extension is not installed",
-        evidence={"installed": False, "version": None},
+        evidence={
+            "installed": False,
+            "version": None,
+            "minimum_version": MIN_PGVECTOR_VERSION,
+            "meets_minimum": False,
+        },
         remediation="Install pgvector and run CREATE EXTENSION IF NOT EXISTS vector; via bootstrap.",
     )
 
@@ -817,6 +970,222 @@ def _check_schema_columns_and_ledger(ctx: DoctorContext) -> DoctorCheckResult:
         subsystem="schema_columns_ledger",
         status=STATUS_OK,
         detail=f"all required columns and ledger versions ({contract.version}) verified",
+        evidence=evidence,
+    )
+
+
+# 5b. schema / dimensions_consistency (all schema-declared vector tables vs storage.embed.dim)
+def _check_dimensions_consistency(ctx: DoctorContext) -> DoctorCheckResult:
+    conn, early = _db_skip_or_fail(
+        ctx, "dimensions_consistency", "schema", "schema_columns_ledger"
+    )
+    if early is not None:
+        return early
+
+    contract = _schema_contract.load_contract()
+    vector_tables = contract.vector_tables()
+
+    configured_dim: int | None = None
+    configured_dim_error: str | None = None
+    _, cfg_summary, cfg_ok, _ = _load_effective_config_summary(ctx)
+    if cfg_ok and isinstance(cfg_summary, dict):
+        storage = cfg_summary.get("storage") if isinstance(cfg_summary.get("storage"), dict) else {}
+        embed = storage.get("embed") if isinstance(storage.get("embed"), dict) else {}
+        raw_dim = embed.get("dim")
+        if raw_dim is not None:
+            if isinstance(raw_dim, bool):
+                configured_dim_error = f"invalid storage.embed.dim={raw_dim!r}"
+            else:
+                try:
+                    parsed_dim = int(raw_dim)
+                    if parsed_dim <= 0:
+                        configured_dim_error = f"storage.embed.dim must be positive, got {parsed_dim}"
+                    else:
+                        configured_dim = parsed_dim
+                except (TypeError, ValueError):
+                    configured_dim_error = f"non-integer storage.embed.dim={raw_dim!r}"
+
+    db_dims: dict[str, int] = {}
+    probe_error: str | None = None
+    cur = conn.cursor()
+    try:
+        try:
+            cur.execute(
+                "SELECT c.relname, format_type(a.atttypid, a.atttypmod) "
+                "FROM pg_attribute a "
+                "JOIN pg_class c ON c.oid = a.attrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'public' "
+                "  AND c.relname = ANY(%s) "
+                "  AND a.attname = 'embedding' "
+                "  AND a.attnum > 0 "
+                "  AND NOT a.attisdropped",
+                (list(vector_tables),),
+            )
+            for row in cur.fetchall() or []:
+                tbl = str(row[0])
+                fmt = str(row[1] or "")
+                m = re.search(r"vector\((\d+)\)", fmt, re.I)
+                if m:
+                    db_dims[tbl] = int(m.group(1))
+        except Exception as exc:
+            _rollback_quietly(conn)
+            probe_error = sanitize_text(str(exc))
+    finally:
+        _close_quietly(cur)
+
+    missing_vector_tables = [t for t in vector_tables if t not in db_dims]
+    unique_dims = sorted(set(db_dims.values()))
+    evidence = {
+        "configured_dim": configured_dim,
+        "database_dim": unique_dims[0] if len(unique_dims) == 1 else None,
+        "unique_dims": unique_dims,
+        "expected_vector_tables": list(vector_tables),
+        "tables": dict(sorted(db_dims.items())),
+        "missing_vector_tables": missing_vector_tables,
+        "probe_error": probe_error,
+    }
+
+    if probe_error:
+        return DoctorCheckResult(
+            id="dimensions_consistency",
+            group="schema",
+            subsystem="schema_columns_ledger",
+            status=STATUS_WARN,
+            detail=f"vector dimension probe failed: {probe_error}",
+            evidence=evidence,
+            remediation="Verify pg_attribute catalog visibility on vector tables.",
+        )
+    if configured_dim_error:
+        return DoctorCheckResult(
+            id="dimensions_consistency",
+            group="schema",
+            subsystem="schema_columns_ledger",
+            status=STATUS_FAIL,
+            detail=configured_dim_error,
+            evidence=evidence,
+            remediation="Set storage.embed.dim to a positive integer matching database vector columns.",
+        )
+    if not db_dims:
+        return DoctorCheckResult(
+            id="dimensions_consistency",
+            group="schema",
+            subsystem="schema_columns_ledger",
+            status=STATUS_WARN,
+            detail="no vector(N) embedding columns detected across schema-declared vector tables",
+            evidence=evidence,
+            remediation="Bootstrap or upgrade the database schema before running vector queries.",
+        )
+    if len(unique_dims) > 1:
+        return DoctorCheckResult(
+            id="dimensions_consistency",
+            group="schema",
+            subsystem="schema_columns_ledger",
+            status=STATUS_FAIL,
+            detail=(
+                f"cross-table vector dimension skew detected across {len(db_dims)} table(s): "
+                f"dims={unique_dims}"
+            ),
+            evidence=evidence,
+            remediation=(
+                "Reconcile vector column dimensions across all vector tables so they agree "
+                "with storage.embed.dim."
+            ),
+        )
+    db_dim = unique_dims[0]
+    if configured_dim is not None and db_dim != configured_dim:
+        return DoctorCheckResult(
+            id="dimensions_consistency",
+            group="schema",
+            subsystem="schema_columns_ledger",
+            status=STATUS_FAIL,
+            detail=(
+                f"vector dimension mismatch: configured storage.embed.dim={configured_dim}, "
+                f"database={db_dim} across {len(db_dims)} table(s)"
+            ),
+            evidence=evidence,
+            remediation=(
+                f"Update storage.embed.dim to {db_dim} or re-bootstrap with "
+                f"`hippocampus bootstrap --embed-dim {configured_dim}`."
+            ),
+        )
+    if configured_dim is not None:
+        detail = (
+            f"all {len(db_dims)} vector table(s) match configured "
+            f"storage.embed.dim={configured_dim}"
+        )
+    else:
+        detail = (
+            f"all {len(db_dims)} vector table(s) have uniform vector({db_dim}) width "
+            f"(no explicit storage.embed.dim override)"
+        )
+    return DoctorCheckResult(
+        id="dimensions_consistency",
+        group="schema",
+        subsystem="schema_columns_ledger",
+        status=STATUS_OK,
+        detail=detail,
+        evidence=evidence,
+    )
+
+
+# 5c. schema / schema_write_gate (schema_contract.probe() write_blocked parity)
+def _check_schema_write_gate(ctx: DoctorContext) -> DoctorCheckResult:
+    conn, early = _db_skip_or_fail(
+        ctx, "schema_write_gate", "schema", "schema_columns_ledger"
+    )
+    if early is not None:
+        return early
+
+    probe_status = _schema_contract.probe(conn)
+    evidence = probe_status.as_dict()
+
+    if probe_status.probe_error:
+        return DoctorCheckResult(
+            id="schema_write_gate",
+            group="schema",
+            subsystem="schema_columns_ledger",
+            status=STATUS_WARN,
+            detail=f"schema contract probe error (write_blocked=False): {probe_status.probe_error}",
+            evidence=evidence,
+            remediation="Verify database connectivity and information_schema permissions.",
+        )
+    if probe_status.write_blocked:
+        gaps = ", ".join(
+            f"{t}({','.join(cols)})"
+            for t, cols in sorted(probe_status.blocked_write_columns.items())
+        )
+        return DoctorCheckResult(
+            id="schema_write_gate",
+            group="schema",
+            subsystem="schema_columns_ledger",
+            status=STATUS_FAIL,
+            detail=f"schema write gate blocked (write_blocked=True): {gaps}",
+            evidence=evidence,
+            remediation="Run `hippocampus upgrade --target <DSN> --dry-run` to restore write-critical schema columns.",
+        )
+    if not probe_status.ready:
+        return DoctorCheckResult(
+            id="schema_write_gate",
+            group="schema",
+            subsystem="schema_columns_ledger",
+            status=STATUS_WARN,
+            detail=(
+                f"schema write gate open (write_blocked=False), but non-write-blocking gaps exist: "
+                f"{probe_status.summary()}"
+            ),
+            evidence=evidence,
+            remediation="Run `hippocampus upgrade --target <DSN> --dry-run` to reconcile schema gaps.",
+        )
+    return DoctorCheckResult(
+        id="schema_write_gate",
+        group="schema",
+        subsystem="schema_columns_ledger",
+        status=STATUS_OK,
+        detail=(
+            f"schema write gate open (write_blocked=False, "
+            f"contract={probe_status.contract_version})"
+        ),
         evidence=evidence,
     )
 
@@ -1061,42 +1430,55 @@ def _check_scope_tables(ctx: DoctorContext) -> DoctorCheckResult:
         for tbl, key in (
             ("conversation_stream", "conversation_stream_scope"),
             ("qa_pairs", "qa_pairs_scope"),
-            ("explicit_memories", "explicit_memories_scope"),
             ("session_checkpoints", "session_checkpoints_scope"),
         )
         if not db_scope.get(key)
     ]
-    if missing_scope_tables:
+    missing_explicit_provenance = not bool(
+        db_scope.get("explicit_memories_provenance", db_scope.get("explicit_memories_scope"))
+    )
+    if missing_scope_tables or missing_explicit_provenance:
+        parts: list[str] = []
+        if missing_scope_tables:
+            parts.append("scope columns missing on table(s): " + ", ".join(missing_scope_tables))
+        if missing_explicit_provenance:
+            parts.append("explicit_memories JSONB provenance column missing")
         return DoctorCheckResult(
             id="scope_tables",
             group="scope",
             subsystem="scope_db_columns",
             status=STATUS_WARN,
-            detail=(
-                "scope columns missing on table(s): "
-                + ", ".join(missing_scope_tables)
+            detail="; ".join(parts),
+            evidence=db_scope,
+            remediation=(
+                "Apply scope column migrations (conversation_stream, qa_pairs, "
+                "session_checkpoints) and explicit_memories JSONB provenance schema."
             ),
-            evidence=db_scope,
-            remediation="Apply scope column migrations for all scoped tables before enabling multi-profile scope.",
         )
-    if not db_scope.get("task_events_ready"):
+    task_events_ready = bool(db_scope.get("task_events_ready"))
+    if ctx.require_task_events and not task_events_ready:
         return DoctorCheckResult(
             id="scope_tables",
             group="scope",
             subsystem="scope_db_columns",
             status=STATUS_WARN,
-            detail="all scoped table columns present, but public.task_events is missing",
-            evidence=db_scope,
-            remediation="Apply schema/task_events.sql if task handoff events are enabled.",
+            detail="scoped tables and explicit_memories provenance verified, but required public.task_events is missing",
+            evidence={**db_scope, "task_events_optional": False},
+            remediation="Apply schema/task_events.sql because task handoff events are required.",
         )
+    te_note = (
+        "public.task_events present"
+        if task_events_ready
+        else "public.task_events not installed (optional)"
+    )
     return DoctorCheckResult(
         id="scope_tables",
         group="scope",
         subsystem="scope_db_columns",
         status=STATUS_OK,
         detail=(
-            "scope columns verified on conversation_stream, qa_pairs, "
-            "explicit_memories, session_checkpoints, and task_events present"
+            "scope columns verified on conversation_stream, qa_pairs, session_checkpoints; "
+            f"explicit_memories JSONB provenance verified; {te_note}"
         ),
         evidence=db_scope,
     )
@@ -1569,7 +1951,7 @@ def _check_spool_backlogs(ctx: DoctorContext) -> DoctorCheckResult:
     )
 
 
-# 14. backlogs / db_backlogs (embedding_failures + derived_memory_invalidations)
+# 14. backlogs / db_backlogs (embedding_failures + derived_memory_invalidations + null embeddings)
 def _check_db_backlogs(ctx: DoctorContext) -> DoctorCheckResult:
     conn, early = _db_skip_or_fail(ctx, "db_backlogs", "backlogs", "db_failure_backlogs")
     if early is not None:
@@ -1577,8 +1959,17 @@ def _check_db_backlogs(ctx: DoctorContext) -> DoctorCheckResult:
 
     ef_info: dict[str, Any] = {"present": False}
     dmi_info: dict[str, Any] = {"present": False}
+    ne_info: dict[str, Any] = {
+        "tables": {},
+        "total_null": 0,
+        "tables_with_nulls": [],
+        "checked_tables": 0,
+    }
     ef_status = STATUS_OK
     dmi_status = STATUS_OK
+    ne_status = STATUS_OK
+
+    vector_tables = _schema_contract.load_contract().vector_tables()
 
     cur = conn.cursor()
     try:
@@ -1638,12 +2029,54 @@ def _check_db_backlogs(ctx: DoctorContext) -> DoctorCheckResult:
             _rollback_quietly(conn)
             dmi_info = {"present": False, "error": sanitize_text(str(exc))}
             dmi_status = STATUS_WARN
+
+        # embedding IS NULL backlogs across active vector tables (strictly read-only SELECT)
+        present_vector_tables: list[str] = []
+        try:
+            cur.execute(
+                "SELECT tablename FROM pg_tables "
+                "WHERE schemaname = 'public' AND tablename = ANY(%s)",
+                (list(vector_tables),),
+            )
+            present_set = {str(r[0]) for r in (cur.fetchall() or [])}
+            present_vector_tables = [t for t in vector_tables if t in present_set]
+        except Exception:
+            _rollback_quietly(conn)
+            present_vector_tables = list(vector_tables)
+
+        per_table_nulls: dict[str, int] = {}
+        null_errors: dict[str, str] = {}
+        for tbl in present_vector_tables:
+            if not _SAFE_SQL_IDENT_RE.match(tbl):
+                continue
+            try:
+                cur.execute(
+                    f"SELECT COUNT(*) FROM public.{tbl} WHERE embedding IS NULL"
+                )
+                row = cur.fetchone()
+                per_table_nulls[tbl] = int(row[0] or 0) if row else 0
+            except Exception as exc:
+                _rollback_quietly(conn)
+                null_errors[tbl] = sanitize_text(str(exc))
+
+        total_null = sum(per_table_nulls.values())
+        tables_with_nulls = sorted(t for t, cnt in per_table_nulls.items() if cnt > 0)
+        ne_info = {
+            "tables": per_table_nulls,
+            "total_null": total_null,
+            "tables_with_nulls": tables_with_nulls,
+            "checked_tables": len(per_table_nulls),
+        }
+        if null_errors:
+            ne_info["errors"] = null_errors
+        if total_null > 0 or null_errors:
+            ne_status = STATUS_WARN
     finally:
         _close_quietly(cur)
 
-    if STATUS_FAIL in (ef_status, dmi_status):
+    if STATUS_FAIL in (ef_status, dmi_status, ne_status):
         status = STATUS_FAIL
-    elif STATUS_WARN in (ef_status, dmi_status):
+    elif STATUS_WARN in (ef_status, dmi_status, ne_status):
         status = STATUS_WARN
     else:
         status = STATUS_OK
@@ -1653,13 +2086,16 @@ def _check_db_backlogs(ctx: DoctorContext) -> DoctorCheckResult:
         f"derived_memory_invalidations={dmi_status}("
         f"stale={dmi_info.get('stale', 'n/a')}, "
         f"pending_rebuild={dmi_info.get('pending_rebuild', 'n/a')}, "
-        f"unresolved={dmi_info.get('unresolved', 'n/a')})"
+        f"unresolved={dmi_info.get('unresolved', 'n/a')}); "
+        f"null_embeddings={ne_status}(total={ne_info['total_null']}, "
+        f"tables={ne_info['checked_tables']})"
     )
     remediation = None
     if status != STATUS_OK:
         remediation = (
-            "Review unresolved rows in public.embedding_failures and "
-            "public.derived_memory_invalidations, or run `hippocampus diagnose`."
+            "Review unresolved rows in public.embedding_failures, "
+            "public.derived_memory_invalidations, or vector tables with embedding IS NULL, "
+            "or run `hippocampus diagnose`."
         )
 
     return DoctorCheckResult(
@@ -1671,6 +2107,7 @@ def _check_db_backlogs(ctx: DoctorContext) -> DoctorCheckResult:
         evidence={
             "embedding_failures": ef_info,
             "derived_memory_invalidations": dmi_info,
+            "null_embeddings": ne_info,
         },
         remediation=remediation,
     )
@@ -1724,42 +2161,72 @@ def _check_runtime_integrity(ctx: DoctorContext) -> DoctorCheckResult:
     )
 
 
+def _discover_packaged_sql_artifacts() -> tuple[str, ...]:
+    """Dynamically discover all packaged ``.sql`` artifacts in ``v3core.schema``."""
+    try:
+        schema_root = resources.files("v3core.schema")
+        discovered = sorted(
+            entry.name
+            for entry in schema_root.iterdir()
+            if entry.is_file() and entry.name.endswith(".sql")
+        )
+    except Exception:
+        discovered = []
+    # Always include the two canonical entrypoints so a completely empty or
+    # broken schema package cannot silently report 0 missing files.
+    required_entrypoints = (
+        _schema_contract.BOOTSTRAP_ARTIFACT,
+        _schema_contract.UPGRADE_ARTIFACT,
+    )
+    merged = set(discovered) | set(required_entrypoints)
+    return tuple(sorted(merged))
+
+
 # 15b. runtime / packaged_resources
 def _check_packaged_resources(ctx: DoctorContext) -> DoctorCheckResult:
     from .distribution_cli import _entry_point_presence, _package_sql
 
-    sql_artifacts = (
-        "alpha_bootstrap.sql",
-        "explicit_memories.sql",
-        "memory_relations.sql",
-        "derived_memory_invalidations.sql",
-        "assistant_deliveries.sql",
-        "embedding_failures.sql",
-        "qa_embedding_chunks.sql",
-        "upgrade_v0_2.sql",
-    )
+    sql_artifacts = _discover_packaged_sql_artifacts()
+    checked_sql: list[str] = list(sql_artifacts)
     missing_sql: list[str] = []
-    for name in sql_artifacts:
+    seen: set[str] = set(checked_sql)
+
+    idx = 0
+    while idx < len(checked_sql):
+        name = checked_sql[idx]
+        idx += 1
         try:
-            _package_sql(name)
+            content = _package_sql(name)
+            if not content or not content.strip():
+                missing_sql.append(name)
+                continue
+            for inc in _schema_contract._INCLUDE_RE.findall(content):
+                inc_name = str(inc).strip()
+                if inc_name and inc_name not in seen:
+                    seen.add(inc_name)
+                    checked_sql.append(inc_name)
         except Exception:
             missing_sql.append(name)
 
+    checked_sql_sorted = sorted(checked_sql)
+    missing_sql_sorted = sorted(set(missing_sql))
     console_scripts = {
         name: _entry_point_presence("console_scripts", name)
         for name in ("hippocampus", "v3-core")
     }
     evidence = {
-        "missing_sql": missing_sql,
+        "sql_artifacts": checked_sql_sorted,
+        "sql_artifact_count": len(checked_sql_sorted),
+        "missing_sql": missing_sql_sorted,
         "console_scripts": console_scripts,
     }
-    if missing_sql:
+    if missing_sql_sorted:
         return DoctorCheckResult(
             id="packaged_resources",
             group="runtime",
             subsystem="runtime_integrity",
             status=STATUS_FAIL,
-            detail=f"missing packaged SQL artifacts: {', '.join(missing_sql)}",
+            detail=f"missing packaged SQL artifacts: {', '.join(missing_sql_sorted)}",
             evidence=evidence,
             remediation="Reinstall v3-core from a complete wheel or source checkout.",
         )
@@ -1768,7 +2235,251 @@ def _check_packaged_resources(ctx: DoctorContext) -> DoctorCheckResult:
         group="runtime",
         subsystem="runtime_integrity",
         status=STATUS_OK,
-        detail=f"all {len(sql_artifacts)} packaged SQL artifacts present",
+        detail=f"all {len(checked_sql_sorted)} packaged SQL artifacts present",
+        evidence=evidence,
+    )
+
+
+# 15c. runtime / pg_runtime_limits (max_connections headroom, statement_timeout, lock_timeout)
+def _check_pg_runtime_limits(ctx: DoctorContext) -> DoctorCheckResult:
+    conn, early = _db_skip_or_fail(
+        ctx, "pg_runtime_limits", "runtime", "runtime_integrity"
+    )
+    if early is not None:
+        return early
+
+    max_connections: int | None = None
+    statement_timeout: str | None = None
+    lock_timeout: str | None = None
+    total_connections: int | None = None
+    active_connections: int | None = None
+    errors: list[str] = []
+
+    cur = conn.cursor()
+    try:
+        try:
+            cur.execute(
+                "SELECT current_setting('max_connections'), "
+                "current_setting('statement_timeout'), "
+                "current_setting('lock_timeout')"
+            )
+            row = cur.fetchone()
+            if row:
+                try:
+                    max_connections = int(str(row[0]).strip())
+                except (TypeError, ValueError):
+                    errors.append(f"unparseable max_connections={row[0]!r}")
+                statement_timeout = str(row[1]).strip() if len(row) > 1 and row[1] is not None else None
+                lock_timeout = str(row[2]).strip() if len(row) > 2 and row[2] is not None else None
+        except Exception as exc:
+            _rollback_quietly(conn)
+            errors.append(f"settings probe failed: {sanitize_text(str(exc))}")
+
+        try:
+            cur.execute(
+                "SELECT COUNT(*) AS total_connections, "
+                "COUNT(*) FILTER (WHERE state = 'active') AS active_connections "
+                "FROM pg_stat_activity"
+            )
+            row = cur.fetchone()
+            if row:
+                total_connections = int(row[0] or 0)
+                active_connections = int(row[1] or 0) if len(row) > 1 else 0
+        except Exception as exc:
+            _rollback_quietly(conn)
+            errors.append(f"pg_stat_activity probe failed: {sanitize_text(str(exc))}")
+    finally:
+        _close_quietly(cur)
+
+    headroom: int | None = None
+    utilization_ratio: float | None = None
+    if max_connections is not None and max_connections > 0 and total_connections is not None:
+        headroom = max(0, max_connections - total_connections)
+        utilization_ratio = round(total_connections / max_connections, 4)
+
+    evidence = {
+        "max_connections": max_connections,
+        "total_connections": total_connections,
+        "active_connections": active_connections,
+        "headroom": headroom,
+        "utilization_ratio": utilization_ratio,
+        "statement_timeout": statement_timeout,
+        "lock_timeout": lock_timeout,
+        "errors": errors,
+    }
+
+    if errors or max_connections is None or headroom is None or utilization_ratio is None:
+        return DoctorCheckResult(
+            id="pg_runtime_limits",
+            group="runtime",
+            subsystem="runtime_integrity",
+            status=STATUS_WARN,
+            detail=(
+                "PostgreSQL runtime limits probe incomplete: "
+                + ("; ".join(errors) if errors else "missing connection metrics")
+            ),
+            evidence=evidence,
+            remediation="Verify PostgreSQL catalog permissions for current_setting() and pg_stat_activity.",
+        )
+
+    if utilization_ratio >= PG_CONN_FAIL_RATIO or headroom <= 2:
+        return DoctorCheckResult(
+            id="pg_runtime_limits",
+            group="runtime",
+            subsystem="runtime_integrity",
+            status=STATUS_FAIL,
+            detail=(
+                f"PostgreSQL connection pool near exhaustion: {total_connections}/{max_connections} "
+                f"(active={active_connections}, headroom={headroom}, "
+                f"statement_timeout={statement_timeout}, lock_timeout={lock_timeout})"
+            ),
+            evidence=evidence,
+            remediation="Increase PostgreSQL max_connections or reduce idle/active client sessions.",
+        )
+
+    if utilization_ratio >= PG_CONN_WARN_RATIO or headroom <= 5:
+        return DoctorCheckResult(
+            id="pg_runtime_limits",
+            group="runtime",
+            subsystem="runtime_integrity",
+            status=STATUS_WARN,
+            detail=(
+                f"PostgreSQL connection headroom low: {total_connections}/{max_connections} "
+                f"(active={active_connections}, headroom={headroom}, "
+                f"statement_timeout={statement_timeout}, lock_timeout={lock_timeout})"
+            ),
+            evidence=evidence,
+            remediation="Monitor active sessions or raise PostgreSQL max_connections.",
+        )
+
+    return DoctorCheckResult(
+        id="pg_runtime_limits",
+        group="runtime",
+        subsystem="runtime_integrity",
+        status=STATUS_OK,
+        detail=(
+            f"max_connections={max_connections} (used={total_connections}, "
+            f"active={active_connections}, headroom={headroom}), "
+            f"statement_timeout={statement_timeout}, lock_timeout={lock_timeout}"
+        ),
+        evidence=evidence,
+    )
+
+
+# 15d. runtime / abstention_freshness_config
+def _check_abstention_freshness_config(ctx: DoctorContext) -> DoctorCheckResult:
+    if ctx.static:
+        return DoctorCheckResult(
+            id="abstention_freshness_config",
+            group="runtime",
+            subsystem="runtime_integrity",
+            status=STATUS_SKIP,
+            detail="abstention/freshness config check skipped (static mode)",
+            evidence={"skipped_reason": "static mode"},
+        )
+
+    from .config_model import resolve_abstention_config
+
+    cfg_path, cfg_summary, cfg_parse_ok, cfg_parse_detail = _load_effective_config_summary(ctx)
+    has_user_cfg = bool(cfg_parse_ok and isinstance(cfg_summary, dict))
+    raw_cfg: dict[str, Any] = cfg_summary if has_user_cfg and cfg_summary is not None else {}
+
+    issues: list[str] = []
+    prefetch_raw = raw_cfg.get("prefetch") if isinstance(raw_cfg.get("prefetch"), dict) else {}
+
+    # 1. Validate abstention settings (prefetch.abstention_enabled + thresholds)
+    if "abstention_enabled" in prefetch_raw:
+        raw_en = prefetch_raw.get("abstention_enabled")
+        if not isinstance(raw_en, bool):
+            issues.append(f"prefetch.abstention_enabled must be boolean, got {raw_en!r}")
+
+    for key, (low, high) in (
+        ("min_rerank_score", (0.0, 1.0)),
+        ("min_rrf_score", (0.0, 1.0)),
+        ("min_vector_cosine", (0.0, 1.0)),
+        ("min_claim_lex_score", (0.0, 1.0)),
+    ):
+        if key in prefetch_raw and prefetch_raw.get(key) is not None:
+            val = prefetch_raw.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                issues.append(f"prefetch.{key} must be a number in [{low}, {high}], got {val!r}")
+            else:
+                fval = float(val)
+                if fval < low or fval > high:
+                    issues.append(f"prefetch.{key}={fval} out of valid range [{low}, {high}]")
+
+    # 2. Validate freshness settings (half_life / decay.half_life_days + topic_v2 freshness flags)
+    decay_raw = raw_cfg.get("decay") if isinstance(raw_cfg.get("decay"), dict) else {}
+    resolved_half_life: float = 30.0
+    if "half_life" in raw_cfg and raw_cfg.get("half_life") is not None:
+        raw_hl = raw_cfg.get("half_life")
+        if isinstance(raw_hl, bool) or not isinstance(raw_hl, (int, float)) or float(raw_hl) <= 0:
+            issues.append(f"half_life must be a positive number, got {raw_hl!r}")
+        else:
+            resolved_half_life = float(raw_hl)
+    if "half_life_days" in decay_raw and decay_raw.get("half_life_days") is not None:
+        raw_hld = decay_raw.get("half_life_days")
+        if isinstance(raw_hld, bool) or not isinstance(raw_hld, (int, float)) or float(raw_hld) <= 0:
+            issues.append(f"decay.half_life_days must be a positive number, got {raw_hld!r}")
+        elif "half_life" not in raw_cfg:
+            resolved_half_life = float(raw_hld)
+
+    topic_v2_mode = True
+    if "topic_v2_mode" in prefetch_raw and prefetch_raw.get("topic_v2_mode") is not None:
+        raw_tv2 = prefetch_raw.get("topic_v2_mode")
+        if not isinstance(raw_tv2, bool):
+            issues.append(f"prefetch.topic_v2_mode must be boolean, got {raw_tv2!r}")
+        else:
+            topic_v2_mode = raw_tv2
+
+    topic_v2_auto_effective_at = False
+    if "topic_v2_auto_effective_at" in prefetch_raw and prefetch_raw.get("topic_v2_auto_effective_at") is not None:
+        raw_aea = prefetch_raw.get("topic_v2_auto_effective_at")
+        if not isinstance(raw_aea, bool):
+            issues.append(f"prefetch.topic_v2_auto_effective_at must be boolean, got {raw_aea!r}")
+        else:
+            topic_v2_auto_effective_at = raw_aea
+
+    abstention_resolved = resolve_abstention_config(raw_cfg)
+    freshness_resolved = {
+        "half_life_days": resolved_half_life,
+        "topic_v2_mode": topic_v2_mode,
+        "topic_v2_auto_effective_at": topic_v2_auto_effective_at,
+    }
+    evidence = {
+        "source": "config" if has_user_cfg else "defaults",
+        "config_path": cfg_path,
+        "config_detail": cfg_parse_detail,
+        "abstention": abstention_resolved,
+        "freshness": freshness_resolved,
+        "issues": issues,
+    }
+
+    if issues:
+        return DoctorCheckResult(
+            id="abstention_freshness_config",
+            group="runtime",
+            subsystem="runtime_integrity",
+            status=STATUS_FAIL,
+            detail=f"invalid abstention/freshness config: {'; '.join(issues)}",
+            evidence=evidence,
+            remediation="Fix invalid abstention thresholds ([0.0, 1.0]) or freshness settings (half_life > 0) in config.yaml.",
+        )
+
+    return DoctorCheckResult(
+        id="abstention_freshness_config",
+        group="runtime",
+        subsystem="runtime_integrity",
+        status=STATUS_OK,
+        detail=(
+            f"abstention/freshness config valid ({evidence['source']}): "
+            f"abstention_enabled={abstention_resolved['abstention_enabled']}, "
+            f"min_rerank={abstention_resolved['min_rerank_score']}, "
+            f"min_rrf={abstention_resolved['min_rrf_score']}, "
+            f"min_cosine={abstention_resolved['min_vector_cosine']}, "
+            f"half_life_days={resolved_half_life}, "
+            f"topic_v2_mode={topic_v2_mode}"
+        ),
         evidence=evidence,
     )
 
@@ -2013,6 +2724,22 @@ def build_default_registry() -> DoctorRegistry:
                 runner=_check_schema_columns_and_ledger,
                 requires_db=True,
             ),
+            DoctorCheckSpec(
+                id="dimensions_consistency",
+                group="schema",
+                subsystem="schema_columns_ledger",
+                description="Verify vector column widths across all schema-declared vector tables vs storage.embed.dim.",
+                runner=_check_dimensions_consistency,
+                requires_db=True,
+            ),
+            DoctorCheckSpec(
+                id="schema_write_gate",
+                group="schema",
+                subsystem="schema_columns_ledger",
+                description="Verify schema_contract.probe() write_blocked parity.",
+                runner=_check_schema_write_gate,
+                requires_db=True,
+            ),
             # indexes (1 subsystem)
             DoctorCheckSpec(
                 id="pg_indexes_valid",
@@ -2107,6 +2834,22 @@ def build_default_registry() -> DoctorRegistry:
                 runner=_check_packaged_resources,
                 requires_db=False,
             ),
+            DoctorCheckSpec(
+                id="pg_runtime_limits",
+                group="runtime",
+                subsystem="runtime_integrity",
+                description="Verify PostgreSQL max_connections headroom, statement_timeout, and lock_timeout.",
+                runner=_check_pg_runtime_limits,
+                requires_db=True,
+            ),
+            DoctorCheckSpec(
+                id="abstention_freshness_config",
+                group="runtime",
+                subsystem="runtime_integrity",
+                description="Verify abstention threshold and freshness configuration ranges.",
+                runner=_check_abstention_freshness_config,
+                requires_db=False,
+            ),
             # providers (1 subsystem -> 16 distinct subsystems total!)
             DoctorCheckSpec(
                 id="providers_config",
@@ -2138,6 +2881,7 @@ def run_unified_doctor(
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
     now_ts: float | None = None,
+    require_task_events: bool = False,
     registry: DoctorRegistry | None = None,
 ) -> dict[str, Any]:
     """Run the composable doctor registry for all groups or a selected subset."""
@@ -2158,6 +2902,7 @@ def run_unified_doctor(
         cwd=cwd,
         env=env,
         now_ts=now_ts,
+        require_task_events=require_task_events,
     )
     mode = "groups" if (groups and "all" not in [g.strip().lower() for g in groups]) else "unified"
     return reg.run(ctx, groups=groups, mode=mode)
@@ -2166,6 +2911,9 @@ def run_unified_doctor(
 __all__ = [
     "DOCTOR_GROUPS",
     "MIN_PG_MAJOR_VERSION",
+    "MIN_PGVECTOR_VERSION",
+    "PG_CONN_FAIL_RATIO",
+    "PG_CONN_WARN_RATIO",
     "SCOPED_TABLES",
     "STATUS_FAIL",
     "STATUS_OK",
@@ -2178,6 +2926,7 @@ __all__ = [
     "build_default_registry",
     "inspect_pending_qa_backlog",
     "parse_pg_major_version",
+    "parse_semver_tuple",
     "probe_scope_tables",
     "run_unified_doctor",
 ]
