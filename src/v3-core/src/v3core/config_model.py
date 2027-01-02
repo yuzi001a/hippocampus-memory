@@ -217,6 +217,10 @@ class IngestConfig:
     cron: str = "0 2 * * *"
     live_buffer_batch: int = 8
     live_buffer_flush_sec: float = 30.0
+    live_buffer_redrive_base_backoff_sec: float = 1.0
+    live_buffer_redrive_max_backoff_sec: float = 60.0
+    live_buffer_redrive_reconcile_sec: float = 5.0
+    live_buffer_redrive_jitter_ratio: float = 0.2
 
 
 @dataclass
@@ -338,6 +342,10 @@ class V3Config:
                 "live_buffer": {
                     "batch": self.ingest.live_buffer_batch,
                     "flush_sec": self.ingest.live_buffer_flush_sec,
+                    "redrive_base_backoff_sec": self.ingest.live_buffer_redrive_base_backoff_sec,
+                    "redrive_max_backoff_sec": self.ingest.live_buffer_redrive_max_backoff_sec,
+                    "redrive_reconcile_sec": self.ingest.live_buffer_redrive_reconcile_sec,
+                    "redrive_jitter_ratio": self.ingest.live_buffer_redrive_jitter_ratio,
                 },
             },
             # 优先 dumps 整个 prompts dict; 若为空但有 legacy 字段, 透传
@@ -378,6 +386,10 @@ class V3Config:
             "live_buffer": {
                 "batch": self.ingest.live_buffer_batch,
                 "flush_sec": self.ingest.live_buffer_flush_sec,
+                "redrive_base_backoff_sec": self.ingest.live_buffer_redrive_base_backoff_sec,
+                "redrive_max_backoff_sec": self.ingest.live_buffer_redrive_max_backoff_sec,
+                "redrive_reconcile_sec": self.ingest.live_buffer_redrive_reconcile_sec,
+                "redrive_jitter_ratio": self.ingest.live_buffer_redrive_jitter_ratio,
             },
         }
 
@@ -402,6 +414,18 @@ def _coerce_float(v: Any, default: float) -> float:
         return float(v)
     except (ValueError, TypeError):
         return default
+
+
+def _coerce_nonneg_float(v: Any, default: float) -> float:
+    if v is None or v == "" or isinstance(v, bool):
+        return default
+    try:
+        num = float(v)
+    except (ValueError, TypeError):
+        return default
+    if num < 0.0 or num == float("inf") or num != num:
+        return default
+    return num
 
 
 def _coerce_bool(v: Any, default: bool) -> bool:
@@ -667,10 +691,27 @@ def from_legacy_dict(src: dict | None) -> V3Config:
 
     # -- Ingest --
     live_buf = ingest_raw.get("live_buffer") or {}
+    _redrive_base = _coerce_nonneg_float(live_buf.get("redrive_base_backoff_sec"), 1.0)
+    _redrive_max = max(
+        _redrive_base,
+        _coerce_nonneg_float(live_buf.get("redrive_max_backoff_sec"), 60.0),
+    )
+    _redrive_reconcile = max(
+        0.05,
+        _coerce_nonneg_float(live_buf.get("redrive_reconcile_sec"), 5.0),
+    )
+    _redrive_jitter = min(
+        0.5,
+        _coerce_nonneg_float(live_buf.get("redrive_jitter_ratio"), 0.2),
+    )
     ingest = IngestConfig(
         cron=str(ingest_raw.get("cron", "0 2 * * *") or "0 2 * * *"),
         live_buffer_batch=_coerce_int(live_buf.get("batch"), 8),
         live_buffer_flush_sec=_coerce_float(live_buf.get("flush_sec"), 30.0),
+        live_buffer_redrive_base_backoff_sec=_redrive_base,
+        live_buffer_redrive_max_backoff_sec=_redrive_max,
+        live_buffer_redrive_reconcile_sec=_redrive_reconcile,
+        live_buffer_redrive_jitter_ratio=_redrive_jitter,
     )
 
     # -- Half life (P3) --
