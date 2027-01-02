@@ -103,6 +103,7 @@ def test_status_uses_bound_profile_with_unavailable_pg(tmp_path, pg_configured):
     handler_cls = serve.build_handler(core)
     handler = object.__new__(handler_cls)
     handler.path = "/status"
+    handler.headers = {"Host": "127.0.0.1:39090"}
     responses = []
     handler._send_json = lambda code, payload: responses.append((code, payload))
 
@@ -177,7 +178,11 @@ def _invoke_handler(core, method: str, path: str, body: dict | None = None):
     handler_cls = serve.build_handler(core, {})
     handler = object.__new__(handler_cls)
     handler.path = path
-    handler.headers = {"Content-Type": "application/json"} if body is not None else {}
+    handler.headers = (
+        {"Host": "127.0.0.1:39090", "Content-Type": "application/json"}
+        if body is not None
+        else {"Host": "127.0.0.1:39090"}
+    )
     responses: list[tuple[int, dict]] = []
     handler._send_json = lambda code, payload: responses.append((code, payload))
     if method == "GET":

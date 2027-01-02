@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 
 from . import _safe_err
+from .mcp_http import _get_header_values, _is_allowed_host
 
 logger = logging.getLogger("v3core.serve")
 
@@ -116,8 +117,7 @@ def _check_embed(core) -> bool:
 # ── HTTP 安全校验 ──
 def _has_disallowed_origin(headers) -> bool:
     """本地桥接客户端（DSH/pi/CLI）不发 Origin；浏览器跨站请求必带 Origin。"""
-    origin = (headers.get("Origin") or "").strip() if headers is not None else ""
-    return bool(origin)
+    return any(str(origin or "").strip() for origin in _get_header_values(headers, "Origin"))
 
 
 def _is_json_content_type(headers) -> bool:
@@ -134,6 +134,7 @@ class _Handler(BaseHTTPRequestHandler):
     msg_buffer: dict[str, list[dict]] = {}
     buffer_last_seen: dict[str, float] = {}
     buffer_lock: threading.RLock = threading.RLock()
+    bind_host: str = "127.0.0.1"
     server_version: str = "v3core-serve/1.0"
 
     # 静音 BaseHTTPServer 默认 access log — 我们有自己的 logger
@@ -181,9 +182,26 @@ class _Handler(BaseHTTPRequestHandler):
             raise ValueError("body must be JSON object")
         return data
 
+    def _check_transport_guards(self) -> bool:
+        headers = getattr(self, "headers", None)
+        host_values = _get_header_values(headers, "Host")
+        if len(host_values) > 1:
+            self._send_json(403, {"ok": False, "error": "duplicate Host header"})
+            return False
+        host_header = host_values[0] if host_values else ""
+        if not _is_allowed_host(host_header, self.bind_host):
+            self._send_json(403, {"ok": False, "error": "disallowed Host header"})
+            return False
+        if _has_disallowed_origin(headers):
+            self._send_json(403, {"ok": False, "error": "cross-origin requests are not allowed"})
+            return False
+        return True
+
     # ── 路由 ──
     def do_GET(self) -> None:  # noqa: N802
         try:
+            if not self._check_transport_guards():
+                return
             if self.path == "/health" or self.path.startswith("/health?"):
                 pg_ok = _check_pg(self.core)
                 embed_ok = _check_embed(self.core)
@@ -270,8 +288,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         try:
-            if _has_disallowed_origin(self.headers):
-                self._send_json(403, {"ok": False, "error": "cross-origin requests are not allowed"})
+            if not self._check_transport_guards():
                 return
             if not _is_json_content_type(self.headers):
                 self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
@@ -817,7 +834,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
 
-def build_handler(core, msg_buffer=None):
+def build_handler(core, msg_buffer=None, bind_host: str = "127.0.0.1"):
     """返回一个绑定到指定 core 实例的 Handler 类.
 
     msg_buffer: per-session 全量消息缓冲 (dict[session_id, list[dict]]);
@@ -831,6 +848,7 @@ def build_handler(core, msg_buffer=None):
     # injected so callers/tests can observe it.
     BoundHandler.buffer_last_seen = {}
     BoundHandler.buffer_lock = threading.RLock()
+    BoundHandler.bind_host = str(bind_host or "127.0.0.1")
     return BoundHandler
 
 
@@ -866,7 +884,7 @@ def serve(host: str = "127.0.0.1", port: int = 39090, profile: str = "default",
     #    msg_buffer: per-session 消息缓冲 dict[session_id, list[dict]]，
     #    由 _trim_buffer() 做 TTL/条数/会话数上限裁剪，并由 buffer_lock 保护并发读写。
     msg_buffer: dict[str, list[dict]] = {}
-    handler_cls = build_handler(core, msg_buffer)
+    handler_cls = build_handler(core, msg_buffer, bind_host=host)
     try:
         server = ThreadingHTTPServer((host, port), handler_cls)
     except OSError as e:
