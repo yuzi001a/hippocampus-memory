@@ -84,6 +84,12 @@ class RecallHit:
     rerank_score: float | None = field(default=None, compare=False, repr=False)
     # Pre-rerank vector cosine captured before _rerank overwrites cosine.
     pre_rerank_cosine: float | None = field(default=None, compare=False, repr=False)
+    # Pre-fusion lexical score captured before RRF fusion overwrites rrf_score.
+    pre_fusion_lex_score: float | None = field(default=None, compare=False, repr=False)
+    # Pre-decay RRF score captured before half-life decay mutates rrf_score.
+    pre_decay_rrf_score: float | None = field(default=None, compare=False, repr=False)
+    # Admitted lane families (subset of {"keyword", "vector", "topic"}) captured before decay.
+    admitted_lanes: frozenset[str] | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict:
         return {

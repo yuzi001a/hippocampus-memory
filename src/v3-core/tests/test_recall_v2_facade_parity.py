@@ -807,7 +807,9 @@ class TestCharBudgetTruncation:
             "needle", limit=5, config=cfg, card_index={}, pg=fake_pg,
             q_emb=None, fmt="list",
         )
+        from v3core.evidence_selection import build_rerank_window
         from v3core.prefetch import (
+            MIN_EXCERPT_BODY_CHARS,
             _DEFAULT_RECALL_PREAMBLE,
             _format_unit_lines,
         )
@@ -815,29 +817,41 @@ class TestCharBudgetTruncation:
         if len("\n".join(preamble_lines)) > 400:
             legacy_block = ""
         else:
+            def _compose(units_list: list[list[str]]) -> list[str]:
+                if not units_list:
+                    return list(preamble_lines)
+                composed = list(preamble_lines)
+                for u in units_list:
+                    composed.extend(u)
+                    composed.append("")
+                return composed
+
             selected: list[list[str]] = []
             for r in results:
                 unit_lines = _format_unit_lines(r, expand=False)
-                candidate = preamble_lines + [
-                    ln
-                    for units in selected + [unit_lines]
-                    for ln in units
-                ] + [""]
+                candidate = _compose(selected + [unit_lines])
                 if len("\n".join(candidate)) > 400:
-                    continue  # skip — unit does not fit
+                    full_body = r.get("content", "") or r.get("content_preview", "")
+                    excerpted = False
+                    if full_body and len(unit_lines) >= 2:
+                        header_line = unit_lines[0]
+                        skeleton_len = len(
+                            "\n".join(_compose(selected + [[header_line, "  "]]))
+                        )
+                        remaining_body = 400 - skeleton_len
+                        if remaining_body >= MIN_EXCERPT_BODY_CHARS:
+                            win = build_rerank_window(
+                                full_body, "needle", max_chars=remaining_body
+                            )
+                            if win.text:
+                                excerpt_unit = [header_line, f"  {win.text}"]
+                                if len("\n".join(_compose(selected + [excerpt_unit]))) <= 400:
+                                    unit_lines = excerpt_unit
+                                    excerpted = True
+                    if not excerpted:
+                        continue  # skip — unit does not fit
                 selected.append(unit_lines)
-            # Mirror the facade's ``"\n".join(lines)`` exactly: the
-            # trailing empty line in ``preamble_lines`` is preserved
-            # by the join (it becomes a trailing ``"\n"``).
-            legacy_block = "\n".join(
-                preamble_lines
-                + [
-                    ln
-                    for units in selected
-                    for ln in units
-                ]
-                + [""]
-            )
+            legacy_block = "\n".join(_compose(selected))
 
         assert facade_block == legacy_block, (
             f"char-budget-truncation parity diverged: "
@@ -1544,3 +1558,163 @@ class TestTraceLifecycle:
         import psycopg2
         with pytest.raises(AssertionError):
             psycopg2.connect(host="127.0.0.1", dbname="x")
+
+
+class TestDirectEngineFacadeParityRegressions:
+    """Direct RecallV2Engine calls against the real recall_pool must retain
+    default reranking, preserve caller trace sinks, survive pre-execution
+    fallback, and map reranked hit scores without overwriting raw_score."""
+
+    def test_direct_engine_omitted_rerank_top_n_runs_default_rerank_and_maps_scores(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from v3core.recall_v2.engine import RecallV2Engine
+
+        rows: list[tuple] = [
+            (3101, "2026-09-14T10:00:00+00:00", "q-1 needle", "a-1 needle"),
+            (3102, "2026-09-14T10:00:00+00:00", "q-2 needle", "a-2 needle"),
+        ]
+
+        _disable_optional_lanes(monkeypatch)
+        monkeypatch.setattr(
+            recall_pool,
+            "_combined_qa_keyword_lookup",
+            lambda *a, **k: ({"needle": 1}, [list(rows)]),
+            raising=False,
+        )
+
+        from v3core import rerank as rerank_mod
+
+        rerank_calls: list[int] = []
+
+        def _fake_rerank_api(query: str, documents: list[str], cfg: dict, **kwargs: Any) -> list[float]:
+            rerank_calls.append(len(documents))
+            return [0.25, 0.91][: len(documents)]
+
+        monkeypatch.setattr(rerank_mod, "rerank", _fake_rerank_api, raising=False)
+
+        cfg = _production_config()
+        rerank_cfg = {"endpoint": "http://rerank.example/v1", "model": "test-rerank"}
+        cfg["storage"]["rerank"] = rerank_cfg
+
+        engine = RecallV2Engine(trace_enabled=True)
+        res = engine.recall(
+            "needle",
+            limit=2,
+            config=cfg,
+            card_index={},
+            pg=_StubPg(),
+            q_emb=None,
+            rerank_cfg=rerank_cfg,
+            include_keyword=True,
+            include_card_vector=False,
+            include_message_vector=False,
+            include_effective=False,
+            include_topic=False,
+            include_yin=False,
+            include_notes=False,
+        )
+
+        assert rerank_calls == [2], "omitted rerank_top_n must keep recall_pool default reranking"
+        assert res.query_plan is not None
+        assert res.query_plan.rerank_enabled is True
+        assert len(res.hits) == 2
+        assert len(res.candidates) == 2
+
+        top_hit = res.hits[0]
+        top_cand = res.candidates[0]
+        assert top_hit.rerank_score == pytest.approx(0.91)
+        assert top_cand.rerank_score == pytest.approx(0.91)
+        assert top_cand.raw_score != pytest.approx(0.91)
+        if top_hit.pre_rerank_cosine:
+            assert top_cand.raw_score == pytest.approx(top_hit.pre_rerank_cosine)
+        else:
+            assert top_cand.raw_score is None
+        assert any(
+            s.stage == "rerank" and s.value == pytest.approx(0.91)
+            for s in top_cand.score_history
+        )
+
+    def test_direct_engine_forwards_caller_trace_sink_to_real_recall_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from v3core.recall_v2.engine import RecallV2Engine
+
+        rows: list[tuple] = [
+            (3201, "2026-09-14T10:00:00+00:00", "q-1 needle", "a-1 needle"),
+        ]
+        _disable_optional_lanes(monkeypatch)
+        monkeypatch.setattr(
+            recall_pool,
+            "_combined_qa_keyword_lookup",
+            lambda *a, **k: ({"needle": 1}, [list(rows)]),
+            raising=False,
+        )
+
+        events: list[tuple[str, Any]] = []
+
+        class _SpySink:
+            def lane_start(self, lane: str) -> None:
+                events.append(("lane_start", lane))
+
+            def lane_finish(self, lane: str, **kwargs: Any) -> None:
+                events.append(("lane_finish", lane))
+
+            def lane_candidates(self, *args: Any, **kwargs: Any) -> None:
+                events.append(("lane_candidates", args[0] if args else None))
+
+        caller_sink = _SpySink()
+        trace_out: list[Any] = []
+
+        engine = RecallV2Engine(trace_enabled=True)
+        res = engine.recall(
+            "needle",
+            limit=2,
+            config=_production_config(),
+            card_index={},
+            pg=_StubPg(),
+            q_emb=None,
+            trace=caller_sink,
+            trace_out=trace_out,
+        )
+
+        assert res.trace_attached is True
+        assert trace_out == []
+        assert any(ev[0] == "lane_start" for ev in events)
+        assert any(ev[0] == "lane_finish" for ev in events)
+
+    def test_direct_engine_pre_execution_fallback_succeeds_with_real_recall_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from v3core.recall_v2 import engine as engine_mod
+        from v3core.recall_v2.engine import RecallV2Engine
+
+        rows: list[tuple] = [
+            (3301, "2026-09-14T10:00:00+00:00", "q-1 needle", "a-1 needle"),
+        ]
+        _disable_optional_lanes(monkeypatch)
+        monkeypatch.setattr(
+            recall_pool,
+            "_combined_qa_keyword_lookup",
+            lambda *a, **k: ({"needle": 1}, [list(rows)]),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            engine_mod.adapters,
+            "build_query_context",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("ctx boom")),
+        )
+
+        engine = RecallV2Engine(trace_enabled=True)
+        res = engine.recall(
+            "needle",
+            limit=2,
+            config=_production_config(),
+            card_index={},
+            pg=_StubPg(),
+            q_emb=None,
+        )
+
+        assert res.fallback_used is True
+        assert res.trace_attached is False
+        assert len(res.hits) == 1

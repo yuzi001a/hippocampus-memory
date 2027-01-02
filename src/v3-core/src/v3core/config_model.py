@@ -214,7 +214,9 @@ class PrefetchConfig:
     min_rerank_score: float = 0.15
     min_rrf_score: float = 0.005
     min_vector_cosine: float = 0.30
+    min_keyword_score: float = 0.60
     min_claim_lex_score: float = 0.05
+    rerank_single_candidate: bool = False
 
 
 @dataclass
@@ -515,7 +517,9 @@ def resolve_abstention_config(cfg: Any = None) -> dict[str, Any]:
         "min_rerank_score": _resolve_prefetch_float(cfg, "min_rerank_score", 0.15),
         "min_rrf_score": _resolve_prefetch_float(cfg, "min_rrf_score", 0.005),
         "min_vector_cosine": _resolve_prefetch_float(cfg, "min_vector_cosine", 0.30),
+        "min_keyword_score": _resolve_prefetch_float(cfg, "min_keyword_score", 0.60),
         "min_claim_lex_score": _resolve_prefetch_float(cfg, "min_claim_lex_score", 0.05),
+        "rerank_single_candidate": resolve_m2_option(cfg, "rerank_single_candidate", False),
     }
 
 
@@ -736,10 +740,18 @@ def from_legacy_dict(src: dict | None) -> V3Config:
             if isinstance(prefetch_raw.get("min_vector_cosine"), bool)
             else _coerce_float(prefetch_raw.get("min_vector_cosine"), 0.30)
         ),
+        min_keyword_score=(
+            0.60
+            if isinstance(prefetch_raw.get("min_keyword_score"), bool)
+            else _coerce_float(prefetch_raw.get("min_keyword_score"), 0.60)
+        ),
         min_claim_lex_score=(
             0.05
             if isinstance(prefetch_raw.get("min_claim_lex_score"), bool)
             else _coerce_float(prefetch_raw.get("min_claim_lex_score"), 0.05)
+        ),
+        rerank_single_candidate=_coerce_bool(
+            prefetch_raw.get("rerank_single_candidate"), False
         ),
     )
 
@@ -894,6 +906,7 @@ def validate_config(cfg: V3Config) -> list[str]:
         ("min_rerank_score", 0.15),
         ("min_rrf_score", 0.005),
         ("min_vector_cosine", 0.30),
+        ("min_keyword_score", 0.60),
         ("min_claim_lex_score", 0.05),
     ):
         if getattr(cfg.prefetch, _thr_name, _thr_default) < 0:

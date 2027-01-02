@@ -842,7 +842,13 @@ def _resolve_topic_recall(core, embed_cfg, pg, deadline=None):
         if isinstance(cache, _CacheCls):
             getter = getattr(cache, "get_topic_recall", None)
             if callable(getter):
-                tr = getter()
+                if deadline is None:
+                    tr = getter()
+                else:
+                    try:
+                        tr = getter(deadline=deadline)
+                    except TypeError:
+                        tr = getter()
                 if tr is not None:
                     return _bind_topic_recall_deadline(tr, deadline)
         tr = getattr(core, "_topic_recall", None)
@@ -851,11 +857,18 @@ def _resolve_topic_recall(core, embed_cfg, pg, deadline=None):
             if not getattr(tr, "_topics", None):
                 ensure = getattr(tr, "_ensure_loaded", None)
                 if callable(ensure):
-                    ensure()
+                    if deadline is None:
+                        ensure()
+                    else:
+                        try:
+                            ensure(deadline=deadline)
+                        except TypeError:
+                            ensure()
             return tr
     from .topic_recall import TopicRecall
     pool = getattr(pg, "pool", None) if pg is not None else None
-    return TopicRecall(embed_cfg, pool=pool) if pool is not None else TopicRecall(embed_cfg)
+    tr = TopicRecall(embed_cfg, pool=pool) if pool is not None else TopicRecall(embed_cfg)
+    return _bind_topic_recall_deadline(tr, deadline)
 
 # Re-exported from v3core.recall_snapshots (Stage 2 extraction).
 from .recall_snapshots import (  # noqa: E402,F401
@@ -2128,6 +2141,30 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                     _add_active_memory_to_hits(
                         _am_kw_rows, hits=hits, target_ids=kw_ids, with_cosine=False
                     )
+                    # Record calibrated pre-fusion lexical confidence for active-memory
+                    # keyword hits without mutating hit.rrf_score (preserves kw_rank order).
+                    _am_terms = [t for t in query_terms if len(t) > 1] if query_terms else []
+                    if not _am_terms and query.strip():
+                        _am_terms = [query.strip().lower()]
+                    for _mid in _am_kw_ids_for_probe:
+                        _am_hit = hits.get(_mid)
+                        if _am_hit is None:
+                            continue
+                        _am_text = (
+                            f"{_am_hit.title or ''} {_am_hit.content or ''} "
+                            f"{' '.join(_am_hit.tags or ())}"
+                        ).lower()
+                        _am_salient = [
+                            t for t in _am_terms
+                            if is_salient_keyword_token(t) and t.lower() in _am_text
+                        ]
+                        _am_lex = min(0.5 + 0.15 * len(_am_salient), 1.5)
+                        _prev_lex = getattr(_am_hit, "pre_fusion_lex_score", None)
+                        _am_hit.pre_fusion_lex_score = (
+                            max(float(_prev_lex), _am_lex)
+                            if _prev_lex is not None
+                            else _am_lex
+                        )
             except PrefetchDeadlineExceeded:
                 # A8 (G6B Slice B): record the lane timeout BEFORE the raise.
                 try:
@@ -4299,10 +4336,34 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
                 }
         return False
 
-    KW_RRF_WEIGHT = 0.5
-    VEC_RRF_WEIGHT = 1.0
-    TOPIC_RRF_WEIGHT = 2.0
-    QA_RRF_WEIGHT = 1.0  # 原文精确命中权重 (高于降半的 keyword, 低于 topic)
+    try:
+        from .query_intent import (
+            classify_query_intent as _classify_query_intent,
+            resolve_rrf_weight_profile as _resolve_rrf_weight_profile,
+        )
+        _intent_cls = _classify_query_intent(query)
+        _intent_profile = _intent_cls.profile
+        _temporal_mode = _intent_cls.temporal_intent.mode
+        _weight_profile = _resolve_rrf_weight_profile(_intent_profile, config)
+        KW_RRF_WEIGHT, QA_KW_RRF_WEIGHT, QA_VEC_RRF_WEIGHT, VEC_RRF_WEIGHT, TOPIC_RRF_WEIGHT = (
+            _weight_profile.as_tuple()
+        )
+        _effective_lane_weights = _weight_profile.as_dict()
+    except Exception:
+        _intent_profile = "general"
+        _temporal_mode = "normal"
+        KW_RRF_WEIGHT = 0.5
+        QA_KW_RRF_WEIGHT = 1.0
+        QA_VEC_RRF_WEIGHT = 1.0
+        VEC_RRF_WEIGHT = 1.0
+        TOPIC_RRF_WEIGHT = 2.0
+        _effective_lane_weights = {
+            "kw": KW_RRF_WEIGHT,
+            "qa_kw": QA_KW_RRF_WEIGHT,
+            "qa_vec": QA_VEC_RRF_WEIGHT,
+            "vec": VEC_RRF_WEIGHT,
+            "topic": TOPIC_RRF_WEIGHT,
+        }
 
     # P0-B4 deterministic-ordering: every rank map below sorts a SET with a
     # stable sort and a score-only key, so exactly-equal scores used to inherit
@@ -4335,9 +4396,9 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
     if kw_rank:
         paths.append((kw_rank, KW_RRF_WEIGHT))
     if qa_kw_rank:
-        paths.append((qa_kw_rank, QA_RRF_WEIGHT))
+        paths.append((qa_kw_rank, QA_KW_RRF_WEIGHT))
     if qa_vec_rank:
-        paths.append((qa_vec_rank, QA_RRF_WEIGHT))
+        paths.append((qa_vec_rank, QA_VEC_RRF_WEIGHT))
     if vec_rank:
         paths.append((vec_rank, VEC_RRF_WEIGHT))
     if msg_rank:
@@ -4407,11 +4468,18 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
     # state, weights, candidates, or scores.
     if trace is not None:
         try:
+            _probe(
+                trace,
+                'query_intent',
+                _intent_profile,
+                weights=_effective_lane_weights,
+                temporal_mode=_temporal_mode,
+            )
             # (canonical lane, physical RRF path, rank map, weight, raw-score family)
             _lane_paths = (
                 ('keyword', 'keyword', kw_rank, KW_RRF_WEIGHT, 'kw'),
-                ('qa', 'qa_keyword', qa_kw_rank, QA_RRF_WEIGHT, 'kw'),
-                ('qa', 'qa_vector', qa_vec_rank, QA_RRF_WEIGHT, 'vec'),
+                ('qa', 'qa_keyword', qa_kw_rank, QA_KW_RRF_WEIGHT, 'kw'),
+                ('qa', 'qa_vector', qa_vec_rank, QA_VEC_RRF_WEIGHT, 'vec'),
                 ('vector', 'vector', vec_rank, VEC_RRF_WEIGHT, 'vec'),
                 ('vector', 'message_vector', msg_rank, VEC_RRF_WEIGHT, 'vec'),
                 ('vector', 'effective_vector', eff_rank, VEC_RRF_WEIGHT, 'vec'),
@@ -4421,6 +4489,7 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
             )
             for _sid, _hit in hits.items():
                 _probe(trace, 'candidate_kind', _sid, _hit.kind)
+            _lane_ev_fn = getattr(trace, 'lane_evidence', None)
             for _lane_name, _path_name, _rank_map, _w, _src in _lane_paths:
                 for _sid, _rank in _rank_map.items():
                     _hit = hits.get(_sid)
@@ -4434,37 +4503,69 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
                     # vector-family lanes report the cosine.  Read BEFORE the
                     # fusion loop overwrites ``hit.rrf_score``.
                     _raw = _hit.rrf_score if _src == 'kw' else _hit.cosine
-                    _probe(
-                        trace,
-                        'lane_evidence',
-                        _sid,
-                        _lane_name,
-                        present=True,
-                        raw_rank=_rank_i,
-                        raw_score=_raw,
-                        rrf_contribution=float(_w) / (K + _rank_i),
-                        path=_path_name,
-                    )
+                    if _lane_ev_fn is not None:
+                        try:
+                            _lane_ev_fn(
+                                _sid,
+                                _lane_name,
+                                present=True,
+                                raw_rank=_rank_i,
+                                raw_score=_raw,
+                                rrf_contribution=float(_w) / (K + _rank_i),
+                                path=_path_name,
+                                weight=float(_w),
+                                intent_profile=_intent_profile,
+                            )
+                        except TypeError:
+                            _probe(
+                                trace,
+                                'lane_evidence',
+                                _sid,
+                                _lane_name,
+                                present=True,
+                                raw_rank=_rank_i,
+                                raw_score=_raw,
+                                rrf_contribution=float(_w) / (K + _rank_i),
+                                path=_path_name,
+                            )
+                        except Exception:
+                            pass
         except Exception:
             pass
 
-    _temporal_mode = "normal"
-    try:
-        from .claim_recall import classify_temporal_intent as _classify_temporal_intent
-        _temporal_mode = _classify_temporal_intent(query).mode
-    except Exception:
-        _temporal_mode = "normal"
+    # Reuse the single temporal intent classification computed before RRF fusion.
     if state.meta is not None:
         state.meta["temporal_mode"] = _temporal_mode
 
     _now_utc = datetime.now(timezone.utc)
     scored = []
     for sid, hit in hits.items():
+        _lanes: set[str] = set()
+        if sid in kw_rank or sid in qa_kw_rank:
+            _lanes.add("keyword")
+        if (
+            sid in vec_rank
+            or sid in qa_vec_rank
+            or sid in msg_rank
+            or sid in eff_rank
+            or sid in yin_rank
+            or sid in notes_rank
+        ):
+            _lanes.add("vector")
+        if sid in topic_rank:
+            _lanes.add("topic")
+        hit.admitted_lanes = frozenset(_lanes)
+        if "keyword" in _lanes and getattr(hit, "pre_fusion_lex_score", None) is None:
+            try:
+                hit.pre_fusion_lex_score = float(hit.rrf_score or 0.0)
+            except (TypeError, ValueError):
+                hit.pre_fusion_lex_score = 0.0
         rrf = 0.0
         for rank_map, w in paths:
             if sid in rank_map:
                 rrf += w / (K + rank_map[sid])
         hit.rrf_score = round(rrf, 6)
+        hit.pre_decay_rrf_score = hit.rrf_score
         # Intent-aware recency weighting:
         # - historical queries skip time decay so older exact-match context stays intact;
         # - latest (current-state) queries apply bounded recency weighting to QA hits
@@ -4725,8 +4826,10 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
     if _timings is not None:
         _timings["fusion_ms"] = round((time.perf_counter() - _t_fus0) * 1000.0, 2)
     _t_rr0 = time.perf_counter()
+    _abs_cfg = resolve_abstention_config(config)
+    _min_rerank_candidates = 1 if bool(_abs_cfg.get("rerank_single_candidate", False)) else 2
     ranked = scored
-    wants_rerank = bool(rerank_top_n and len(ranked) > 1 and rerank_cfg)
+    wants_rerank = bool(rerank_top_n and len(ranked) >= _min_rerank_candidates and rerank_cfg)
     rerank_candidates = ranked[:rerank_top_n] if wants_rerank else []
     rerank_allowed = wants_rerank and _rerank_allowed(rerank_candidates, rerank_cfg, read_context)
     if rerank_allowed:
@@ -4895,11 +4998,11 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
             except (TypeError, ValueError):
                 _h.pre_rerank_cosine = 0.0
 
-    _abs_cfg = resolve_abstention_config(config)
     _abs_enabled = bool(_abs_cfg["abstention_enabled"])
     _min_rerank = float(_abs_cfg["min_rerank_score"])
     _min_rrf = float(_abs_cfg["min_rrf_score"])
     _min_vec_cos = float(_abs_cfg["min_vector_cosine"])
+    _min_kw_score = float(_abs_cfg["min_keyword_score"])
     _min_claim_lex = float(_abs_cfg["min_claim_lex_score"]) if _abs_enabled else 0.0
 
     _rerank_ran = any(getattr(_h, "rerank_score", None) is not None for _h in ranked)
@@ -4937,6 +5040,7 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                 suppress_stale=not _is_historical,
                 abstention_enabled=_abs_enabled,
                 min_rerank_score=_min_rerank,
+                rerank_ran=_rerank_ran,
             )
             for _dropped_cand, _drop_reason in _sel_out.dropped:
                 if _drop_reason == "same_source_duplicate":
@@ -4961,15 +5065,42 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
         _surviving: list[RecallHit] = []
         for _h in ranked:
             _rr = getattr(_h, "rerank_score", None)
-            _rrf = float(getattr(_h, "rrf_score", 0.0) or 0.0)
+            _pre_decay_rrf_raw = getattr(_h, "pre_decay_rrf_score", None)
+            _pre_decay_rrf = float(
+                _pre_decay_rrf_raw
+                if _pre_decay_rrf_raw is not None
+                else (getattr(_h, "rrf_score", 0.0) or 0.0)
+            )
             _pre_cos_raw = getattr(_h, "pre_rerank_cosine", None)
-            _pre_cos = float(_pre_cos_raw if _pre_cos_raw is not None else (getattr(_h, "cosine", 0.0) or 0.0))
+            _pre_cos = float(
+                _pre_cos_raw
+                if _pre_cos_raw is not None
+                else (getattr(_h, "cosine", 0.0) or 0.0)
+            )
+            _pre_lex_raw = getattr(_h, "pre_fusion_lex_score", None)
+            _lanes_raw = getattr(_h, "admitted_lanes", None)
             _drop_below = False
-            if _rerank_ran and _rr is not None:
-                if float(_rr) < _min_rerank:
+            if _rerank_ran:
+                if _rr is None or float(_rr) < _min_rerank:
+                    _drop_below = True
+            elif _lanes_raw:
+                _has_kw = "keyword" in _lanes_raw
+                _has_vec_or_topic = ("vector" in _lanes_raw) or ("topic" in _lanes_raw)
+                _vec_ok = _has_vec_or_topic and (_pre_cos >= _min_vec_cos)
+                _kw_ok = (
+                    _has_kw
+                    and (_pre_decay_rrf >= _min_rrf)
+                    and (_pre_lex_raw is None or float(_pre_lex_raw) >= _min_kw_score)
+                )
+                if not (_vec_ok or _kw_ok):
+                    _drop_below = True
+            elif _pre_lex_raw is not None:
+                _vec_ok = _pre_cos >= _min_vec_cos
+                _kw_ok = (_pre_decay_rrf >= _min_rrf) and (float(_pre_lex_raw) >= _min_kw_score)
+                if not (_vec_ok or _kw_ok):
                     _drop_below = True
             else:
-                if _rrf < _min_rrf and _pre_cos < _min_vec_cos:
+                if _pre_decay_rrf < _min_rrf and _pre_cos < _min_vec_cos:
                     _drop_below = True
             if _drop_below:
                 _abs_dropped_count += 1
@@ -5012,7 +5143,7 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
             _comp_cands, _ = fetch_bounded_complements(
                 final,
                 reader=read_context,
-                provider=PgBoundedComplementProvider(pg, read_context),
+                provider=PgBoundedComplementProvider(pg, read_context, deadline=deadline),
                 max_hops=1,
                 max_complements=min(2, cap - len(final)),
             )
