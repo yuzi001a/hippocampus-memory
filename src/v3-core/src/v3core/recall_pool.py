@@ -975,6 +975,36 @@ def _combined_qa_keyword_lookup(
     return frequencies, rows_by_term
 
 
+def _execute_topic_ts_query(cursor, sql_with_coalesce: str, params=None) -> None:
+    """Execute a topics SELECT containing COALESCE(updated_at, created_at), falling back if columns are absent."""
+    candidates = (
+        sql_with_coalesce,
+        sql_with_coalesce.replace("COALESCE(updated_at, created_at)", "updated_at"),
+        sql_with_coalesce.replace("COALESCE(updated_at, created_at)", "NULL"),
+    )
+    for idx, sql in enumerate(candidates):
+        try:
+            if params is None:
+                cursor.execute(sql)
+            else:
+                cursor.execute(sql, params)
+            return
+        except Exception as err:
+            is_undef_col = (
+                getattr(err, "pgcode", None) == "42703"
+                or "undefinedcolumn" in str(err).lower()
+                or ("column" in str(err).lower() and "does not exist" in str(err).lower())
+            )
+            if not is_undef_col or idx == len(candidates) - 1:
+                raise
+            conn = getattr(cursor, "connection", None)
+            if conn is not None and not getattr(conn, "autocommit", False):
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+
 def _combined_topic_rare_keyword_lookup(cursor, terms: list[str], limit: int) -> list[tuple]:
     """Return the old per-term topic rare rows in one ordered SQL call."""
     if not terms:
@@ -1005,7 +1035,7 @@ def _combined_topic_rare_keyword_lookup(cursor, terms: list[str], limit: int) ->
     for index, term in enumerate(terms):
         params.extend((index, term))
     params.append(max(int(limit), 1))
-    cursor.execute(sql, params)
+    _execute_topic_ts_query(cursor, sql, params)
     return [tuple(row[1:]) for row in cursor.fetchall()]
 
 
@@ -2218,10 +2248,11 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                                 _wheres.append("(title ILIKE %s OR body ILIKE %s OR summary ILIKE %s OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE %s))")
                                 _params.extend([f'%{_t}%', f'%{_t}%', f'%{_t}%', f'%{_t}%'])
                             _params.append(max(rerank_top_n or 0, limit * 3))
-                            _fb_cur.execute(
+                            _execute_topic_ts_query(
+                                _fb_cur,
                                 f"SELECT topic_id, title, summary, body, COALESCE(updated_at, created_at) FROM topics "
                                 f"WHERE status='active' AND ({' OR '.join(_wheres)}) LIMIT %s",
-                                _params
+                                _params,
                             )
                             for _r in _fb_cur.fetchall():
                                 _kw_topics.append(_r)
@@ -2250,10 +2281,11 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                                             _existing_t.add(_et[0])
                                             _kw_topics.append(_et)
                                 for _rt in ([] if _topic_rare_batch is not None else _topic_rare_terms):
-                                    _fb_cur.execute(
+                                    _execute_topic_ts_query(
+                                        _fb_cur,
                                         "SELECT topic_id, title, summary, body, COALESCE(updated_at, created_at) FROM topics "
                                         "WHERE status='active' AND (title ILIKE %s OR body ILIKE %s OR summary ILIKE %s OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE %s)) LIMIT %s",
-                                        [f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', max(rerank_top_n or 0, limit * 3)]
+                                        [f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', max(rerank_top_n or 0, limit * 3)],
                                     )
                                     _extra_t = _fb_cur.fetchall()
                                     _existing_t = {r[0] for r in _kw_topics}

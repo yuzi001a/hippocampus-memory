@@ -1587,10 +1587,32 @@ def _topic_snapshot_fetch_raw(pool, cursor, version, *, deadline=None, hooks: An
             if bound is not None:
                 bound.check(context="topic_snapshot_load SELECT")
             cur = cursor
-            cur.execute(
+            _topic_snap_sqls = (
                 "SELECT topic_id, title, summary, body, keywords, COALESCE(updated_at, created_at) "
-                "FROM topics WHERE status='active'"
+                "FROM topics WHERE status='active'",
+                "SELECT topic_id, title, summary, body, keywords, updated_at "
+                "FROM topics WHERE status='active'",
+                "SELECT topic_id, title, summary, body, keywords, NULL "
+                "FROM topics WHERE status='active'",
             )
+            for _sql_idx, _snap_sql in enumerate(_topic_snap_sqls):
+                try:
+                    cur.execute(_snap_sql)
+                    break
+                except Exception as _col_err:
+                    _is_undef_col = (
+                        getattr(_col_err, "pgcode", None) == "42703"
+                        or "undefinedcolumn" in str(_col_err).lower()
+                        or ("column" in str(_col_err).lower() and "does not exist" in str(_col_err).lower())
+                    )
+                    if not _is_undef_col or _sql_idx == len(_topic_snap_sqls) - 1:
+                        raise
+                    _conn = getattr(cur, "connection", None)
+                    if _conn is not None and not getattr(_conn, "autocommit", False):
+                        try:
+                            _conn.rollback()
+                        except Exception:
+                            pass
             raw_rows = list(cur.fetchall())
             from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
 
