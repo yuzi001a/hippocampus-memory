@@ -4629,6 +4629,16 @@ def _row_to_dict(row: tuple) -> dict[str, Any]:
         except Exception:
             prov = {}
 
+    raw_emb = raw["embedding"]
+    if raw_emb is None:
+        emb_list = None
+    elif hasattr(raw_emb, "to_list") and callable(raw_emb.to_list):
+        emb_list = list(raw_emb.to_list())
+    elif hasattr(raw_emb, "tolist") and callable(raw_emb.tolist):
+        emb_list = list(raw_emb.tolist())
+    else:
+        emb_list = list(raw_emb)
+
     out: dict[str, Any] = {
         "memory_id": raw["memory_id"],
         "source_id": raw["memory_id"],
@@ -4641,7 +4651,7 @@ def _row_to_dict(row: tuple) -> dict[str, Any]:
         "status": raw["status"],
         "created_at": raw["created_at"].isoformat() if raw["created_at"] else None,
         "updated_at": raw["updated_at"].isoformat() if raw["updated_at"] else None,
-        "embedding": list(raw["embedding"]) if raw["embedding"] is not None else None,
+        "embedding": emb_list,
         "embed_model": raw["embed_model"],
         "kind": "active_memory",
     }
