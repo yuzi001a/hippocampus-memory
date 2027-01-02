@@ -260,9 +260,18 @@ def _is_explicit_memory_visible(
     session_id: str = "",
 ) -> bool:
     """Return True iff explicit memory with ``provenance`` is visible to ``identity``."""
-    if identity.is_unscoped:
-        return True
     raw_scope, proj, ag, sess = _extract_raw_scope_fields(provenance)
+    if identity.is_unscoped:
+        if raw_scope == "global":
+            return True
+        if not raw_scope:
+            prov = _parse_provenance_dict(provenance)
+            if "corrected_from" in prov:
+                return False
+            if proj or ag or sess:
+                return False
+            return True
+        return False
     if not raw_scope:
         return False
     if raw_scope == "global":
@@ -1432,13 +1441,9 @@ class MCPGateway:
         if pool is None and pg is None:
             return _json_err(ERR_SCOPE_UNAVAILABLE, "PG pool/connection unavailable for memory_timeline")
 
-        visibility_check = (
-            (lambda row: _is_explicit_memory_visible(
-                row.get("provenance") if isinstance(row, Mapping) else None,
-                self.identity,
-            ))
-            if not self.identity.is_unscoped
-            else None
+        visibility_check = lambda row: _is_explicit_memory_visible(  # noqa: E731
+            row.get("provenance") if isinstance(row, Mapping) else None,
+            self.identity,
         )
 
         try:
@@ -1452,43 +1457,41 @@ class MCPGateway:
                 "basis": basis,
                 "from_ts": from_ts,
                 "to_ts": to_ts,
+                "visibility_check": visibility_check,
             }
-            if visibility_check is not None:
-                read_kwargs["visibility_check"] = visibility_check
             raw_res = reader.read_version(mid, **read_kwargs)
             res = dict(raw_res) if isinstance(raw_res, Mapping) else {"success": False, "error": str(raw_res)}
         except Exception as exc:
             return _json_err(ERR_INTERNAL, f"memory_timeline failed: {_safe_err(exc)}", memory_id=mid)
 
-        if not self.identity.is_unscoped:
-            candidates = _collect_timeline_memory_candidates(res)
-            for cand in candidates:
-                if not _is_explicit_memory_visible(cand.get("provenance"), self.identity):
-                    return _json_err(
-                        ERR_SCOPE_OWNERSHIP_CONFLICT,
-                        "memory is outside caller scope",
-                        memory_id=mid,
-                    )
-            if res.get("success") and not candidates:
+        candidates = _collect_timeline_memory_candidates(res)
+        for cand in candidates:
+            if not _is_explicit_memory_visible(cand.get("provenance"), self.identity):
+                return _json_err(
+                    ERR_SCOPE_OWNERSHIP_CONFLICT,
+                    "memory is outside caller scope",
+                    memory_id=mid,
+                )
+        if res.get("success") and not candidates:
+            return _json_err(
+                ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "memory provenance cannot be verified for scoped caller",
+                memory_id=mid,
+            )
+        if not res.get("success"):
+            code = str(res.get("error_code") or res.get("code") or ERR_INTERNAL)
+            if code == ERR_SCOPE_OWNERSHIP_CONFLICT:
+                return _json_err(
+                    ERR_SCOPE_OWNERSHIP_CONFLICT,
+                    str(res.get("error") or "memory is outside caller scope"),
+                    memory_id=mid,
+                )
+            if code == "EFFECTIVE_TIME_INDETERMINATE" and not candidates:
                 return _json_err(
                     ERR_SCOPE_OWNERSHIP_CONFLICT,
                     "memory provenance cannot be verified for scoped caller",
                     memory_id=mid,
                 )
-            if not res.get("success"):
-                code = str(res.get("error_code") or res.get("code") or ERR_INTERNAL)
-                if code == ERR_SCOPE_OWNERSHIP_CONFLICT:
-                    return _json_err(
-                        ERR_SCOPE_OWNERSHIP_CONFLICT,
-                        str(res.get("error") or "memory is outside caller scope"),
-                        memory_id=mid,
-                    )
-                if code == "EFFECTIVE_TIME_INDETERMINATE" and not candidates:
-                    return _json_err(
-                        ERR_SCOPE_OWNERSHIP_CONFLICT,
-                        "memory provenance cannot be verified for scoped caller",
-                        memory_id=mid,
-                    )
 
         if not res.get("success"):
             code = str(res.get("error_code") or res.get("code") or ERR_INTERNAL)
