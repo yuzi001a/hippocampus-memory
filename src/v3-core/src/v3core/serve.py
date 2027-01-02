@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import sys
 import threading
 import traceback
@@ -26,6 +27,14 @@ logger = logging.getLogger("v3core.serve")
 MAX_BUFFER_SESSIONS = 32
 MAX_BUFFER_EVENTS_PER_SESSION = 500
 BUFFER_IDLE_TTL_S = 6 * 3600
+
+# Bounded HTTP server defaults:
+# - 10s socket timeout matches pi-adapter / dsh-adapter bridge request timeout
+# - 64 concurrent worker threads cap prevents thread/FD exhaustion
+# - 1.0s shutdown drain leaves margin for core.shutdown() before supervisor SIGKILL
+DEFAULT_SOCKET_TIMEOUT_S: float = 10.0
+DEFAULT_MAX_WORKERS: int = 64
+DEFAULT_SHUTDOWN_DRAIN_S: float = 1.0
 
 
 # ── 工具 dispatch: v3hermes handle_tool_call 的等价物 ──
@@ -135,6 +144,7 @@ class _Handler(BaseHTTPRequestHandler):
     buffer_last_seen: dict[str, float] = {}
     buffer_lock: threading.RLock = threading.RLock()
     server_version: str = "v3core-serve/1.0"
+    timeout: Optional[float] = DEFAULT_SOCKET_TIMEOUT_S
 
     # 静音 BaseHTTPServer 默认 access log — 我们有自己的 logger
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -150,13 +160,15 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as e:
             body = json.dumps({"ok": False, "error": f"encode failed: {_safe_err(e)}"}).encode("utf-8")
             status = 500
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
         try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             self.wfile.write(body)
+        except OSError:
+            self.close_connection = True
         except Exception:
             pass
 
@@ -171,6 +183,10 @@ class _Handler(BaseHTTPRequestHandler):
             raise ValueError(f"body too large: {length}")
         try:
             raw = self.rfile.read(length)
+        except TimeoutError as e:
+            self.close_connection = True
+            logger.warning("读取请求体超时: %s", _safe_err(e))
+            raise
         except Exception as e:
             raise ValueError(f"read body failed: {_safe_err(e)}")
         try:
@@ -299,6 +315,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
+        except TimeoutError:
+            self.close_connection = True
+            self._send_json(408, {"ok": False, "error": "request timeout"})
         except ValueError as e:
             self._send_json(400, {"ok": False, "error": _safe_err(e)})
         except Exception as e:
@@ -817,12 +836,176 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": _safe_err(e)})
 
 
-def build_handler(core, msg_buffer=None):
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with bounded concurrency and two-phase timed drain."""
+
+    block_on_close = False
+    daemon_threads = True
+
+    _OVERLOAD_BODY = b'{"ok": false, "error": "server busy"}'
+    _OVERLOAD_RESPONSE = (
+        b"HTTP/1.1 503 Service Unavailable\r\n"
+        b"Content-Type: application/json; charset=utf-8\r\n"
+        b"Content-Length: " + str(len(_OVERLOAD_BODY)).encode("ascii") + b"\r\n"
+        b"Cache-Control: no-store\r\n"
+        b"Connection: close\r\n"
+        b"\r\n" + _OVERLOAD_BODY
+    )
+
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        bind_and_activate: bool = True,
+        *,
+        max_workers: int = DEFAULT_MAX_WORKERS,
+    ) -> None:
+        if max_workers < 1:
+            raise ValueError(f"max_workers must be >= 1, got {max_workers}")
+        self.max_workers = int(max_workers)
+        self._worker_sem = threading.BoundedSemaphore(self.max_workers)
+        self._active_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
+        self._active_threads: set[threading.Thread] = set()
+        self._force_closing = False
+        super().__init__(
+            server_address,
+            RequestHandlerClass,
+            bind_and_activate=bind_and_activate,
+        )
+
+    def _reject_overloaded(self, request: socket.socket) -> None:
+        logger.warning(
+            "worker limit reached (%d); rejecting connection with 503",
+            self.max_workers,
+        )
+        try:
+            # Drain any already-buffered request bytes without blocking so the
+            # peer can read the 503 cleanly instead of hitting a TCP RST.
+            request.setblocking(False)
+            try:
+                request.recv(4096)
+            except OSError:
+                pass
+            request.settimeout(0.5)
+            request.sendall(self._OVERLOAD_RESPONSE)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._worker_sem.acquire(blocking=False):
+            self._reject_overloaded(request)
+            return
+        t = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+            daemon=self.daemon_threads,
+        )
+        with self._active_lock:
+            self._active_sockets.add(request)
+            self._active_threads.add(t)
+        try:
+            t.start()
+        except Exception:
+            with self._active_lock:
+                self._active_sockets.discard(request)
+                self._active_threads.discard(t)
+            self._worker_sem.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        current = threading.current_thread()
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._active_lock:
+                self._active_sockets.discard(request)
+                self._active_threads.discard(current)
+            self._worker_sem.release()
+
+    def handle_error(self, request, client_address) -> None:
+        if self._force_closing:
+            _, exc, _ = sys.exc_info()
+            if isinstance(exc, OSError):
+                return
+        super().handle_error(request, client_address)
+
+    def drain_active_requests(self, timeout: float = DEFAULT_SHUTDOWN_DRAIN_S) -> int:
+        """Wait up to ``timeout`` seconds for active workers, then force-close
+        any remaining tracked client sockets.
+
+        Returns the number of client sockets that had to be force-closed.
+        """
+        try:
+            timeout_s = max(0.0, float(timeout))
+        except (TypeError, ValueError):
+            timeout_s = DEFAULT_SHUTDOWN_DRAIN_S
+        deadline = time.monotonic() + timeout_s
+
+        # Phase 1: bounded wait for in-flight requests to complete naturally.
+        while True:
+            with self._active_lock:
+                threads = [
+                    t
+                    for t in self._active_threads
+                    if t.is_alive() and t is not threading.current_thread()
+                ]
+            if not threads:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            for t in threads:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                t.join(timeout=rem)
+
+        # Phase 2: force-close any still-active client sockets.
+        with self._active_lock:
+            remaining_sockets = list(self._active_sockets)
+        if not remaining_sockets:
+            return 0
+
+        self._force_closing = True
+        closed_count = 0
+        for sock in remaining_sockets:
+            closed_count += 1
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        logger.warning(
+            "shutdown drain deadline (%.2fs) expired; force-closed %d active client socket(s)",
+            timeout_s,
+            closed_count,
+        )
+        return closed_count
+
+
+def build_handler(
+    core,
+    msg_buffer=None,
+    socket_timeout: Optional[float] = DEFAULT_SOCKET_TIMEOUT_S,
+):
     """返回一个绑定到指定 core 实例的 Handler 类.
 
     msg_buffer: per-session 全量消息缓冲 (dict[session_id, list[dict]]);
     不传则内部创建一个空 dict — 仅用于兼容测试场景, 生产 serve() 必传.
+    socket_timeout: 单连接 socket 超时秒数 (默认 10.0s, None 表示不设超时).
     """
+    if socket_timeout is not None:
+        socket_timeout = float(socket_timeout)
+        if socket_timeout <= 0:
+            raise ValueError(f"socket_timeout must be > 0 or None, got {socket_timeout}")
+
     class BoundHandler(_Handler):
         pass
     BoundHandler.core = core
@@ -831,12 +1014,20 @@ def build_handler(core, msg_buffer=None):
     # injected so callers/tests can observe it.
     BoundHandler.buffer_last_seen = {}
     BoundHandler.buffer_lock = threading.RLock()
+    BoundHandler.timeout = socket_timeout
     return BoundHandler
 
 
 # ── 入口函数 ──
-def serve(host: str = "127.0.0.1", port: int = 39090, profile: str = "default",
-          ready_json: bool = False) -> None:
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 39090,
+    profile: str = "default",
+    ready_json: bool = False,
+    socket_timeout: Optional[float] = DEFAULT_SOCKET_TIMEOUT_S,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    drain_timeout: float = DEFAULT_SHUTDOWN_DRAIN_S,
+) -> None:
     """起 HTTP serve 模式 — 阻塞运行直到 KeyboardInterrupt.
 
     host/port 不从环境变量读 (spec 要求只走参数, 不污染全局配置).
@@ -862,13 +1053,17 @@ def serve(host: str = "127.0.0.1", port: int = 39090, profile: str = "default",
         )
         sys.exit(1)
 
-    # 2. 起 ThreadingHTTPServer
+    # 2. 起 _BoundedThreadingHTTPServer
     #    msg_buffer: per-session 消息缓冲 dict[session_id, list[dict]]，
     #    由 _trim_buffer() 做 TTL/条数/会话数上限裁剪，并由 buffer_lock 保护并发读写。
     msg_buffer: dict[str, list[dict]] = {}
-    handler_cls = build_handler(core, msg_buffer)
+    handler_cls = build_handler(core, msg_buffer, socket_timeout=socket_timeout)
     try:
-        server = ThreadingHTTPServer((host, port), handler_cls)
+        server = _BoundedThreadingHTTPServer(
+            (host, port),
+            handler_cls,
+            max_workers=max_workers,
+        )
     except OSError as e:
         logger.error("绑定 %s:%d 失败: %s", host, port, _safe_err(e))
         try:
@@ -906,21 +1101,34 @@ def serve(host: str = "127.0.0.1", port: int = 39090, profile: str = "default",
     print(f"  POST /prefetch → 召回上下文块", flush=True)
     print(f"  POST /tool    → 转发到 v3 工具 dispatch", flush=True)
 
-    # 3. 阻塞运行 + 优雅关闭 (SIGTERM 也走同一条 graceful 路径:
-    #    停止接受 → core.shutdown() → 退出; owned child 由父进程终止)
+    # 3. 阻塞运行 + 两阶段有界优雅关闭 (SIGTERM 也走同一条 graceful 路径:
+    #    停止接受 → 有界等待活跃请求 → 强关残余连接 → core.shutdown() → 退出)
+    shutdown_started = threading.Event()
+
     def _on_sigterm(_signum, _frame):
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
         logger.info("收到 SIGTERM, 准备关闭…")
         threading.Thread(target=server.shutdown, daemon=True).start()
 
+    prev_sigterm: Any = None
+    sigterm_registered = False
     try:
-        signal.signal(signal.SIGTERM, _on_sigterm)
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        sigterm_registered = True
     except Exception as e:
         logger.warning("SIGTERM handler 注册失败: %s", _safe_err(e))
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
         logger.info("收到 KeyboardInterrupt, 准备关闭…")
     finally:
+        if sigterm_registered:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
         try:
             server.shutdown()
         except Exception as e:
@@ -929,6 +1137,10 @@ def serve(host: str = "127.0.0.1", port: int = 39090, profile: str = "default",
             server.server_close()
         except Exception as e:
             logger.warning("server_close() 异常: %s", _safe_err(e))
+        try:
+            server.drain_active_requests(timeout=drain_timeout)
+        except Exception as e:
+            logger.warning("drain_active_requests() 异常: %s", _safe_err(e))
         try:
             core.shutdown()
         except Exception as e:
