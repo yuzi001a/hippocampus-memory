@@ -97,6 +97,9 @@ class _FakeCursor:
             self._result = (1,) if (params and params[0] in self.pg.tables) else None
             return
         if "from pg_indexes" in s:
+            if "indexname" in s and not params:
+                self._rows = [(idx,) for idx in sorted(self.pg.indexes)]
+                return
             self._result = (1,) if (params and params[0] in self.pg.indexes) else None
             return
         if s.startswith("select 1"):
@@ -138,6 +141,9 @@ class _FakeCursor:
 
     def fetchone(self):
         return self._result
+
+    def fetchall(self):
+        return list(getattr(self, "_rows", ()))
 
     def close(self):
         pass
@@ -257,11 +263,8 @@ def _full_pg() -> FakePg:
         "observation_notes", "yin_paragraphs", "explicit_memories",
         "qa_embedding_chunks", "schema_versions",
     }
-    pg.indexes = {
-        "explicit_memories_embedding_ivfflat", "explicit_memories_status_active_idx",
-        "explicit_memories_created_at_idx", "explicit_memories_tags_gin",
-        "qa_embedding_chunks_qa_id_idx", "qa_embedding_chunks_embedding_ivfflat",
-    }
+    from v3core.reliability.health import CANONICAL_INDEXES
+    pg.indexes = set(CANONICAL_INDEXES)
     pg.schema_versions = {"v0.2"}
     pg.recent_qa = 4
     pg.recent_embedding_ok = 4

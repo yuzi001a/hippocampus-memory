@@ -63,11 +63,7 @@ STALE_MARKER_HOURS = 48
 AUTH_TIMEOUT_SECONDS = 10
 
 CANONICAL_TABLES: tuple[str, ...] = _schema_contract.load_contract().required_tables()
-CANONICAL_INDEXES: tuple[str, ...] = (
-    "explicit_memories_embedding_ivfflat", "explicit_memories_status_active_idx",
-    "explicit_memories_created_at_idx", "explicit_memories_tags_gin",
-    "qa_embedding_chunks_qa_id_idx", "qa_embedding_chunks_embedding_ivfflat",
-)
+CANONICAL_INDEXES: tuple[str, ...] = _schema_contract.load_contract().required_indexes()
 #: The ledger revision the installed code expects. Structure is still checked
 #: independently (ST04/ST06): a ledger row alone never makes a schema healthy.
 EXPECTED_SCHEMA_VERSION = _schema_contract.CONTRACT_VERSION
@@ -2032,29 +2028,25 @@ def _missing_columns(
 
 
 def _missing_indexes(conn: Any, names: tuple[str, ...]) -> list[str]:
-    missing: list[str] = []
-    for n in names:
+    if not names:
+        return []
+    try:
+        cur = conn.cursor()
         try:
-            cur = conn.cursor()
-            try:
-                cur.execute(
-                    "SELECT 1 FROM pg_indexes "
-                    "WHERE schemaname = 'public' AND indexname = %s",
-                    (n,),
-                )
-                present = cur.fetchone() is not None
-            finally:
-                close = getattr(cur, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        pass
-        except Exception:
-            present = False
-        if not present:
-            missing.append(n)
-    return missing
+            cur.execute(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = 'public'"
+            )
+            present = {str(row[0]) for row in (cur.fetchall() or []) if row}
+        finally:
+            close = getattr(cur, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    except Exception:
+        return list(names)
+    return [n for n in names if n not in present]
 
 
 def _recent_qa_window(conn: Any, window_hours: int) -> tuple[int, int, int, int]:

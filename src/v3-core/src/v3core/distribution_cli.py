@@ -3504,8 +3504,8 @@ def cmd_doctor_scope(args) -> int:
                 needs_scope = any(p["mode"] == "scoped" for p in profiles) or mixed_mode_shared_db
                 if needs_scope and not db_check["m1_scope_ready"]:
                     all_warnings.append("m1_scope_columns_missing")
-                if needs_scope and not db_check["explicit_memories_scope"]:
-                    all_warnings.append("explicit_memories_scope_columns_missing")
+                if needs_scope and not db_check.get("explicit_memories_provenance", db_check.get("explicit_memories_scope")):
+                    all_warnings.append("explicit_memories_provenance_missing")
                 if needs_scope and not db_check["session_checkpoints_scope"]:
                     all_warnings.append("session_checkpoints_scope_columns_missing")
             finally:

@@ -53,9 +53,17 @@ def _make_fake_pg(
     ledger_versions: set[str] | None = None,
     index_rows: list[tuple[str, bool, bool, str]] | None = None,
     scoped_tables: set[str] | None = None,
-    task_events_present: bool = True,
+    explicit_memories_provenance: bool = True,
+    task_events_present: bool = False,
     embedding_failure_counts: tuple[int, int, int] = (0, 0, 0),
     invalidation_rows: list[tuple[str, int]] | None = None,
+    vector_dims: dict[str, int] | None = None,
+    null_embedding_counts: dict[str, int] | None = None,
+    max_connections: str = "100",
+    statement_timeout: str = "0",
+    lock_timeout: str = "0",
+    total_connections: int = 5,
+    active_connections: int = 1,
 ):
     contract = schema_contract.load_contract()
     all_tables = (
@@ -69,11 +77,17 @@ def _make_fake_pg(
         else set(ledger_versions)
     )
     all_scoped = (
-        {"conversation_stream", "qa_pairs", "explicit_memories", "session_checkpoints"}
+        {"conversation_stream", "qa_pairs", "session_checkpoints"}
         if scoped_tables is None
         else set(scoped_tables)
     )
     missing_cols_map = missing_columns or {}
+    all_vector_dims = (
+        {t: 1024 for t in contract.vector_tables() if t in all_tables}
+        if vector_dims is None
+        else dict(vector_dims)
+    )
+    null_counts_map = dict(null_embedding_counts or {})
 
     if index_rows is None:
         index_rows = [
@@ -122,6 +136,10 @@ def _make_fake_pg(
                 self._one = (1,)
             elif "current_setting('server_version_num')" in low:
                 self._one = (server_version_num, server_version_text)
+            elif "current_setting('max_connections')" in low:
+                self._one = (max_connections, statement_timeout, lock_timeout)
+            elif "from pg_stat_activity" in low:
+                self._one = (total_connections, active_connections)
             elif low == "select version()":
                 self._one = (server_version_text,)
             elif "from pg_extension" in low:
@@ -142,17 +160,41 @@ def _make_fake_pg(
             elif "from public.schema_versions" in low and params:
                 ver = str(params[0])
                 self._one = (1,) if ver in all_ledger else None
+            elif low == "select version from schema_versions":
+                self._all = [(v,) for v in sorted(all_ledger)]
             elif "from pg_index" in low:
                 self._all = list(index_rows)
+            elif "from pg_attribute" in low and "format_type" in low and "join pg_class" in low:
+                req_tables = set(params[0]) if params else set(all_vector_dims)
+                self._all = [
+                    (tbl, f"vector({dim})")
+                    for tbl, dim in sorted(all_vector_dims.items())
+                    if tbl in req_tables
+                ]
+            elif "from pg_attribute" in low and "format_type" in low and "'jsonb'" in low and params:
+                tbl = str(params[0])
+                col = str(params[1]) if len(params) > 1 else ""
+                ok = (
+                    tbl == "explicit_memories"
+                    and col == "provenance"
+                    and explicit_memories_provenance
+                )
+                self._one = (ok,)
             elif "from pg_attribute" in low and params:
                 tbl = str(params[0])
                 self._one = (tbl in all_scoped,)
             elif "to_regclass('public.task_events')" in low:
                 self._one = (task_events_present,)
+            elif "from pg_tables" in low and params:
+                req = set(params[0])
+                self._all = [(t,) for t in sorted(all_tables) if t in req]
             elif "from public.embedding_failures" in low:
                 self._one = embedding_failure_counts
             elif "from public.derived_memory_invalidations" in low:
                 self._all = list(invalidation_rows or [])
+            elif "where embedding is null" in low:
+                tbl = low.split("from public.", 1)[1].split()[0]
+                self._one = (int(null_counts_map.get(tbl, 0)),)
             else:
                 raise AssertionError(f"Unexpected SQL in fake PG: {norm}")
 
@@ -403,10 +445,11 @@ def test_scope_diagnostics_checks_explicit_memories_and_session_checkpoints(
     monkeypatch, tmp_path: Path, capsys
 ):
     clear_table_scope_columns_cache()
-    # Missing explicit_memories and session_checkpoints scope columns.
+    # Missing explicit_memories JSONB provenance and session_checkpoints scope columns.
     fake_pg, _, _ = _make_fake_pg(
         scoped_tables={"conversation_stream", "qa_pairs"},
-        task_events_present=True,
+        explicit_memories_provenance=False,
+        task_events_present=False,
     )
     monkeypatch.setitem(sys.modules, "psycopg2", fake_pg)
 
@@ -436,14 +479,16 @@ def test_scope_diagnostics_checks_explicit_memories_and_session_checkpoints(
     assert db["conversation_stream_scope"] is True
     assert db["qa_pairs_scope"] is True
     assert db["m1_scope_ready"] is True
+    assert db["explicit_memories_provenance"] is False
     assert db["explicit_memories_scope"] is False
     assert db["session_checkpoints_scope"] is False
     assert db["all_scope_tables_ready"] is False
-    assert db["task_events_ready"] is True
-    assert "explicit_memories_scope_columns_missing" in payload["warnings"]
+    assert db["task_events_ready"] is False
+    assert db["task_events_optional"] is True
+    assert "explicit_memories_provenance_missing" in payload["warnings"]
     assert "session_checkpoints_scope_columns_missing" in payload["warnings"]
 
-    # 2. Registry `--groups scope`
+    # 2. Registry `--groups scope` warns when provenance or session_checkpoints missing
     clear_table_scope_columns_cache()
     report = reg.run_unified_doctor(
         groups=["scope"],
@@ -454,6 +499,36 @@ def test_scope_diagnostics_checks_explicit_memories_and_session_checkpoints(
     assert by_id["scope_tables"]["status"] == "warn"
     assert "explicit_memories" in by_id["scope_tables"]["detail"]
     assert "session_checkpoints" in by_id["scope_tables"]["detail"]
+
+    # 3. Healthy bootstrapped DB (explicit_memories provenance present, task_events absent) -> OK
+    clear_table_scope_columns_cache()
+    healthy_pg, _, _ = _make_fake_pg(
+        scoped_tables={"conversation_stream", "qa_pairs", "session_checkpoints"},
+        explicit_memories_provenance=True,
+        task_events_present=False,
+    )
+    monkeypatch.setitem(sys.modules, "psycopg2", healthy_pg)
+    rep_ok = reg.run_unified_doctor(
+        groups=["scope"],
+        profiles_dir=tmp_path,
+        dsn="postgresql://u:p@127.0.0.1:55432/testdb",
+    )
+    by_id_ok = {c["id"]: c for c in rep_ok["checks"]}
+    assert by_id_ok["scope_tables"]["status"] == "ok", by_id_ok["scope_tables"]
+    assert by_id_ok["scope_tables"]["evidence"]["explicit_memories_provenance"] is True
+    assert by_id_ok["scope_tables"]["evidence"]["task_events_ready"] is False
+
+    # 4. Explicit require_task_events=True warns when public.task_events is absent
+    clear_table_scope_columns_cache()
+    rep_req_te = reg.run_unified_doctor(
+        groups=["scope"],
+        profiles_dir=tmp_path,
+        dsn="postgresql://u:p@127.0.0.1:55432/testdb",
+        require_task_events=True,
+    )
+    by_id_req = {c["id"]: c for c in rep_req_te["checks"]}
+    assert by_id_req["scope_tables"]["status"] == "warn"
+    assert "task_events" in by_id_req["scope_tables"]["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -690,3 +765,212 @@ def test_cli_doctor_all_and_groups_and_static_backward_compat(monkeypatch, tmp_p
     assert rc_err == 2
     err_payload = json.loads(capsys.readouterr().out)
     assert err_payload["status"] == "error"
+
+
+# ---------------------------------------------------------------------------
+# 9. Schema-driven packaged_resources, pgvector floor, dimensions_consistency,
+#    null-embedding backlogs, pg_runtime_limits, config & write_blocked parity
+# ---------------------------------------------------------------------------
+
+
+def test_packaged_resources_discovers_all_14_sql_files_and_fails_on_missing(monkeypatch):
+    rep = reg.run_unified_doctor(groups=["runtime"], static=True)
+    by_id = {c["id"]: c for c in rep["checks"]}
+    pr = by_id["packaged_resources"]
+    assert pr["status"] == "ok"
+    assert pr["evidence"]["sql_artifact_count"] == 14
+    for expected in (
+        "m1_scope_attribution.sql",
+        "observation_embedding_chunks.sql",
+        "session_checkpoints.sql",
+        "session_policies.sql",
+        "task_events.sql",
+        "topic_claims.sql",
+    ):
+        assert expected in pr["evidence"]["sql_artifacts"]
+
+    # Simulate a missing packaged SQL artifact -> FAIL
+    orig_pkg_sql = dcli._package_sql
+
+    def _missing_one(name: str) -> str:
+        if name == "topic_claims.sql":
+            raise FileNotFoundError("missing topic_claims.sql")
+        return orig_pkg_sql(name)
+
+    monkeypatch.setattr(dcli, "_package_sql", _missing_one)
+    rep_fail = reg.run_unified_doctor(groups=["runtime"], static=True)
+    pr_fail = {c["id"]: c for c in rep_fail["checks"]}["packaged_resources"]
+    assert pr_fail["status"] == "fail"
+    assert "topic_claims.sql" in pr_fail["evidence"]["missing_sql"]
+
+
+@pytest.mark.parametrize(
+    "extversion,expected_status",
+    [
+        ("0.7.0", "ok"),
+        ("0.5.0", "ok"),
+        ("0.4.4", "fail"),
+        ("unknown", "warn"),
+        (None, "fail"),
+    ],
+)
+def test_pgvector_version_floor(monkeypatch, extversion, expected_status):
+    fake_pg, _, _ = _make_fake_pg(pgvector_version=extversion)
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_pg)
+
+    report = reg.run_unified_doctor(
+        groups=["database"],
+        dsn="postgresql://u:p@127.0.0.1:55432/testdb",
+    )
+    by_id = {c["id"]: c for c in report["checks"]}
+    pv = by_id["pgvector_available"]
+    assert pv["status"] == expected_status, pv
+    assert pv["evidence"]["minimum_version"] == reg.MIN_PGVECTOR_VERSION
+
+
+def test_dimensions_consistency_detects_skew_and_config_mismatch(monkeypatch, tmp_path: Path):
+    contract = schema_contract.load_contract()
+    all_v = {t: 1024 for t in contract.vector_tables()}
+
+    # 1. All 10 vector tables uniform 1024 matching config dim=1024 -> ok
+    (tmp_path / "config.yaml").write_text("storage:\n  embed:\n    dim: 1024\n", encoding="utf-8")
+    fake_pg, _, _ = _make_fake_pg(vector_dims=all_v)
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_pg)
+    rep_ok = reg.run_unified_doctor(
+        groups=["schema"],
+        dsn="postgresql://u:p@127.0.0.1:55432/testdb",
+        profile_dir=tmp_path,
+    )
+    dim_ok = {c["id"]: c for c in rep_ok["checks"]}["dimensions_consistency"]
+    assert dim_ok["status"] == "ok", dim_ok
+    assert len(dim_ok["evidence"]["tables"]) == len(contract.vector_tables())
+
+    # 2. Config dim=1536 vs DB 1024 -> fail
+    (tmp_path / "config.yaml").write_text("storage:\n  embed:\n    dim: 1536\n", encoding="utf-8")
+    rep_mismatch = reg.run_unified_doctor(
+        groups=["schema"],
+        dsn="postgresql://u:p@127.0.0.1:55432/testdb",
+        profile_dir=tmp_path,
+    )
+    dim_mm = {c["id"]: c for c in rep_mismatch["checks"]}["dimensions_consistency"]
+    assert dim_mm["status"] == "fail", dim_mm
+    assert dim_mm["evidence"]["configured_dim"] == 1536
+    assert dim_mm["evidence"]["database_dim"] == 1024
+
+    # 3. Cross-table skew (observation_embedding_chunks=768 vs others=1024) -> fail
+    skewed = dict(all_v)
+    skewed["observation_embedding_chunks"] = 768
+    fake_skew, _, _ = _make_fake_pg(vector_dims=skewed)
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_skew)
+    rep_skew = reg.run_unified_doctor(
+        groups=["schema"],
+        dsn="postgresql://u:p@127.0.0.1:55432/testdb",
+        profile_dir=tmp_path,
+    )
+    dim_skew = {c["id"]: c for c in rep_skew["checks"]}["dimensions_consistency"]
+    assert dim_skew["status"] == "fail", dim_skew
+    assert dim_skew["evidence"]["unique_dims"] == [768, 1024]
+
+
+def test_db_backlogs_reports_null_embeddings_across_vector_tables(monkeypatch, tmp_path: Path):
+    fake_pg, _, _ = _make_fake_pg(
+        null_embedding_counts={"qa_pairs": 7, "explicit_memories": 2},
+    )
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_pg)
+
+    report = reg.run_unified_doctor(
+        groups=["backlogs"],
+        dsn="postgresql://u:p@127.0.0.1:55432/testdb",
+        profile_dir=tmp_path,
+    )
+    db_bl = {c["id"]: c for c in report["checks"]}["db_backlogs"]
+    assert db_bl["status"] == "warn", db_bl
+    ne = db_bl["evidence"]["null_embeddings"]
+    assert ne["total_null"] == 9
+    assert ne["tables"]["qa_pairs"] == 7
+    assert ne["tables"]["explicit_memories"] == 2
+    assert ne["tables_with_nulls"] == ["explicit_memories", "qa_pairs"]
+
+
+@pytest.mark.parametrize(
+    "max_conn,used_conn,active_conn,expected_status",
+    [
+        ("100", 10, 2, "ok"),
+        ("100", 80, 12, "warn"),
+        ("100", 95, 20, "fail"),
+    ],
+)
+def test_pg_runtime_limits_headroom_and_timeouts(
+    monkeypatch, max_conn, used_conn, active_conn, expected_status
+):
+    fake_pg, _, _ = _make_fake_pg(
+        max_connections=max_conn,
+        statement_timeout="30s",
+        lock_timeout="5s",
+        total_connections=used_conn,
+        active_connections=active_conn,
+    )
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_pg)
+
+    report = reg.run_unified_doctor(
+        groups=["runtime"],
+        dsn="postgresql://u:p@127.0.0.1:55432/testdb",
+    )
+    rl = {c["id"]: c for c in report["checks"]}["pg_runtime_limits"]
+    assert rl["status"] == expected_status, rl
+    assert rl["evidence"]["max_connections"] == int(max_conn)
+    assert rl["evidence"]["headroom"] == int(max_conn) - used_conn
+    assert rl["evidence"]["statement_timeout"] == "30s"
+    assert rl["evidence"]["lock_timeout"] == "5s"
+
+
+def test_abstention_freshness_config_validation(tmp_path: Path):
+    # 1. Valid config -> ok
+    (tmp_path / "config.yaml").write_text(
+        "half_life: 45\nprefetch:\n  abstention_enabled: true\n  min_rerank_score: 0.2\n"
+        "  min_rrf_score: 0.01\n  min_vector_cosine: 0.35\n  min_claim_lex_score: 0.05\n"
+        "  topic_v2_mode: true\n",
+        encoding="utf-8",
+    )
+    rep_ok = reg.run_unified_doctor(groups=["runtime"], profile_dir=tmp_path)
+    af_ok = {c["id"]: c for c in rep_ok["checks"]}["abstention_freshness_config"]
+    assert af_ok["status"] == "ok", af_ok
+    assert af_ok["evidence"]["abstention"]["min_rerank_score"] == 0.2
+    assert af_ok["evidence"]["freshness"]["half_life_days"] == 45.0
+
+    # 2. Invalid thresholds & half_life -> fail
+    (tmp_path / "config.yaml").write_text(
+        "half_life: -5\nprefetch:\n  min_rerank_score: 1.5\n  min_vector_cosine: -0.2\n",
+        encoding="utf-8",
+    )
+    rep_bad = reg.run_unified_doctor(groups=["runtime"], profile_dir=tmp_path)
+    af_bad = {c["id"]: c for c in rep_bad["checks"]}["abstention_freshness_config"]
+    assert af_bad["status"] == "fail", af_bad
+    assert len(af_bad["evidence"]["issues"]) == 3
+
+
+def test_schema_write_gate_surfaces_write_blocked_parity(monkeypatch):
+    # 1. Healthy schema -> ok, write_blocked=False
+    fake_ok, _, _ = _make_fake_pg()
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_ok)
+    rep_ok = reg.run_unified_doctor(
+        groups=["schema"],
+        dsn="postgresql://u:p@127.0.0.1:55432/testdb",
+    )
+    wg_ok = {c["id"]: c for c in rep_ok["checks"]}["schema_write_gate"]
+    assert wg_ok["status"] == "ok", wg_ok
+    assert wg_ok["evidence"]["write_blocked"] is False
+    assert wg_ok["evidence"]["ready"] is True
+
+    # 2. Missing write-critical column qa_pairs.merged_event_ids -> fail, write_blocked=True
+    fake_blocked, _, _ = _make_fake_pg(missing_columns={"qa_pairs": {"merged_event_ids"}})
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_blocked)
+    rep_blocked = reg.run_unified_doctor(
+        groups=["schema"],
+        dsn="postgresql://u:p@127.0.0.1:55432/testdb",
+    )
+    wg_blocked = {c["id"]: c for c in rep_blocked["checks"]}["schema_write_gate"]
+    assert wg_blocked["status"] == "fail", wg_blocked
+    assert wg_blocked["evidence"]["write_blocked"] is True
+    assert wg_blocked["evidence"]["blocked_write_columns"] == {"qa_pairs": ["merged_event_ids"]}
+
