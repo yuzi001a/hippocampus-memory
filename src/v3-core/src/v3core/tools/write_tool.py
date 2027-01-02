@@ -275,7 +275,13 @@ def handle_hm_write(args: dict, **kw) -> str:
         return json.dumps(response, ensure_ascii=False)
 
     except Exception as e:
-        logger.exception("handle_hm_write 未捕获异常")
+        from ..reliability.redaction import format_safe_exception, sanitize_traceback
+
+        logger.error(
+            "handle_hm_write 未捕获异常: %s\n%s",
+            format_safe_exception(e),
+            sanitize_traceback(),
+        )
         return json.dumps(
             {
                 "success": False,

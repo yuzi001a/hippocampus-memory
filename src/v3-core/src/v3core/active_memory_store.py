@@ -1315,11 +1315,13 @@ class ActiveMemoryWriter:
         try:
             lease = _acquire_lease(self._pool, self._pg)
         except Exception as exc:
+            from .reliability.redaction import format_safe_exception
+
             return MemoryArchiveResult(
                 memory_id=mid,
                 found=False,
                 table_available=False,
-                error=f"archive lease 失败: {exc!r}",
+                error=f"archive lease 失败: {format_safe_exception(exc)}",
             )
 
         try:
@@ -1333,17 +1335,20 @@ class ActiveMemoryWriter:
             finally:
                 lease.close()
         except Exception as exc:
+            from .reliability.redaction import sanitize_text
+
             msg = str(exc)
             table_missing = (
                 "does not exist" in msg
                 or "UndefinedTable" in msg
                 or "relation" in msg
             )
+            safe_msg = sanitize_text(msg)
             return MemoryArchiveResult(
                 memory_id=mid,
                 found=False,
                 table_available=False,
-                error=msg if table_missing else f"archive SELECT failed: {msg}",
+                error=safe_msg if table_missing else f"archive SELECT failed: {safe_msg}",
             )
 
         if row is None:
@@ -2067,16 +2072,19 @@ class ActiveMemoryWriter:
         try:
             receipt = _di.propagate_correction(pg, correction_id=correction_id)
         except Exception as exc:  # noqa: BLE001 - derived fault, correction stays
+            from .reliability.redaction import format_safe_exception
+
+            safe_exc = format_safe_exception(exc)
             logger.warning(
-                "M03 derived propagation failed for %s (correction stays durable): %r",
-                correction_id, exc,
+                "M03 derived propagation failed for %s (correction stays durable): %s",
+                correction_id, safe_exc,
             )
             return _di.DERIVED_PROPAGATION_PENDING, {
                 "status": _di.PROPAGATION_FAILED,
                 "success": False,
                 "correction_id": correction_id,
                 "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
-                "error": f"derived propagation raised: {exc!r}",
+                "error": f"derived propagation raised: {safe_exc}",
             }
         if not isinstance(receipt, dict):
             return _di.DERIVED_PROPAGATION_PENDING, {

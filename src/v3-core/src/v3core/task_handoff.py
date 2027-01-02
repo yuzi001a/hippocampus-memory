@@ -722,7 +722,9 @@ def _load_scoped_explicit_evidence(
                         )
                     )
     except Exception as exc:
-        logger.debug("load explicit handoff evidence skipped: %s", exc)
+        from .reliability.redaction import format_safe_exception
+
+        logger.debug("load explicit handoff evidence skipped: %s", format_safe_exception(exc))
     return out
 
 

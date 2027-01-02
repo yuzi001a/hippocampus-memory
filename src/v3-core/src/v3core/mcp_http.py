@@ -35,6 +35,10 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from . import _safe_err
+from .reliability.redaction import (
+    install_redacting_log_filter,
+    sanitize_traceback,
+)
 from .bridge_contract import get_bridge_capabilities
 from .mcp_gateway import (
     DEFAULT_PERMISSION_TIER,
@@ -849,6 +853,7 @@ def run_mcp_http(
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s: %(message)s",
     )
+    install_redacting_log_filter(logger)
     logger.info("v3core.mcp_http starting: host=%s port=%d profile=%s", host, port, profile)
 
     try:
@@ -857,12 +862,10 @@ def run_mcp_http(
         core = V3Core(profile=profile)
         core.initialize()
     except Exception as exc:
-        from .reliability.redaction import sanitize_text
-
         logger.error(
             "V3Core initialization failed: %s\n%s",
             _safe_err(exc),
-            sanitize_text(traceback.format_exc(), max_len=2000),
+            sanitize_traceback(max_len=2000),
         )
         sys.exit(1)
 

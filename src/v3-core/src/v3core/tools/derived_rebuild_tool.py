@@ -97,7 +97,13 @@ def handle_v3_rebuild(args: dict, **kw) -> str:
             provider=provider,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.exception("v3_update(rebuild) 未捕获异常")
+        from ..reliability.redaction import format_safe_exception, sanitize_traceback
+
+        logger.error(
+            "v3_update(rebuild) 未捕获异常: %s\n%s",
+            format_safe_exception(exc),
+            sanitize_traceback(),
+        )
         return _fail(
             _dr.REBUILD_FAILED,
             f"derived rebuild raised: {_safe_err(exc)}",

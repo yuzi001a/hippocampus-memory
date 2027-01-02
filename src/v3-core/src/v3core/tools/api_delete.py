@@ -189,7 +189,9 @@ def handle_v3_delete(args: dict, **kw) -> str:
             writer, _reader, _pg_ref = _build_writer_and_pool(kw)
             archive_result = writer.archive(source_id, hard=hard, actor=actor)
         except Exception as exc:
-            logger.warning("v3_delete: explicit_memories probe failed: %s", exc)
+            from ..reliability.redaction import format_safe_exception
+
+            logger.warning("v3_delete: explicit_memories probe failed: %s", format_safe_exception(exc))
             return json.dumps({
                 "success": False,
                 "mode": "explicit_memories_unavailable",

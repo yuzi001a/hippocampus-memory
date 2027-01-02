@@ -261,7 +261,13 @@ def handle_v3_store(args: dict, **kw) -> str:
         return json.dumps(payload, ensure_ascii=False)
     except Exception as e:
         # 异常路径 — 工具层崩了也要诚实返回失败 receipt, 不留 success=True 半成品
-        logger.exception("handle_v3_store 未捕获异常")
+        from ..reliability.redaction import format_safe_exception, sanitize_traceback
+
+        logger.error(
+            "handle_v3_store 未捕获异常: %s\n%s",
+            format_safe_exception(e),
+            sanitize_traceback(),
+        )
         return json.dumps({
             "success": False,
             "durable": False,

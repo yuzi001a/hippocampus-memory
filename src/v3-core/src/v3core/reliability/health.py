@@ -546,7 +546,10 @@ class HealthService:
             evidence={
                 "duplicate_install_count": len(duplicates),
                 "duplicate_approved_count": len(dup_approved),
-                "copy_paths": [c.package_root for c in v3core_copies],
+                "copy_paths": [
+                    path_label(c.package_root, "v3core_install", debug_paths=self.debug_paths)
+                    for c in v3core_copies
+                ],
             },
             duration_ms=0,
         ))
@@ -554,27 +557,37 @@ class HealthService:
         # RT06 — active install identity.
         if active:
             a = active[0]
+            active_label = path_label(
+                a.package_root, "active_install", debug_paths=self.debug_paths
+            )
             rt06_status = STATUS_OK
             rt06_evidence = {
-                "active_install": a.package_root,
+                "active_install": active_label,
                 "install_type": a.install_type,
                 "version": a.version,
                 "fingerprint": a.fingerprint,
                 "fingerprint_scope": a.fingerprint_scope,
             }
+            active_summary_loc = (
+                f" @ {a.package_root}"
+                if self.debug_paths
+                else f" @ {active_label['leaf']} ({active_label['hash12']})"
+            )
         else:
+            active_label = None
             rt06_status = STATUS_OK if v3core_copies else STATUS_WARN
             rt06_evidence = {
                 "active_install": None,
                 "install_type": None,
                 "note": "no live process resolution available",
             }
+            active_summary_loc = ""
         checks.append(CheckResult(
             check_id="RT06_runtime_active_install", section="runtime_integrity",
             status=rt06_status,
             summary=(
                 f"active v3core: {rt06_evidence.get('install_type') or 'unknown'}"
-                + (f" @ {rt06_evidence['active_install']}" if rt06_evidence.get("active_install") else "")
+                + active_summary_loc
             ),
             evidence=rt06_evidence,
             duration_ms=0,
@@ -617,6 +630,12 @@ class HealthService:
         elif editables:
             rt08_status = STATUS_WARN
             rt08_summary = "editable/source-tree copies present on disk (not loaded)"
+        rt08_details = dict(report.details) if isinstance(report.details, dict) else {}
+        if isinstance(rt08_details.get("editable_marker_copies"), list):
+            rt08_details["editable_marker_copies"] = [
+                path_label(p, "editable_install", debug_paths=self.debug_paths)
+                for p in rt08_details["editable_marker_copies"]
+            ]
         checks.append(CheckResult(
             check_id="RT08_runtime_shadow_detected", section="runtime_integrity",
             status=rt08_status,
@@ -624,8 +643,11 @@ class HealthService:
             evidence={
                 "shadow_detected": report.verdict == "SHADOWED_APPROVED_INSTALL",
                 "editable_active": report.verdict == "RUNTIME_EDITABLE_ACTIVE",
-                "editable_copies": [c.package_root for c in editables],
-                "details": report.details,
+                "editable_copies": [
+                    path_label(c.package_root, "editable_install", debug_paths=self.debug_paths)
+                    for c in editables
+                ],
+                "details": rt08_details,
             },
             duration_ms=0,
         ))
@@ -666,7 +688,7 @@ class HealthService:
             "verdict": report.verdict,
             "severity": report.severity,
             "duplicate_install_count": len(duplicates),
-            "active_install": active[0].package_root if active else None,
+            "active_install": active_label,
             "shadow_detected": report.verdict == "SHADOWED_APPROVED_INSTALL",
             "editable_active": report.verdict == "RUNTIME_EDITABLE_ACTIVE",
             "live_processes_checked": len(report.live_processes),

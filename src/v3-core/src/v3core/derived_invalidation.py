@@ -891,10 +891,12 @@ def propagate_correction(
     try:
         edge = _read_correction_edge(pg, cid)
     except Exception as exc:
+        from .reliability.redaction import format_safe_exception
+
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-            error=f"读取 {_RELATION_TABLE} 失败: {exc!r}",
+            error=f"读取 {_RELATION_TABLE} 失败: {format_safe_exception(exc)}",
         )
     if edge is None:
         return _receipt(
@@ -911,11 +913,13 @@ def propagate_correction(
         reader = _canonical.ActiveMemoryReader(*_canonical._lease_slots(pg))
         record = reader.get_by_memory_id(source_memory_id)
     except Exception as exc:
+        from .reliability.redaction import format_safe_exception
+
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             relation_id=relation_id, source_memory_id=source_memory_id,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-            error=f"读取 {source_memory_id} 的 provenance 失败: {exc!r}",
+            error=f"读取 {source_memory_id} 的 provenance 失败: {format_safe_exception(exc)}",
         )
     if record is None:
         return _receipt(
@@ -931,12 +935,14 @@ def propagate_correction(
     try:
         qa_ids, resolution = resolve_source_qa_ids(pg, provenance)
     except Exception as exc:
+        from .reliability.redaction import format_safe_exception
+
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             relation_id=relation_id, source_memory_id=source_memory_id,
             input_source_kind=input_kind, input_source_id=input_id,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-            error=f"解析 source reference 失败: {exc!r}",
+            error=f"解析 source reference 失败: {format_safe_exception(exc)}",
         )
 
     if resolution not in (RESOLVE_OK, NO_SOURCE):
@@ -957,6 +963,8 @@ def propagate_correction(
             pg, qa_ids, cid, source_memory_id=source_memory_id,
         )
     except Exception as exc:
+        from .reliability.redaction import format_safe_exception
+
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             relation_id=relation_id, source_memory_id=source_memory_id,
@@ -964,7 +972,7 @@ def propagate_correction(
             input_source_kind=input_kind, input_source_id=input_id,
             resolution_status=resolution,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-            error=f"发现受影响派生失败: {exc!r}",
+            error=f"发现受影响派生失败: {format_safe_exception(exc)}",
         )
 
     if resolution == NO_SOURCE and not any(affected.values()):
@@ -982,6 +990,8 @@ def propagate_correction(
     try:
         version = reader.read_version(source_memory_id, mode="current")
     except Exception as exc:
+        from .reliability.redaction import format_safe_exception
+
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             relation_id=relation_id, source_memory_id=source_memory_id,
@@ -989,7 +999,7 @@ def propagate_correction(
             input_source_kind=input_kind, input_source_id=input_id,
             resolution_status=resolution,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-            error=f"读取 {source_memory_id} 的当前版本失败: {exc!r}",
+            error=f"读取 {source_memory_id} 的当前版本失败: {format_safe_exception(exc)}",
         )
     if not version.get("success"):
         return _receipt(
@@ -1044,6 +1054,8 @@ def propagate_correction(
                 pg, [r["invalidation_id"] for r in rows]
             )
         except Exception as exc:
+            from .reliability.redaction import format_safe_exception
+
             return _receipt(
                 status=_classify_db_error(exc), success=False, correction_id=cid,
                 relation_id=relation_id, source_memory_id=source_memory_id,
@@ -1052,7 +1064,7 @@ def propagate_correction(
                 input_source_kind=input_kind, input_source_id=input_id,
                 resolution_status=resolution,
                 derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=True,
-                error=f"dry-run 读取侧车失败: {exc!r}",
+                error=f"dry-run 读取侧车失败: {format_safe_exception(exc)}",
             )
         would = len(rows) - len(existing)
         counts = {
@@ -1075,6 +1087,8 @@ def propagate_correction(
     try:
         inserted, pending_written = _write_invalidations(pg, rows)
     except Exception as exc:
+        from .reliability.redaction import format_safe_exception
+
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             relation_id=relation_id, source_memory_id=source_memory_id,
@@ -1083,7 +1097,7 @@ def propagate_correction(
             input_source_kind=input_kind, input_source_id=input_id,
             resolution_status=resolution,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=False,
-            error=f"写入 {_INVALIDATION_TABLE} 失败: {exc!r}",
+            error=f"写入 {_INVALIDATION_TABLE} 失败: {format_safe_exception(exc)}",
         )
 
     counts = {
@@ -1313,11 +1327,13 @@ def propagate_archive(
             reader = _canonical.ActiveMemoryReader(*_canonical._lease_slots(pg))
             record = reader.get_by_memory_id(mid)
         except Exception as exc:
+            from .reliability.redaction import format_safe_exception
+
             return _receipt(
                 status=_classify_db_error(exc), success=False, correction_id=cid,
                 source_memory_id=mid,
                 derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-                error=f"读取 {mid} 的 provenance 失败: {exc!r}",
+                error=f"读取 {mid} 的 provenance 失败: {format_safe_exception(exc)}",
             )
         if record is None:
             return _receipt(
@@ -1335,12 +1351,14 @@ def propagate_archive(
     try:
         qa_ids, resolution = resolve_source_qa_ids(pg, prov)
     except Exception as exc:
+        from .reliability.redaction import format_safe_exception
+
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             source_memory_id=mid,
             input_source_kind=input_kind, input_source_id=input_id,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-            error=f"解析 source reference 失败: {exc!r}",
+            error=f"解析 source reference 失败: {format_safe_exception(exc)}",
         )
 
     if resolution not in (RESOLVE_OK, NO_SOURCE):
@@ -1360,6 +1378,8 @@ def propagate_archive(
             pg, qa_ids, cid, source_memory_id=mid,
         )
     except Exception as exc:
+        from .reliability.redaction import format_safe_exception
+
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             source_memory_id=mid,
@@ -1367,7 +1387,7 @@ def propagate_archive(
             input_source_kind=input_kind, input_source_id=input_id,
             resolution_status=resolution,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=dry_run,
-            error=f"发现受影响派生失败: {exc!r}",
+            error=f"发现受影响派生失败: {format_safe_exception(exc)}",
         )
 
     rows = _build_invalidation_rows(
@@ -1403,6 +1423,8 @@ def propagate_archive(
                 pg, [r["invalidation_id"] for r in rows]
             )
         except Exception as exc:
+            from .reliability.redaction import format_safe_exception
+
             return _receipt(
                 status=_classify_db_error(exc), success=False, correction_id=cid,
                 source_memory_id=mid, replacement_memory_id=None,
@@ -1410,7 +1432,7 @@ def propagate_archive(
                 input_source_kind=input_kind, input_source_id=input_id,
                 resolution_status=resolution,
                 derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=True,
-                error=f"dry-run 读取侧车失败: {exc!r}",
+                error=f"dry-run 读取侧车失败: {format_safe_exception(exc)}",
             )
         would = len(rows) - len(existing)
         counts = {
@@ -1431,6 +1453,8 @@ def propagate_archive(
     try:
         inserted, pending_written = _write_invalidations(pg, rows)
     except Exception as exc:
+        from .reliability.redaction import format_safe_exception
+
         return _receipt(
             status=_classify_db_error(exc), success=False, correction_id=cid,
             source_memory_id=mid, replacement_memory_id=None,
@@ -1438,7 +1462,7 @@ def propagate_archive(
             input_source_kind=input_kind, input_source_id=input_id,
             resolution_status=resolution,
             derived_propagation=DERIVED_PROPAGATION_PENDING, dry_run=False,
-            error=f"写入 {_INVALIDATION_TABLE} 失败: {exc!r}",
+            error=f"写入 {_INVALIDATION_TABLE} 失败: {format_safe_exception(exc)}",
         )
 
     counts = {

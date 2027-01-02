@@ -28,6 +28,10 @@ import traceback
 from typing import Any
 
 from . import _safe_err
+from .reliability.redaction import (
+    install_redacting_log_filter,
+    sanitize_traceback,
+)
 
 logger = logging.getLogger("v3core.mcp_server")
 
@@ -195,6 +199,7 @@ def run_mcp(
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s: %(message)s",
     )
+    install_redacting_log_filter(logger)
     logger.info("v3core.mcp_server 启动: profile=%s", profile)
 
     # 1. 初始化 V3Core (与 serve.serve() 同款)
@@ -203,7 +208,7 @@ def run_mcp(
         core = V3Core(profile=profile)
         core.initialize()
     except Exception as e:
-        logger.error("V3Core 初始化失败: %s\n%s", _safe_err(e), traceback.format_exc())
+        logger.error("V3Core 初始化失败: %s\n%s", _safe_err(e), sanitize_traceback())
         sys.exit(1)
 
     # 2. 解析并锁定服务端身份与权限等级 (fail-closed)
@@ -240,7 +245,7 @@ def run_mcp(
             pass
         sys.exit(2)
     except Exception as e:
-        logger.error("构建 MCP server 失败: %s\n%s", _safe_err(e), traceback.format_exc())
+        logger.error("构建 MCP server 失败: %s\n%s", _safe_err(e), sanitize_traceback())
         try:
             core.shutdown()
         except Exception:
@@ -290,7 +295,7 @@ def run_mcp(
     except KeyboardInterrupt:
         logger.info("收到 KeyboardInterrupt, 准备关闭…")
     except Exception as e:
-        logger.error("MCP server 运行异常: %s\n%s", _safe_err(e), traceback.format_exc())
+        logger.error("MCP server 运行异常: %s\n%s", _safe_err(e), sanitize_traceback())
     finally:
         try:
             core.shutdown()
