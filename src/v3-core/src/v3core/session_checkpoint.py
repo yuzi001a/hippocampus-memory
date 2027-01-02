@@ -513,6 +513,48 @@ def save_checkpoint(
     }
 
 
+def _pg_scope_predicates(
+    project_id: str,
+    agent_id: str,
+    *,
+    unrestricted: bool = False,
+) -> tuple[list[str], list[Any]]:
+    """Build SQL WHERE predicates for checkpoint scope isolation."""
+    where: list[str] = []
+    params: list[Any] = []
+    if project_id:
+        where.append("project_id = %s")
+        params.append(project_id)
+    if agent_id:
+        where.append("agent_id = %s")
+        params.append(agent_id)
+    if not unrestricted and not project_id and not agent_id:
+        where.append("COALESCE(project_id, '') = ''")
+        where.append("COALESCE(agent_id, '') = ''")
+    return where, params
+
+
+def _matches_local_scope(
+    item: dict[str, Any],
+    project_id: str,
+    agent_id: str,
+    *,
+    unrestricted: bool = False,
+) -> bool:
+    """Return True if a local JSON checkpoint record matches the caller scope."""
+    item_proj = str(item.get("project_id") or "").strip()
+    item_ag = str(item.get("agent_id") or "").strip()
+    if project_id or agent_id:
+        if project_id and item_proj != project_id:
+            return False
+        if agent_id and item_ag != agent_id:
+            return False
+        return True
+    if unrestricted:
+        return True
+    return not item_proj and not item_ag
+
+
 def load_latest_checkpoint(
     session_id: str,
     *,
@@ -522,6 +564,7 @@ def load_latest_checkpoint(
     include_parent: bool = True,
     project_id: str = "",
     agent_id: str = "",
+    unrestricted: bool = False,
 ) -> SessionCheckpoint | None:
     """Load latest checkpoint for ``session_id`` (or ``parent_session_id`` / project scope)."""
     candidates = [str(session_id or "").strip()]
@@ -554,12 +597,11 @@ def load_latest_checkpoint(
                                     where = ["session_id = %s"]
                                     params: list[Any] = [sid]
                                     if has_scope:
-                                        if proj:
-                                            where.append("project_id = %s")
-                                            params.append(proj)
-                                        if ag:
-                                            where.append("agent_id = %s")
-                                            params.append(ag)
+                                        scope_where, scope_params = _pg_scope_predicates(
+                                            proj, ag, unrestricted=unrestricted
+                                        )
+                                        where.extend(scope_where)
+                                        params.extend(scope_params)
                                     cur.execute(
                                         f"SELECT {cols} FROM public.session_checkpoints "
                                         f"WHERE {' AND '.join(where)} ORDER BY created_at DESC LIMIT 1",
@@ -586,13 +628,11 @@ def load_latest_checkpoint(
             for sid in candidates:
                 if not sid:
                     continue
-                items = _read_local_list(_local_path_for(state_dir, sid))
-                if proj or ag:
-                    items = [
-                        item for item in items
-                        if (not proj or str(item.get("project_id") or "") == proj)
-                        and (not ag or str(item.get("agent_id") or "") == ag)
-                    ]
+                items = [
+                    item
+                    for item in _read_local_list(_local_path_for(state_dir, sid))
+                    if _matches_local_scope(item, proj, ag, unrestricted=unrestricted)
+                ]
                 if items:
                     return SessionCheckpoint.from_dict(items[-1])
             if proj:
@@ -633,6 +673,7 @@ def list_checkpoints(
     project_id: str = "",
     agent_id: str = "",
     scope: str = "",
+    unrestricted: bool = False,
 ) -> list[SessionCheckpoint]:
     """List recent checkpoints newest-first (supports ``session_id=''``/``'*'`` for all sessions)."""
     lim = max(1, min(200, int(limit or 5)))
@@ -649,38 +690,41 @@ def list_checkpoints(
                     with conn.cursor() as cur:
                         if _has_pg_checkpoint_table(cur):
                             has_scope = _has_pg_checkpoint_scope_cols(cur)
-                            cols = (
-                                "checkpoint_id, session_id, parent_session_id, host, trigger, "
-                                "goal, summary, decisions, completed_steps, open_questions, "
-                                "next_steps, active_entities, evidence_refs, "
-                                "turn_count, message_count, created_at"
-                                + (", agent_id, project_id, scope" if has_scope else "")
-                            )
-                            where: list[str] = []
-                            params: list[Any] = []
-                            if not all_sessions:
-                                where.append("session_id = %s")
-                                params.append(sid)
-                            if has_scope:
-                                if proj:
-                                    where.append("project_id = %s")
-                                    params.append(proj)
-                                if ag:
-                                    where.append("agent_id = %s")
-                                    params.append(ag)
-                                if scp:
-                                    where.append("scope = %s")
-                                    params.append(scp)
-                            where_sql = f"WHERE {' AND '.join(where)} " if where else ""
-                            params.append(lim)
-                            cur.execute(
-                                f"SELECT {cols} FROM public.session_checkpoints "
-                                f"{where_sql}ORDER BY created_at DESC LIMIT %s",
-                                tuple(params),
-                            )
-                            rows = cur.fetchall()
-                            if rows:
-                                return [_row_to_checkpoint(r) for r in rows]
+                            if not has_scope and (proj or ag):
+                                # Fail closed: legacy table without scope columns cannot satisfy scoped listing.
+                                pass
+                            else:
+                                cols = (
+                                    "checkpoint_id, session_id, parent_session_id, host, trigger, "
+                                    "goal, summary, decisions, completed_steps, open_questions, "
+                                    "next_steps, active_entities, evidence_refs, "
+                                    "turn_count, message_count, created_at"
+                                    + (", agent_id, project_id, scope" if has_scope else "")
+                                )
+                                where: list[str] = []
+                                params: list[Any] = []
+                                if not all_sessions:
+                                    where.append("session_id = %s")
+                                    params.append(sid)
+                                if has_scope:
+                                    scope_where, scope_params = _pg_scope_predicates(
+                                        proj, ag, unrestricted=unrestricted
+                                    )
+                                    where.extend(scope_where)
+                                    params.extend(scope_params)
+                                    if scp:
+                                        where.append("scope = %s")
+                                        params.append(scp)
+                                where_sql = f"WHERE {' AND '.join(where)} " if where else ""
+                                params.append(lim)
+                                cur.execute(
+                                    f"SELECT {cols} FROM public.session_checkpoints "
+                                    f"{where_sql}ORDER BY created_at DESC LIMIT %s",
+                                    tuple(params),
+                                )
+                                rows = cur.fetchall()
+                                if rows:
+                                    return [_row_to_checkpoint(r) for r in rows]
         except Exception as exc:
             logger.warning("session_checkpoint PG list fallback to local: %s", exc)
 
@@ -703,9 +747,7 @@ def list_checkpoints(
                 if not isinstance(item, dict):
                     logger.warning("session_checkpoint skipping malformed local record: non-dict entry")
                     continue
-                if proj and str(item.get("project_id") or "") != proj:
-                    continue
-                if ag and str(item.get("agent_id") or "") != ag:
+                if not _matches_local_scope(item, proj, ag, unrestricted=unrestricted):
                     continue
                 if scp and str(item.get("scope") or "").lower() != scp:
                     continue
@@ -737,10 +779,15 @@ def delete_checkpoint(
     session_id: str = "",
     pg: Any = None,
     state_dir: str | Path | None = None,
+    project_id: str = "",
+    agent_id: str = "",
+    unrestricted: bool = False,
 ) -> dict[str, Any]:
     """Delete a single checkpoint by ``checkpoint_id`` from PG and local JSON."""
     cid = str(checkpoint_id or "").strip()
     sid = str(session_id or "").strip()
+    proj = str(project_id or "").strip()
+    ag = str(agent_id or "").strip()
     if not cid:
         return {
             "success": False,
@@ -757,20 +804,29 @@ def delete_checkpoint(
                 if conn is not None:
                     with conn.cursor() as cur:
                         if _has_pg_checkpoint_table(cur):
-                            if sid and sid != "*":
-                                cur.execute(
-                                    "DELETE FROM public.session_checkpoints "
-                                    "WHERE checkpoint_id = %s AND session_id = %s",
-                                    (cid, sid),
-                                )
+                            has_scope = _has_pg_checkpoint_scope_cols(cur)
+                            if not has_scope and (proj or ag):
+                                # Fail closed: legacy table without scope columns cannot satisfy scoped delete.
+                                pass
                             else:
+                                where = ["checkpoint_id = %s"]
+                                params: list[Any] = [cid]
+                                if sid and sid != "*":
+                                    where.append("session_id = %s")
+                                    params.append(sid)
+                                if has_scope:
+                                    scope_where, scope_params = _pg_scope_predicates(
+                                        proj, ag, unrestricted=unrestricted
+                                    )
+                                    where.extend(scope_where)
+                                    params.extend(scope_params)
                                 cur.execute(
-                                    "DELETE FROM public.session_checkpoints WHERE checkpoint_id = %s",
-                                    (cid,),
+                                    f"DELETE FROM public.session_checkpoints WHERE {' AND '.join(where)}",
+                                    tuple(params),
                                 )
-                            pg_deleted = int(getattr(cur, "rowcount", 0) or 0)
-                            if not getattr(conn, "autocommit", False):
-                                conn.commit()
+                                pg_deleted = int(getattr(cur, "rowcount", 0) or 0)
+                                if not getattr(conn, "autocommit", False):
+                                    conn.commit()
         except Exception as exc:
             logger.warning("session_checkpoint PG delete failed: %s", exc)
 
@@ -786,7 +842,14 @@ def delete_checkpoint(
                 if not fp.is_file():
                     continue
                 items = _read_local_list(fp)
-                kept = [d for d in items if str(d.get("checkpoint_id") or "") != cid]
+                kept = [
+                    d
+                    for d in items
+                    if not (
+                        str(d.get("checkpoint_id") or "") == cid
+                        and _matches_local_scope(d, proj, ag, unrestricted=unrestricted)
+                    )
+                ]
                 removed = len(items) - len(kept)
                 if removed > 0:
                     local_deleted += removed
@@ -817,10 +880,15 @@ def prune_checkpoints(
     pg: Any = None,
     state_dir: str | Path | None = None,
     now: datetime | None = None,
+    project_id: str = "",
+    agent_id: str = "",
+    unrestricted: bool = False,
 ) -> dict[str, Any]:
     """Prune old checkpoints per session by ``keep_last_n`` and/or ``max_age_days``."""
     sid = str(session_id or "").strip()
     all_sessions = sid in ("", "*")
+    proj = str(project_id or "").strip()
+    ag = str(agent_id or "").strip()
     keep_n = None if keep_last_n is None else max(0, int(keep_last_n))
     age_days = None if max_age_days is None else max(0, int(max_age_days))
     ref_now = now if now is not None else datetime.now(timezone.utc)
@@ -835,23 +903,34 @@ def prune_checkpoints(
                 if conn is not None:
                     with conn.cursor() as cur:
                         if _has_pg_checkpoint_table(cur):
-                            if all_sessions:
-                                cur.execute(
-                                    "SELECT checkpoint_id, session_id, created_at "
-                                    "FROM public.session_checkpoints"
-                                )
+                            has_scope = _has_pg_checkpoint_scope_cols(cur)
+                            if not has_scope and (proj or ag):
+                                # Fail closed: legacy table without scope columns cannot satisfy scoped prune.
+                                pass
                             else:
+                                where: list[str] = []
+                                params: list[Any] = []
+                                if not all_sessions:
+                                    where.append("session_id = %s")
+                                    params.append(sid)
+                                if has_scope:
+                                    scope_where, scope_params = _pg_scope_predicates(
+                                        proj, ag, unrestricted=unrestricted
+                                    )
+                                    where.extend(scope_where)
+                                    params.extend(scope_params)
+                                where_sql = f" WHERE {' AND '.join(where)}" if where else ""
                                 cur.execute(
-                                    "SELECT checkpoint_id, session_id, created_at "
-                                    "FROM public.session_checkpoints WHERE session_id = %s",
-                                    (sid,),
+                                    f"SELECT checkpoint_id, session_id, created_at "
+                                    f"FROM public.session_checkpoints{where_sql}",
+                                    tuple(params),
                                 )
-                            for r_cid, r_sid, r_cat in (cur.fetchall() or []):
-                                cid_s = str(r_cid or "").strip()
-                                if not cid_s:
-                                    continue
-                                cat_s = r_cat.isoformat() if hasattr(r_cat, "isoformat") else str(r_cat or "")
-                                records_by_cid[cid_s] = (cid_s, str(r_sid or ""), cat_s)
+                                for r_cid, r_sid, r_cat in (cur.fetchall() or []):
+                                    cid_s = str(r_cid or "").strip()
+                                    if not cid_s:
+                                        continue
+                                    cat_s = r_cat.isoformat() if hasattr(r_cat, "isoformat") else str(r_cat or "")
+                                    records_by_cid[cid_s] = (cid_s, str(r_sid or ""), cat_s)
         except Exception as exc:
             logger.warning("session_checkpoint PG prune scan failed: %s", exc)
 
@@ -866,6 +945,8 @@ def prune_checkpoints(
                 if not fp.is_file():
                     continue
                 for item in _read_local_list(fp):
+                    if not _matches_local_scope(item, proj, ag, unrestricted=unrestricted):
+                        continue
                     cid_s = str(item.get("checkpoint_id") or "").strip()
                     if cid_s and cid_s not in records_by_cid:
                         records_by_cid[cid_s] = (
@@ -898,13 +979,28 @@ def prune_checkpoints(
                     if conn is not None:
                         with conn.cursor() as cur:
                             if _has_pg_checkpoint_table(cur):
-                                cur.execute(
-                                    "DELETE FROM public.session_checkpoints WHERE checkpoint_id = ANY(%s)",
-                                    (to_prune_ids,),
-                                )
-                                pg_deleted = int(getattr(cur, "rowcount", 0) or 0)
-                                if not getattr(conn, "autocommit", False):
-                                    conn.commit()
+                                has_scope = _has_pg_checkpoint_scope_cols(cur)
+                                if not has_scope and (proj or ag):
+                                    pass
+                                else:
+                                    where = ["checkpoint_id = ANY(%s)"]
+                                    params = [to_prune_ids]
+                                    if not all_sessions:
+                                        where.append("session_id = %s")
+                                        params.append(sid)
+                                    if has_scope:
+                                        scope_where, scope_params = _pg_scope_predicates(
+                                            proj, ag, unrestricted=unrestricted
+                                        )
+                                        where.extend(scope_where)
+                                        params.extend(scope_params)
+                                    cur.execute(
+                                        f"DELETE FROM public.session_checkpoints WHERE {' AND '.join(where)}",
+                                        tuple(params),
+                                    )
+                                    pg_deleted = int(getattr(cur, "rowcount", 0) or 0)
+                                    if not getattr(conn, "autocommit", False):
+                                        conn.commit()
             except Exception as exc:
                 logger.warning("session_checkpoint PG prune delete failed: %s", exc)
 
@@ -919,7 +1015,14 @@ def prune_checkpoints(
                     if not fp.is_file():
                         continue
                     items = _read_local_list(fp)
-                    kept = [d for d in items if str(d.get("checkpoint_id") or "") not in prune_set]
+                    kept = [
+                        d
+                        for d in items
+                        if not (
+                            str(d.get("checkpoint_id") or "") in prune_set
+                            and _matches_local_scope(d, proj, ag, unrestricted=unrestricted)
+                        )
+                    ]
                     removed = len(items) - len(kept)
                     if removed > 0:
                         local_deleted += removed
@@ -976,7 +1079,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.delete:
         payload: Any = delete_checkpoint(
-            args.delete, session_id=args.session, pg=pg, state_dir=state_dir
+            args.delete, session_id=args.session, pg=pg, state_dir=state_dir, unrestricted=True
         )
     elif args.prune:
         payload = prune_checkpoints(
@@ -986,9 +1089,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=not bool(args.apply),
             pg=pg,
             state_dir=state_dir,
+            unrestricted=True,
         )
     elif args.list:
-        cps = list_checkpoints(args.session or "*", pg=pg, state_dir=state_dir, limit=args.limit)
+        cps = list_checkpoints(
+            args.session or "*", pg=pg, state_dir=state_dir, limit=args.limit, unrestricted=True
+        )
         payload = [c.to_dict() for c in cps]
     else:
         if not str(args.session or "").strip():
@@ -999,6 +1105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             pg=pg,
             state_dir=state_dir,
             parent_session_id=args.parent_session,
+            unrestricted=True,
         )
         payload = cp.to_dict() if cp is not None else None
 

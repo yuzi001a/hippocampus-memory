@@ -1030,6 +1030,494 @@ def test_direct_read_tools_reject_spoofed_session_id_against_active_session(monk
         server.server_close()
 
 
+# ── Shared Checkpoint Scope Guards (v3_manage, V3Core, PG, Local JSON, CLI) ─
+
+
+def test_v3_manage_registered_in_scoped_tool_names_and_rejects_conflicts():
+    from v3core.memory_scope import (
+        SCOPED_TOOL_NAMES,
+        ScopeEnforcementError,
+        enforce_tool_scope,
+    )
+
+    assert "v3_manage" in SCOPED_TOOL_NAMES
+
+    cfg = {"body": {"project_id": "proj-alpha", "agent_id": "ag-1"}}
+
+    # Conflicting project_id fails closed with SCOPE_OWNERSHIP_CONFLICT
+    with pytest.raises(ScopeEnforcementError) as exc_p:
+        enforce_tool_scope(
+            cfg,
+            "v3_manage",
+            {"action": "checkpoint_delete", "checkpoint_id": "cp_1", "project_id": "proj-beta"},
+        )
+    assert exc_p.value.error_code == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    # Conflicting agent_id fails closed with SCOPE_OWNERSHIP_CONFLICT
+    with pytest.raises(ScopeEnforcementError) as exc_a:
+        enforce_tool_scope(
+            cfg,
+            "v3_manage",
+            {"action": "checkpoint_prune", "agent_id": "ag-2", "dry_run": False},
+        )
+    assert exc_a.value.error_code == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    # Omitted boundaries are stamped from the trusted profile without mutating caller args
+    raw_args = {"action": "checkpoint_delete", "checkpoint_id": "cp_1"}
+    patched = enforce_tool_scope(cfg, "v3_manage", raw_args)
+    assert patched["project_id"] == "proj-alpha"
+    assert patched["agent_id"] == "ag-1"
+    assert "project_id" not in raw_args
+
+
+def test_handle_v3_manage_checkpoint_save_preserves_scope_on_core_and_fallback_and_rejects_global(
+    tmp_path: Path,
+):
+    from v3core import V3Core
+    from v3core.config_model import from_legacy_dict
+    from v3core.session_checkpoint import list_checkpoints
+    from v3core.tools.api_manage import handle_v3_manage
+
+    scoped_cfg = from_legacy_dict({
+        "mode": "local",
+        "basePath": str(tmp_path),
+        "storage": {"pg": None},
+        "body": {"project_id": "proj-alpha", "agent_id": "ag-1"},
+    })
+    core = V3Core(effective_config=scoped_cfg)
+
+    # 1. Core path stamps profile scope and preserves explicit non-global scope
+    res_core = json.loads(
+        handle_v3_manage(
+            {
+                "action": "checkpoint",
+                "session_id": "sess-core",
+                "goal": "Core scoped save",
+                "scope": "project",
+            },
+            core=core,
+        )
+    )
+    assert res_core["success"] is True
+    assert res_core["checkpoint"]["project_id"] == "proj-alpha"
+    assert res_core["checkpoint"]["agent_id"] == "ag-1"
+    assert res_core["checkpoint"]["scope"] == "project"
+
+    # 2. Core path rejects scope="global" for scoped profile
+    res_core_global = json.loads(
+        handle_v3_manage(
+            {
+                "action": "checkpoint",
+                "session_id": "sess-core",
+                "goal": "Should fail",
+                "scope": "global",
+            },
+            core=core,
+        )
+    )
+    assert res_core_global["success"] is False
+    assert res_core_global["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    # 3. Fallback path (no core) preserves project_id, agent_id, and scope
+    res_fb = json.loads(
+        handle_v3_manage(
+            {
+                "action": "checkpoint",
+                "session_id": "sess-fb",
+                "goal": "Fallback scoped save",
+                "scope": "agent",
+            },
+            effective_config=scoped_cfg,
+            pool=object(),
+        )
+    )
+    assert res_fb["success"] is True
+    assert res_fb["checkpoint"]["project_id"] == "proj-alpha"
+    assert res_fb["checkpoint"]["agent_id"] == "ag-1"
+    assert res_fb["checkpoint"]["scope"] == "agent"
+
+    # 4. Fallback path rejects scope="global" and conflicting project_id
+    res_fb_global = json.loads(
+        handle_v3_manage(
+            {
+                "action": "checkpoint",
+                "session_id": "sess-fb",
+                "goal": "Should fail",
+                "scope": "global",
+            },
+            effective_config=scoped_cfg,
+            pool=object(),
+        )
+    )
+    assert res_fb_global["success"] is False
+    assert res_fb_global["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    res_fb_conflict = json.loads(
+        handle_v3_manage(
+            {
+                "action": "checkpoint",
+                "session_id": "sess-fb",
+                "goal": "Should fail",
+                "project_id": "proj-beta",
+            },
+            effective_config=scoped_cfg,
+            pool=object(),
+        )
+    )
+    assert res_fb_conflict["success"] is False
+    assert res_fb_conflict["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    # Verify persisted fallback checkpoint is scoped and hidden from unscoped readers
+    assert list_checkpoints("sess-fb", state_dir=tmp_path, limit=10) == []
+    scoped_list = list_checkpoints(
+        "sess-fb", state_dir=tmp_path, limit=10, project_id="proj-alpha", agent_id="ag-1"
+    )
+    assert [c.goal for c in scoped_list] == ["Fallback scoped save"]
+
+
+def test_checkpoint_delete_and_prune_isolate_scopes_in_local_json_v3core_and_v3_manage(
+    tmp_path: Path,
+):
+    from datetime import datetime, timedelta, timezone
+
+    from v3core import V3Core
+    from v3core.config_model import from_legacy_dict
+    from v3core.memory_scope import ScopeEnforcementError
+    from v3core.session_checkpoint import (
+        delete_checkpoint,
+        list_checkpoints,
+        prune_checkpoints,
+    )
+    from v3core.tools.api_manage import handle_v3_manage
+
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    # Seed checkpoints sharing the SAME session_id across proj-a, proj-b, and unscoped
+    for idx in range(3):
+        save_checkpoint(
+            SessionCheckpoint(
+                checkpoint_id=f"cp_a_{idx}",
+                session_id="shared-sess",
+                goal=f"A-{idx}",
+                project_id="proj-a",
+                agent_id="ag-a",
+                scope="session",
+                created_at=(now - timedelta(hours=10 - idx)).isoformat(),
+            ),
+            state_dir=tmp_path,
+        )
+    for idx in range(2):
+        save_checkpoint(
+            SessionCheckpoint(
+                checkpoint_id=f"cp_b_{idx}",
+                session_id="shared-sess",
+                goal=f"B-{idx}",
+                project_id="proj-b",
+                agent_id="ag-b",
+                scope="session",
+                created_at=(now - timedelta(hours=20 - idx)).isoformat(),
+            ),
+            state_dir=tmp_path,
+        )
+    save_checkpoint(
+        SessionCheckpoint(
+            checkpoint_id="cp_default_0",
+            session_id="shared-sess",
+            goal="Default-0",
+            project_id="",
+            agent_id="",
+            scope="session",
+            created_at=(now - timedelta(hours=30)).isoformat(),
+        ),
+        state_dir=tmp_path,
+    )
+
+    cfg_a = from_legacy_dict({
+        "mode": "local",
+        "basePath": str(tmp_path),
+        "storage": {"pg": None},
+        "body": {"project_id": "proj-a", "agent_id": "ag-a"},
+    })
+    core_a = V3Core(effective_config=cfg_a)
+
+    # 1. Scoped V3Core.delete_session_checkpoint cannot delete foreign or unscoped checkpoint
+    res_foreign = core_a.delete_session_checkpoint("cp_b_0", session_id="shared-sess")
+    assert res_foreign["deleted"] is False
+    assert res_foreign["local_deleted"] == 0
+
+    res_default = core_a.delete_session_checkpoint("cp_default_0", session_id="shared-sess")
+    assert res_default["deleted"] is False
+
+    # Conflicting scope raises ScopeEnforcementError on V3Core and returns SCOPE_OWNERSHIP_CONFLICT via v3_manage
+    with pytest.raises(ScopeEnforcementError):
+        core_a.delete_session_checkpoint("cp_b_0", project_id="proj-b")
+    with pytest.raises(ScopeEnforcementError):
+        core_a.prune_session_checkpoints(project_id="proj-b", keep_last_n=0, dry_run=False)
+
+    err_manage_del = json.loads(
+        handle_v3_manage(
+            {"action": "checkpoint_delete", "checkpoint_id": "cp_b_0", "project_id": "proj-b"},
+            core=core_a,
+        )
+    )
+    assert err_manage_del["success"] is False
+    assert err_manage_del["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    # 2. Scoped prune computes keep_last_n ONLY within proj-a/ag-a, leaving proj-b and default untouched
+    pruned_a = json.loads(
+        handle_v3_manage(
+            {
+                "action": "checkpoint_prune",
+                "session_id": "*",
+                "keep_last_n": 1,
+                "dry_run": False,
+            },
+            core=core_a,
+        )
+    )
+    assert pruned_a["success"] is True
+    assert pruned_a["local_deleted"] == 2
+    assert set(pruned_a["pruned_checkpoint_ids"]) == {"cp_a_0", "cp_a_1"}
+
+    # proj-a has only cp_a_2 left; proj-b still has BOTH cp_b_0 and cp_b_1; default still has cp_default_0
+    assert [
+        c.checkpoint_id
+        for c in list_checkpoints("shared-sess", state_dir=tmp_path, limit=10, project_id="proj-a", agent_id="ag-a")
+    ] == ["cp_a_2"]
+    assert [
+        c.checkpoint_id
+        for c in list_checkpoints("shared-sess", state_dir=tmp_path, limit=10, project_id="proj-b", agent_id="ag-b")
+    ] == ["cp_b_1", "cp_b_0"]
+    assert [
+        c.checkpoint_id
+        for c in list_checkpoints("shared-sess", state_dir=tmp_path, limit=10)
+    ] == ["cp_default_0"]
+
+    # 3. Unscoped default prune with keep_last_n=0 deletes ONLY cp_default_0, never proj-a or proj-b
+    pruned_default = prune_checkpoints(
+        session_id="*",
+        keep_last_n=0,
+        dry_run=False,
+        state_dir=tmp_path,
+        now=now,
+    )
+    assert pruned_default["local_deleted"] == 1
+    assert pruned_default["pruned_checkpoint_ids"] == ["cp_default_0"]
+    assert list_checkpoints("shared-sess", state_dir=tmp_path, limit=10) == []
+    assert len(
+        list_checkpoints("shared-sess", state_dir=tmp_path, limit=10, project_id="proj-b", agent_id="ag-b")
+    ) == 2
+
+    # 4. Fallback v3_manage(checkpoint_delete) without core respects scoped effective_config
+    fb_del_foreign = json.loads(
+        handle_v3_manage(
+            {"action": "checkpoint_delete", "checkpoint_id": "cp_b_0"},
+            effective_config=cfg_a,
+            pool=object(),
+        )
+    )
+    assert fb_del_foreign["deleted"] is False
+    fb_del_own = json.loads(
+        handle_v3_manage(
+            {"action": "checkpoint_delete", "checkpoint_id": "cp_a_2"},
+            effective_config=cfg_a,
+            pool=object(),
+        )
+    )
+    assert fb_del_own["deleted"] is True
+    assert list_checkpoints("shared-sess", state_dir=tmp_path, limit=10, project_id="proj-a", agent_id="ag-a") == []
+    # proj-b still intact
+    assert [
+        c.checkpoint_id
+        for c in list_checkpoints("shared-sess", state_dir=tmp_path, limit=10, project_id="proj-b", agent_id="ag-b")
+    ] == ["cp_b_1", "cp_b_0"]
+
+    # 5. Unrestricted opt-in (used by CLI maintenance) can delete scoped records
+    unrestricted_del = delete_checkpoint("cp_b_0", state_dir=tmp_path, unrestricted=True)
+    assert unrestricted_del["deleted"] is True
+
+
+def test_checkpoint_pg_fail_closed_without_scope_cols_and_unscoped_predicates():
+    from v3core.session_checkpoint import (
+        delete_checkpoint,
+        list_checkpoints,
+        prune_checkpoints,
+    )
+
+    queries: list[tuple[str, tuple]] = []
+
+    class _FakeCur:
+        def __init__(self, has_scope: bool, rows_to_return=None):
+            self._has_scope = has_scope
+            self._rows = list(rows_to_return or ())
+            self.rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            queries.append((sql, tuple(params or ())))
+            if sql.startswith("DELETE "):
+                self.rowcount = 1
+
+        def fetchone(self):
+            sql = queries[-1][0]
+            if "to_regclass" in sql:
+                return ("public.session_checkpoints",)
+            if "information_schema.columns" in sql:
+                return (3,) if self._has_scope else (0,)
+            return None
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class _FakePg:
+        def __init__(self, has_scope: bool, rows_to_return=None):
+            self._has_scope = has_scope
+            self._rows = rows_to_return
+
+        @contextlib.contextmanager
+        def lease(self, timeout=5.0):
+            cur = _FakeCur(self._has_scope, self._rows)
+            yield type("_Conn", (), {"cursor": lambda _s: cur, "autocommit": True})()
+
+    # 1. Pre-M1 PG table without scope columns: scoped list/delete/prune MUST fail closed (no SELECT/DELETE)
+    assert list_checkpoints("*", pg=_FakePg(has_scope=False), project_id="proj-a") == []
+    assert not any(s.startswith("SELECT checkpoint_id") for s, _ in queries)
+
+    queries.clear()
+    res_del = delete_checkpoint("cp_1", pg=_FakePg(has_scope=False), project_id="proj-a")
+    assert res_del["pg_deleted"] == 0
+    assert not any(s.startswith("DELETE ") for s, _ in queries)
+
+    queries.clear()
+    res_prune = prune_checkpoints(
+        session_id="*",
+        keep_last_n=0,
+        dry_run=False,
+        pg=_FakePg(has_scope=False, rows_to_return=[("cp_1", "s1", "2026-01-01T00:00:00Z")]),
+        agent_id="ag-1",
+    )
+    assert res_prune["matched_count"] == 0
+    assert res_prune["pg_deleted"] == 0
+    assert not any(s.startswith("SELECT checkpoint_id") or s.startswith("DELETE ") for s, _ in queries)
+
+    # 2. PG table WITH scope columns: unscoped default caller MUST include COALESCE unscoped-only predicates
+    queries.clear()
+    load_latest_checkpoint("s1", pg=_FakePg(has_scope=True))
+    load_sql, load_params = [q for q in queries if q[0].startswith("SELECT checkpoint_id")][0]
+    assert "COALESCE(project_id, '') = ''" in load_sql
+    assert "COALESCE(agent_id, '') = ''" in load_sql
+    assert load_params == ("s1",)
+
+    queries.clear()
+    list_checkpoints("*", pg=_FakePg(has_scope=True))
+    list_sql, list_params = [q for q in queries if q[0].startswith("SELECT checkpoint_id")][0]
+    assert "COALESCE(project_id, '') = ''" in list_sql
+    assert "COALESCE(agent_id, '') = ''" in list_sql
+    assert list_params == (5,)
+
+    queries.clear()
+    delete_checkpoint("cp_1", pg=_FakePg(has_scope=True))
+    del_sql, del_params = [q for q in queries if q[0].startswith("DELETE ")][0]
+    assert "COALESCE(project_id, '') = ''" in del_sql
+    assert "COALESCE(agent_id, '') = ''" in del_sql
+    assert del_params == ("cp_1",)
+
+    queries.clear()
+    prune_checkpoints(
+        session_id="*",
+        keep_last_n=0,
+        dry_run=False,
+        pg=_FakePg(has_scope=True, rows_to_return=[("cp_1", "s1", "2026-01-01T00:00:00Z")]),
+    )
+    prune_select_sql, prune_select_params = [q for q in queries if q[0].startswith("SELECT checkpoint_id")][0]
+    prune_del_sql, prune_del_params = [q for q in queries if q[0].startswith("DELETE ")][0]
+    assert "COALESCE(project_id, '') = ''" in prune_select_sql
+    assert "COALESCE(agent_id, '') = ''" in prune_select_sql
+    assert prune_select_params == ()
+    assert "COALESCE(project_id, '') = ''" in prune_del_sql
+    assert "COALESCE(agent_id, '') = ''" in prune_del_sql
+    assert prune_del_params == (["cp_1"],)
+
+    # 3. PG table WITH scope columns: scoped delete/prune include project_id and agent_id predicates
+    queries.clear()
+    delete_checkpoint("cp_1", pg=_FakePg(has_scope=True), project_id="proj-a", agent_id="ag-1")
+    sdel_sql, sdel_params = [q for q in queries if q[0].startswith("DELETE ")][0]
+    assert "project_id = %s" in sdel_sql and "agent_id = %s" in sdel_sql
+    assert sdel_params == ("cp_1", "proj-a", "ag-1")
+
+    queries.clear()
+    prune_checkpoints(
+        session_id="s1",
+        keep_last_n=0,
+        dry_run=False,
+        pg=_FakePg(has_scope=True, rows_to_return=[("cp_1", "s1", "2026-01-01T00:00:00Z")]),
+        project_id="proj-a",
+        agent_id="ag-1",
+    )
+    sprune_sel_sql, sprune_sel_params = [q for q in queries if q[0].startswith("SELECT checkpoint_id")][0]
+    sprune_del_sql, sprune_del_params = [q for q in queries if q[0].startswith("DELETE ")][0]
+    assert "project_id = %s" in sprune_sel_sql and "agent_id = %s" in sprune_sel_sql
+    assert sprune_sel_params == ("s1", "proj-a", "ag-1")
+    assert "project_id = %s" in sprune_del_sql and "agent_id = %s" in sprune_del_sql
+    assert sprune_del_params == (["cp_1"], "s1", "proj-a", "ag-1")
+
+    # 4. Unrestricted opt-in omits scope predicates for CLI maintenance
+    queries.clear()
+    list_checkpoints("*", pg=_FakePg(has_scope=True), unrestricted=True)
+    unres_sql, _ = [q for q in queries if q[0].startswith("SELECT checkpoint_id")][0]
+    assert "COALESCE(project_id" not in unres_sql
+    assert "project_id = %s" not in unres_sql
+
+
+def test_unscoped_load_latest_checkpoint_excludes_scoped_local_records(tmp_path: Path):
+    save_checkpoint(
+        SessionCheckpoint(
+            checkpoint_id="cp_scoped",
+            session_id="sess-shared",
+            goal="Private project goal",
+            project_id="proj-secret",
+            agent_id="ag-secret",
+            scope="project",
+        ),
+        state_dir=tmp_path,
+    )
+    # Default unscoped reader must NOT receive the private scoped checkpoint
+    assert load_latest_checkpoint("sess-shared", state_dir=tmp_path) is None
+    # Unrestricted CLI reader CAN still inspect it
+    cp_cli = load_latest_checkpoint("sess-shared", state_dir=tmp_path, unrestricted=True)
+    assert cp_cli is not None and cp_cli.checkpoint_id == "cp_scoped"
+
+
+def test_cli_main_uses_unrestricted_access_for_scoped_checkpoints(tmp_path: Path, monkeypatch, capsys):
+    from v3core.session_checkpoint import main as cp_main
+
+    save_checkpoint(
+        SessionCheckpoint(
+            checkpoint_id="cp_cli_scoped",
+            session_id="s_cli_scoped",
+            goal="Scoped CLI checkpoint",
+            project_id="proj-cli",
+            agent_id="ag-cli",
+            scope="project",
+        ),
+        state_dir=tmp_path,
+    )
+    monkeypatch.setattr("v3core.config.resolve_config", lambda: {"basePath": str(tmp_path)})
+    monkeypatch.setattr("v3core.config._resolve_data_dir", lambda cfg: tmp_path)
+
+    assert cp_main(["--list", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [x["checkpoint_id"] for x in listed] == ["cp_cli_scoped"]
+
+    assert cp_main(["--delete", "cp_cli_scoped", "--json"]) == 0
+    deleted = json.loads(capsys.readouterr().out)
+    assert deleted["deleted"] is True
+
+
 # ── Scoped delete fallback guard, PgEmbedStore.delete_card, v3_update confirm ─
 
 

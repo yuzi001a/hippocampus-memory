@@ -2069,14 +2069,30 @@ class V3Core:
         )
         return [c.to_dict() for c in cps]
 
-    def delete_session_checkpoint(self, checkpoint_id: str, *, session_id: str = "") -> dict[str, Any]:
+    def delete_session_checkpoint(
+        self,
+        checkpoint_id: str,
+        *,
+        session_id: str = "",
+        project_id: str = "",
+        agent_id: str = "",
+    ) -> dict[str, Any]:
+        from .memory_scope import enforce_read_scope
         from .session_checkpoint import delete_checkpoint
 
+        resolved = enforce_read_scope(
+            getattr(self, "_config", None),
+            session_id=session_id,
+            project_id=project_id,
+            agent_id=agent_id,
+        )
         return delete_checkpoint(
             checkpoint_id,
             session_id=session_id,
             pg=self._checkpoint_pg_target(),
             state_dir=self._checkpoint_state_dir(),
+            project_id=resolved.project_id,
+            agent_id=resolved.agent_id,
         )
 
     def prune_session_checkpoints(
@@ -2086,9 +2102,18 @@ class V3Core:
         keep_last_n: int | None = 5,
         max_age_days: int | None = None,
         dry_run: bool = True,
+        project_id: str = "",
+        agent_id: str = "",
     ) -> dict[str, Any]:
+        from .memory_scope import enforce_read_scope
         from .session_checkpoint import prune_checkpoints
 
+        resolved = enforce_read_scope(
+            getattr(self, "_config", None),
+            session_id=session_id,
+            project_id=project_id,
+            agent_id=agent_id,
+        )
         return prune_checkpoints(
             session_id=session_id,
             keep_last_n=keep_last_n,
@@ -2096,6 +2121,8 @@ class V3Core:
             dry_run=dry_run,
             pg=self._checkpoint_pg_target(),
             state_dir=self._checkpoint_state_dir(),
+            project_id=resolved.project_id,
+            agent_id=resolved.agent_id,
         )
 
     def _resolve_crl_session_key(self, session_id: str = "") -> tuple[str, str]:

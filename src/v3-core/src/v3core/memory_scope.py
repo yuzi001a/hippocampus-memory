@@ -51,6 +51,7 @@ SCOPED_TOOL_NAMES: tuple[str, ...] = (
     "hm_handbook_del",
     "v3_update",
     "v3_delete",
+    "v3_manage",
     "v3_topic_correct",
     "v3_prefetch",
 )
