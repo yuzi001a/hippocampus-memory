@@ -50,20 +50,57 @@ def handle_v3_search(args: dict, **kw) -> str:
 
         cfg = kw.get("effective_config")
         pool = kw.get("pool") if kw.get("pool") is not None else kw.get("pg_pool")
+        core_arg = kw.get("core")
+        if cfg is None and core_arg is not None:
+            cfg = getattr(core_arg, "config", None) or getattr(core_arg, "_config", None)
         if cfg is None:
             from ..config import resolve_config
             cfg = resolve_config()
 
-        from ..memory_scope import recall_read_context
-        read_ctx = recall_read_context(cfg, session_id=str(args.get("session_id") or "").strip())
+        from ..memory_scope import ScopeEnforcementError, enforce_read_scope
+
+        active_sid = str(
+            kw.get("active_session_id")
+            or (getattr(core_arg, "_active_session_id", "") if core_arg is not None else "")
+            or ""
+        ).strip()
+        try:
+            resolved = enforce_read_scope(
+                cfg,
+                session_id=str(args.get("session_id") or "").strip(),
+                active_session_id=active_sid,
+                project_id=str(args.get("project_id") or ""),
+                agent_id=str(args.get("agent_id") or ""),
+                include_scopes=args.get("include_scopes"),
+            )
+        except ScopeEnforcementError as exc:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error_code": exc.error_code,
+                    "code": exc.error_code,
+                    "error": exc.message,
+                },
+                ensure_ascii=False,
+            )
+
+        read_ctx = resolved.read_context
         if read_ctx is not None:
             from .. import V3Core
 
-            core = kw.get("core") or V3Core(effective_config=cfg, pg_pool=pool)
+            core = core_arg or V3Core(effective_config=cfg, pg_pool=pool)
             try:
                 results = core.search_cards(query, category=cat, limit=limit, read_context=read_ctx)
-            except TypeError:
-                results = core.search_cards(query, category=cat, limit=limit)
+            except TypeError as exc:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error_code": "SCOPE_UNAVAILABLE",
+                        "code": "SCOPE_UNAVAILABLE",
+                        "error": f"search_cards must accept read_context for scoped search: {_safe_err(exc)}",
+                    },
+                    ensure_ascii=False,
+                )
             return json.dumps(
                 {
                     "success": True,

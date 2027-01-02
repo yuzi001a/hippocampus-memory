@@ -258,11 +258,12 @@ def test_handle_v3_get_search_forwards_session_id_into_scoped_recall(monkeypatch
             captured["read_context"] = read_context
             return [{"source_id": "scoped_1", "title": "Scoped Fact"}]
 
-    def _fake_read_ctx(cfg, session_id=""):
+    def _fake_enforce(cfg, *, session_id="", **kw):
         captured["session_id_arg"] = session_id
-        return SimpleNamespace(session_id=session_id) if session_id else None
+        rc = SimpleNamespace(session_id=session_id) if session_id else None
+        return SimpleNamespace(read_context=rc)
 
-    monkeypatch.setattr("v3core.memory_scope.recall_read_context", _fake_read_ctx)
+    monkeypatch.setattr("v3core.memory_scope.enforce_read_scope", _fake_enforce)
 
     raw = handle_v3_get(
         {"target": "search", "query": "status", "limit": 3, "session_id": "sess_42"},

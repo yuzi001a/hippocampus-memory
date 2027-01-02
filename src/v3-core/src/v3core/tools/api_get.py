@@ -176,12 +176,15 @@ def handle_v3_get(args: dict, **kw) -> str:
             return handle_v3_moc_get(moc_args, **kw)
         elif target == "prefetch":
             from . import handle_v3_prefetch
-            return handle_v3_prefetch({
+            prefetch_args = {
                 "query": args.get("query", ""),
                 "limit": args.get("limit", 5),
                 "format": args.get("format", "json"),
-                "session_id": args.get("session_id", ""),
-            }, **kw)
+            }
+            for key in ("project_id", "agent_id", "session_id", "include_scopes"):
+                if key in args:
+                    prefetch_args[key] = args[key]
+            return handle_v3_prefetch(prefetch_args, **kw)
         elif target == "message":
             from . import handle_v3_get_message_context
             msg_args = {"source_id": args.get("source_id", "")}
@@ -530,41 +533,61 @@ def _handle_crl_status(args: dict, **kw) -> str:
 def _handle_handoff(args: dict, **kw) -> str:
     """Handle ``v3_get(target='handoff')`` via ``V3Core.get_task_handoff`` or store fallback."""
     from ..config import _resolve_data_dir
-    from ..memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ReadContext
+    from ..memory_scope import ScopeEnforcementError, enforce_read_scope
     from ..task_handoff import build_task_handoff_from_store
     from .memory_correction import resolve_scope
 
     core = kw.get("core")
-    cfg = kw.get("effective_config") or (getattr(core, "config", None) if core is not None else None)
-    sid = str(args.get("session_id") or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
-    configured = ReadContext.from_config(cfg, session_id=sid)
-    req_proj = str(args.get("project_id") or "").strip()
-    req_agent = str(args.get("agent_id") or "").strip()
-    if (req_proj and req_proj != configured.project_id) or (
-        req_agent and req_agent != configured.agent_id
-    ):
+    cfg = kw.get("effective_config")
+    if cfg is None and core is not None:
+        cfg = getattr(core, "config", None) or getattr(core, "_config", None)
+
+    has_core_handoff = core is not None and callable(getattr(core, "get_task_handoff", None))
+    pool = pg = resolved_cfg = None
+    if not has_core_handoff:
+        pool, pg, resolved_cfg = resolve_scope(kw)
+        if cfg is None:
+            cfg = resolved_cfg
+
+    active_sid = str(
+        kw.get("active_session_id")
+        or (getattr(core, "_active_session_id", "") if core is not None else "")
+        or ""
+    ).strip()
+    try:
+        resolved = enforce_read_scope(
+            cfg,
+            session_id=str(args.get("session_id") or "").strip(),
+            active_session_id=active_sid,
+            project_id=str(args.get("project_id") or ""),
+            agent_id=str(args.get("agent_id") or ""),
+            include_scopes=args.get("include_scopes"),
+            strict_unscoped_caller=True,
+        )
+    except ScopeEnforcementError as exc:
         return json.dumps(
             {
                 "success": False,
-                "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
-                "error": "scope conflicts with the active profile",
+                "error_code": exc.error_code,
+                "code": exc.error_code,
+                "error": exc.message,
             },
             ensure_ascii=False,
         )
 
-    eff_reader = ReadContext(
-        agent_id=configured.agent_id,
-        project_id=configured.project_id,
-        session_id=sid,
-        host=configured.host,
+    eff_sid = resolved.configured.session_id
+    eff_reader = (
+        resolved.read_context
+        if resolved.read_context is not None
+        else resolved.configured
     )
     task_id = str(args.get("task_id") or "").strip()
     parent_sid = str(args.get("parent_session_id") or "").strip()
-    if core is not None and callable(getattr(core, "get_task_handoff", None)):
+    if has_core_handoff:
         try:
             res = core.get_task_handoff(
                 task_id=task_id,
-                session_id=sid,
+                session_id=eff_sid,
                 parent_session_id=parent_sid,
                 read_context=eff_reader,
             )
@@ -573,38 +596,19 @@ def _handle_handoff(args: dict, **kw) -> str:
                 {
                     "success": False,
                     "error_code": "SCOPE_UNAVAILABLE",
+                    "code": "SCOPE_UNAVAILABLE",
                     "error": "get_task_handoff must accept read_context for scoped handoff",
                 },
                 ensure_ascii=False,
             )
         return json.dumps(res, ensure_ascii=False)
 
-    pool, pg, resolved_cfg = resolve_scope(kw)
-    if cfg is None and resolved_cfg is not None:
-        configured = ReadContext.from_config(resolved_cfg, session_id=sid)
-        if (req_proj and req_proj != configured.project_id) or (
-            req_agent and req_agent != configured.agent_id
-        ):
-            return json.dumps(
-                {
-                    "success": False,
-                    "error_code": ERR_SCOPE_OWNERSHIP_CONFLICT,
-                    "error": "scope conflicts with the active profile",
-                },
-                ensure_ascii=False,
-            )
-        eff_reader = ReadContext(
-            agent_id=configured.agent_id,
-            project_id=configured.project_id,
-            session_id=sid,
-            host=configured.host,
-        )
     pg_target = pool if pool is not None else pg
     state_dir = _resolve_data_dir(resolved_cfg) if resolved_cfg is not None else None
     packet = build_task_handoff_from_store(
         pg_target,
         task_id=task_id,
-        session_id=sid,
+        session_id=eff_sid,
         parent_session_id=parent_sid,
         read_context=eff_reader,
         state_dir=state_dir,

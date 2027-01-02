@@ -549,7 +549,14 @@ def filter_stale_checkpoint(
         else (lambda k: getattr(checkpoint, k, None))
     )
     texts: list[str] = []
-    for key in ("evidence_refs", "active_entities", "decisions", "completed_steps"):
+    for key in (
+        "evidence_refs",
+        "active_entities",
+        "decisions",
+        "completed_steps",
+        "open_questions",
+        "next_steps",
+    ):
         vals = get_field(key) or ()
         if isinstance(vals, str):
             texts.append(vals)

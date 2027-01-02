@@ -16,10 +16,12 @@
   result = hierarchical_recall(query, top_k=3)
 """
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import threading
+from datetime import timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -65,6 +67,7 @@ DB_PATH = lambda: str(_resolve_data_dir() / 'v3_topic_full.db')  # 生产 db; �
 # 落盘缓存文件名（按 profile 区分） — npz 存矩阵, json 存元信息
 TOPIC_MATRIX_NAME = "topic_matrix.npz"
 TOPIC_META_NAME = "topic_meta.json"
+CANDIDATE_PROJECTION_VERSION = 2
 
 
 def _get_pg_conn():
@@ -146,6 +149,7 @@ class TopicRecall:
         self._load_lock = threading.Lock()
         # 缓存落盘目录（走 config.base_path） — 用于 npz/json 快速恢复
         self._cache_dir = _resolve_data_dir()
+        self._pg_watermark: Optional[dict[str, Any]] = None
 
     @property
     def pool(self) -> Any:
@@ -223,8 +227,8 @@ class TopicRecall:
             # 读 meta json
             with open(meta_path, "r", encoding="utf-8") as f:
                 meta = json.load(f)
-            if meta.get("candidate_projection_version") != 1:
-                return False  # pre-fix caches can still contain a provisional claim
+            if meta.get("candidate_projection_version") != CANDIDATE_PROJECTION_VERSION:
+                return False  # pre-fix caches can still contain a provisional claim or count-only watermark
             cached_count = int(meta.get("source_count", -1))
             ids = meta.get("ids", [])
             titles = meta.get("titles", [])
@@ -233,14 +237,22 @@ class TopicRecall:
             if cached_count < 0 or len(ids) != cached_count:
                 return False
 
-            # 与 PG COUNT(*) 校验 — 数量变化则缓存失效
-            pg_count = self._pg_count_active()
-            if pg_count is not None and pg_count != cached_count:
-                logger.info(
-                    "topic_recall: cache stale (pg=%d, cached=%d), fallback",
-                    pg_count, cached_count,
-                )
-                return False
+            # 与 PG 复合新鲜度水印校验 — 行数、MAX(updated_at) 或有序 (topic_id, updated_at) 指纹变化均失效
+            pg_wm = self._pg_active_watermark()
+            if pg_wm is not None:
+                cached_wm = meta.get("source_watermark")
+                if (
+                    not isinstance(cached_wm, dict)
+                    or cached_wm.get("count") != pg_wm["count"]
+                    or cached_wm.get("max_updated_at") != pg_wm["max_updated_at"]
+                    or cached_wm.get("fingerprint") != pg_wm["fingerprint"]
+                ):
+                    logger.info(
+                        "topic_recall: cache stale (pg=%s, cached=%s), fallback",
+                        pg_wm, cached_wm,
+                    )
+                    return False
+                self._pg_watermark = pg_wm
 
             # 读 npz 矩阵
             with np.load(npz_path) as data:
@@ -300,9 +312,14 @@ class TopicRecall:
             titles = [t.get("title", "") for t in self._topics]
             summaries = [t.get("summary", "") for t in self._topics]
             bodies = [t.get("body", "") for t in self._topics]
+            watermark = self._pg_watermark
+            if watermark is None:
+                watermark = self._pg_active_watermark()
+                self._pg_watermark = watermark
             meta = {
-                "candidate_projection_version": 1,
+                "candidate_projection_version": CANDIDATE_PROJECTION_VERSION,
                 "source_count": len(self._topics),
+                "source_watermark": watermark,
                 "ids": ids,
                 "titles": titles,
                 "summaries": summaries,
@@ -332,8 +349,37 @@ class TopicRecall:
         except Exception as e:
             logger.warning("topic_recall: npz cache save failed: %s", _safe_err(e)[:100])
 
-    def _pg_count_active(self):
-        """查询 PG topics 表的有效 (status=active, embedding IS NOT NULL) 行数.
+    @staticmethod
+    def _normalize_updated_at(val: Any) -> str:
+        if val is None:
+            return ""
+        astimezone = getattr(val, "astimezone", None)
+        tzinfo = getattr(val, "tzinfo", None)
+        if callable(astimezone) and tzinfo is not None:
+            return str(astimezone(timezone.utc).isoformat())
+        iso = getattr(val, "isoformat", None)
+        if callable(iso):
+            return str(iso())
+        return str(val)
+
+    @classmethod
+    def _build_watermark(cls, rows: Iterable[tuple[Any, Any]]) -> dict[str, Any]:
+        normalized = sorted(
+            (str(tid), cls._normalize_updated_at(updated_at))
+            for tid, updated_at in rows
+        )
+        non_empty_ts = [ts for _, ts in normalized if ts]
+        max_ts = max(non_empty_ts) if non_empty_ts else ""
+        payload = "\n".join(f"{tid}\t{ts}" for tid, ts in normalized)
+        fingerprint = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return {
+            "count": len(normalized),
+            "max_updated_at": max_ts,
+            "fingerprint": fingerprint,
+        }
+
+    def _pg_active_watermark(self) -> Optional[dict[str, Any]]:
+        """查询 PG topics 表的复合新鲜度水印 (COUNT, MAX(updated_at), ordered fingerprint).
 
         失败返回 None — 调用方应将 None 视为"无法校验"并继续使用缓存.
         """
@@ -343,17 +389,24 @@ class TopicRecall:
                     return None
                 with pg.cursor() as cur:
                     cur.execute(
-                        "SELECT COUNT(*) FROM topics "
-                        "WHERE status='active' AND embedding IS NOT NULL"
+                        "SELECT topic_id, updated_at FROM topics "
+                        "WHERE status='active' AND embedding IS NOT NULL "
+                        "ORDER BY topic_id ASC"
                     )
-                    row = cur.fetchone()
-                    if row is not None:
-                        return int(row[0])
-                    return None
+                    rows = cur.fetchall()
+                    return self._build_watermark(rows or ())
         except PrefetchDeadlineExceeded:
             raise
         except Exception:
             return None
+
+    def _pg_count_active(self):
+        """查询 PG topics 表的有效 (status=active, embedding IS NOT NULL) 行数.
+
+        失败返回 None — 调用方应将 None 视为"无法校验"并继续使用缓存.
+        """
+        wm = self._pg_active_watermark()
+        return int(wm["count"]) if wm is not None else None
 
     def _load_from_source(self):
         """全量加载 topics — 包含原 _ensure_loaded 的 PG + SQLite 主体逻辑.
@@ -365,6 +418,7 @@ class TopicRecall:
 
         失败仅记录日志, 不抛异常 — _ensure_loaded 仍会继续到 save cache 步骤.
         """
+        self._pg_watermark = None
 
         # 优先从 PG topics 表加载
         try:
@@ -373,10 +427,15 @@ class TopicRecall:
                     with pg.cursor() as cur:
                         cur.execute(
                             "SELECT topic_id, title, COALESCE(summary, ''), "
-                            "COALESCE(body, ''), embedding "
-                            "FROM topics WHERE status='active' AND embedding IS NOT NULL"
+                            "COALESCE(body, ''), embedding, updated_at "
+                            "FROM topics WHERE status='active' AND embedding IS NOT NULL "
+                            "ORDER BY topic_id ASC"
                         )
                         rows = cur.fetchall()
+                        if rows is not None:
+                            self._pg_watermark = self._build_watermark(
+                                (r[0], r[5] if len(r) > 5 else None) for r in rows
+                            )
                         from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
 
                         pending_candidate_repair = (
@@ -384,7 +443,8 @@ class TopicRecall:
                             if rows and _has_pg_claims_tables(cur) else set()
                         )
                         if rows:
-                            for tid, title, summary, body, emb_vec in rows:
+                            for row in rows:
+                                tid, title, summary, body, emb_vec = row[:5]
                                 if str(tid) in pending_candidate_repair:
                                     continue
                                 if emb_vec is not None:
@@ -791,6 +851,39 @@ class TopicRecall:
 
         return self.format_context(matches)
 
+    @staticmethod
+    def _read_invalidated_qa_ids(pg: Any) -> tuple[frozenset[int], Optional[str]]:
+        """Read permanently suppressed canonical_qa_id values from the M03 sidecar.
+
+        Returns ``(ids, error)``: ``error`` is ``None`` on a clean read and a
+        non-empty string on failure so callers fail open visibly.
+        """
+        from .derived_invalidation import _INVALIDATION_TABLE
+
+        try:
+            with pg.cursor() as cur:
+                cur.execute(
+                    f"SELECT DISTINCT canonical_qa_id FROM {_INVALIDATION_TABLE} "
+                    f"WHERE canonical_qa_id IS NOT NULL"
+                )
+                rows = cur.fetchall()
+        except PrefetchDeadlineExceeded:
+            raise
+        except Exception as exc:
+            try:
+                pg.rollback()
+            except Exception:
+                pass
+            return frozenset(), f"{type(exc).__name__}: {exc}"[:200]
+        qa_ids: set[int] = set()
+        for row in rows or ():
+            if row and row[0] is not None:
+                try:
+                    qa_ids.add(int(row[0]))
+                except (TypeError, ValueError):
+                    continue
+        return frozenset(qa_ids), None
+
     def chain_recall(self, query: str) -> dict:
         """链式召回 — topic 不足时走印 → topic 条目
 
@@ -875,28 +968,60 @@ class TopicRecall:
                              str(_e)[:60])
                 q_emb = None
             topic_ids = [t['id'] for _, t in matches[:2]]
+            inv_qa_ids: Optional[frozenset[int]] = None
+            inv_qa_list: list[int] = []
+            inv_qa_checked = False
             for tid in topic_ids:
                 entries_data = []
                 # PG 相关性路径: source_qa_id JOIN qa_pairs 原文 + cosine 排序
                 try:
                     with self.lease() as _pg:
                         if _pg:
+                            if not inv_qa_checked:
+                                inv_qa_checked = True
+                                inv_qa_ids, inv_err = self._read_invalidated_qa_ids(_pg)
+                                if inv_err is not None:
+                                    from .derived_suppression import DerivedSuppression, log_degraded
+                                    log_degraded(
+                                        DerivedSuppression("qa_pair", frozenset(), True, inv_err),
+                                        "topic_recall.chain_recall",
+                                        logger,
+                                    )
+                                    result["suppression_degraded"] = True
+                                inv_qa_list = sorted(inv_qa_ids)
+                            inv_qa_set = inv_qa_ids or frozenset()
+                            has_source_qa_col = True
                             if q_emb is not None:
                                 emb_str = "[" + ",".join(str(float(x)) for x in q_emb) + "]"
                                 try:
                                     with _pg.cursor() as _cur:
-                                        _cur.execute(
-                                            "SELECT te.seq, te.question, te.answer, "
-                                            "te.source_qa_id, qp.question, qp.answer, "
-                                            "1 - (te.embedding <=> %s::vector) AS cosine "
-                                            "FROM topic_entries te "
-                                            "LEFT JOIN qa_pairs qp ON qp.id = te.source_qa_id "
-                                            "WHERE te.topic_id=%s AND te.embedding IS NOT NULL "
-                                            "ORDER BY cosine DESC LIMIT 5",
-                                            (emb_str, tid)
-                                        )
+                                        if inv_qa_list:
+                                            _cur.execute(
+                                                "SELECT te.seq, te.question, te.answer, "
+                                                "te.source_qa_id, qp.question, qp.answer, "
+                                                "1 - (te.embedding <=> %s::vector) AS cosine "
+                                                "FROM topic_entries te "
+                                                "LEFT JOIN qa_pairs qp ON qp.id = te.source_qa_id "
+                                                "WHERE te.topic_id=%s AND te.embedding IS NOT NULL "
+                                                "AND (te.source_qa_id IS NULL OR NOT (te.source_qa_id = ANY(%s))) "
+                                                "ORDER BY cosine DESC LIMIT 5",
+                                                (emb_str, tid, inv_qa_list),
+                                            )
+                                        else:
+                                            _cur.execute(
+                                                "SELECT te.seq, te.question, te.answer, "
+                                                "te.source_qa_id, qp.question, qp.answer, "
+                                                "1 - (te.embedding <=> %s::vector) AS cosine "
+                                                "FROM topic_entries te "
+                                                "LEFT JOIN qa_pairs qp ON qp.id = te.source_qa_id "
+                                                "WHERE te.topic_id=%s AND te.embedding IS NOT NULL "
+                                                "ORDER BY cosine DESC LIMIT 5",
+                                                (emb_str, tid),
+                                            )
                                         for r in _cur.fetchall():
                                             seq_v, q_trunc, a_trunc, sqaid, q_full, a_full, _cos = r
+                                            if sqaid is not None and int(sqaid) in inv_qa_set:
+                                                continue
                                             if sqaid and q_full is not None:
                                                 entries_data.append({
                                                     'seq': seq_v,
@@ -918,20 +1043,59 @@ class TopicRecall:
                                        and 'does not exist' not in str(e_col).lower():
                                         raise
                                     _pg.rollback()
+                                    has_source_qa_col = False
                                     entries_data = []  # 列缺失 → 走旧 SQL
                             if not entries_data:
                                 # 旧语义兜底 (无向量 / 无 source_qa_id 列): seq LIMIT 5
-                                with _pg.cursor() as _cur:
-                                    _cur.execute(
-                                        "SELECT seq, question, answer, timestamp "
-                                        "FROM topic_entries WHERE topic_id=%s ORDER BY seq LIMIT 5",
-                                        (tid,)
-                                    )
-                                    for r in _cur.fetchall():
+                                seq_rows = None
+                                if has_source_qa_col:
+                                    try:
+                                        with _pg.cursor() as _cur:
+                                            if inv_qa_list:
+                                                _cur.execute(
+                                                    "SELECT seq, question, answer, timestamp, source_qa_id "
+                                                    "FROM topic_entries WHERE topic_id=%s "
+                                                    "AND (source_qa_id IS NULL OR NOT (source_qa_id = ANY(%s))) "
+                                                    "ORDER BY seq LIMIT 5",
+                                                    (tid, inv_qa_list),
+                                                )
+                                            else:
+                                                _cur.execute(
+                                                    "SELECT seq, question, answer, timestamp, source_qa_id "
+                                                    "FROM topic_entries WHERE topic_id=%s "
+                                                    "ORDER BY seq LIMIT 5",
+                                                    (tid,),
+                                                )
+                                            seq_rows = _cur.fetchall()
+                                    except PrefetchDeadlineExceeded:
+                                        raise
+                                    except Exception as e_col:
+                                        if 'source_qa_id' not in str(e_col).lower() \
+                                           and 'does not exist' not in str(e_col).lower():
+                                            raise
+                                        _pg.rollback()
+                                        seq_rows = None
+                                if seq_rows is not None:
+                                    for r in seq_rows:
+                                        sqaid = r[4] if len(r) > 4 else None
+                                        if sqaid is not None and int(sqaid) in inv_qa_set:
+                                            continue
                                         entries_data.append({
                                             'seq': r[0], 'q': (r[1] or '')[:200],
                                             'a': (r[2] or '')[:200]
                                         })
+                                else:
+                                    with _pg.cursor() as _cur:
+                                        _cur.execute(
+                                            "SELECT seq, question, answer, timestamp "
+                                            "FROM topic_entries WHERE topic_id=%s ORDER BY seq LIMIT 5",
+                                            (tid,)
+                                        )
+                                        for r in _cur.fetchall():
+                                            entries_data.append({
+                                                'seq': r[0], 'q': (r[1] or '')[:200],
+                                                'a': (r[2] or '')[:200]
+                                            })
                 except PrefetchDeadlineExceeded:
                     raise
                 except Exception as e:

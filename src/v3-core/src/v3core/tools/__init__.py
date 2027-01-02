@@ -150,6 +150,9 @@ def handle_v3_prefetch(args: dict, **kw) -> str:
         from ..config import resolve_config
         from ..embedding import safe_embed_cfg
         cfg = kw.get("effective_config")
+        core = kw.get("core")
+        if cfg is None and core is not None:
+            cfg = getattr(core, "config", None) or getattr(core, "_config", None)
         if cfg is None:
             cfg = resolve_config()
         pool = kw.get("pool") if kw.get("pool") is not None else kw.get("pg_pool")
@@ -158,18 +161,56 @@ def handle_v3_prefetch(args: dict, **kw) -> str:
                 "success": False,
                 "error": "Runtime-backed prefetch requires its PgPool owner",
             }, ensure_ascii=False)
-        from ..memory_scope import recall_read_context
+        from ..memory_scope import ScopeEnforcementError, enforce_read_scope
 
-        read_context = recall_read_context(cfg, session_id=(args or {}).get("session_id", ""))
+        active_sid = str(
+            kw.get("active_session_id")
+            or (getattr(core, "_active_session_id", "") if core is not None else "")
+            or ""
+        ).strip()
+        try:
+            resolved = enforce_read_scope(
+                cfg,
+                session_id=str((args or {}).get("session_id") or "").strip(),
+                active_session_id=active_sid,
+                project_id=str((args or {}).get("project_id") or ""),
+                agent_id=str((args or {}).get("agent_id") or ""),
+                include_scopes=(args or {}).get("include_scopes"),
+            )
+        except ScopeEnforcementError as exc:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error_code": exc.error_code,
+                    "code": exc.error_code,
+                    "error": exc.message,
+                },
+                ensure_ascii=False,
+            )
+
+        read_context = resolved.read_context
         if read_context is not None:
             from ..prefetch import format_scoped_recall
 
-            core = kw.get("core")
             if core is None:
                 return json.dumps({
-                    "success": False, "error": "Scoped prefetch requires its profile's V3Core",
+                    "success": False,
+                    "error_code": "SCOPE_UNAVAILABLE",
+                    "code": "SCOPE_UNAVAILABLE",
+                    "error": "Scoped prefetch requires its profile's V3Core",
                 }, ensure_ascii=False)
-            cards = core.prefetch(query, limit=limit, read_context=read_context)
+            try:
+                cards = core.prefetch(query, limit=limit, read_context=read_context)
+            except TypeError as exc:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error_code": "SCOPE_UNAVAILABLE",
+                        "code": "SCOPE_UNAVAILABLE",
+                        "error": f"prefetch must accept read_context for scoped prefetch: {_safe_err(exc)}",
+                    },
+                    ensure_ascii=False,
+                )
             result = {"success": True, "source": "recall_pool", "count": len(cards)}
             if fmt == "ids":
                 result.update(format="ids", ids=[card["source_id"] for card in cards])

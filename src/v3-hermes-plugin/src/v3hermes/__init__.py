@@ -682,6 +682,7 @@ class V3HermesProvider(MemoryProvider):
             pool=core.pg_pool,
             pg_pool=core.pg_pool,
             runtime_context=True,
+            active_session_id=cur_sid,
         )
 
     def prefetch(self, query: str, *, session_id: str = "", timeout: float | None = None) -> str:
