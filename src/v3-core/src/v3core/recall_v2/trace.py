@@ -103,9 +103,11 @@ class LaneEvidence:
     raw_rank: Optional[int] = None
     raw_score: Optional[float] = None
     rrf_contribution: Optional[float] = None
+    weight: Optional[float] = None
+    intent_profile: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "lane": self.lane,
             "path": self.path,
             "present": bool(self.present),
@@ -113,6 +115,11 @@ class LaneEvidence:
             "raw_score": self.raw_score,
             "rrf_contribution": self.rrf_contribution,
         }
+        if self.weight is not None:
+            d["weight"] = self.weight
+        if self.intent_profile is not None:
+            d["intent_profile"] = self.intent_profile
+        return d
 
 
 @dataclass
@@ -316,6 +323,9 @@ class RecallTrace:
         self.injection_layout: list[dict[str, Any]] = []
         self.shadow_diffs: dict[str, dict[str, Any]] = {}
         self.abstention_metadata: dict[str, Any] = {}
+        self.query_intent_profile: Optional[str] = None
+        self.rrf_lane_weights: dict[str, float] = {}
+        self.temporal_mode: Optional[str] = None
         # G6B CHAR_BUDGET dedupe set: tracks distinct
         # ``(candidate_id, code, stage)`` triples so ``record_drop`` does
         # not double-count duplicate CHAR_BUDGET probes.  Lives on the
@@ -602,6 +612,8 @@ class RecallTrace:
         raw_rank: Any = None,
         raw_score: Any = None,
         rrf_contribution: Any = None,
+        weight: Any = None,
+        intent_profile: Optional[str] = None,
     ) -> None:
         """Record one physical retrieval path under its canonical lane.
 
@@ -647,6 +659,38 @@ class RecallTrace:
                         c if ev.rrf_contribution is None
                         else ev.rrf_contribution + c
                     )
+            if weight is not None:
+                try:
+                    w = float(weight)
+                except (TypeError, ValueError):
+                    w = None
+                if w is not None:
+                    ev.weight = w
+            if intent_profile is not None:
+                ev.intent_profile = str(intent_profile)
+
+    def record_query_intent(
+        self,
+        profile: str,
+        *,
+        weights: Optional[dict[str, Any]] = None,
+        temporal_mode: Optional[str] = None,
+    ) -> None:
+        """Record the selected query-intent profile and effective RRF lane weights."""
+        if not profile:
+            return
+        with self._lock:
+            self.query_intent_profile = str(profile)
+            if isinstance(weights, dict):
+                clean: dict[str, float] = {}
+                for k, v in weights.items():
+                    try:
+                        clean[str(k)] = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                self.rrf_lane_weights = clean
+            if temporal_mode is not None:
+                self.temporal_mode = str(temporal_mode)
 
     def record_fusion_position(
         self,
@@ -936,6 +980,9 @@ class RecallTrace:
                 "injection_layout": [dict(item) for item in self.injection_layout],
                 "shadow_diffs": {k: dict(v) for k, v in self.shadow_diffs.items()},
                 "abstention_metadata": dict(self.abstention_metadata),
+                "query_intent_profile": self.query_intent_profile,
+                "rrf_lane_weights": dict(self.rrf_lane_weights),
+                "temporal_mode": self.temporal_mode,
                 "warnings": list(self.warnings),
                 "errors": list(self.errors),
                 "timed_out": self.timed_out,

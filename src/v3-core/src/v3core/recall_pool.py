@@ -4264,10 +4264,34 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
     if paths_count == 0:
         return False
 
-    KW_RRF_WEIGHT = 0.5
-    VEC_RRF_WEIGHT = 1.0
-    TOPIC_RRF_WEIGHT = 2.0
-    QA_RRF_WEIGHT = 1.0  # 原文精确命中权重 (高于降半的 keyword, 低于 topic)
+    try:
+        from .query_intent import (
+            classify_query_intent as _classify_query_intent,
+            resolve_rrf_weight_profile as _resolve_rrf_weight_profile,
+        )
+        _intent_cls = _classify_query_intent(query)
+        _intent_profile = _intent_cls.profile
+        _temporal_mode = _intent_cls.temporal_intent.mode
+        _weight_profile = _resolve_rrf_weight_profile(_intent_profile, config)
+        KW_RRF_WEIGHT, QA_KW_RRF_WEIGHT, QA_VEC_RRF_WEIGHT, VEC_RRF_WEIGHT, TOPIC_RRF_WEIGHT = (
+            _weight_profile.as_tuple()
+        )
+        _effective_lane_weights = _weight_profile.as_dict()
+    except Exception:
+        _intent_profile = "general"
+        _temporal_mode = "normal"
+        KW_RRF_WEIGHT = 0.5
+        QA_KW_RRF_WEIGHT = 1.0
+        QA_VEC_RRF_WEIGHT = 1.0
+        VEC_RRF_WEIGHT = 1.0
+        TOPIC_RRF_WEIGHT = 2.0
+        _effective_lane_weights = {
+            "kw": KW_RRF_WEIGHT,
+            "qa_kw": QA_KW_RRF_WEIGHT,
+            "qa_vec": QA_VEC_RRF_WEIGHT,
+            "vec": VEC_RRF_WEIGHT,
+            "topic": TOPIC_RRF_WEIGHT,
+        }
 
     # P0-B4 deterministic-ordering: every rank map below sorts a SET with a
     # stable sort and a score-only key, so exactly-equal scores used to inherit
@@ -4300,9 +4324,9 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
     if kw_rank:
         paths.append((kw_rank, KW_RRF_WEIGHT))
     if qa_kw_rank:
-        paths.append((qa_kw_rank, QA_RRF_WEIGHT))
+        paths.append((qa_kw_rank, QA_KW_RRF_WEIGHT))
     if qa_vec_rank:
-        paths.append((qa_vec_rank, QA_RRF_WEIGHT))
+        paths.append((qa_vec_rank, QA_VEC_RRF_WEIGHT))
     if vec_rank:
         paths.append((vec_rank, VEC_RRF_WEIGHT))
     if msg_rank:
@@ -4372,11 +4396,18 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
     # state, weights, candidates, or scores.
     if trace is not None:
         try:
+            _probe(
+                trace,
+                'query_intent',
+                _intent_profile,
+                weights=_effective_lane_weights,
+                temporal_mode=_temporal_mode,
+            )
             # (canonical lane, physical RRF path, rank map, weight, raw-score family)
             _lane_paths = (
                 ('keyword', 'keyword', kw_rank, KW_RRF_WEIGHT, 'kw'),
-                ('qa', 'qa_keyword', qa_kw_rank, QA_RRF_WEIGHT, 'kw'),
-                ('qa', 'qa_vector', qa_vec_rank, QA_RRF_WEIGHT, 'vec'),
+                ('qa', 'qa_keyword', qa_kw_rank, QA_KW_RRF_WEIGHT, 'kw'),
+                ('qa', 'qa_vector', qa_vec_rank, QA_VEC_RRF_WEIGHT, 'vec'),
                 ('vector', 'vector', vec_rank, VEC_RRF_WEIGHT, 'vec'),
                 ('vector', 'message_vector', msg_rank, VEC_RRF_WEIGHT, 'vec'),
                 ('vector', 'effective_vector', eff_rank, VEC_RRF_WEIGHT, 'vec'),
@@ -4386,6 +4417,7 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
             )
             for _sid, _hit in hits.items():
                 _probe(trace, 'candidate_kind', _sid, _hit.kind)
+            _lane_ev_fn = getattr(trace, 'lane_evidence', None)
             for _lane_name, _path_name, _rank_map, _w, _src in _lane_paths:
                 for _sid, _rank in _rank_map.items():
                     _hit = hits.get(_sid)
@@ -4399,26 +4431,37 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
                     # vector-family lanes report the cosine.  Read BEFORE the
                     # fusion loop overwrites ``hit.rrf_score``.
                     _raw = _hit.rrf_score if _src == 'kw' else _hit.cosine
-                    _probe(
-                        trace,
-                        'lane_evidence',
-                        _sid,
-                        _lane_name,
-                        present=True,
-                        raw_rank=_rank_i,
-                        raw_score=_raw,
-                        rrf_contribution=float(_w) / (K + _rank_i),
-                        path=_path_name,
-                    )
+                    if _lane_ev_fn is not None:
+                        try:
+                            _lane_ev_fn(
+                                _sid,
+                                _lane_name,
+                                present=True,
+                                raw_rank=_rank_i,
+                                raw_score=_raw,
+                                rrf_contribution=float(_w) / (K + _rank_i),
+                                path=_path_name,
+                                weight=float(_w),
+                                intent_profile=_intent_profile,
+                            )
+                        except TypeError:
+                            _probe(
+                                trace,
+                                'lane_evidence',
+                                _sid,
+                                _lane_name,
+                                present=True,
+                                raw_rank=_rank_i,
+                                raw_score=_raw,
+                                rrf_contribution=float(_w) / (K + _rank_i),
+                                path=_path_name,
+                            )
+                        except Exception:
+                            pass
         except Exception:
             pass
 
-    _temporal_mode = "normal"
-    try:
-        from .claim_recall import classify_temporal_intent as _classify_temporal_intent
-        _temporal_mode = _classify_temporal_intent(query).mode
-    except Exception:
-        _temporal_mode = "normal"
+    # Reuse the single temporal intent classification computed before RRF fusion.
 
     _now_utc = datetime.now(timezone.utc)
     scored = []
