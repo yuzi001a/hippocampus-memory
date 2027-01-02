@@ -71,37 +71,81 @@ def path_label(path: str | Path, kind: str, *, debug_paths: bool = False) -> dic
 # Text sanitization.
 
 # DSN userinfo:  scheme://user:password@host  ->  scheme://***@host
-_DSN_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/@\s]+:[^/@\s]*@")
+# Scheme length is bounded and username stops deterministically at the first ':'
+# (linear time); password matches greedily up to the final '@' before the
+# host/port so passwords containing '@' or ':' are masked completely without
+# crossing token boundaries.
+_DSN_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://)[^/:@\s]+:[^\s/'\"]*@")
 
 # Partial DSN userinfo without '@' (e.g. already truncated before '@'):
 # scheme://user:partial_pass  ->  scheme://***
 # Preserves valid host:port (1-5 digit port followed by '/', boundary, or EOL)
 # and bracketed IPv6 hosts such as http://[::1]:8080/v1.
 _DSN_PARTIAL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/@\s\[]+:(?![0-9]{1,5}(?:[/\s,;'\"\)\]}]|$))[^/@\s]+"
+    r"([a-zA-Z][a-zA-Z0-9+.\-]{0,31}://)[^/:@\s\[]+:(?![0-9]{1,5}(?:[/\s,;'\"\)\]}]|$))[^/@\s]+"
 )
 
-# Common credential key names (unquoted and JSON/dict quoted forms).
-_SECRET_KEY_PATTERN = (
-    r"password|passwd|pwd|api[_-]?key|access[_-]?token|auth[_-]?token|"
-    r"refresh[_-]?token|client[_-]?secret|api[_-]?secret|secret(?:[_-]?key)?|token"
+# Common credential key suffixes and optional compound/prefixed identifiers
+# (e.g. OPENAI_API_KEY, V3CORE_MCP_TOKEN, V3CORE_SERVE_TOKEN, PGPASSWORD,
+# pg_password, *_secret, *_token). Bounded prefix length keeps matching linear.
+_SECRET_KEY_SUFFIX = (
+    r"password|passwd|pwd|api[_-]?key|private[_-]?key|"
+    r"secret(?:[_-]?access)?(?:[_-]?key)?|token"
 )
+_SECRET_KEY_PATTERN = rf"[A-Za-z0-9_-]{{0,64}}(?:{_SECRET_KEY_SUFFIX})"
+_JSON_SECRET_KEY_PATTERN = rf"(?:{_SECRET_KEY_PATTERN}|(?:proxy[_-]?)?authorization)"
 
-# JSON / Python-dict quoted keys: "apiKey": "sk-...", 'password': '...',
+# JSON / Python-dict quoted keys: "apiKey": "sk-...", 'PGPASSWORD': '...',
 # including truncated quoted values missing their closing quote.
 _JSON_KV_RE = re.compile(
-    rf"""(?i)(["'])({_SECRET_KEY_PATTERN})\1\s*[:=]\s*"""
-    r"""(?:(["'])(?:\\.|(?!\3).)*(?:\3|$)|([^\s,;'"{}\[\]&)]+))"""
+    rf"""(?i)(["'])({_JSON_SECRET_KEY_PATTERN})\1\s*[:=]\s*"""
+    r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;'"{}\[\]&)]+)"""
 )
 
-# Unquoted key=value / key: value forms (URL / config / error text).
+# Unquoted key=value / key: value forms (URL / config / env / error text).
 _KV_RE = re.compile(
-    rf"""(?i)\b({_SECRET_KEY_PATTERN})\b\s*[:=]\s*"""
-    r"""(?:(["'])(?:\\.|(?!\2).)*(?:\2|$)|([^\s,;'\"&)]+))"""
+    rf"""(?i)(?<![A-Za-z0-9_-])({_SECRET_KEY_PATTERN})(?![A-Za-z0-9_-])[ \t]*[:=][ \t]*"""
+    r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;'"&)]+)"""
 )
 
 # HTTP Authorization header style: Bearer <token>
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._\-+/=]+)")
+
+# HTTP Authorization / Proxy-Authorization headers with any scheme:
+#   Authorization: Basic <token>
+#   Authorization: <scheme> <credential>
+# Runs after _BEARER_RE and ignores already-redacted '<...>' or 'bearer=<redacted>'.
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b((?:proxy-)?authorization[ \t]*[:=][ \t]*)"
+    r"([A-Za-z][A-Za-z0-9._-]{0,31})[ \t]+"
+    r"([^\s,;'\"<>]+)"
+)
+
+# Standalone HTTP Basic credential: Basic <base64> (without Authorization: prefix).
+# Uses case-sensitive negative lookaheads to avoid false positives on plain
+# English phrases like "Basic authentication" or "Basic HTTP".
+_BASIC_AUTH_RE = re.compile(
+    r"\b(?i:basic)[ \t]+"
+    r"(?![A-Za-z][a-z]*(?:$|[\s,;:'\"\)\]}]))"
+    r"(?![A-Z]{2,8}(?:$|[\s,;:'\"\)\]}]))"
+    r"[A-Za-z0-9+/]{4,}={0,2}"
+    r"(?=$|[\s,;:'\"\)\]}])"
+)
+
+# High-confidence standalone provider tokens (unlabeled in logs/exceptions):
+#   sk-proj-..., sk-ant-..., sk-..., ghp_..., github_pat_..., xox[baprs]-...,
+#   AIza..., AKIA..., and 3-segment JWT eyJ... tokens.
+_STANDALONE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"sk-(?:(?:proj|ant)-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{16,})"
+    r"|gh[pousr]_[A-Za-z0-9]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{16,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"
+    r"|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"
+    r")"
+)
 
 # Home-directory path prefixes carrying OS usernames (Unix/macOS and Windows).
 _UNIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^/\s'\"<>:,;)\]]+")
@@ -124,8 +168,10 @@ def mask_home_paths(text: str | None) -> str:
 
 
 def sanitize_text(text: str, max_len: int = 240) -> str:
-    """Scrub DSN userinfo (full or partial), bearer tokens, secret key/value
-    patterns (both unquoted and JSON-quoted), and OS home-directory prefixes.
+    """Scrub DSN userinfo (full or partial, including passwords containing ``@``),
+    HTTP authorization headers (Bearer, Basic, and ``Authorization: <scheme>``),
+    secret key/value patterns (unquoted, prefixed/compound, and JSON-quoted),
+    standalone provider API keys/JWTs, and OS home-directory prefixes.
 
     Always scrubs the full input string before truncating to ``max_len``
     (default 240 chars). Trailing ``...`` sentinel is appended to mark
@@ -134,11 +180,15 @@ def sanitize_text(text: str, max_len: int = 240) -> str:
     if text is None:
         return ""
     s = str(text)
-    s = _DSN_USERINFO_RE.sub(r"\1***@", s)
-    s = _DSN_PARTIAL_USERINFO_RE.sub(r"\1***", s)
+    if "://" in s:
+        s = _DSN_USERINFO_RE.sub(r"\1***@", s)
+        s = _DSN_PARTIAL_USERINFO_RE.sub(r"\1***", s)
     s = _JSON_KV_RE.sub(r"\1\2\1: \1<redacted>\1", s)
     s = _BEARER_RE.sub(r"bearer=<redacted>", s)
+    s = _AUTH_HEADER_RE.sub(r"\1\2 <redacted>", s)
+    s = _BASIC_AUTH_RE.sub(r"Basic <redacted>", s)
     s = _KV_RE.sub(r"\1=<redacted>", s)
+    s = _STANDALONE_TOKEN_RE.sub("<redacted>", s)
     s = mask_home_paths(s)
     if max_len is not None and len(s) > max_len:
         if max_len <= 3:
