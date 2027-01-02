@@ -10,7 +10,7 @@ name: distribution-packaging-smoke
 #
 # Strict constraints:
 #   * Windows runner is mandatory (the only matrix entry).
-#   * triggers: pull_request + workflow_dispatch.
+#   * triggers: push (main) + pull_request + workflow_dispatch.
 #   * permissions: contents: read.
 #   * Python 3.11 via astral-sh/setup-uv.
 #   * No credential interpolation is used.
@@ -21,6 +21,9 @@ name: distribution-packaging-smoke
 #     path; we do NOT assume Hermes publishes a wheel).
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
@@ -28,8 +31,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: distribution-packaging-smoke-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: distribution-packaging-smoke-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows-distribution-smoke:

@@ -459,6 +459,10 @@ class V3Core:
         self._core_shutdown_handoff = False
         self._flush_queue: queue.Queue = queue.Queue()
         self._flush_worker: threading.Thread | None = None
+        self._qa_active_lock = threading.Lock()
+        self._qa_active_jobs: set[str] = set()
+        self._qa_redrive_interval_s: float = 15.0
+        self._qa_redrive_batch_limit: int = 50
         self._qa_durability_lock = threading.RLock()
         self._core_lock = threading.RLock()
         self._user_recall_lock = threading.Lock()
@@ -952,7 +956,42 @@ class V3Core:
     def _revive_structural_marker(self, path: Path, data: dict) -> bool:
         return _qa_spool.revive_structural_marker(self, path, data)
 
-    def _recover_pending_qa(self):
+    def _qa_active_state(self) -> tuple[threading.Lock, set[str]]:
+        return _qa_spool.qa_active_state(self)
+
+    def _try_mark_qa_job_active(self, job_id: str) -> bool:
+        return _qa_spool.try_mark_qa_job_active(self, job_id)
+
+    def _mark_qa_job_inactive(self, job_id: str) -> None:
+        _qa_spool.mark_qa_job_inactive(self, job_id)
+
+    def _is_qa_job_active(self, job_id: str) -> bool:
+        return _qa_spool.is_qa_job_active(self, job_id)
+
+    def _ensure_flush_worker_started(self, *, allow_shutdown_handoff: bool = False) -> bool:
+        return _qa_spool.ensure_flush_worker_started(
+            self, allow_shutdown_handoff=allow_shutdown_handoff
+        )
+
+    def _sweep_pending_qa_markers(
+        self,
+        *,
+        max_enqueue: int | None = None,
+        start_worker: bool = False,
+        source: str = "redrive",
+    ) -> bool:
+        """Bounded O(n) scan of ``j/pending_qa`` to enqueue due markers.
+
+        Returns True if any future-due retryable markers remain on disk.
+        """
+        return _qa_spool.sweep_pending_qa_markers(
+            self,
+            max_enqueue=max_enqueue,
+            start_worker=start_worker,
+            source=source,
+        )
+
+    def _recover_pending_qa(self) -> bool:
         return _qa_spool.recover_pending_qa(self)
 
     def _spill_all_pending_qa_to_durable(self):
@@ -1047,9 +1086,14 @@ class V3Core:
                 try:
                     while True:
                         try:
-                            q.get_nowait()
+                            drained = q.get_nowait()
                         except queue.Empty:
                             break
+                        try:
+                            if isinstance(drained, tuple) and len(drained) == 2:
+                                self._mark_qa_job_inactive(self._qa_job_id(drained[0], drained[1]))
+                        except Exception:
+                            pass
                         try:
                             q.task_done()
                         except Exception:
@@ -3044,106 +3088,108 @@ class V3Core:
                     "count": 0,
                 }
         try:
-            import time as _t
-            from .recall_pool import AsyncQueryEmbed, recall_pool
-            from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
-            _t_total0 = _t.perf_counter()
-            _stage_timings: dict[str, float] = {}
-            embed_cfg = safe_embed_cfg(self.config)
-            q_emb = None
-            _q_emb_future = None
-            # 2026-08-09: 首轮也算向量 — 原设计"query 在缓存才算"导致首轮查询
-            # (用户问一次的问题) 永远只有关键词, QA 向量语义匹配(speech vs event)失效。
-            # embedding 一次 ~100ms, 相对召回收益可接受。缓存仍生效(同 query 复用)。
-            if embed_cfg is not None:
-                if deadline is None:
-                    _q_emb_future = AsyncQueryEmbed(
-                        lambda: call_query_embedding(query, embed_cfg, cache=True)
-                    )
-                else:
-                    deadline.check(context="query embedding")
-                    _emb_timeout = max(0.001, min(3.0, deadline.remaining()))
-                    _q_emb_future = AsyncQueryEmbed(
-                        lambda: call_query_embedding(
-                            query,
-                            embed_cfg,
-                            cache=True,
-                            timeout=_emb_timeout,
-                            retries=0,
+            with (
+                contextlib.closing(outer_token)
+                if outer_token is not None
+                else contextlib.nullcontext()
+            ):
+                import time as _t
+                from .recall_pool import AsyncQueryEmbed, recall_pool
+                from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
+                _t_total0 = _t.perf_counter()
+                _stage_timings: dict[str, float] = {}
+                embed_cfg = safe_embed_cfg(self.config)
+                q_emb = None
+                _q_emb_future = None
+                # 2026-08-09: 首轮也算向量 — 原设计"query 在缓存才算"导致首轮查询
+                # (用户问一次的问题) 永远只有关键词, QA 向量语义匹配(speech vs event)失效。
+                # embedding 一次 ~100ms, 相对召回收益可接受。缓存仍生效(同 query 复用)。
+                if embed_cfg is not None:
+                    if deadline is None:
+                        _q_emb_future = AsyncQueryEmbed(
+                            lambda: call_query_embedding(query, embed_cfg, cache=True)
                         )
-                    )
-
-            # 2026-09-02 P1.3.1: forward rerank cfg/top_n so this public path
-            # also exercises the rerank caller (same contract as
-            # prefetch_to_context_block).
-            _rerank_cfg = _extract_rerank_cfg(self.config)
-            _rerank_endpoint = _rerank_cfg.get("endpoint") if isinstance(_rerank_cfg, dict) else ""
-            # P1.3 + A2 admission: own outer-reader token already admitted
-            # above → tell recall_pool so the prefill worker reservation
-            # does not double-count it; release the token in a LOCAL
-            # try/finally around ONLY this recall_pool call (the rest of
-            # the try-block below — _hit_dict / cards / fmt branching —
-            # is left untouched so dedupe/PDE/legacy semantics remain
-            # byte-for-byte identical).
-            _timed_out = False
-            try:
-                ret, _ = recall_pool(
-                    query,
-                    config=self.config,
-                    pg=self.pg,  # 2026-08-09: 传 pg — 否则 keyword 段走 SQLite, QA 原文维不执行
-                    q_emb=q_emb,
-                    q_emb_future=_q_emb_future,
-                    include_keyword=True,
-                    # 2026-08-09: 补 include_card_vector=True — 原调用没传, recall_pool 默认 False
-                    # → 向量分支 (TopicRecall + QA 原文向量检索) 整个没跑, 召回只有关键词
-                    # → QA 原文 cos=0 只靠 ILIKE, RRF 被 topic 状态摘要压 (LGBTQ 查询 QA 排 17+ 名)
-                    include_card_vector=True,
-                    # 2026-08-06: 旧表(v3_cards/v3_messages/v3_effective)不再参与召回 —
-                    # 用 recall_pool 默认 False (topics 是唯一检索索引)
-                    limit=limit,
-                    pg_was_connected=self._pg_was_connected,
-                    core=self,
-                    deadline=deadline,
-                    rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
-                    rerank_cfg=_rerank_cfg,
-                    # P1.3 + A2 follow-up: own outer-reader token already
-                    # admitted above → tell recall_pool so the prefill
-                    # worker reservation does not double-count it.
-                    outer_admitted=outer_token is not None,
-                    fast_lane=fast_lane,
-                    stage_timings=_stage_timings,
-                    telemetry_source="",
-                    **({"trace": trace} if trace is not None else {}),
-                    **scope_args,
-                )
-            except PrefetchDeadlineExceeded:
-                _timed_out = True
-                raise
-            finally:
-                # P1.3 + A2: outer token released at the seam.  Idempotent.
-                if outer_token is not None:
-                    outer_token.close()
-                if record_telemetry:
-                    try:
-                        get_recall_telemetry().record(
-                            RecallTimingRecord(
-                                total_ms=round((_t.perf_counter() - _t_total0) * 1000.0, 2),
-                                embed_ms=float(_stage_timings.get("embed_ms", 0.0)),
-                                keyword_ms=float(_stage_timings.get("keyword_ms", 0.0)),
-                                vector_ms=float(_stage_timings.get("vector_ms", 0.0)),
-                                topic_ms=float(_stage_timings.get("topic_ms", 0.0)),
-                                yin_notes_ms=float(_stage_timings.get("yin_notes_ms", 0.0)),
-                                fusion_ms=float(_stage_timings.get("fusion_ms", 0.0)),
-                                rerank_ms=float(_stage_timings.get("rerank_ms", 0.0)),
-                                fast_lane=bool(fast_lane),
-                                hit_count=len(ret) if not _timed_out and "ret" in locals() else 0,
-                                timed_out=_timed_out,
-                                rerank_skipped=bool(fast_lane or not _rerank_endpoint),
-                                source="crl" if fast_lane else "prefetch",
+                    else:
+                        deadline.check(context="query embedding")
+                        _emb_timeout = max(0.001, min(3.0, deadline.remaining()))
+                        _q_emb_future = AsyncQueryEmbed(
+                            lambda: call_query_embedding(
+                                query,
+                                embed_cfg,
+                                cache=True,
+                                timeout=_emb_timeout,
+                                retries=0,
                             )
                         )
-                    except Exception:
-                        pass
+
+                # 2026-09-02 P1.3.1: forward rerank cfg/top_n so this public path
+                # also exercises the rerank caller (same contract as
+                # prefetch_to_context_block).
+                _rerank_cfg = _extract_rerank_cfg(self.config)
+                _rerank_endpoint = _rerank_cfg.get("endpoint") if isinstance(_rerank_cfg, dict) else ""
+                # P1.3 + A2 admission: own outer-reader token already admitted
+                # above → tell recall_pool so the prefill worker reservation
+                # does not double-count it; outer_token is released by
+                # contextlib.closing as soon as setup/recall_pool finishes or
+                # raises (the rest of the try-block below — _hit_dict / cards /
+                # fmt branching — is left untouched so dedupe/PDE/legacy
+                # semantics remain byte-for-byte identical).
+                _timed_out = False
+                try:
+                    ret, _ = recall_pool(
+                        query,
+                        config=self.config,
+                        pg=self.pg,  # 2026-08-09: 传 pg — 否则 keyword 段走 SQLite, QA 原文维不执行
+                        q_emb=q_emb,
+                        q_emb_future=_q_emb_future,
+                        include_keyword=True,
+                        # 2026-08-09: 补 include_card_vector=True — 原调用没传, recall_pool 默认 False
+                        # → 向量分支 (TopicRecall + QA 原文向量检索) 整个没跑, 召回只有关键词
+                        # → QA 原文 cos=0 只靠 ILIKE, RRF 被 topic 状态摘要压 (LGBTQ 查询 QA 排 17+ 名)
+                        include_card_vector=True,
+                        # 2026-08-06: 旧表(v3_cards/v3_messages/v3_effective)不再参与召回 —
+                        # 用 recall_pool 默认 False (topics 是唯一检索索引)
+                        limit=limit,
+                        pg_was_connected=self._pg_was_connected,
+                        core=self,
+                        deadline=deadline,
+                        rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
+                        rerank_cfg=_rerank_cfg,
+                        # P1.3 + A2 follow-up: own outer-reader token already
+                        # admitted above → tell recall_pool so the prefill
+                        # worker reservation does not double-count it.
+                        outer_admitted=outer_token is not None,
+                        fast_lane=fast_lane,
+                        stage_timings=_stage_timings,
+                        telemetry_source="",
+                        **({"trace": trace} if trace is not None else {}),
+                        **scope_args,
+                    )
+                except PrefetchDeadlineExceeded:
+                    _timed_out = True
+                    raise
+                finally:
+                    if record_telemetry:
+                        try:
+                            get_recall_telemetry().record(
+                                RecallTimingRecord(
+                                    total_ms=round((_t.perf_counter() - _t_total0) * 1000.0, 2),
+                                    embed_ms=float(_stage_timings.get("embed_ms", 0.0)),
+                                    keyword_ms=float(_stage_timings.get("keyword_ms", 0.0)),
+                                    vector_ms=float(_stage_timings.get("vector_ms", 0.0)),
+                                    topic_ms=float(_stage_timings.get("topic_ms", 0.0)),
+                                    yin_notes_ms=float(_stage_timings.get("yin_notes_ms", 0.0)),
+                                    fusion_ms=float(_stage_timings.get("fusion_ms", 0.0)),
+                                    rerank_ms=float(_stage_timings.get("rerank_ms", 0.0)),
+                                    fast_lane=bool(fast_lane),
+                                    hit_count=len(ret) if not _timed_out and "ret" in locals() else 0,
+                                    timed_out=_timed_out,
+                                    rerank_skipped=bool(fast_lane or not _rerank_endpoint),
+                                    source="crl" if fast_lane else "prefetch",
+                                )
+                            )
+                        except Exception:
+                            pass
 
             def _hit_dict(h):
                 d = {
@@ -3342,40 +3388,45 @@ class V3Core:
                         )
                         return ""
                 try:
-                    from .recall_pool import AsyncQueryEmbed, recall_pool
-                    q_emb = None
-                    _ctx_q_emb_future = None
-                    if embed_cfg is not None:
-                        if deadline is None:
-                            _ctx_q_emb_future = AsyncQueryEmbed(
-                                lambda: call_query_embedding(query, embed_cfg, cache=True, timeout=3, retries=0)
-                            )
-                        else:
-                            deadline.check(context="context query embedding")
-                            _ctx_emb_timeout = max(0.001, min(3.0, deadline.remaining()))
-                            _ctx_q_emb_future = AsyncQueryEmbed(
-                                lambda: call_query_embedding(
-                                    query,
-                                    embed_cfg,
-                                    cache=True,
-                                    timeout=_ctx_emb_timeout,
-                                    retries=0,
+                    with (
+                        contextlib.closing(outer_token)
+                        if outer_token is not None
+                        else contextlib.nullcontext()
+                    ):
+                        from .recall_pool import AsyncQueryEmbed, recall_pool
+                        q_emb = None
+                        _ctx_q_emb_future = None
+                        if embed_cfg is not None:
+                            if deadline is None:
+                                _ctx_q_emb_future = AsyncQueryEmbed(
+                                    lambda: call_query_embedding(query, embed_cfg, cache=True, timeout=3, retries=0)
                                 )
-                            )
-                    # 2026-09-02 P1.3.1: forward rerank cfg/top_n so the real PG
-                    # keyword path actually exercises the rerank caller. When the
-                    # endpoint is unset we pass rerank_top_n=None so recall_pool
-                    # skips rerank — never silently disabling an explicit endpoint.
-                    _rerank_cfg = _extract_rerank_cfg(self.config)
-                    # Keep the retrieval depth fixed. A larger limit also expands
-                    # keyword and vector searches before the rerank cut.
-                    injection_limit = 8
-                    injection_passages = []
-                    # P1.3 + A2: outer token released in finally around
-                    # ONLY this recall_pool call.  The wider block is left
-                    # untouched so existing dedupe/PDE/legacy semantics
-                    # remain byte-for-byte identical.
-                    try:
+                            else:
+                                deadline.check(context="context query embedding")
+                                _ctx_emb_timeout = max(0.001, min(3.0, deadline.remaining()))
+                                _ctx_q_emb_future = AsyncQueryEmbed(
+                                    lambda: call_query_embedding(
+                                        query,
+                                        embed_cfg,
+                                        cache=True,
+                                        timeout=_ctx_emb_timeout,
+                                        retries=0,
+                                    )
+                                )
+                        # 2026-09-02 P1.3.1: forward rerank cfg/top_n so the real PG
+                        # keyword path actually exercises the rerank caller. When the
+                        # endpoint is unset we pass rerank_top_n=None so recall_pool
+                        # skips rerank — never silently disabling an explicit endpoint.
+                        _rerank_cfg = _extract_rerank_cfg(self.config)
+                        # Keep the retrieval depth fixed. A larger limit also expands
+                        # keyword and vector searches before the rerank cut.
+                        injection_limit = 8
+                        injection_passages = []
+                        # P1.3 + A2: outer token is guarded immediately across
+                        # setup and recall_pool, and released as soon as
+                        # recall_pool finishes. The wider block is left
+                        # untouched so existing dedupe/PDE/legacy semantics
+                        # remain byte-for-byte identical.
                         hits, _ = recall_pool(
                             query, config=self.config, pg=self.pg, q_emb=q_emb,
                             q_emb_future=_ctx_q_emb_future,
@@ -3393,9 +3444,6 @@ class V3Core:
                             # double-count it.
                             outer_admitted=outer_token is not None,
                         )
-                    finally:
-                        if outer_token is not None:
-                            outer_token.close()
                     if _ctx_q_emb_future is not None:
                         q_emb, _ = _ctx_q_emb_future.resolve(deadline=deadline)
                     if hits:
@@ -4817,6 +4865,18 @@ class V3Core:
                                 break
                             retry_attempt += 1
                             continue
+                        if res.get("skipped_reason") == "pg_advisory_lock_busy":
+                            logger.debug(
+                                "_topic_v2_worker consolidation skipped (pg_advisory_lock_busy); attempt=%d",
+                                retry_attempt,
+                            )
+                            if in_ongoing_recovery or retry_attempt >= 2:
+                                exhausted_failure = True
+                                break
+                            if stop_ev.wait(timeout=retry_base * (2 ** retry_attempt)):
+                                break
+                            retry_attempt += 1
+                            continue
                         retry_attempt = 0
                         cooldown_step = 0
                         recovery_cycles = 0
@@ -5126,20 +5186,28 @@ class V3Core:
             _known_reliable_session_fps: set[tuple[str, str, str]] = set(
                 _session_digest_map.get(session_id) or ()
             )
-            _known_provider_user_ts_epochs: dict[tuple[str, str], list[float]] = {
-                k: list(v) for k, v in (_session_provider_u_ts_map.get(session_id) or {}).items()
+            _known_provider_user_ts_epochs: dict[tuple[str, str], list[tuple[float, str]]] = {
+                k: [
+                    (float(item[0]), str(item[1] or ""))
+                    if isinstance(item, tuple)
+                    else (float(item), "")
+                    for item in v
+                ]
+                for k, v in (_session_provider_u_ts_map.get(session_id) or {}).items()
             }
-            _known_provider_user_digests: set[tuple[str, str]] = set(
-                _session_provider_u_digest_map.get(session_id) or ()
-            )
+            _raw_known_pu_dig = _session_provider_u_digest_map.get(session_id)
+            if isinstance(_raw_known_pu_dig, dict):
+                _known_provider_user_digests: dict[tuple[str, str], str] = dict(_raw_known_pu_dig)
+            else:
+                _known_provider_user_digests = {k: "" for k in (_raw_known_pu_dig or ())}
             _known_fallback_fps: dict[tuple[str, str, str, str], str] = dict(
                 _session_fb_fps_map.get(session_id) or {}
             )
         _snapshot_reliable_fps: set[tuple[str, str, str, str]] = set()
         _snapshot_reliable_user_fps: set[tuple[str, str, str, str]] = set()
         _snapshot_reliable_session_fps: set[tuple[str, str, str]] = set()
-        _snapshot_provider_user_ts_epochs: dict[tuple[str, str], list[float]] = {}
-        _snapshot_provider_user_digests: set[tuple[str, str]] = set()
+        _snapshot_provider_user_ts_epochs: dict[tuple[str, str], list[tuple[float, str]]] = {}
+        _snapshot_provider_user_digests: dict[tuple[str, str], str] = {}
         _snapshot_fallback_fps: dict[tuple[str, str, str, str], str] = {}
         _promoted_fallback_fps: set[tuple[str, str, str, str]] = set()
         _scan_anchor = ""
@@ -5168,12 +5236,12 @@ class V3Core:
                     _last_real_user_idx = _sidx
                     if _is_provider_event_key(_skey, _srel):
                         _su_host = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
-                        _snapshot_provider_user_digests.add((_su_host, _scan_user_digest))
+                        _snapshot_provider_user_digests[(_su_host, _scan_user_digest)] = _skey
                         _su_dt = _parse_msg_timestamp(_smsg.get("timestamp"))
                         if _su_dt is not None:
                             _snapshot_provider_user_ts_epochs.setdefault(
                                 (_su_host, _scan_user_digest), []
-                            ).append(_su_dt.timestamp())
+                            ).append((_su_dt.timestamp(), _skey))
             elif _skind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
                 _scan_anchor = f"b:{_skey}"
                 _scan_user_digest = ""
@@ -5187,7 +5255,10 @@ class V3Core:
         _reliable_segment_fps = _known_reliable_fps | _snapshot_reliable_fps
         _reliable_user_fps = _known_reliable_user_fps | _snapshot_reliable_user_fps
         _reliable_session_fps = _known_reliable_session_fps | _snapshot_reliable_session_fps
-        _provider_user_digests_all = _known_provider_user_digests | _snapshot_provider_user_digests
+        _provider_user_digests_all: dict[tuple[str, str], str] = {
+            **_known_provider_user_digests,
+            **_snapshot_provider_user_digests,
+        }
         _segment_anchor = ""
         _segment_user_digest = ""
         _segment_user_content = ""
@@ -5236,54 +5307,101 @@ class V3Core:
                         and cursor_key not in processed_this_call
                     ):
                         _u_suppressed = False
+                        _u_canonical_id = ""
                         _u_dt = _parse_msg_timestamp(msg.get("timestamp"))
                         if key.startswith("ts:") and _u_dt is not None:
                             _u_ep = _u_dt.timestamp()
                             _ep_key = (_row_host, _u_digest)
-                            _u_suppressed = any(
-                                abs(ep - _u_ep) <= 0.01
-                                for ep in (
-                                    *_known_provider_user_ts_epochs.get(_ep_key, ()),
-                                    *_snapshot_provider_user_ts_epochs.get(_ep_key, ()),
-                                )
-                            )
+                            for _cand_ep, _cand_eid in reversed((
+                                *_known_provider_user_ts_epochs.get(_ep_key, ()),
+                                *_snapshot_provider_user_ts_epochs.get(_ep_key, ()),
+                            )):
+                                if abs(_cand_ep - _u_ep) <= 0.01:
+                                    _u_suppressed = True
+                                    _u_canonical_id = str(_cand_eid or "").strip()
+                                    break
                             if not _u_suppressed:
                                 _pg_chk = getattr(self, "_pg", None) or getattr(self, "pg", None)
-                                if _pg_chk is not None and callable(getattr(_pg_chk, "has_reliable_user_message", None)):
-                                    try:
-                                        _u_suppressed = bool(
-                                            _pg_chk.has_reliable_user_message(
+                                if _pg_chk is not None:
+                                    _find_u_fn = getattr(_pg_chk, "find_reliable_user_event_id", None)
+                                    if callable(_find_u_fn):
+                                        try:
+                                            _found_u_eid = _find_u_fn(
                                                 session_id,
                                                 _content,
                                                 host=_row_host,
                                                 timestamp=_u_dt,
                                             )
-                                        )
-                                    except Exception:
-                                        _u_suppressed = False
+                                            _found_u_eid_str = str(_found_u_eid or "").strip()
+                                            if _found_u_eid_str:
+                                                _u_suppressed = True
+                                                _u_canonical_id = _found_u_eid_str
+                                                _snapshot_provider_user_ts_epochs.setdefault(
+                                                    _ep_key, []
+                                                ).append((_u_ep, _u_canonical_id))
+                                                _snapshot_provider_user_digests[_ep_key] = _u_canonical_id
+                                                _provider_user_digests_all[_ep_key] = _u_canonical_id
+                                        except Exception:
+                                            _u_suppressed = False
+                                            _u_canonical_id = ""
+                                    elif callable(getattr(_pg_chk, "has_reliable_user_message", None)):
+                                        try:
+                                            _u_suppressed = bool(
+                                                _pg_chk.has_reliable_user_message(
+                                                    session_id,
+                                                    _content,
+                                                    host=_row_host,
+                                                    timestamp=_u_dt,
+                                                )
+                                            )
+                                        except Exception:
+                                            _u_suppressed = False
                         elif not _reliable and _msg_idx < _last_real_user_idx:
-                            _u_suppressed = (_row_host, _u_digest) in _provider_user_digests_all
+                            _dig_key = (_row_host, _u_digest)
+                            if _dig_key in _provider_user_digests_all:
+                                _u_suppressed = True
+                                _u_canonical_id = str(_provider_user_digests_all.get(_dig_key) or "").strip()
                             if not _u_suppressed:
                                 _pg_chk = getattr(self, "_pg", None) or getattr(self, "pg", None)
-                                if _pg_chk is not None and callable(getattr(_pg_chk, "has_reliable_user_message", None)):
-                                    try:
-                                        _u_suppressed = bool(
-                                            _pg_chk.has_reliable_user_message(
+                                if _pg_chk is not None:
+                                    _find_u_fn = getattr(_pg_chk, "find_reliable_user_event_id", None)
+                                    if callable(_find_u_fn):
+                                        try:
+                                            _found_u_eid = _find_u_fn(
                                                 session_id,
                                                 _content,
                                                 host=_row_host,
                                                 timestamp=None,
                                             )
-                                        )
-                                    except Exception:
-                                        _u_suppressed = False
+                                            _found_u_eid_str = str(_found_u_eid or "").strip()
+                                            if _found_u_eid_str:
+                                                _u_suppressed = True
+                                                _u_canonical_id = _found_u_eid_str
+                                                _snapshot_provider_user_digests[_dig_key] = _u_canonical_id
+                                                _provider_user_digests_all[_dig_key] = _u_canonical_id
+                                        except Exception:
+                                            _u_suppressed = False
+                                            _u_canonical_id = ""
+                                    elif callable(getattr(_pg_chk, "has_reliable_user_message", None)):
+                                        try:
+                                            _u_suppressed = bool(
+                                                _pg_chk.has_reliable_user_message(
+                                                    session_id,
+                                                    _content,
+                                                    host=_row_host,
+                                                    timestamp=None,
+                                                )
+                                            )
+                                        except Exception:
+                                            _u_suppressed = False
                         if _u_suppressed:
+                            _resolved_anchor_id = _u_canonical_id or key
                             _struct_anchor = {
-                                "msg_id": key,
+                                "msg_id": _resolved_anchor_id,
                                 "turn": str(msg.get("turn_id") or ""),
                             }
                             _struct_boundary = False
-                            _segment_anchor = f"u:{key}"
+                            _segment_anchor = f"u:{_resolved_anchor_id}"
                             _segment_user_digest = _u_digest
                             _segment_user_content = _content
                             _segment_is_new_user = False
@@ -5295,12 +5413,33 @@ class V3Core:
                             processed_this_call.add(cursor_key)
                             processed_attributions[cursor_key] = _u_attr
                             continue
+                    _anchor_msg_id = key
+                    if not _is_provider_event_key(key, _reliable):
+                        _u_dt_seen = _parse_msg_timestamp(msg.get("timestamp"))
+                        if key.startswith("ts:") and _u_dt_seen is not None:
+                            _u_ep_seen = _u_dt_seen.timestamp()
+                            _ep_key_seen = (_row_host, _u_digest)
+                            for _cand_ep, _cand_eid in reversed((
+                                *_known_provider_user_ts_epochs.get(_ep_key_seen, ()),
+                                *_snapshot_provider_user_ts_epochs.get(_ep_key_seen, ()),
+                            )):
+                                if abs(_cand_ep - _u_ep_seen) <= 0.01:
+                                    _cand_eid_str = str(_cand_eid or "").strip()
+                                    if _cand_eid_str:
+                                        _anchor_msg_id = _cand_eid_str
+                                    break
+                        elif not _reliable and _msg_idx < _last_real_user_idx:
+                            _cand_eid_str = str(
+                                _provider_user_digests_all.get((_row_host, _u_digest)) or ""
+                            ).strip()
+                            if _cand_eid_str:
+                                _anchor_msg_id = _cand_eid_str
                     _struct_anchor = {
-                        "msg_id": key,
+                        "msg_id": _anchor_msg_id,
                         "turn": str(msg.get("turn_id") or ""),
                     }
                     _struct_boundary = False
-                    _segment_anchor = f"u:{key}"
+                    _segment_anchor = f"u:{_anchor_msg_id}"
                     _segment_user_digest = _u_digest
                     _segment_user_content = _content
                     _segment_is_new_user = (
@@ -5924,15 +6063,28 @@ class V3Core:
                 _cur_pu_ts = _session_provider_u_ts_map.setdefault(session_id, {})
                 if len(_cur_pu_ts) > 512:
                     _cur_pu_ts.clear()
-                for _pu_k, _pu_eps in _snapshot_provider_user_ts_epochs.items():
-                    _dst_eps = _cur_pu_ts.setdefault(_pu_k, [])
-                    for _pu_ep in _pu_eps:
-                        if not any(abs(x - _pu_ep) <= 0.01 for x in _dst_eps):
-                            _dst_eps.append(_pu_ep)
-                    if len(_dst_eps) > 32:
-                        _cur_pu_ts[_pu_k] = _dst_eps[-32:]
+                for _pu_k, _pu_entries in _snapshot_provider_user_ts_epochs.items():
+                    _dst_entries = _cur_pu_ts.setdefault(_pu_k, [])
+                    for _pu_ep, _pu_eid in _pu_entries:
+                        _matched_idx = next(
+                            (
+                                i
+                                for i, _item in enumerate(_dst_entries)
+                                if abs((float(_item[0]) if isinstance(_item, tuple) else float(_item)) - _pu_ep) <= 0.01
+                            ),
+                            None,
+                        )
+                        if _matched_idx is None:
+                            _dst_entries.append((_pu_ep, _pu_eid))
+                        elif _pu_eid:
+                            _dst_entries[_matched_idx] = (_pu_ep, _pu_eid)
+                    if len(_dst_entries) > 32:
+                        _cur_pu_ts[_pu_k] = _dst_entries[-32:]
             if _snapshot_provider_user_digests:
-                _cur_pu_dig = _session_provider_u_digest_map.setdefault(session_id, set())
+                _cur_pu_dig = _session_provider_u_digest_map.get(session_id)
+                if not isinstance(_cur_pu_dig, dict):
+                    _cur_pu_dig = {}
+                    _session_provider_u_digest_map[session_id] = _cur_pu_dig
                 if len(_cur_pu_dig) > 512:
                     _cur_pu_dig.clear()
                 _cur_pu_dig.update(_snapshot_provider_user_digests)
@@ -6095,19 +6247,22 @@ class V3Core:
                 q = queue.Queue()
                 self._flush_queue = q
             # ensure worker running
-            wk = getattr(self, '_flush_worker', None)
-            if wk is None or not wk.is_alive():
-                with self._core_lock:
-                    if not self._is_core_fenced():
-                        if getattr(self, '_core_accepting', True) or getattr(self, '_core_shutdown_handoff', False):
-                            self._flush_worker = threading.Thread(target=self._flush_worker_loop, name="v3-qa-flush", daemon=True)
-                            self._flush_worker.start()
+            if not self._ensure_flush_worker_started(allow_shutdown_handoff=True):
+                return False
+            q = self._flush_queue
             # check fence again after acquiring lock
             if self._is_core_fenced():
                 return False
             if not getattr(self, '_core_accepting', True) and not getattr(self, '_core_shutdown_handoff', False):
                 return False
-            q.put((session_id, pending))
+            job_id = self._qa_job_id(session_id, pending)
+            if not self._try_mark_qa_job_active(job_id):
+                return True
+            try:
+                q.put((session_id, pending))
+            except Exception:
+                self._mark_qa_job_inactive(job_id)
+                raise
             return True
         except Exception as e:
             logger.warning("_submit_flush 入队失败: %s", _safe_err(e))
@@ -6116,11 +6271,36 @@ class V3Core:
             return False
 
     def _flush_worker_loop(self) -> None:
-        """后台 worker — 顺序处理 flush 队列 (FIFO) with stop signal and fence"""
+        """后台 worker — 顺序处理 flush 队列 (FIFO) with stop signal, fence, and periodic disk redrive"""
         import queue as _queue
+        last_redrive_mono = time.monotonic()
         while not self._qa_stop.is_set() and not self._is_core_fenced():
             try:
-                item = self._flush_queue.get(timeout=0.2)
+                interval_s = float(getattr(self, "_qa_redrive_interval_s", 15.0))
+            except Exception:
+                interval_s = 15.0
+            if interval_s <= 0:
+                interval_s = 15.0
+            now_mono = time.monotonic()
+            if (now_mono - last_redrive_mono) >= interval_s:
+                last_redrive_mono = now_mono
+                if (
+                    not self._qa_stop.is_set()
+                    and not self._is_core_fenced()
+                    and getattr(self, "_core_accepting", True)
+                ):
+                    try:
+                        limit = getattr(self, "_qa_redrive_batch_limit", 50)
+                        self._sweep_pending_qa_markers(
+                            max_enqueue=limit,
+                            start_worker=False,
+                            source="redrive",
+                        )
+                    except Exception as e:
+                        logger.warning("_flush_worker redrive sweep failed: %s", _safe_err(e))
+            try:
+                wait_s = min(0.2, max(0.01, interval_s - (time.monotonic() - last_redrive_mono)))
+                item = self._flush_queue.get(timeout=wait_s)
             except _queue.Empty:
                 continue
             except Exception:
@@ -6139,8 +6319,13 @@ class V3Core:
                 except Exception:
                     pass
                 continue
+            job_id = self._qa_job_id(session_id, pending)
             # fence check before processing: if fenced after dequeue, keep durable marker and skip PG
             if self._is_core_fenced():
+                try:
+                    self._mark_qa_job_inactive(job_id)
+                except Exception:
+                    pass
                 try:
                     self._flush_queue.task_done()
                 except Exception:
@@ -6151,6 +6336,10 @@ class V3Core:
             except Exception as e:
                 logger.warning("_flush_worker 处理失败: %s", _safe_err(e))
             finally:
+                try:
+                    self._mark_qa_job_inactive(job_id)
+                except Exception:
+                    pass
                 try:
                     self._flush_queue.task_done()
                 except Exception:
@@ -6174,6 +6363,20 @@ class V3Core:
                 return f"qa_sync/{host_key}/{session_id}/{q_msg_id}"
             return f"qa_sync/{session_id}/{q_turn}/{q_msg_id[:16]}"
         return f"qa_sync/{session_id}/{q_turn}"
+
+    @staticmethod
+    def _qa_canonical_identity(session_id: str, q_msg_id: str, host: str = "") -> tuple[str | None, str | None]:
+        """Return (source_host, source_event_id) for canonical non-legacy turns, else (None, None)."""
+        try:
+            from .bridge_contract import LEGACY_HOST
+        except Exception:  # pragma: no cover
+            LEGACY_HOST = "legacy"
+        host_key = str(host or "").strip()
+        sess_key = str(session_id or "").strip()
+        ev_key = str(q_msg_id or "").strip()
+        if host_key and host_key.lower() != LEGACY_HOST and sess_key and ev_key:
+            return host_key, ev_key
+        return None, None
 
     def _resolve_late_assistant_derivation(self, *, session_id: str, host: str,
                                            msg_id: str, content: str,
@@ -6278,11 +6481,22 @@ class V3Core:
                             return None
                         qa_source_id = self._qa_source_id(
                             session_id, str(u1[2]), u1[1], host=host_key)
-                        cur.execute(
-                            "SELECT id, answer, merged_event_ids, question "
-                            "FROM qa_pairs WHERE source_id=%s LIMIT 1",
-                            (qa_source_id,),
-                        )
+                        c_host, c_event_id = self._qa_canonical_identity(
+                            session_id, u1[1], host=host_key)
+                        if c_host is not None and c_event_id is not None:
+                            cur.execute(
+                                "SELECT id, answer, merged_event_ids, question "
+                                "FROM qa_pairs WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) "
+                                "LIMIT 1",
+                                (qa_source_id, c_host, session_id, c_event_id),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT id, answer, merged_event_ids, question "
+                                "FROM qa_pairs WHERE source_id=%s LIMIT 1",
+                                (qa_source_id,),
+                            )
                         qa_row = cur.fetchone()
             except Exception as e:
                 logger.warning(
@@ -6591,6 +6805,15 @@ class V3Core:
         # fence check before any remote work
         if self._is_core_fenced():
             return
+        job_id = self._qa_job_id(session_id, pending) if isinstance(pending, dict) else ""
+        added_active = self._try_mark_qa_job_active(job_id) if job_id else False
+        try:
+            self._flush_pending_qa_impl(session_id, pending)
+        finally:
+            if added_active:
+                self._mark_qa_job_inactive(job_id)
+
+    def _flush_pending_qa_impl(self, session_id: str, pending: dict) -> None:
         from .embedding import embed_batch
         q = (pending.get("q") or "").strip()
         a = (pending.get("a") or "").strip()
@@ -6617,6 +6840,9 @@ class V3Core:
                 session_id=session_id,
             ).validate()
         source_id = self._qa_source_id(session_id, q_turn, q_msg_id, host=_pending_host)
+        source_host, source_event_id = self._qa_canonical_identity(
+            session_id, q_msg_id, host=_pending_host
+        )
 
         parsed_q_ts = _parse_msg_timestamp(pending.get("q_ts"))
         if not isinstance(parsed_q_ts, datetime):
@@ -6762,13 +6988,12 @@ class V3Core:
             with _lease_pg_store(pg) as conn:
                 if not conn:
                     logger.debug("_flush_pending_qa PG 不可用, 跳过写入 (q_turn=%s)", q_turn)
-                    if embed_cfg is not None:
-                        self._mark_qa_embedding_failure(
-                            session_id,
-                            pending,
-                            RuntimeError("PG connection unavailable"),
-                            phase="db_unavailable",
-                        )
+                    self._mark_qa_embedding_failure(
+                        session_id,
+                        pending,
+                        RuntimeError("PG connection unavailable"),
+                        phase="db_unavailable",
+                    )
                     return
                 # fence re-check after lease acquired? if fenced, skip PG use
                 if self._is_core_fenced():
@@ -6852,11 +7077,19 @@ class V3Core:
                         should_ack = False
                         return
                     if has_scope:
-                        cur.execute(
-                            "SELECT id, (embedding IS NOT NULL), COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
-                            "FROM qa_pairs WHERE source_id=%s LIMIT 1",
-                            (source_id,),
-                        )
+                        if source_host is not None and source_event_id is not None:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL), COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
+                                "FROM qa_pairs WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) LIMIT 1",
+                                (source_id, source_host, session_id, source_event_id),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL), COALESCE(scope, ''), COALESCE(project_id, ''), COALESCE(agent_id, '') "
+                                "FROM qa_pairs WHERE source_id=%s LIMIT 1",
+                                (source_id,),
+                            )
                         existing = cur.fetchone()
                         if existing is not None:
                             ex_attr = (
@@ -6872,11 +7105,19 @@ class V3Core:
                                 should_ack = False
                                 return
                     else:
-                        cur.execute(
-                            "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
-                            "WHERE source_id=%s LIMIT 1",
-                            (source_id,),
-                        )
+                        if source_host is not None and source_event_id is not None:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
+                                "WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) LIMIT 1",
+                                (source_id, source_host, session_id, source_event_id),
+                            )
+                        else:
+                            cur.execute(
+                                "SELECT id, (embedding IS NOT NULL) FROM qa_pairs "
+                                "WHERE source_id=%s LIMIT 1",
+                                (source_id,),
+                            )
                         existing = cur.fetchone()
                     if existing is None and not has_scope:
                         cur.execute(
@@ -6938,11 +7179,11 @@ class V3Core:
                             INSERT INTO qa_pairs
                                 (source_id, session_id, turn_id, question, answer,
                                  tool_calls, tool_results, timestamp, source, embedding, embed_model,
-                                 merged_event_ids{_scope_cols}, created_at)
+                                 merged_event_ids, source_host, source_event_id{_scope_cols}, created_at)
                             VALUES (%s, %s, %s, %s, %s,
                                     %s::jsonb, %s::jsonb, %s, %s, %s::vector, %s,
-                                    %s::jsonb{_scope_vals}, NOW())
-                            ON CONFLICT (source_id) DO NOTHING
+                                    %s::jsonb, %s, %s{_scope_vals}, NOW())
+                            ON CONFLICT DO NOTHING
                             """,
                             (
                                 source_id, session_id, q_turn, q, a,
@@ -6951,6 +7192,7 @@ class V3Core:
                                 timestamp, "live_sync",
                                 emb_str, fp,
                                 json.dumps(pending.get("a_event_ids") or [], ensure_ascii=False),
+                                source_host, source_event_id,
                                 *_scope_params,
                             ),
                         )
@@ -6960,11 +7202,11 @@ class V3Core:
                             INSERT INTO qa_pairs
                                 (source_id, session_id, turn_id, question, answer,
                                  tool_calls, tool_results, timestamp, source,
-                                 merged_event_ids{_scope_cols}, created_at)
+                                 merged_event_ids, source_host, source_event_id{_scope_cols}, created_at)
                             VALUES (%s, %s, %s, %s, %s,
                                     %s::jsonb, %s::jsonb, %s, %s,
-                                    %s::jsonb{_scope_vals}, NOW())
-                            ON CONFLICT (source_id) DO NOTHING
+                                    %s::jsonb, %s, %s{_scope_vals}, NOW())
+                            ON CONFLICT DO NOTHING
                             """,
                             (
                                 source_id, session_id, q_turn, q, a,
@@ -6972,11 +7214,35 @@ class V3Core:
                                 json.dumps(pending.get("tool_results") or [], ensure_ascii=False),
                                 timestamp, "live_sync",
                                 json.dumps(pending.get("a_event_ids") or [], ensure_ascii=False),
+                                source_host, source_event_id,
                                 *_scope_params,
                             ),
                         )
+                    insert_rc = getattr(cur, "rowcount", None)
+                    if (
+                        insert_rc is not None
+                        and int(insert_rc) == 0
+                        and emb_str
+                        and source_host is not None
+                        and source_event_id is not None
+                    ):
+                        # A concurrent import may have won the canonical insert race
+                        # with embedding=NULL; repair it in-place without duplicating.
+                        cur.execute(
+                            "UPDATE qa_pairs SET embedding=%s::vector, embed_model=%s "
+                            "WHERE source_host=%s AND session_id=%s AND source_event_id=%s "
+                            "AND embedding IS NULL",
+                            (emb_str, fp, source_host, session_id, source_event_id),
+                        )
                     if pending_long_chunks:
-                        cur.execute("SELECT id FROM qa_pairs WHERE source_id=%s LIMIT 1", (source_id,))
+                        if source_host is not None and source_event_id is not None:
+                            cur.execute(
+                                "SELECT id FROM qa_pairs WHERE source_id=%s "
+                                "OR (source_host=%s AND session_id=%s AND source_event_id=%s) LIMIT 1",
+                                (source_id, source_host, session_id, source_event_id),
+                            )
+                        else:
+                            cur.execute("SELECT id FROM qa_pairs WHERE source_id=%s LIMIT 1", (source_id,))
                         parent_row = cur.fetchone()
                         if not parent_row:
                             raise RuntimeError("qa_pairs parent row missing after INSERT")
@@ -6999,10 +7265,9 @@ class V3Core:
             # proven. Keep the marker and classify the DB write failure so a
             # repair planner can distinguish it from provider failures.
             logger.warning("_flush_pending_qa 写 qa_pairs 失败: %s", _safe_err(e))
-            if embed_cfg is not None:
-                self._mark_qa_embedding_failure(
-                    session_id, pending, e, phase="db_write"
-                )
+            self._mark_qa_embedding_failure(
+                session_id, pending, e, phase="db_write"
+            )
             should_ack = False
             return
         finally:

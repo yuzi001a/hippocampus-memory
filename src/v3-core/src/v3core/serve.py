@@ -194,6 +194,23 @@ class _Handler(BaseHTTPRequestHandler):
                     "core": "initialized" if self.core is not None else "missing",
                 }
                 try:
+                    from .pipeline_progress import collect_live_pending_health
+                    base = (
+                        self.core._get_base_path()
+                        if (self.core is not None and callable(getattr(self.core, "_get_base_path", None)))
+                        else None
+                    )
+                    cfg = getattr(self.core, "config", None) if self.core is not None else None
+                    live_pending = collect_live_pending_health(base, config=cfg)
+                    payload["pending_live_markers"] = live_pending["pending_live_markers"]
+                    payload["oldest_pending_live_age_s"] = live_pending["oldest_pending_live_age_s"]
+                    payload["live_pending_degraded"] = live_pending["degraded"]
+                except Exception as e:
+                    logger.warning("/health live_pending 指标采集失败: %s", _safe_err(e))
+                    payload["pending_live_markers"] = None
+                    payload["oldest_pending_live_age_s"] = None
+                    payload["live_pending_degraded"] = False
+                try:
                     from .bridge_contract import get_bridge_capabilities
                     payload.update(get_bridge_capabilities())
                 except Exception as e:

@@ -321,75 +321,239 @@ def revive_structural_marker(core: Any, path: Path, data: dict[str, Any]) -> boo
     return True
 
 
-def recover_pending_qa(core: Any) -> None:
-    """Scan durable pending QA markers and re-enqueue eligible items."""
-    try:
-        dirp = core._qa_pending_dir()
-        if dirp is None or not dirp.exists():
-            return
-        files = sorted(dirp.glob("*.json"))
-        seen: set[str] = set()
-        for p in files:
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                session_id = str(data.get("session_id", ""))
-                pending = data.get("pending")
-                if not isinstance(pending, dict) or not pending.get("q"):
-                    continue
-                # P0-A: pre-fix durable markers have no a_event_ids; keep
-                # them loadable (flush also reads it via .get()).
-                pending.setdefault("a_event_ids", [])
-                job_id = str(data.get("job_id") or core._qa_job_id(session_id, pending))
-                attempts = int(data.get("embedding_attempts", 0) or 0)
-                if (
-                    attempts >= 3
-                    or data.get("retryable") is False
-                    or data.get("embedding_status") == "poisoned"
-                ):
-                    if not core._revive_structural_marker(p, data):
+def _is_core_fenced(core: Any) -> bool:
+    fn = getattr(core, "_is_core_fenced", None)
+    if callable(fn):
+        return bool(fn())
+    return bool(getattr(core, "_core_fenced", False) or getattr(core, "_core_closed", False))
+
+
+def qa_active_state(core: Any) -> tuple[threading.Lock, set[str]]:
+    lock = getattr(core, "_qa_active_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        core._qa_active_lock = lock
+    jobs = getattr(core, "_qa_active_jobs", None)
+    if jobs is None:
+        jobs = set()
+        core._qa_active_jobs = jobs
+    return lock, jobs
+
+
+def try_mark_qa_job_active(core: Any, job_id: str) -> bool:
+    if not job_id:
+        return True
+    lock, jobs = core._qa_active_state()
+    with lock:
+        if job_id in jobs:
+            return False
+        jobs.add(job_id)
+        return True
+
+
+def mark_qa_job_inactive(core: Any, job_id: str) -> None:
+    if not job_id:
+        return
+    lock, jobs = core._qa_active_state()
+    with lock:
+        jobs.discard(job_id)
+
+
+def is_qa_job_active(core: Any, job_id: str) -> bool:
+    if not job_id:
+        return False
+    lock, jobs = core._qa_active_state()
+    with lock:
+        return job_id in jobs
+
+
+def ensure_flush_worker_started(core: Any, *, allow_shutdown_handoff: bool = False) -> bool:
+    if _is_core_fenced(core):
+        return False
+    qa_stop = getattr(core, "_qa_stop", None)
+    if qa_stop is not None and qa_stop.is_set():
+        return False
+    accepting = getattr(core, "_core_accepting", True)
+    handoff = allow_shutdown_handoff and getattr(core, "_core_shutdown_handoff", False)
+    if not accepting and not handoff:
+        return False
+    if getattr(core, "_flush_queue", None) is None:
+        core._flush_queue = queue.Queue()
+    core_lock = getattr(core, "_core_lock", None)
+    if core_lock is None:
+        core_lock = threading.RLock()
+        core._core_lock = core_lock
+    with core_lock:
+        if _is_core_fenced(core):
+            return False
+        if qa_stop is not None and qa_stop.is_set():
+            return False
+        accepting = getattr(core, "_core_accepting", True)
+        handoff = allow_shutdown_handoff and getattr(core, "_core_shutdown_handoff", False)
+        if not accepting and not handoff:
+            return False
+        wk = getattr(core, "_flush_worker", None)
+        if wk is None or not wk.is_alive():
+            core._flush_worker = threading.Thread(
+                target=core._flush_worker_loop,
+                name="v3-qa-flush",
+                daemon=True,
+            )
+            core._flush_worker.start()
+    return True
+
+
+def sweep_pending_qa_markers(
+    core: Any,
+    *,
+    max_enqueue: int | None = None,
+    start_worker: bool = False,
+    source: str = "redrive",
+) -> bool:
+    """Bounded O(n) scan of ``j/pending_qa`` to enqueue due markers.
+
+    Returns True if any future-due retryable markers remain on disk.
+    """
+    qa_stop = getattr(core, "_qa_stop", None)
+    if (
+        _is_core_fenced(core)
+        or (qa_stop is not None and qa_stop.is_set())
+        or not getattr(core, "_core_accepting", True)
+    ):
+        return False
+    dirp = core._qa_pending_dir()
+    if dirp is None or not dirp.exists():
+        return False
+    if max_enqueue is None:
+        try:
+            max_enqueue = int(getattr(core, "_qa_redrive_batch_limit", 50))
+        except Exception:
+            max_enqueue = 50
+    files = sorted(dirp.glob("*.json"))
+    seen: set[str] = set()
+    now = time.time()
+    scanned = 0
+    enqueued = 0
+    skipped_active = 0
+    skipped_future = 0
+    skipped_poisoned = 0
+    revived = 0
+    has_future_due = False
+
+    for p in files:
+        if (
+            _is_core_fenced(core)
+            or (qa_stop is not None and qa_stop.is_set())
+            or not getattr(core, "_core_accepting", True)
+        ):
+            break
+        try:
+            scanned += 1
+            data = json.loads(p.read_text(encoding="utf-8"))
+            session_id = str(data.get("session_id", ""))
+            pending = data.get("pending")
+            if not isinstance(pending, dict) or not pending.get("q"):
+                continue
+            # P0-A: pre-fix durable markers have no a_event_ids; keep
+            # them loadable (flush also reads it via .get()).
+            pending.setdefault("a_event_ids", [])
+            canonical_job_id = core._qa_job_id(session_id, pending)
+            marker_job_id = str(data.get("job_id") or canonical_job_id)
+            if canonical_job_id in seen or marker_job_id in seen:
+                continue
+            if core._is_qa_job_active(canonical_job_id) or (
+                marker_job_id != canonical_job_id and core._is_qa_job_active(marker_job_id)
+            ):
+                skipped_active += 1
+                continue
+            if data.get("embedding_status") == "recovered":
+                continue
+            attempts = int(data.get("embedding_attempts", 0) or 0)
+            if attempts >= 3 or data.get("retryable") is False or data.get("embedding_status") == "poisoned":
+                if not core._revive_structural_marker(p, data):
+                    skipped_poisoned += 1
+                    if source == "recover":
                         logger.warning(
                             "QA embedding marker quarantined: %s class=%s",
                             p.name,
                             data.get("error_class"),
                         )
-                        continue
-                retry_at = data.get("embedding_next_retry_at")
-                if retry_at is not None and float(retry_at) > time.time():
                     continue
-                if job_id in seen:
-                    continue
-                seen.add(job_id)
-                # directly put into queue if accepting
-                if getattr(core, "_core_fenced", False) or not getattr(
-                    core, "_core_accepting", True
-                ):
-                    continue
-                # ensure worker exists
-                q = getattr(core, "_flush_queue", None)
-                if q is None:
-                    q = queue.Queue()
-                    core._flush_queue = q
-                try:
-                    q.put((session_id, pending))
-                except Exception:
-                    pass
-                # also ensure worker running
-                with core._core_lock:
-                    if not getattr(core, "_core_fenced", False) and getattr(
-                        core, "_core_accepting", True
-                    ):
-                        wk = getattr(core, "_flush_worker", None)
-                        if wk is None or not wk.is_alive():
-                            core._flush_worker = threading.Thread(
-                                target=core._flush_worker_loop,
-                                name="v3-qa-flush",
-                                daemon=True,
-                            )
-                            core._flush_worker.start()
-            except Exception as e:
-                logger.warning("QA recover skip %s: %s", p.name, _safe_err(e)[:80])
+                revived += 1
+            retry_at = data.get("embedding_next_retry_at")
+            if retry_at is not None and float(retry_at) > now:
+                skipped_future += 1
+                has_future_due = True
+                continue
+            if max_enqueue > 0 and enqueued >= max_enqueue:
+                break
+            if (
+                _is_core_fenced(core)
+                or (qa_stop is not None and qa_stop.is_set())
+                or not getattr(core, "_core_accepting", True)
+            ):
+                break
+            seen.add(canonical_job_id)
+            seen.add(marker_job_id)
+            if not core._try_mark_qa_job_active(canonical_job_id):
+                skipped_active += 1
+                continue
+            q = getattr(core, "_flush_queue", None)
+            if q is None:
+                q = queue.Queue()
+                core._flush_queue = q
+            try:
+                q.put((session_id, pending))
+                enqueued += 1
+                logger.debug(
+                    "QA %s enqueued marker: job_id=%s error_class=%s error_phase=%s",
+                    source,
+                    marker_job_id,
+                    data.get("error_class"),
+                    data.get("error_phase"),
+                )
+            except Exception:
+                core._mark_qa_job_inactive(canonical_job_id)
+        except Exception as e:
+            logger.warning("QA %s skip %s: %s", source, p.name, _safe_err(e)[:80])
+
+    if start_worker and (enqueued > 0 or has_future_due):
+        core._ensure_flush_worker_started()
+
+    if enqueued > 0 or revived > 0:
+        logger.info(
+            "QA %s sweep: scanned=%d enqueued=%d revived=%d future_due=%d active=%d poisoned=%d",
+            source,
+            scanned,
+            enqueued,
+            revived,
+            skipped_future,
+            skipped_active,
+            skipped_poisoned,
+        )
+    elif skipped_future > 0 or skipped_poisoned > 0 or skipped_active > 0:
+        logger.debug(
+            "QA %s sweep: scanned=%d enqueued=0 future_due=%d active=%d poisoned=%d",
+            source,
+            scanned,
+            skipped_future,
+            skipped_active,
+            skipped_poisoned,
+        )
+    return has_future_due
+
+
+def recover_pending_qa(core: Any) -> bool:
+    """Scan durable pending QA markers and re-enqueue eligible items."""
+    try:
+        limit = getattr(core, "_qa_redrive_batch_limit", 50)
+        return core._sweep_pending_qa_markers(
+            max_enqueue=limit,
+            start_worker=True,
+            source="recover",
+        )
     except Exception:
-        pass
+        return False
 
 
 def spill_all_pending_qa_to_durable(core: Any) -> list[Any]:

@@ -1022,7 +1022,7 @@ def handle_v3_health(args: dict, **kw) -> str:
         }
     except Exception as e:
         result["checks"]["m2"] = {"error": _safe_err(e)[:160]}
-    from ..pipeline_progress import collect_pipeline_progress
+    from ..pipeline_progress import collect_live_pending_health, collect_pipeline_progress
 
     try:
         if pool is not None or (cfg is not None and cfg.get("storage", {}).get("pg")):
@@ -1032,6 +1032,19 @@ def handle_v3_health(args: dict, **kw) -> str:
         pass
     if "pipeline_progress" not in result:
         result["pipeline_progress"] = collect_pipeline_progress(base, config=cfg)
+
+    try:
+        live_pending_status = collect_live_pending_health(base, config=cfg)
+    except Exception as e:
+        live_pending_status = {
+            "pending_live_markers": None,
+            "oldest_pending_live_age_s": None,
+            "degraded_age_threshold_s": None,
+            "degraded": False,
+            "error": _safe_err(e)[:160],
+        }
+    result["checks"]["live_pending"] = live_pending_status
+    live_pending_degraded = bool(live_pending_status.get("degraded", False))
 
     observer_stalled = bool(result["checks"].get("observer", {}).get("stalled", True))
     result["healthy"] = bool(pg_ok and prefetch_ok and topic_ok
@@ -1049,12 +1062,32 @@ def handle_v3_health(args: dict, **kw) -> str:
     data_hygiene_degraded = bool(result["checks"].get("data_hygiene", {}).get("degraded", False))
     result["evidence_chain_degraded"] = evidence_chain_degraded
     result["data_hygiene_degraded"] = data_hygiene_degraded
+    result["live_pending_degraded"] = live_pending_degraded
     if hard_fail:
         result["summary"] = "异常: " + "; ".join(f"{k}={v}" for k, v in gate_summary.items())
+    elif evidence_chain_degraded and data_hygiene_degraded and live_pending_degraded:
+        result["summary"] = (
+            "DEGRADED: evidence chain, data hygiene, and pending live buffer anomalies "
+            "(see checks.evidence_chain, checks.data_hygiene, checks.live_pending)"
+        )
+    elif evidence_chain_degraded and live_pending_degraded:
+        result["summary"] = (
+            "DEGRADED: evidence chain and pending live buffer anomalies "
+            "(see checks.evidence_chain, checks.live_pending)"
+        )
+    elif data_hygiene_degraded and live_pending_degraded:
+        result["summary"] = (
+            "DEGRADED: data hygiene and pending live buffer anomalies "
+            "(see checks.data_hygiene, checks.live_pending)"
+        )
     elif evidence_chain_degraded and data_hygiene_degraded:
         result["summary"] = (
             "DEGRADED: evidence chain and data hygiene anomalies "
             "(see checks.evidence_chain, checks.data_hygiene)"
+        )
+    elif live_pending_degraded:
+        result["summary"] = (
+            "DEGRADED: pending live buffer markers older than threshold (see checks.live_pending)"
         )
     elif evidence_chain_degraded:
         result["summary"] = "DEGRADED: evidence chain coverage below threshold (see checks.evidence_chain)"

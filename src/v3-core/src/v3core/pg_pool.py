@@ -26,6 +26,7 @@ close / context manager, 无任何 GC 参与。
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -44,10 +45,16 @@ logger = logging.getLogger(__name__)
 # intentionally non-blocking must opt into ``timeout=None`` explicitly.
 DEFAULT_LEASE_TIMEOUT = 5.0
 DEFAULT_MAX_IDLE_AGE = 300.0
+# Coalesce redundant SET statement_timeout round-trips when the remaining
+# deadline budget has drifted by at most this many milliseconds since the
+# last server-side timeout update (clamped to half the remaining budget for
+# tight deadlines).
+DEFAULT_STATEMENT_TIMEOUT_COALESCE_MS = 100
 
 __all__ = [
     "DEFAULT_LEASE_TIMEOUT",
     "DEFAULT_MAX_IDLE_AGE",
+    "DEFAULT_STATEMENT_TIMEOUT_COALESCE_MS",
     "PgPool",
     "PgLease",
     "PoolTimeout",
@@ -73,6 +80,13 @@ class _NoopToken:
 
     def close(self) -> None:
         self._closed = True
+
+    def __enter__(self) -> "_NoopToken":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
 
     def __repr__(self) -> str:
         return "<AdmissionToken rejected=True closed=%r>" % (self._closed,)
@@ -251,8 +265,30 @@ def _rollback_quietly(conn: Any) -> None:
         logger.debug("pg_pool: rollback failed after statement timeout", exc_info=True)
 
 
+# Single-statement lightweight transaction-control SQL that does not require a
+# separate SET statement_timeout round-trip when a valid server timeout is
+# already active on the lease.  Multi-statement strings containing another
+# command after a semicolon are intentionally excluded.
+_LIGHTWEIGHT_TXN_CONTROL_RE = re.compile(
+    r"^\s*(?:"
+    r"BEGIN(?:\s+(?:WORK|TRANSACTION|READ\s+ONLY|READ\s+WRITE|ISOLATION\s+LEVEL\b[^;]*))?|"
+    r"COMMIT(?:\s+(?:WORK|TRANSACTION))?|"
+    r"ROLLBACK(?:\s+(?:WORK|TRANSACTION|TO(?:\s+SAVEPOINT)?\s+\w+))?|"
+    r"SET\s+LOCAL\s+[^;]+"
+    r")\s*;?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_lightweight_txn_control_sql(operation: Any) -> bool:
+    """Return True for single-statement BEGIN / COMMIT / ROLLBACK / SET LOCAL."""
+    if not isinstance(operation, str):
+        return False
+    return _LIGHTWEIGHT_TXN_CONTROL_RE.match(operation) is not None
+
+
 class _DeadlineCursor:
-    """Cursor facade that refreshes the absolute deadline before each SQL."""
+    """Cursor facade that enforces the absolute deadline before each SQL."""
 
     __slots__ = ("_lease", "_cursor")
 
@@ -260,11 +296,16 @@ class _DeadlineCursor:
         self._lease = lease
         self._cursor = cursor
 
-    def _before_sql(self) -> None:
+    def _before_sql(self, operation: Any = None) -> None:
         deadline = self._lease._deadline
         if deadline is None:
             return
         deadline.check(context="SQL")
+        if (
+            _is_lightweight_txn_control_sql(operation)
+            and self._lease._has_active_statement_timeout()
+        ):
+            return
         self._lease.refresh_statement_timeout()
 
     def _after_error(self, exc: BaseException) -> None:
@@ -280,7 +321,7 @@ class _DeadlineCursor:
             ) from exc
 
     def execute(self, operation: Any, params: Any = None) -> Any:
-        self._before_sql()
+        self._before_sql(operation)
         try:
             if params is None:
                 return self._cursor.execute(operation)
@@ -292,7 +333,7 @@ class _DeadlineCursor:
             raise
 
     def executemany(self, operation: Any, seq_of_params: Any) -> Any:
-        self._before_sql()
+        self._before_sql(operation)
         try:
             return self._cursor.executemany(operation, seq_of_params)
         except PrefetchDeadlineExceeded:
@@ -451,6 +492,7 @@ class PgLease:
         "_closed",
         "_deadline",
         "_statement_timeout_ms",
+        "_statement_timeout_applied_at",
         "_deadline_connection",
     )
 
@@ -466,10 +508,29 @@ class PgLease:
         self._closed = False
         self._deadline = deadline
         # Initial application is the pool's job (so failure can
-        # fail-closed before delivery). Lease stores the value for
-        # refresh on demand.
+        # fail-closed before delivery). Lease stores the value and
+        # application timestamp so subsequent refreshes can coalesce
+        # redundant SET statement_timeout round-trips.
         self._statement_timeout_ms: Optional[int] = _compute_statement_timeout_ms(deadline)
+        self._statement_timeout_applied_at: Optional[float] = None
         self._deadline_connection = _DeadlineConnection(self) if deadline is not None else None
+
+    def _mark_statement_timeout_applied(
+        self,
+        timeout_ms: int,
+        applied_at: Optional[float] = None,
+    ) -> None:
+        self._statement_timeout_ms = int(timeout_ms)
+        self._statement_timeout_applied_at = (
+            time.monotonic() if applied_at is None else float(applied_at)
+        )
+
+    def _has_active_statement_timeout(self) -> bool:
+        return (
+            self._statement_timeout_applied_at is not None
+            and self._statement_timeout_ms is not None
+            and self._statement_timeout_ms > 0
+        )
 
     @property
     def connection(self) -> Any:
@@ -488,6 +549,13 @@ class PgLease:
         """
         return self._statement_timeout_ms
 
+    @property
+    def statement_timeout_applied_at(self) -> Optional[float]:
+        """Monotonic timestamp when ``statement_timeout_ms`` was last applied
+        to the underlying connection, or None if not yet applied.
+        """
+        return self._statement_timeout_applied_at
+
     def set_statement_timeout(self, milliseconds: int) -> None:
         """Apply one validated session-level statement timeout to this lease."""
         if self._deadline is not None:
@@ -495,30 +563,33 @@ class PgLease:
         timeout_ms = int(milliseconds)
         if timeout_ms <= 0:
             raise ValueError("statement_timeout must be a positive integer")
+        applied_at = time.monotonic()
         _apply_statement_timeout(self._connection, timeout_ms)
-        self._statement_timeout_ms = timeout_ms
+        self._mark_statement_timeout_applied(timeout_ms, applied_at)
 
-    def refresh_statement_timeout(self) -> Optional[int]:
+    def refresh_statement_timeout(self, *, force: bool = False) -> Optional[int]:
         """Recompute and re-apply ``SET statement_timeout`` based on the
-        lease's remaining deadline budget.
+        lease's remaining deadline budget, coalescing redundant updates when
+        remaining budget drift stays within ``DEFAULT_STATEMENT_TIMEOUT_COALESCE_MS``.
 
-        Returns the new ms value (or None when no deadline is bound).
-        Cheap to call: a single short ``SET statement_timeout`` round
-        trip on the pinned connection.
-
-        Call this BEFORE each new SQL step that may take significant
-        wall-clock time (especially anything between blocking reads,
-        not just the first SQL on the lease).
+        Returns the active server timeout in ms (or None when no deadline is bound).
+        Client-side deadline checks always run even when the server refresh is skipped.
         """
         if self._deadline is None:
             return None
-        # This is an absolute deadline: never retain the timeout calculated
-        # when the lease was acquired.  Recompute and apply before every SQL.
         self._deadline.check(context="statement_timeout refresh")
         ms = _compute_statement_timeout_ms(self._deadline)
         if ms is None:
             self._deadline.check(context="statement_timeout refresh")
             return None
+        if not force and self._has_active_statement_timeout():
+            assert self._statement_timeout_ms is not None
+            assert self._statement_timeout_applied_at is not None
+            threshold_ms = min(DEFAULT_STATEMENT_TIMEOUT_COALESCE_MS, max(1, ms // 2))
+            drift_ms = self._statement_timeout_ms - ms
+            elapsed_ms = (time.monotonic() - self._statement_timeout_applied_at) * 1000.0
+            if 0 <= drift_ms <= threshold_ms and elapsed_ms <= threshold_ms:
+                return self._statement_timeout_ms
         try:
             self.set_statement_timeout(ms)
         except PrefetchDeadlineExceeded:
@@ -718,90 +789,104 @@ class PgPool:
         cond = self._cond
         deadline_ts = None if timeout is None else time.monotonic() + float(timeout)
         conn: Any = None
+        expired_conns: List[Any] = []
 
-        with cond:
-            while True:
-                if self._shutdown:
-                    raise PoolClosed("pg_pool: pool is shut down; new leases rejected")
+        try:
+            with cond:
+                while True:
+                    if self._shutdown:
+                        raise PoolClosed("pg_pool: pool is shut down; new leases rejected")
 
-                while self._idle:
-                    cand = self._idle.pop()
-                    idle_since = self._idle_since.pop(id(cand), None)
+                    while self._idle:
+                        cand = self._idle.pop()
+                        idle_since = self._idle_since.pop(id(cand), None)
+                        if (
+                            self._max_idle_age is not None
+                            and idle_since is not None
+                            and (time.monotonic() - idle_since) > self._max_idle_age
+                        ):
+                            expired_conns.append(cand)
+                            self._closed_count += 1
+                            self._evicted_idle_count += 1
+                            continue
+                        # 先从 idle 摘出并记入 in_use (锁内), normalize 在锁外做;
+                        # 期间该物理连接既不在 idle 也不会被 shutdown 关闭,
+                        # total == idle + in_use 计数保持一致。
+                        conn = cand
+                        self._in_use.add(conn)
+                        break
+                    if conn is not None:
+                        break
+
+                    # 预留创建槽位后必须在锁外调 factory, 否则会阻塞整个池。
+                    # 若剩余 deadline <= connect_timeout 且已有在用/在建连接，
+                    # 宁可等待它们归还到 idle，也不要抢占创建槽位后在 physical connection admission 自杀。
+                    connect_would_fail_admission = (
+                        deadline is not None
+                        and deadline.is_set()
+                        and self._connect_timeout is not None
+                        and deadline.remaining() <= self._connect_timeout
+                    )
                     if (
-                        self._max_idle_age is not None
-                        and idle_since is not None
-                        and (time.monotonic() - idle_since) > self._max_idle_age
+                        len(self._idle) + len(self._in_use) + self._creating
+                        < self._max_connections
+                        and not (
+                            connect_would_fail_admission
+                            and (len(self._in_use) > 0 or self._creating > 0)
+                        )
                     ):
-                        _close_quietly(cand)
-                        self._closed_count += 1
-                        self._evicted_idle_count += 1
+                        self._creating += 1
+                        break
+
+                    if deadline_ts is None:
+                        cond.wait()
                         continue
-                    # 先从 idle 摘出并记入 in_use (锁内), normalize 在锁外做;
-                    # 期间该物理连接既不在 idle 也不会被 shutdown 关闭,
-                    # total == idle + in_use 计数保持一致。
-                    conn = cand
-                    self._in_use.add(conn)
-                    break
-                if conn is not None:
-                    break
-
-                # 预留创建槽位后必须在锁外调 factory, 否则会阻塞整个池。
-                # 若剩余 deadline <= connect_timeout 且已有在用/在建连接，
-                # 宁可等待它们归还到 idle，也不要抢占创建槽位后在 physical connection admission 自杀。
-                connect_would_fail_admission = (
-                    deadline is not None
-                    and deadline.is_set()
-                    and self._connect_timeout is not None
-                    and deadline.remaining() <= self._connect_timeout
-                )
-                if (
-                    len(self._idle) + len(self._in_use) + self._creating
-                    < self._max_connections
-                    and not (
-                        connect_would_fail_admission
-                        and (len(self._in_use) > 0 or self._creating > 0)
-                    )
-                ):
-                    self._creating += 1
-                    break
-
-                if deadline_ts is None:
-                    cond.wait()
-                    continue
-                remaining = deadline_ts - time.monotonic()
-                if remaining <= 0:
-                    if deadline_limited_wait and deadline is not None:
-                        deadline.check(context="pool lease acquisition")
-                    raise PoolTimeout(
-                        "pg_pool: exhausted (%d/%d connections in use), "
-                        "gave up after explicit timeout=%gs"
-                        % (len(self._in_use), self._max_connections, timeout)
-                    )
-                cond.wait(remaining)  # 被 release/shutdown 唤醒后重查状态
+                    remaining = deadline_ts - time.monotonic()
+                    if remaining <= 0:
+                        if deadline_limited_wait and deadline is not None:
+                            deadline.check(context="pool lease acquisition")
+                        raise PoolTimeout(
+                            "pg_pool: exhausted (%d/%d connections in use), "
+                            "gave up after explicit timeout=%gs"
+                            % (len(self._in_use), self._max_connections, timeout)
+                        )
+                    cond.wait(remaining)  # 被 release/shutdown 唤醒后重查状态
+        finally:
+            for expired in expired_conns:
+                _close_quietly(expired)
 
         if conn is not None:
             # ---- 锁外: 交付前 normalize (idle 复用路径) ----
             try:
                 self._normalize_delivery(conn)
             except BaseException:
-                # fail-closed: 坏连接绝不外借、绝不回 idle; 回收计数并唤醒等待者。
-                with cond:
-                    self._in_use.discard(conn)
+                # fail-closed: 坏连接绝不外借、绝不回 idle; 锁外关闭后再回收计数并唤醒等待者。
+                try:
                     _close_quietly(conn)
-                    self._closed_count += 1
-                    cond.notify_all()
+                finally:
+                    with cond:
+                        self._in_use.discard(conn)
+                        self._closed_count += 1
+                        cond.notify_all()
                 raise
             # normalize 期间池可能已 shutdown: 不允许交付新 lease (race 语义)。
+            shutdown_during_prepare = False
             with cond:
                 if self._shutdown:
-                    self._in_use.discard(conn)
+                    shutdown_during_prepare = True
+                else:
+                    lease = PgLease(self, conn, deadline=deadline)
+            if shutdown_during_prepare:
+                try:
                     _close_quietly(conn)
-                    self._closed_count += 1
-                    cond.notify_all()  # 唤醒 shutdown 等待者
-                    raise PoolClosed(
-                        "pg_pool: pool shut down while preparing a lease"
-                    )
-                lease = PgLease(self, conn, deadline=deadline)
+                finally:
+                    with cond:
+                        self._in_use.discard(conn)
+                        self._closed_count += 1
+                        cond.notify_all()  # 唤醒 shutdown 等待者
+                raise PoolClosed(
+                    "pg_pool: pool shut down while preparing a lease"
+                )
             # Apply deadline-driven statement_timeout outside the pool lock;
             # this is a database round trip and must not block other leases.
             if deadline is not None and deadline.is_set():
@@ -809,7 +894,9 @@ class PgPool:
                 if ms is not None:
                     try:
                         deadline.check(context="lease statement_timeout")
+                        applied_at = time.monotonic()
                         _apply_statement_timeout(conn, ms, **({'foreground': True} if deadline.foreground else {}))
+                        lease._mark_statement_timeout_applied(ms, applied_at)
                     except BaseException as exc:
                         self._discard_unready_lease(lease)
                         if deadline is not None and (
@@ -863,11 +950,13 @@ class PgPool:
         # connection after the absolute deadline.  It is never deliverable;
         # discard it synchronously and release the reserved slot.
         if deadline is not None and deadline.is_exceeded():
-            with cond:
+            try:
                 _close_quietly(conn)
-                self._creating -= 1
-                self._closed_count += 1
-                cond.notify_all()
+            finally:
+                with cond:
+                    self._creating -= 1
+                    self._closed_count += 1
+                    cond.notify_all()
             deadline.check(context="physical connection")
 
         # ---- 锁外: 交付前 normalize (factory 新建路径) ----
@@ -875,41 +964,55 @@ class PgPool:
         try:
             self._normalize_delivery(conn)
         except BaseException:
-            with cond:
-                self._creating -= 1
+            try:
                 _close_quietly(conn)
-                self._closed_count += 1
-                cond.notify_all()
+            finally:
+                with cond:
+                    self._creating -= 1
+                    self._closed_count += 1
+                    cond.notify_all()
             raise
 
         # normalize is currently an attribute-only operation, but keep the
         # post-normalize guard at the delivery boundary so a future normalize
         # implementation cannot hand out a late connection accidentally.
         if deadline is not None and deadline.is_exceeded():
-            with cond:
+            try:
                 _close_quietly(conn)
-                self._creating -= 1
-                self._closed_count += 1
-                cond.notify_all()
+            finally:
+                with cond:
+                    self._creating -= 1
+                    self._closed_count += 1
+                    cond.notify_all()
             deadline.check(context="physical connection delivery")
 
+        shutdown_during_create = False
         with cond:
-            self._creating -= 1
             if self._shutdown:
-                # 创建/normalize 期间池被关闭: 立即销毁, 不入池、不外借。
-                _close_quietly(conn)
-                self._closed_count += 1
+                shutdown_during_create = True
+            else:
+                self._creating -= 1
+                self._in_use.add(conn)
+                lease = PgLease(self, conn, deadline=deadline)
                 cond.notify_all()
-                raise PoolClosed("pg_pool: pool shut down while creating a connection")
-            self._in_use.add(conn)
-            lease = PgLease(self, conn, deadline=deadline)
-            cond.notify_all()
+        if shutdown_during_create:
+            # 创建/normalize 期间池被关闭: 锁外立即销毁, 再回收槽位并唤醒等待者。
+            try:
+                _close_quietly(conn)
+            finally:
+                with cond:
+                    self._creating -= 1
+                    self._closed_count += 1
+                    cond.notify_all()
+            raise PoolClosed("pg_pool: pool shut down while creating a connection")
         if deadline is not None and deadline.is_set():
             ms = lease.statement_timeout_ms
             if ms is not None:
                 try:
                     deadline.check(context="lease statement_timeout")
+                    applied_at = time.monotonic()
                     _apply_statement_timeout(conn, ms, **({'foreground': True} if deadline.foreground else {}))
+                    lease._mark_statement_timeout_applied(ms, applied_at)
                 except BaseException as exc:
                     self._discard_unready_lease(lease)
                     if deadline is not None and (
@@ -928,14 +1031,18 @@ class PgPool:
     def _discard_unready_lease(self, lease: PgLease) -> None:
         """Discard a lease whose deadline setup failed before delivery."""
         conn = lease._connection
-        with self._cond:
+        cond = self._cond
+        with cond:
             if lease._closed:
                 return
             lease._closed = True
-            self._in_use.discard(conn)
+        try:
             _close_quietly(conn)
-            self._closed_count += 1
-            self._cond.notify_all()
+        finally:
+            with cond:
+                self._in_use.discard(conn)
+                self._closed_count += 1
+                cond.notify_all()
 
     def _release_lease(self, lease: PgLease) -> None:
         """lease 归还的唯一入口 (close() 与 __exit__ 共用); 幂等。
@@ -945,30 +1052,47 @@ class PgPool:
         """
         conn = lease._connection
         cond = self._cond
+        should_close_now = False
         with cond:
             if lease._closed:
                 return
             lease._closed = True
             if self._shutdown:
-                # 池已关闭: 不再 reset/回池, 直接销毁并唤醒 shutdown 等待者。
-                self._in_use.discard(conn)
+                should_close_now = True
+
+        if should_close_now:
+            # 池已关闭: 不再 reset/回池, 锁外销毁后再回收槽位并唤醒 shutdown 等待者。
+            try:
                 _close_quietly(conn)
-                self._closed_count += 1
-                cond.notify_all()
-                return
+            finally:
+                with cond:
+                    self._in_use.discard(conn)
+                    self._closed_count += 1
+                    cond.notify_all()
+            return
 
         # 锁外执行 reset (真实 PG 上是网络往返, 不能持锁)。
         reset_ok = self._reset_session(conn)
 
-        with cond:
-            self._in_use.discard(conn)
-            if not reset_ok or self._shutdown:
-                _close_quietly(conn)
+        should_discard = not reset_ok
+        if not should_discard:
+            with cond:
+                if self._shutdown:
+                    should_discard = True
+                else:
+                    self._in_use.discard(conn)
+                    self._idle.append(conn)
+                    self._idle_since[id(conn)] = time.monotonic()
+                    cond.notify_all()  # 唤醒等待 lease 的线程
+                    return
+
+        try:
+            _close_quietly(conn)
+        finally:
+            with cond:
+                self._in_use.discard(conn)
                 self._closed_count += 1
-            else:
-                self._idle.append(conn)
-                self._idle_since[id(conn)] = time.monotonic()
-            cond.notify_all()  # 唤醒等待 lease 的线程与 shutdown 等待者
+                cond.notify_all()  # 唤醒等待 lease 的线程与 shutdown 等待者
 
     def _reset_session(self, conn: Any) -> bool:
         """§4.1 归还前 reset 顺序; 成功返回 True, 任何失败返回 False。"""
@@ -1030,13 +1154,18 @@ class PgPool:
         deadline = None if timeout is None else time.monotonic() + float(timeout)
         with cond:
             self._shutdown = True
-            # 立即关闭所有 idle 连接。
-            while self._idle:
-                _close_quietly(self._idle.pop())
-                self._closed_count += 1
+            # 摘出所有 idle 连接并在锁外关闭, 避免持锁阻塞其它线程。
+            idle_to_close = self._idle
+            self._idle = []
             self._idle_since.clear()
+            self._closed_count += len(idle_to_close)
             # 唤醒仍在等 lease 的线程, 让它们看到 PoolClosed 而非干等到自身超时。
             cond.notify_all()
+
+        for conn in idle_to_close:
+            _close_quietly(conn)
+
+        with cond:
             # 等待 active lease 自然释放 + 正在进行的 factory 调用收尾
             # (绝不跨线程强杀正在使用的连接 / 正在建连的调用)。
             while self._in_use or self._creating:
@@ -1061,10 +1190,11 @@ class PgPool:
     # ── 观测 ──────────────────────────────────────────────────────
 
     def stats(self) -> Dict[str, int]:
-        """返回 total/idle/in_use/closed。
+        """返回 total/idle/in_use/closed/evicted_idle/outer_readers/worker_reserved。
 
         total 是当前存活物理连接数, 恒等于 idle + in_use
-        (创建中的槽位未成形不计入); closed 是累计 close/discard 计数。
+        (创建中的槽位未成形不计入); closed 是累计 close/discard 计数;
+        outer_readers 与 worker_reserved 是当前逻辑 admission 槽位计数。
         """
         with self._cond:
             return {
@@ -1073,6 +1203,8 @@ class PgPool:
                 "in_use": len(self._in_use),
                 "closed": self._closed_count,
                 "evicted_idle": self._evicted_idle_count,
+                "outer_readers": self._outer_readers,
+                "worker_reserved": self._worker_reserved,
             }
 
     # ── 池所有权 admission (P1.3 + A2) ────────────────────────────

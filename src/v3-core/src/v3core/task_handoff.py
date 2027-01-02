@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .derived_suppression import DERIVED_KIND_TOPIC, read_suppression
+from .reliability.redaction import sanitize_text
 from .memory_scope import VALID_SCOPES, MemoryScope, ReadContext, is_visible, limits_recall
 from .revision_guard import filter_stale_checkpoint
 from .session_checkpoint import SessionCheckpoint, load_latest_checkpoint
@@ -113,6 +114,16 @@ def _is_item_visible(
     if ms is None:
         return False
     return is_visible(ms, reader)
+
+
+def _effective_event_status(ev: Mapping[str, Any]) -> tuple[str, str]:
+    """Return ``(effective_status, verification)``, downgrading unverified ``verified_done``."""
+    raw_status = str(ev.get("status") or "").strip()
+    prov = ev.get("provenance")
+    verification = str(prov.get("verification") or "").strip() if isinstance(prov, Mapping) else ""
+    if raw_status == "verified_done" and not verification:
+        return "claimed_done", ""
+    return raw_status, verification
 
 
 def _dedupe_dicts(items: Sequence[dict[str, Any]], key_fn) -> list[dict[str, Any]]:
@@ -369,8 +380,9 @@ def assemble_task_handoff(
     for ev in accepted_events:
         if not goal and ev.get("event_type") in ("created", "requirement"):
             goal = str(ev.get("summary") or "").strip()
-        if ev.get("status"):
-            latest_status = str(ev.get("status"))
+        eff_status, _ = _effective_event_status(ev)
+        if eff_status:
+            latest_status = eff_status
     if not goal and accepted_events:
         goal = str(accepted_events[0].get("summary") or "").strip()
 
@@ -384,7 +396,7 @@ def assemble_task_handoff(
 
     for ev in accepted_events:
         etype = str(ev.get("event_type") or "")
-        status = str(ev.get("status") or "")
+        status, verification = _effective_event_status(ev)
         summary = str(ev.get("summary") or "").strip()
         sid = str(ev.get("source_id") or "").strip()
         occ = str(ev.get("occurred_at") or "").strip()
@@ -392,13 +404,13 @@ def assemble_task_handoff(
         if sid:
             evidence_refs.append(sid)
 
-        if status == "verified_done" and prov.get("verification"):
+        if status == "verified_done" and verification:
             verified_progress.append(
                 {
                     "summary": summary,
                     "source_id": sid,
                     "occurred_at": occ,
-                    "verification": str(prov.get("verification") or ""),
+                    "verification": verification,
                 }
             )
         elif status == "claimed_done":
@@ -429,8 +441,6 @@ def assemble_task_handoff(
                 )
 
     for ev_obj in accepted_evidence:
-        if ev_obj.source_id:
-            evidence_refs.append(ev_obj.source_id)
         task_bound = (not eff_task_id) or (bool(ev_obj.task_id) and ev_obj.task_id == eff_task_id)
         if ev_obj.kind == "explicit_memory" or (eff_task_id and not ev_obj.task_id):
             if ev_obj.rejected:
@@ -454,7 +464,10 @@ def assemble_task_handoff(
                         "authoritative_for_task_progress": False,
                     }
                 )
-        elif ev_obj.rejected:
+            continue
+        if ev_obj.source_id:
+            evidence_refs.append(ev_obj.source_id)
+        if ev_obj.rejected:
             rejected_approaches.append(
                 {
                     "approach": ev_obj.summary,
@@ -552,7 +565,7 @@ def assemble_task_handoff(
                                 "reason": "older_than_newer_event_or_decision",
                             }
                         )
-                if latest_status != "verified_done":
+                if not cp_older and latest_status != "verified_done":
                     for q in list(_attr(checkpoint, "open_questions", ()) or ()):
                         open_items.append(str(q))
                     for nxt in list(_attr(checkpoint, "next_steps", ()) or ()):
@@ -563,8 +576,38 @@ def assemble_task_handoff(
                                 "requires_current_authorization": True,
                             }
                         )
-                for ref in list(_attr(checkpoint, "evidence_refs", ()) or ()):
-                    evidence_refs.append(str(ref))
+                    for ref in list(_attr(checkpoint, "evidence_refs", ()) or ()):
+                        evidence_refs.append(str(ref))
+                else:
+                    stale_reason = (
+                        "older_than_newer_event_or_decision"
+                        if cp_older
+                        else "task_verified_done"
+                    )
+                    for q in list(_attr(checkpoint, "open_questions", ()) or ()):
+                        superseded_cp_fields.append(
+                            {
+                                "field": "open_questions",
+                                "value": str(q),
+                                "reason": stale_reason,
+                            }
+                        )
+                    for nxt in list(_attr(checkpoint, "next_steps", ()) or ()):
+                        superseded_cp_fields.append(
+                            {
+                                "field": "next_steps",
+                                "value": str(nxt),
+                                "reason": stale_reason,
+                            }
+                        )
+                    for ref in list(_attr(checkpoint, "evidence_refs", ()) or ()):
+                        superseded_cp_fields.append(
+                            {
+                                "field": "evidence_refs",
+                                "value": str(ref),
+                                "reason": stale_reason,
+                            }
+                        )
 
     eff_project = str(getattr(read_context, "project_id", "") or "").strip()
     if not eff_project:
@@ -713,6 +756,60 @@ def _load_scoped_explicit_evidence(
     return out
 
 
+def _load_invalidated_handoff_refs(pg: Any) -> tuple[list[str], list[int]]:
+    """Load archived/superseded memory IDs and superseded canonical QA IDs (fail-open)."""
+    if pg is None or not callable(getattr(pg, "lease", None)):
+        return [], []
+    inv_memories: set[str] = set()
+    superseded_qas: set[int] = set()
+    try:
+        with pg.lease(timeout=3.0) as lease:
+            conn = getattr(lease, "connection", lease)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT to_regclass('public.explicit_memories'), "
+                    "to_regclass('public.memory_relations'), "
+                    "to_regclass('public.derived_memory_invalidations')"
+                )
+                reg = cur.fetchone() or (None, None, None)
+                has_mem, has_rel, has_dmi = bool(reg[0]), bool(reg[1]), bool(reg[2])
+                if has_mem:
+                    cur.execute(
+                        "SELECT memory_id FROM public.explicit_memories WHERE status = 'archived'"
+                    )
+                    for row in cur.fetchall() or ():
+                        if row and row[0]:
+                            clean = str(row[0]).strip()
+                            if clean:
+                                inv_memories.add(clean)
+                if has_rel:
+                    cur.execute(
+                        "SELECT DISTINCT from_memory_id FROM public.memory_relations "
+                        "WHERE relation_type IN ('supersedes', 'withdraws')"
+                    )
+                    for row in cur.fetchall() or ():
+                        if row and row[0]:
+                            clean = str(row[0]).strip()
+                            if clean:
+                                inv_memories.add(clean)
+                if has_dmi:
+                    cur.execute(
+                        "SELECT DISTINCT canonical_qa_id FROM public.derived_memory_invalidations "
+                        "WHERE canonical_qa_id IS NOT NULL"
+                    )
+                    for row in cur.fetchall() or ():
+                        if row and row[0] is not None:
+                            try:
+                                qint = int(row[0])
+                            except (TypeError, ValueError):
+                                continue
+                            if qint > 0:
+                                superseded_qas.add(qint)
+    except Exception as exc:
+        logger.debug("load invalidated handoff refs skipped: %s", sanitize_text(str(exc), max_len=160))
+    return sorted(inv_memories), sorted(superseded_qas)
+
+
 def build_task_handoff_from_store(
     pg: Any,
     *,
@@ -769,6 +866,8 @@ def build_task_handoff_from_store(
         except Exception:
             pass
 
+    inv_memories, superseded_qas = _load_invalidated_handoff_refs(pg)
+
     try:
         evidence = _load_scoped_explicit_evidence(pg, read_context=read_context)
     except TypeError:
@@ -783,6 +882,8 @@ def build_task_handoff_from_store(
         text_candidates=text_candidates,
         read_context=read_context,
         invalidated_topic_ids=inv_topics,
+        invalidated_memory_ids=inv_memories,
+        superseded_qa_ids=superseded_qas,
         task_events_status=task_events_status,
         task_events_degraded=task_events_degraded,
         task_events_error=task_events_error,

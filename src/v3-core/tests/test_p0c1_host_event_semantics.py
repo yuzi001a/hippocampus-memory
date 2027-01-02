@@ -422,10 +422,10 @@ class FakeCursor:
         elif u.startswith("INSERT INTO QA_PAIRS"):
             _new_shape = "MERGED_EVENT_IDS" in u
             if _new_shape:
-                if len(p) >= 12:      # with embedding
+                if "EMBEDDING" in u:  # with embedding
                     (source_id, session_id, turn_id, q, a, tc, tr, ts, src,
                      emb, fp, aev) = p[:12]
-                else:                 # no embedding (10 params)
+                else:                 # no embedding
                     (source_id, session_id, turn_id, q, a, tc, tr, ts, src,
                      aev) = p[:10]
                     emb, fp = None, ""
