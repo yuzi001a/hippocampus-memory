@@ -32,6 +32,7 @@ from .evidence_selection import (
     PgBoundedComplementProvider,
     build_rerank_window,
     fetch_bounded_complements,
+    hit_part_key,
     hit_provenance_tuple,
     run_shadow_comparison,
     select_effective_evidence,
@@ -4535,7 +4536,7 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
         _timings["fusion_ms"] = round((time.perf_counter() - _t_fus0) * 1000.0, 2)
     _t_rr0 = time.perf_counter()
     ranked = scored
-    wants_rerank = bool(rerank_top_n and len(ranked) > rerank_top_n and rerank_cfg)
+    wants_rerank = bool(rerank_top_n and len(ranked) > 1 and rerank_cfg)
     rerank_candidates = ranked[:rerank_top_n] if wants_rerank else []
     rerank_allowed = wants_rerank and _rerank_allowed(rerank_candidates, rerank_cfg, read_context)
     if rerank_allowed:
@@ -4668,11 +4669,17 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                 _skip_reason = 'scope_policy'
                 logger.debug("rerank skipped by scope policy")
             else:
-                # len(ranked) <= rerank_top_n
-                _skip_reason = 'len_le_rerank_top_n'
+                # len(ranked) <= 1
+                _skip_reason = 'len_le_1'
             _probe(trace, 'warn', 'rerank skipped: ' + _skip_reason)
         except Exception:
             pass
+
+    _is_historical = (
+        bool(_tv2_guard_info.get("is_historical"))
+        if isinstance(_tv2_guard_info, dict)
+        else False
+    )
 
     if trace is not None and resolve_m2_option(config, "m2_shadow_mode", False):
         try:
@@ -4684,6 +4691,7 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                 rerank_window=True,
                 dedupe_sources=True,
                 demoted_sids=_demoted_sids,
+                is_historical=_is_historical,
             )
             _probe(trace, "shadow_diff", "m2_shadow", _shadow_summary)
         except Exception:
@@ -4697,16 +4705,17 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                     _h, demoted_sids=_demoted_sids
                 )
                 _rr = getattr(_h, "rerank_score", None)
+                _eff_score = float(_rr) if _rr is not None else float(_h.rrf_score or 0.0)
                 _ev_cands.append(
                     EvidenceCandidate(
                         source_id=_h.source_id,
                         kind=_h.kind,
                         content=str(_h.content or _h.content_preview or ""),
-                        score=float(_h.rrf_score or 0.0),
+                        score=_eff_score,
                         rerank_score=float(_rr) if _rr is not None else None,
                         source_family=_fam,
                         source_status=_src_st,
-                        part_key=_h.source_id,
+                        part_key=hit_part_key(_h),
                         validity_status=_val_st,
                         scope_status=_sc_st,
                         is_authoritative=(_h.kind in ("qa", "active_memory")),
@@ -4714,11 +4723,23 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                     )
                 )
             _sel_out = select_effective_evidence(
-                _ev_cands, limit=len(_ev_cands), dedupe_sources=True, suppress_stale=False
+                _ev_cands,
+                limit=len(_ev_cands),
+                dedupe_sources=True,
+                suppress_stale=not _is_historical,
             )
             for _dropped_cand, _drop_reason in _sel_out.dropped:
                 if _drop_reason == "same_source_duplicate":
                     _probe(trace, "drop", _dropped_cand.source_id, "DUPLICATE", stage="m2_source_dedupe")
+                elif _drop_reason in ("superseded", "invalidated_or_withdrawn"):
+                    _probe(
+                        trace,
+                        "drop",
+                        _dropped_cand.source_id,
+                        "INVALID",
+                        detail=_drop_reason,
+                        stage="m2_source_dedupe",
+                    )
             ranked = [c.payload for c in _sel_out.selected if c.payload is not None]
         except Exception:
             pass
@@ -4899,7 +4920,7 @@ def _recall_pool_impl(
                 ``warn('rerank skipped: <reason>')``, reason 严格从
                 ``rerank_cfg`` / ``rerank_top_n`` / 长度比较三个真实条件
                 之一派生 ('no_rerank_cfg' / 'rerank_top_n_disabled' /
-                'len_le_rerank_top_n');
+                'len_le_1');
               * selection 阶段: ``final`` 里的 hit 发出
                 ``select(source_id)``; ``ranked[limit:]`` 里的 hit 发出
                 ``drop(source_id, 'OUTSIDE_LIMIT', stage='selection')``;

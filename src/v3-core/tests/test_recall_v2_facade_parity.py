@@ -645,7 +645,7 @@ class TestRerankEnabled:
 
 
 class TestRerankLowBudgetSkip:
-    """Rerank condition false (len <= rerank_top_n) — skip rerank."""
+    """Rerank condition false (len <= 1) — skip rerank."""
 
     def test_rerank_low_budget_skip_parity(
         self, monkeypatch: pytest.MonkeyPatch
@@ -653,8 +653,6 @@ class TestRerankLowBudgetSkip:
         rows: list[tuple] = [
             (701, "2026-09-14T10:00:00+00:00",
              "short-q-1 needle", "short-a-1 needle"),
-            (702, "2026-09-14T10:00:01+00:00",
-             "short-q-2 needle", "short-a-2 needle"),
         ]
 
         def _fake_combined_lookup(*a, **k):
@@ -676,7 +674,7 @@ class TestRerankLowBudgetSkip:
         )
 
         # Configure rerank endpoint so the facade passes rerank_top_n
-        # and the legacy sees the same; len(rows)=2 <= 30 so rerank
+        # and the legacy sees the same; len(rows)=1 <= 1 so rerank
         # is skipped on both paths.
         cfg = _production_config()
         cfg = dict(cfg)
@@ -690,7 +688,7 @@ class TestRerankLowBudgetSkip:
         ok, msg = _hits_equal(facade, legacy)
         assert ok, f"rerank-low-budget-skip parity failed: {msg}"
         assert len(rerank_calls) == 0
-        assert len(facade) == 2
+        assert len(facade) == 1
 
 
 class TestEmptyResult:

@@ -120,3 +120,109 @@ def test_invalid_or_incomplete_index_contract_falls_back(
     scores = rerank_module.rerank("q", ["A", "B", "C"], {"endpoint": "https://rerank.invalid"})
 
     assert scores is None
+
+
+class _RecordingTrace:
+    def __init__(self) -> None:
+        self.warns: list[str] = []
+        self.events: list[tuple[str, str]] = []
+
+    def warn(self, message: str) -> None:
+        self.warns.append(message)
+
+    def event(self, source_id: str, event_name: str, *args: Any) -> None:
+        self.events.append((source_id, event_name))
+
+    def select(self, source_id: str) -> None:
+        pass
+
+    def final_position(self, source_id: str, position: int) -> None:
+        pass
+
+    def drop(self, source_id: str, reason: str, **kwargs: Any) -> None:
+        pass
+
+    def rerank_evidence(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def rerank_window(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+@pytest.mark.parametrize("pool_size", [1, 2, 10, 30, 35])
+def test_rerank_pool_gate_runs_for_all_multi_candidate_pools(
+    monkeypatch: pytest.MonkeyPatch,
+    pool_size: int,
+) -> None:
+    from types import SimpleNamespace
+    from v3core import recall_pool as rp
+
+    rerank_top_n = 30
+    scored = [
+        RecallHit(
+            source_id=f"qa_{i}",
+            title=f"Q{i}",
+            content_preview=f"content {i}",
+            content=f"content {i}",
+            kind="qa",
+            rrf_score=round(1.0 - i * 0.01, 4),
+        )
+        for i in range(pool_size)
+    ]
+    seen_doc_counts: list[int] = []
+
+    def _fake_rerank_api(query: str, documents: list[str], cfg: dict[str, Any], **kwargs: Any) -> list[float]:
+        seen_doc_counts.append(len(documents))
+        # Reverse order inside the reranked shortlist so we can verify reranking took effect.
+        return [round(0.1 + 0.01 * idx, 4) for idx in range(len(documents))]
+
+    monkeypatch.setattr(rerank_module, "rerank", _fake_rerank_api)
+
+    trace = _RecordingTrace()
+    meta: dict[str, Any] = {"rerank_skipped": False}
+    state = SimpleNamespace(
+        query="test query",
+        pg=None,
+        config={},
+        read_context=None,
+        deadline=None,
+        rerank_top_n=rerank_top_n,
+        rerank_cfg={"endpoint": "https://rerank.invalid"},
+        limit=pool_size,
+        injection_passages=None,
+        trace=trace,
+        meta=meta,
+        timings={},
+        hits={h.source_id: h for h in scored},
+        scored=list(scored),
+        demoted_sids=set(),
+        tv2_guard_info={},
+        t_fus0=0.0,
+        top_explicit_passage_id=None,
+        pg_fail=False,
+    )
+
+    final, pg_fail = rp._rerank_select_and_enrich(state)
+    assert pg_fail is False
+    assert len(final) == pool_size
+
+    if pool_size <= 1:
+        assert seen_doc_counts == []
+        assert meta["rerank_skipped"] is True
+        assert "rerank skipped: len_le_1" in trace.warns
+        assert final[0].rerank_score is None
+    else:
+        expected_reranked = min(pool_size, rerank_top_n)
+        assert seen_doc_counts == [expected_reranked]
+        assert meta["rerank_skipped"] is False
+        assert not any(w.startswith("rerank skipped:") for w in trace.warns)
+        # First expected_reranked hits were reversed by rerank; any tail remains after them.
+        assert [h.source_id for h in final[:expected_reranked]] == [
+            f"qa_{i}" for i in range(expected_reranked - 1, -1, -1)
+        ]
+        assert all(h.rerank_score is not None for h in final[:expected_reranked])
+        if pool_size > rerank_top_n:
+            assert [h.source_id for h in final[expected_reranked:]] == [
+                f"qa_{i}" for i in range(expected_reranked, pool_size)
+            ]
+            assert all(h.rerank_score is None for h in final[expected_reranked:])
