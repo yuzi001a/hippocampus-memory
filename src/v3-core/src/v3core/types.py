@@ -151,10 +151,11 @@ class CardResult:
     durable_store: str = ""
     status: str = ""
     warnings: list[str] = field(default_factory=list)
+    error_code: str = ""
 
     def to_dict(self) -> dict:
         """JSON-safe 序列化 — P2a 需要 dict 形式的字段回传到上层 (extract 摘要)."""
-        return {
+        out = {
             "success": bool(self.success),
             "path": str(self.path),
             "error": str(self.error),
@@ -165,6 +166,9 @@ class CardResult:
             "status": str(self.status),
             "warnings": list(self.warnings),
         }
+        if self.error_code:
+            out["error_code"] = str(self.error_code)
+        return out
 
 
 @dataclass

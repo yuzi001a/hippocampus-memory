@@ -181,12 +181,15 @@ def test_qa_scope_sql_filter_and_cache_key_isolation():
     assert read_context_cache_key(r_a) != read_context_cache_key(r_b)
 
     sql_a, params_a = qa_scope_sql_filter(r_a, alias="q")
-    assert "IS NULL" not in sql_a
-    assert params_a == ("proj-a", "ag-1", "s-1")
+    assert "q.scope IS NULL" not in sql_a
+    assert params_a == ("proj-a", "ag-1", "s-1", "proj-a", "ag-1")
 
     r_narrow = ReadContext(project_id="proj-a", agent_id="ag-1", session_id="s-1", include_scopes=("session",))
     sql_n, params_n = qa_scope_sql_filter(r_narrow, alias="q")
-    assert "q.project_id" not in sql_n and params_n == ("s-1",)
+    assert "q.scope = 'project'" not in sql_n
+    assert "q.scope = 'session'" in sql_n
+    assert "q.project_id = %s" in sql_n and "q.agent_id = %s" in sql_n
+    assert params_n == ("s-1", "proj-a", "ag-1")
 
 
 # ── 4. Local mock HTTP rerank egress gate ────────────────────────────────────

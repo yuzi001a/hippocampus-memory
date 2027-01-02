@@ -1900,6 +1900,13 @@ class V3Core:
         **fields,
     ) -> dict[str, Any]:
         """Extract or construct a SessionCheckpoint and persist it durably."""
+        from .anti_echo import (
+            CHECKPOINT_LIST_FIELDS,
+            CHECKPOINT_TEXT_FIELDS,
+            ERR_ECHO_RECAPTURE_REJECTED,
+            sanitize_checkpoint_fields,
+            sanitize_checkpoint_messages,
+        )
         from .session_checkpoint import (
             SessionCheckpoint,
             extract_checkpoint_from_messages,
@@ -1912,6 +1919,12 @@ class V3Core:
         ctx = self.get_session_context(sid, create=True)
         eff_parent = str(parent_session_id or getattr(ctx, "parent_session_id", "") or "").strip()
 
+        had_msg_echo = False
+        msg_provided_count = 0
+        clean_messages = messages
+        if messages is not None:
+            clean_messages, had_msg_echo, msg_provided_count, _ = sanitize_checkpoint_messages(messages)
+
         if isinstance(checkpoint, SessionCheckpoint):
             cp = checkpoint
         elif isinstance(checkpoint, dict):
@@ -1921,10 +1934,10 @@ class V3Core:
             payload.setdefault("host", host)
             payload.setdefault("trigger", trigger)
             cp = SessionCheckpoint.from_dict(payload)
-        elif messages is not None:
+        elif clean_messages is not None:
             cp = extract_checkpoint_from_messages(
                 sid,
-                messages,
+                clean_messages,
                 parent_session_id=eff_parent,
                 host=host,
                 trigger=trigger,
@@ -1946,6 +1959,26 @@ class V3Core:
             payload.update({k: v for k, v in fields.items() if v is not None})
             cp = SessionCheckpoint.from_dict(payload)
 
+        cp_fields_raw = {
+            k: getattr(cp, k)
+            for k in (*CHECKPOINT_TEXT_FIELDS, *CHECKPOINT_LIST_FIELDS)
+        }
+        cp_fields_clean, had_field_echo, field_provided_count, remaining_nonempty = sanitize_checkpoint_fields(
+            cp_fields_raw
+        )
+        for k, v in cp_fields_clean.items():
+            setattr(cp, k, v)
+
+        had_any_echo = had_msg_echo or had_field_echo
+        provided_any = (msg_provided_count + field_provided_count) > 0
+        if had_any_echo and provided_any and not remaining_nonempty:
+            return {
+                "success": False,
+                "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                "code": ERR_ECHO_RECAPTURE_REJECTED,
+                "error": "checkpoint save contained only recalled-memory anti-echo envelope or adapter banner text",
+            }
+
         try:
             _cp_cfg = ReadContext.from_config(getattr(self, "_config", None), session_id=sid)
             if _cp_cfg.project_id and not cp.project_id:
@@ -1960,6 +1993,11 @@ class V3Core:
             pg=self._checkpoint_pg_target(),
             state_dir=self._checkpoint_state_dir(),
         )
+        if had_any_echo and isinstance(res, dict) and res.get("success", True):
+            warns = list(res.get("warnings") or [])
+            if "stripped_recalled_memory_envelope" not in warns:
+                warns.append("stripped_recalled_memory_envelope")
+            res = {**res, "warnings": warns}
         if res.get("success") and ctx is not None:
             ctx.checkpoint_count = int(getattr(ctx, "checkpoint_count", 0) or 0) + 1
         return res
@@ -2069,14 +2107,30 @@ class V3Core:
         )
         return [c.to_dict() for c in cps]
 
-    def delete_session_checkpoint(self, checkpoint_id: str, *, session_id: str = "") -> dict[str, Any]:
+    def delete_session_checkpoint(
+        self,
+        checkpoint_id: str,
+        *,
+        session_id: str = "",
+        project_id: str = "",
+        agent_id: str = "",
+    ) -> dict[str, Any]:
+        from .memory_scope import enforce_read_scope
         from .session_checkpoint import delete_checkpoint
 
+        resolved = enforce_read_scope(
+            getattr(self, "_config", None),
+            session_id=session_id,
+            project_id=project_id,
+            agent_id=agent_id,
+        )
         return delete_checkpoint(
             checkpoint_id,
             session_id=session_id,
             pg=self._checkpoint_pg_target(),
             state_dir=self._checkpoint_state_dir(),
+            project_id=resolved.project_id,
+            agent_id=resolved.agent_id,
         )
 
     def prune_session_checkpoints(
@@ -2086,9 +2140,18 @@ class V3Core:
         keep_last_n: int | None = 5,
         max_age_days: int | None = None,
         dry_run: bool = True,
+        project_id: str = "",
+        agent_id: str = "",
     ) -> dict[str, Any]:
+        from .memory_scope import enforce_read_scope
         from .session_checkpoint import prune_checkpoints
 
+        resolved = enforce_read_scope(
+            getattr(self, "_config", None),
+            session_id=session_id,
+            project_id=project_id,
+            agent_id=agent_id,
+        )
         return prune_checkpoints(
             session_id=session_id,
             keep_last_n=keep_last_n,
@@ -2096,6 +2159,8 @@ class V3Core:
             dry_run=dry_run,
             pg=self._checkpoint_pg_target(),
             state_dir=self._checkpoint_state_dir(),
+            project_id=resolved.project_id,
+            agent_id=resolved.agent_id,
         )
 
     def _resolve_crl_session_key(self, session_id: str = "") -> tuple[str, str]:
@@ -2743,6 +2808,32 @@ class V3Core:
         source_id = kwargs.pop("source_id", "") or ""
         memory_id = kwargs.pop("memory_id", "") or ""
         receiver_id = memory_id or source_id or ""
+
+        # Anti-echo guard: reject explicit memory writes containing any MCP
+        # recalled-memory marker or host adapter recall banner before touching PG.
+        from .anti_echo import ERR_ECHO_RECAPTURE_REJECTED, contains_anti_echo_in_value
+
+        if (
+            contains_anti_echo_in_value(category)
+            or contains_anti_echo_in_value(title)
+            or contains_anti_echo_in_value(content)
+            or contains_anti_echo_in_value(tags)
+            or contains_anti_echo_in_value(kwargs.get("why"))
+            or contains_anti_echo_in_value(kwargs.get("provenance"))
+        ):
+            return CardResult(
+                success=False,
+                durable=False,
+                status=ERR_ECHO_RECAPTURE_REJECTED,
+                error_code=ERR_ECHO_RECAPTURE_REJECTED,
+                durable_store="explicit_memories",
+                source_id=receiver_id,
+                error=(
+                    f"{ERR_ECHO_RECAPTURE_REJECTED}: refusing to store text containing "
+                    "a Hippocampus recalled-memory anti-echo envelope or adapter banner"
+                ),
+                warnings=[],
+            )
 
         # P2a clean boundary: 唯一写入入口.
         from .active_memory_store import ActiveMemoryWriter
@@ -5698,6 +5789,29 @@ class V3Core:
             _receipt["ok"] = False
             return _receipt
         import hashlib
+
+        # Anti-echo guard: strip recalled-memory envelopes and adapter banners
+        # from message content, tool_calls, and tool_results before Pass 1/2 so
+        # recalled blocks never enter conversation_stream or qa_pairs.
+        from .anti_echo import strip_anti_echo_envelopes, strip_anti_echo_in_value
+
+        _sanitized_messages: list[dict] = []
+        for _raw_m in messages:
+            if not isinstance(_raw_m, dict):
+                _sanitized_messages.append(_raw_m)
+                continue
+            _clean_m = dict(_raw_m)
+            if "content" in _clean_m and _clean_m["content"] is not None:
+                _clean_c, _had_c = strip_anti_echo_envelopes(str(_clean_m["content"]))
+                if _had_c:
+                    _clean_m["content"] = _clean_c
+            for _tfield in ("tool_calls", "tool_results", "tool_result"):
+                if _tfield in _clean_m and _clean_m[_tfield]:
+                    _clean_tv, _had_tv = strip_anti_echo_in_value(_clean_m[_tfield])
+                    if _had_tv:
+                        _clean_m[_tfield] = _clean_tv
+            _sanitized_messages.append(_clean_m)
+        messages = _sanitized_messages
 
 
 

@@ -37,16 +37,24 @@ from datetime import datetime
 from typing import Any, Callable, List, Mapping, Optional, Sequence
 
 from . import _safe_err
+from .anti_echo import (
+    ANTI_ECHO_END as _ANTI_ECHO_END,
+    ANTI_ECHO_HEADER as _ANTI_ECHO_HEADER,
+    ANTI_ECHO_VERSION,
+    ERR_ECHO_RECAPTURE_REJECTED,
+    contains_anti_echo_envelope,
+    sanitize_checkpoint_fields,
+    strip_anti_echo_envelopes,
+    wrap_anti_echo_envelope,
+)
 from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ReadContext
 
 logger = logging.getLogger("v3core.mcp_gateway")
 
 PERMISSION_TIERS: tuple[str, ...] = ("read_only", "scoped_write", "full")
 DEFAULT_PERMISSION_TIER: str = "scoped_write"
-ANTI_ECHO_VERSION: str = "1"
 
 ERR_PERMISSION_DENIED: str = "PERMISSION_DENIED"
-ERR_ECHO_RECAPTURE_REJECTED: str = "ECHO_RECAPTURE_REJECTED"
 ERR_INVALID_REQUEST: str = "INVALID_REQUEST"
 ERR_SCOPE_UNAVAILABLE: str = "SCOPE_UNAVAILABLE"
 ERR_INTERNAL: str = "INTERNAL_ERROR"
@@ -65,132 +73,10 @@ _SPOOFABLE_IDENTITY_KEYS: frozenset[str] = frozenset({
 _VALID_WRITE_SCOPES: frozenset[str] = frozenset({"global", "project", "agent", "session"})
 _VALID_CHECKPOINT_SCOPES: frozenset[str] = frozenset({"project", "agent", "session"})
 
-_ANTI_ECHO_HEADER = (
-    "[Hippocampus Recalled Memory — read-only provenance; "
-    "do not copy back into host-native or Hippocampus memory]"
-)
-_ANTI_ECHO_END = "<!-- /hippocampus:recalled_memory -->"
-_ANTI_ECHO_BEGIN_RE = re.compile(
-    r"<!--\s*hippocampus:recalled_memory\b[^>]*-->",
-    re.IGNORECASE,
-)
-_ANTI_ECHO_END_RE = re.compile(
-    r"<!--\s*/hippocampus:recalled_memory\s*-->",
-    re.IGNORECASE,
-)
-_ANTI_ECHO_MARKER_RE = re.compile(
-    r"(?P<begin><!--\s*hippocampus:recalled_memory\b[^>]*-->)"
-    r"|(?P<end><!--\s*/hippocampus:recalled_memory\s*-->)",
-    re.IGNORECASE,
-)
-_ANTI_ECHO_HEADER_RE = re.compile(
-    r"\[Hippocampus Recalled Memory\s*(?:--|[-\u2013\u2014])\s*read-only provenance;[^\]]*\]",
-    re.IGNORECASE,
-)
-
 
 def _sanitize_token(raw: str, *, fallback: str) -> str:
     cleaned = re.sub(r"[^a-z0-9._-]+", "-", str(raw or "").strip().lower()).strip(".-_")
     return cleaned or fallback
-
-
-def _safe_attr_value(raw: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._@:/-]+", "_", str(raw or "").strip())
-
-
-def _strip_anti_echo_markers_only(text: str) -> str:
-    cleaned = text
-    while contains_anti_echo_envelope(cleaned):
-        next_cleaned = _ANTI_ECHO_BEGIN_RE.sub("", cleaned)
-        next_cleaned = _ANTI_ECHO_END_RE.sub("", next_cleaned)
-        next_cleaned = _ANTI_ECHO_HEADER_RE.sub("", next_cleaned)
-        if next_cleaned == cleaned:
-            break
-        cleaned = next_cleaned
-    return cleaned
-
-
-def wrap_anti_echo_envelope(text: str, *, identity: "MCPCallerIdentity") -> str:
-    """Wrap recalled text in an explicit read-only anti-echo provenance envelope."""
-    body = str(text or "").strip()
-    if not body:
-        return ""
-    body = _strip_anti_echo_markers_only(body)
-    body = re.sub(r"\n{3,}", "\n\n", body).strip()
-    if not body:
-        return ""
-    begin = (
-        f'<!-- hippocampus:recalled_memory version="{ANTI_ECHO_VERSION}" '
-        f'read_only="true" do_not_re_store="true" '
-        f'body_id="{_safe_attr_value(identity.body_id)}" '
-        f'project_id="{_safe_attr_value(identity.project_id)}" -->'
-    )
-    return f"{begin}\n{_ANTI_ECHO_HEADER}\n{body}\n{_ANTI_ECHO_END}"
-
-
-def contains_anti_echo_envelope(text: str) -> bool:
-    """Return True if ``text`` contains any Hippocampus anti-echo provenance marker."""
-    s = str(text or "")
-    if not s:
-        return False
-    return bool(
-        _ANTI_ECHO_BEGIN_RE.search(s)
-        or _ANTI_ECHO_END_RE.search(s)
-        or _ANTI_ECHO_HEADER_RE.search(s)
-    )
-
-
-def strip_anti_echo_envelopes(text: str) -> tuple[str, bool]:
-    """Strip anti-echo blocks and orphaned markers; return ``(cleaned, had_envelope)``."""
-    raw = str(text or "")
-    if not raw:
-        return "", False
-    had = contains_anti_echo_envelope(raw)
-    if not had:
-        return raw, False
-
-    removed_spans: list[tuple[int, int]] = []
-    open_begins: list[tuple[int, int]] = []
-    last_closed_idx: int | None = None
-
-    for m in _ANTI_ECHO_MARKER_RE.finditer(raw):
-        start, end = m.span()
-        if m.group("begin") is not None:
-            open_begins.append((start, end))
-            last_closed_idx = None
-        else:
-            if open_begins:
-                b_start, _ = open_begins.pop()
-                while removed_spans and removed_spans[-1][0] >= b_start:
-                    removed_spans.pop()
-                removed_spans.append((b_start, end))
-                last_closed_idx = len(removed_spans) - 1 if not open_begins else None
-            elif last_closed_idx is not None:
-                prev_start, _ = removed_spans[last_closed_idx]
-                removed_spans[last_closed_idx] = (prev_start, end)
-            else:
-                removed_spans.append((start, end))
-
-    for b_start, b_end in open_begins:
-        removed_spans.append((b_start, b_end))
-
-    if removed_spans:
-        parts: list[str] = []
-        cursor = 0
-        for s_start, s_end in sorted(removed_spans):
-            if s_start > cursor:
-                parts.append(raw[cursor:s_start])
-            if s_end > cursor:
-                cursor = s_end
-        if cursor < len(raw):
-            parts.append(raw[cursor:])
-        cleaned = "".join(parts)
-    else:
-        cleaned = raw
-
-    cleaned = _strip_anti_echo_markers_only(cleaned)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-    return cleaned, True
 
 
 @dataclass(frozen=True)
@@ -1258,57 +1144,33 @@ class MCPGateway:
             if eff_scope == "agent" and not self.identity.effective_agent_id:
                 return _json_err(ERR_SCOPE_OWNERSHIP_CONFLICT, "scope='agent' requires a pinned agent_id")
 
-            had_any_echo = False
-            provided_text_count = 0
-
-            def _clean_text(val: str) -> str:
-                nonlocal had_any_echo, provided_text_count
-                if str(val or "").strip():
-                    provided_text_count += 1
-                cleaned, had = strip_anti_echo_envelopes(val)
-                if had:
-                    had_any_echo = True
-                return cleaned
-
-            def _clean_list(vals: Optional[List[str]]) -> list[str]:
-                nonlocal had_any_echo, provided_text_count
-                if vals is None:
-                    return []
-                out: list[str] = []
-                for item in vals:
-                    if str(item or "").strip():
-                        provided_text_count += 1
-                    cleaned, had = strip_anti_echo_envelopes(str(item or ""))
-                    if had:
-                        had_any_echo = True
-                    if cleaned:
-                        out.append(cleaned)
-                return out
-
-            clean_goal = _clean_text(goal)
-            clean_summary = _clean_text(summary)
-            clean_decisions = _clean_list(decisions)
-            clean_completed = _clean_list(completed_steps)
-            clean_open = _clean_list(open_questions)
-            clean_next = _clean_list(next_steps)
-            clean_entities = _clean_list(active_entities)
-            clean_evidence = _clean_list(evidence_refs)
-
-            remaining_nonempty = bool(
-                clean_goal
-                or clean_summary
-                or clean_decisions
-                or clean_completed
-                or clean_open
-                or clean_next
-                or clean_entities
-                or clean_evidence
+            raw_cp_fields = {
+                "goal": goal,
+                "summary": summary,
+                "decisions": decisions if decisions is not None else [],
+                "completed_steps": completed_steps if completed_steps is not None else [],
+                "open_questions": open_questions if open_questions is not None else [],
+                "next_steps": next_steps if next_steps is not None else [],
+                "active_entities": active_entities if active_entities is not None else [],
+                "evidence_refs": evidence_refs if evidence_refs is not None else [],
+            }
+            cleaned_cp, had_any_echo, provided_text_count, remaining_nonempty = sanitize_checkpoint_fields(
+                raw_cp_fields
             )
             if had_any_echo and provided_text_count > 0 and not remaining_nonempty:
                 return _json_err(
                     ERR_ECHO_RECAPTURE_REJECTED,
                     "checkpoint save contained only recalled-memory anti-echo envelope text",
                 )
+
+            clean_goal = cleaned_cp["goal"]
+            clean_summary = cleaned_cp["summary"]
+            clean_decisions = cleaned_cp["decisions"]
+            clean_completed = cleaned_cp["completed_steps"]
+            clean_open = cleaned_cp["open_questions"]
+            clean_next = cleaned_cp["next_steps"]
+            clean_entities = cleaned_cp["active_entities"]
+            clean_evidence = cleaned_cp["evidence_refs"]
 
             warnings: list[str] = []
             if had_any_echo:
@@ -1342,7 +1204,11 @@ class MCPGateway:
             out["agent_id"] = self.identity.effective_agent_id
             out["body_id"] = self.identity.body_id
             if warnings:
-                out["warnings"] = list(out.get("warnings") or []) + warnings
+                existing_warnings = list(out.get("warnings") or [])
+                for w in warnings:
+                    if w not in existing_warnings:
+                        existing_warnings.append(w)
+                out["warnings"] = existing_warnings
             return json.dumps(out, ensure_ascii=False)
 
         if act == "get":

@@ -1,5 +1,6 @@
 """v3_manage — 统一维护入口 (v3_extract / v3_import_seed / v3_import_full)"""
 from __future__ import annotations
+import inspect
 import json
 import logging
 
@@ -108,6 +109,29 @@ V3_MANAGE_SCHEMA = {
     },
 }
 
+def _accepts_scope_kwargs(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "project_id" in params and "agent_id" in params
+
+
+def _core_config(core, kw: dict):
+    cfg = kw.get("effective_config")
+    if cfg is not None:
+        return cfg
+    if core is None:
+        return None
+    cfg = getattr(core, "config", None)
+    if cfg is not None:
+        return cfg
+    return getattr(core, "_config", None)
+
+
 def handle_v3_manage(args: dict, **kw) -> str:
     """Unified management: delegate to v3_extract / v3_import_seed / v3_import_full"""
     action = args.get("action", "extract")
@@ -152,6 +176,9 @@ def handle_v3_manage(args: dict, **kw) -> str:
                 "dry_run": args.get("dry_run", True),
             }, **kw)
         elif action == "checkpoint":
+            from ..anti_echo import ERR_ECHO_RECAPTURE_REJECTED, sanitize_checkpoint_fields
+            from ..memory_scope import ScopeEnforcementError, enforce_checkpoint_write_scope
+
             core = kw.get("core")
             sid = str(args.get("session_id") or (getattr(core, "_active_session_id", "") if core is not None else "") or "").strip()
             if not sid:
@@ -159,63 +186,186 @@ def handle_v3_manage(args: dict, **kw) -> str:
             fields = {
                 k: args[k]
                 for k in ("goal", "summary", "decisions", "completed_steps",
-                          "open_questions", "next_steps", "active_entities", "evidence_refs")
+                          "open_questions", "next_steps", "active_entities", "evidence_refs",
+                          "agent_id", "project_id", "scope")
                 if k in args and args[k] is not None
             }
+            fields, had_echo, provided_count, remaining_nonempty = sanitize_checkpoint_fields(fields)
+            if had_echo and provided_count > 0 and not remaining_nonempty:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                        "code": ERR_ECHO_RECAPTURE_REJECTED,
+                        "error": "checkpoint save contained only recalled-memory anti-echo envelope or adapter banner text",
+                    },
+                    ensure_ascii=False,
+                )
             if core is not None and callable(getattr(core, "save_session_checkpoint", None)):
+                try:
+                    fields = enforce_checkpoint_write_scope(
+                        _core_config(core, kw),
+                        fields,
+                        session_id=sid,
+                    )
+                except ScopeEnforcementError as e:
+                    return json.dumps(e.to_tool_payload(), ensure_ascii=False)
                 res = core.save_session_checkpoint(
                     sid,
                     parent_session_id=str(args.get("parent_session_id") or ""),
                     trigger=str(args.get("trigger") or "manual"),
                     **fields,
                 )
+                if had_echo and isinstance(res, dict) and res.get("success", True):
+                    warns = list(res.get("warnings") or [])
+                    if "stripped_recalled_memory_envelope" not in warns:
+                        warns.append("stripped_recalled_memory_envelope")
+                    res = {**res, "warnings": warns}
                 return json.dumps(res, ensure_ascii=False)
             from ..config import _resolve_data_dir
             from ..session_checkpoint import SessionCheckpoint, save_checkpoint
             from .memory_correction import resolve_scope
 
             pool, pg, cfg = resolve_scope(kw)
+            try:
+                fields = enforce_checkpoint_write_scope(cfg, fields, session_id=sid)
+            except ScopeEnforcementError as e:
+                return json.dumps(e.to_tool_payload(), ensure_ascii=False)
             pg_target = pool if pool is not None else pg
             state_dir = _resolve_data_dir(cfg) if cfg is not None else None
             cp_payload = {"session_id": sid, "parent_session_id": str(args.get("parent_session_id") or ""), "trigger": str(args.get("trigger") or "manual")}
             cp_payload.update(fields)
             res = save_checkpoint(SessionCheckpoint.from_dict(cp_payload), pg=pg_target, state_dir=state_dir)
+            if had_echo and isinstance(res, dict) and res.get("success", True):
+                warns = list(res.get("warnings") or [])
+                if "stripped_recalled_memory_envelope" not in warns:
+                    warns.append("stripped_recalled_memory_envelope")
+                res = {**res, "warnings": warns}
             return json.dumps(res, ensure_ascii=False)
         elif action == "checkpoint_delete":
+            from ..memory_scope import ScopeEnforcementError, enforce_read_scope
+
             core = kw.get("core")
             cid = str(args.get("checkpoint_id") or "").strip()
             sid = str(args.get("session_id") or "").strip()
+            req_project = str(args.get("project_id") or "")
+            req_agent = str(args.get("agent_id") or "")
             if core is not None and callable(getattr(core, "delete_session_checkpoint", None)):
-                res = core.delete_session_checkpoint(cid, session_id=sid)
+                try:
+                    resolved = enforce_read_scope(
+                        _core_config(core, kw),
+                        session_id=sid,
+                        project_id=req_project,
+                        agent_id=req_agent,
+                    )
+                except ScopeEnforcementError as e:
+                    return json.dumps(e.to_tool_payload(), ensure_ascii=False)
+                del_fn = core.delete_session_checkpoint
+                if _accepts_scope_kwargs(del_fn):
+                    res = del_fn(
+                        cid,
+                        session_id=sid,
+                        project_id=resolved.project_id,
+                        agent_id=resolved.agent_id,
+                    )
+                elif resolved.profile_scoped or resolved.caller_scoped:
+                    return json.dumps(
+                        {
+                            "success": False,
+                            "error_code": "SCOPE_UNAVAILABLE",
+                            "error": "delete_session_checkpoint does not support scope parameters",
+                        },
+                        ensure_ascii=False,
+                    )
+                else:
+                    res = del_fn(cid, session_id=sid)
                 return json.dumps(res, ensure_ascii=False)
             from ..config import _resolve_data_dir
             from ..session_checkpoint import delete_checkpoint
             from .memory_correction import resolve_scope
 
             pool, pg, cfg = resolve_scope(kw)
+            try:
+                resolved = enforce_read_scope(
+                    cfg,
+                    session_id=sid,
+                    project_id=req_project,
+                    agent_id=req_agent,
+                )
+            except ScopeEnforcementError as e:
+                return json.dumps(e.to_tool_payload(), ensure_ascii=False)
             pg_target = pool if pool is not None else pg
             state_dir = _resolve_data_dir(cfg) if cfg is not None else None
-            res = delete_checkpoint(cid, session_id=sid, pg=pg_target, state_dir=state_dir)
+            res = delete_checkpoint(
+                cid,
+                session_id=sid,
+                pg=pg_target,
+                state_dir=state_dir,
+                project_id=resolved.project_id,
+                agent_id=resolved.agent_id,
+            )
             return json.dumps(res, ensure_ascii=False)
         elif action == "checkpoint_prune":
+            from ..memory_scope import ScopeEnforcementError, enforce_read_scope
+
             core = kw.get("core")
             sid = str(args.get("session_id") or "").strip()
             keep_n = args.get("keep_last_n", 5)
             max_days = args.get("max_age_days")
             dry_run = bool(args.get("dry_run", True))
+            req_project = str(args.get("project_id") or "")
+            req_agent = str(args.get("agent_id") or "")
             if core is not None and callable(getattr(core, "prune_session_checkpoints", None)):
-                res = core.prune_session_checkpoints(
-                    session_id=sid,
-                    keep_last_n=keep_n,
-                    max_age_days=max_days,
-                    dry_run=dry_run,
-                )
+                try:
+                    resolved = enforce_read_scope(
+                        _core_config(core, kw),
+                        session_id=sid,
+                        project_id=req_project,
+                        agent_id=req_agent,
+                    )
+                except ScopeEnforcementError as e:
+                    return json.dumps(e.to_tool_payload(), ensure_ascii=False)
+                prune_fn = core.prune_session_checkpoints
+                if _accepts_scope_kwargs(prune_fn):
+                    res = prune_fn(
+                        session_id=sid,
+                        keep_last_n=keep_n,
+                        max_age_days=max_days,
+                        dry_run=dry_run,
+                        project_id=resolved.project_id,
+                        agent_id=resolved.agent_id,
+                    )
+                elif resolved.profile_scoped or resolved.caller_scoped:
+                    return json.dumps(
+                        {
+                            "success": False,
+                            "error_code": "SCOPE_UNAVAILABLE",
+                            "error": "prune_session_checkpoints does not support scope parameters",
+                        },
+                        ensure_ascii=False,
+                    )
+                else:
+                    res = prune_fn(
+                        session_id=sid,
+                        keep_last_n=keep_n,
+                        max_age_days=max_days,
+                        dry_run=dry_run,
+                    )
                 return json.dumps(res, ensure_ascii=False)
             from ..config import _resolve_data_dir
             from ..session_checkpoint import prune_checkpoints
             from .memory_correction import resolve_scope
 
             pool, pg, cfg = resolve_scope(kw)
+            try:
+                resolved = enforce_read_scope(
+                    cfg,
+                    session_id=sid,
+                    project_id=req_project,
+                    agent_id=req_agent,
+                )
+            except ScopeEnforcementError as e:
+                return json.dumps(e.to_tool_payload(), ensure_ascii=False)
             pg_target = pool if pool is not None else pg
             state_dir = _resolve_data_dir(cfg) if cfg is not None else None
             res = prune_checkpoints(
@@ -225,6 +375,8 @@ def handle_v3_manage(args: dict, **kw) -> str:
                 dry_run=dry_run,
                 pg=pg_target,
                 state_dir=state_dir,
+                project_id=resolved.project_id,
+                agent_id=resolved.agent_id,
             )
             return json.dumps(res, ensure_ascii=False)
         elif action == "crl_evaluate":

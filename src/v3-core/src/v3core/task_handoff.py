@@ -26,7 +26,14 @@ from typing import Any, Mapping, Sequence
 
 from .derived_suppression import DERIVED_KIND_TOPIC, read_suppression
 from .reliability.redaction import sanitize_text
-from .memory_scope import VALID_SCOPES, MemoryScope, ReadContext, is_visible, limits_recall
+from .memory_scope import (
+    VALID_SCOPES,
+    MemoryScope,
+    ReadContext,
+    is_visible,
+    limits_recall,
+    session_scope_sql_predicate,
+)
 from .revision_guard import filter_stale_checkpoint
 from .session_checkpoint import SessionCheckpoint, load_latest_checkpoint
 from .task_events import TaskEventError, TaskEventStore, TaskState
@@ -679,9 +686,17 @@ def _explicit_evidence_scope_sql(
     if "agent" in allowed and reader.agent_id:
         clauses.append(f"({eff_scope} = 'agent' AND {ag_col} = %s)")
         params.append(reader.agent_id)
-    if "session" in allowed and reader.session_id:
-        clauses.append(f"({eff_scope} = 'session' AND {sess_col} = %s)")
-        params.append(reader.session_id)
+    if "session" in allowed and str(reader.session_id or "").strip():
+        sess_sql, sess_params = session_scope_sql_predicate(
+            reader,
+            scope_expr=eff_scope,
+            session_expr=sess_col,
+            project_expr=proj_col,
+            agent_expr=ag_col,
+            already_trimmed_null=True,
+        )
+        clauses.append(sess_sql)
+        params.extend(sess_params)
     if not clauses:
         return "FALSE", ()
     return "(" + " OR ".join(clauses) + ")", tuple(params)

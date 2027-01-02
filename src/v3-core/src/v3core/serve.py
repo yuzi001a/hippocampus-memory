@@ -493,6 +493,37 @@ class _Handler(BaseHTTPRequestHandler):
         tool_calls = body.get("tool_calls")
         tool_results = body.get("tool_results")
 
+        from .anti_echo import (
+            ERR_ECHO_RECAPTURE_REJECTED,
+            strip_anti_echo_envelopes,
+            strip_anti_echo_in_value,
+        )
+
+        raw_content_nonempty = bool(str(content or "").strip())
+        content, had_content_echo = strip_anti_echo_envelopes(content)
+        if tool_calls:
+            tool_calls, _ = strip_anti_echo_in_value(tool_calls)
+        if tool_results:
+            tool_results, _ = strip_anti_echo_in_value(tool_results)
+        if (
+            had_content_echo
+            and raw_content_nonempty
+            and not str(content or "").strip()
+            and not tool_calls
+            and not tool_results
+        ):
+            self._send_json(
+                400,
+                {
+                    "ok": False,
+                    "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                    "error": "refusing to ingest pure recalled-memory anti-echo envelope or adapter banner event",
+                    "event_id": msg_id,
+                    "host": host,
+                },
+            )
+            return
+
         try:
             # sync_turn 内部负责写 conversation_stream（这里不单独 enqueue，
             # 否则会双写）。事件身份随 msg 一起带给 kin，供 host 作用域判重。
@@ -674,14 +705,67 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "args must be object"})
             return
         try:
+            from .anti_echo import (
+                ERR_ECHO_RECAPTURE_REJECTED,
+                contains_anti_echo_in_value,
+                sanitize_checkpoint_fields,
+            )
             from .memory_scope import ScopeEnforcementError, enforce_tool_scope
 
+            tool_name = str(name)
             args = enforce_tool_scope(
                 getattr(self.core, "config", None),
-                str(name),
+                tool_name,
                 args,
                 session_id=str(args.get("session_id") or ""),
             )
+
+            # Anti-echo guard for explicit memory write / correction / checkpoint tools
+            if tool_name in ("v3_store", "v3_add", "hm_write", "hm_handbook_set"):
+                write_probe = {
+                    k: args.get(k)
+                    for k in ("category", "title", "content", "tags", "why", "provenance", "handbook_key", "value")
+                    if k in args
+                }
+                if contains_anti_echo_in_value(write_probe):
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                            "error": "refusing to write text containing a Hippocampus recalled-memory anti-echo envelope or adapter banner",
+                        },
+                    )
+                    return
+            elif tool_name == "v3_update" and str(args.get("action") or "").strip().lower() == "correct":
+                corr_probe = {
+                    k: args.get(k)
+                    for k in ("replacement_content", "replacement_title", "replacement_tags", "correction_reason")
+                    if k in args
+                }
+                if contains_anti_echo_in_value(corr_probe):
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                            "error": "refusing to write correction containing a Hippocampus recalled-memory anti-echo envelope or adapter banner",
+                        },
+                    )
+                    return
+            elif tool_name == "v3_manage" and str(args.get("action") or "").strip().lower() == "checkpoint":
+                cleaned_args, had_cp_echo, cp_provided, cp_remaining = sanitize_checkpoint_fields(args)
+                if had_cp_echo and cp_provided > 0 and not cp_remaining:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                            "error": "checkpoint save contained only recalled-memory anti-echo envelope or adapter banner text",
+                        },
+                    )
+                    return
+                args = cleaned_args
 
             result = _dispatch_tool(self.core, name, args)
             # 兼容: 有些 handler 返回 str, 有些 dict — 一律包成字符串
@@ -738,6 +822,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "session_id is required"})
             return
         try:
+            from .anti_echo import (
+                ERR_ECHO_RECAPTURE_REJECTED,
+                sanitize_checkpoint_fields,
+                sanitize_checkpoint_messages,
+            )
             from .memory_scope import ScopeEnforcementError, enforce_checkpoint_write_scope
 
             fields = {
@@ -752,14 +841,41 @@ class _Handler(BaseHTTPRequestHandler):
                 fields,
                 session_id=session_id,
             )
+            fields, had_field_echo, field_provided, field_remaining = sanitize_checkpoint_fields(fields)
+            clean_messages, had_msg_echo, msg_provided, msg_remaining = sanitize_checkpoint_messages(
+                body.get("messages")
+            )
+            had_any_echo = had_field_echo or had_msg_echo
+            provided_any = (field_provided + msg_provided) > 0
+            remaining_any = field_remaining or msg_remaining
+            if had_any_echo and provided_any and not remaining_any:
+                self._send_json(
+                    400,
+                    {
+                        "ok": False,
+                        "success": False,
+                        "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                        "error": "checkpoint save contained only recalled-memory anti-echo envelope or adapter banner text",
+                    },
+                )
+                return
+
             res = self.core.save_session_checkpoint(
                 session_id,
-                messages=body.get("messages"),
+                messages=clean_messages,
                 parent_session_id=str(body.get("parent_session_id") or ""),
                 host=str(body.get("host") or "legacy"),
                 trigger=str(body.get("trigger") or "manual"),
                 **fields,
             )
+            if isinstance(res, dict) and res.get("error_code") == ERR_ECHO_RECAPTURE_REJECTED:
+                self._send_json(400, {"ok": False, **res})
+                return
+            if had_any_echo and isinstance(res, dict) and res.get("success", True):
+                warns = list(res.get("warnings") or [])
+                if "stripped_recalled_memory_envelope" not in warns:
+                    warns.append("stripped_recalled_memory_envelope")
+                res = {**res, "warnings": warns}
             self._send_json(200, {"ok": bool(res.get("success", True)), **res})
         except ScopeEnforcementError as e:
             self._send_json(e.http_status, e.to_http_payload())
