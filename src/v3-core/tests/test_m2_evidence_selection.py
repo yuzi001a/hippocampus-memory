@@ -67,6 +67,87 @@ def test_build_rerank_window_rescues_tail_without_mutating_source():
     assert w_long.start > 240
 
 
+@pytest.mark.parametrize(
+    "case_name,query,filler_unit,target_passage,expected_snippet",
+    [
+        (
+            "camelCase_split",
+            "getUserProfile timeout",
+            "Routine deployment notes and service health status recorded without incident. ",
+            "The user profile handler enforces a strict 5s timeout on cache misses.",
+            "user profile handler enforces a strict 5s timeout",
+        ),
+        (
+            "snake_case_split",
+            "build_rerank_window",
+            "Routine deployment notes and service health status recorded without incident. ",
+            "Use the rerank window helper to keep bounded context slices deterministic.",
+            "rerank window helper to keep bounded context slices",
+        ),
+        (
+            "file_path_basename",
+            "src/v3core/evidence_selection.py",
+            "Routine deployment notes and service health status recorded without incident. ",
+            "Edit evidence_selection.py to align query term extraction with the shared tokenizer.",
+            "Edit evidence_selection.py to align query term extraction",
+        ),
+        (
+            "cli_flag_split",
+            "--allow-production-write",
+            "Routine deployment notes and service health status recorded without incident. ",
+            "Production write confirmation requires both the production write flag and plan SHA.",
+            "requires both the production write flag and plan SHA",
+        ),
+        (
+            "cjk_stopword_anchor",
+            "请问一下关于这个周末只读约束是怎么规定的呢",
+            "请问一下关于这个常规环境检查已经完成了，我们正在整理这些记录，没有任何异常。",
+            "最终约束：周末只读期间禁止直接写入生产库，所有变更必须走双签审批流程。",
+            "周末只读期间禁止直接写入生产库",
+        ),
+    ],
+)
+def test_build_rerank_window_bilingual_and_code_identifiers(
+    case_name, query, filler_unit, target_passage, expected_snippet
+):
+    filler = filler_unit * 80  # well over max_chars=1200
+    long_doc = f"Header anchor ({case_name}).\n{filler}\n{target_passage}"
+    assert len(long_doc) > 2000
+
+    w = build_rerank_window(long_doc, query, max_chars=1200)
+    assert w.clipped is True
+    assert w.strategy == "query_aligned_window"
+    assert len(w.text) <= 1200
+    assert expected_snippet in w.text
+    assert w.start > 240
+    assert w.end <= len(long_doc)
+
+
+@pytest.mark.parametrize(
+    "stopword_query",
+    [
+        "what is the and for about this",
+        "请问 一下 关于 这个 是 什么 呢",
+        "什么怎么是否可以",
+    ],
+)
+def test_build_rerank_window_all_stopword_query_uses_head_fallback(stopword_query):
+    filler = (
+        "what is the and for about this 请问一下关于这个是什么呢，常规检查已完成。"
+        * 60
+    )
+    long_doc = f"Document head section.\n{filler}\nTail section with extra details."
+    assert len(long_doc) > 2000
+
+    w = build_rerank_window(long_doc, stopword_query, max_chars=1000)
+    assert w.clipped is True
+    assert w.strategy == "head_fallback"
+    assert len(w.text) <= 1000
+    assert w.start == 0
+    assert w.end == 1000
+    assert w.text == long_doc[:1000]
+
+
 def test_select_effective_evidence_dedupe_parts_and_unknown_sources():
     cands = [
         EvidenceCandidate(
