@@ -3,6 +3,7 @@ source deduplication, bounded 1-hop complement, and zero-side-effect shadow comp
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -438,12 +439,47 @@ def _unscoped_visible(scope: MemoryScope | None) -> bool:
     """Legacy/unscoped readers see only unscoped/global rows, never restricted rows."""
     if scope is None:
         return True
-    s = str(scope.scope or "global").strip().lower()
-    if s == "global":
-        return True
-    if s in ("project", "agent", "session"):
-        return not (scope.project_id or scope.agent_id or scope.session_id)
-    return False
+    s = str(scope.scope or "").strip().lower()
+    return s == "global"
+
+
+def _decode_provenance_scope(provenance: Any) -> MemoryScope | None:
+    """Decode ``e.provenance`` (Mapping or JSON string) into a ``MemoryScope``.
+
+    Fails closed by returning ``MemoryScope(scope="unknown")`` for non-empty
+    unparseable JSON strings or non-mapping provenance payloads, without
+    logging raw provenance payloads or memory content.
+    """
+    if provenance is None:
+        return None
+    if isinstance(provenance, Mapping):
+        prov_dict: Mapping[str, Any] = provenance
+    elif isinstance(provenance, (str, bytes, bytearray)):
+        if isinstance(provenance, (bytes, bytearray)):
+            try:
+                raw_text = provenance.decode("utf-8")
+            except UnicodeDecodeError:
+                logger.debug("Ignoring malformed binary provenance in relation complement")
+                return MemoryScope(scope="unknown")
+        else:
+            raw_text = provenance
+        if not raw_text.strip():
+            return None
+        try:
+            decoded = json.loads(raw_text)
+        except ValueError:
+            logger.debug("Ignoring unparseable JSON provenance in relation complement")
+            return MemoryScope(scope="unknown")
+        if not isinstance(decoded, Mapping):
+            logger.debug("Ignoring non-mapping JSON provenance in relation complement")
+            return MemoryScope(scope="unknown")
+        prov_dict = decoded
+    else:
+        logger.debug("Ignoring non-mapping provenance in relation complement")
+        return MemoryScope(scope="unknown")
+
+    raw_s = str(prov_dict.get("scope") or "").strip().lower()
+    return MemoryScope.from_mapping(prov_dict) if raw_s else None
 
 
 def fetch_bounded_complements(
@@ -622,9 +658,7 @@ class PgBoundedComplementProvider:
             if mid in anchor_set:
                 continue
             anchor = src_id if src_id in anchor_set else tgt_id
-            prov_dict = prov if isinstance(prov, Mapping) else {}
-            raw_s = str(prov_dict.get("scope") or "").strip().lower()
-            scope = MemoryScope.from_mapping(prov_dict) if raw_s else None
+            scope = _decode_provenance_scope(prov)
             results.append(
                 ComplementCandidate(
                     source_id=str(mid),
