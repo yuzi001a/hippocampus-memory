@@ -2549,6 +2549,10 @@ def apply_topic_v2_ranking_guard(
                     fresh_active_scores.append(float(hit.rrf_score))
             elif is_hist or len(qa_timestamps) < 2 or qa_span_days < 3.0:
                 fresh_active_scores.append(float(hit.rrf_score))
+        elif not is_hist and kind not in ("topic", "qa"):
+            score_val = float(getattr(hit, "rrf_score", 0.0) or 0.0)
+            if score_val > 0.0:
+                fresh_active_scores.append(score_val)
     min_fresh_score = min(fresh_active_scores, default=0.0)
 
     demoted_topics = 0
