@@ -825,7 +825,7 @@ test("concurrent readSource and drain in owned mode spawn only one child process
 
 test("readSource forwards configured project_id and agent_id to v3_get and omits them when unconfigured", async () => {
   const routes = {
-    "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL } },
+    "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: { scopes: "v1" } } },
     "/tool": { payload: { ok: true, result: JSON.stringify({ success: true, content: "ok" }) } },
   };
   const scoped = makeAdapter(routes, {
