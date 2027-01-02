@@ -1028,3 +1028,387 @@ def test_direct_read_tools_reject_spoofed_session_id_against_active_session(monk
         server.shutdown()
         server.server_close()
 
+
+# ── Scoped delete fallback guard, PgEmbedStore.delete_card, v3_update confirm ─
+
+
+def test_v3_delete_blocks_legacy_fallback_for_scoped_callers_on_explicit_memory_miss(
+    tmp_path: Path, monkeypatch
+):
+    from types import SimpleNamespace
+    from v3core import V3Core
+    from v3core.pg_store import PgEmbedStore
+    from v3core.sqlite_store import SqliteCardStore
+    from v3core.tools.api_delete import handle_v3_delete
+
+    executed_deletes: list[tuple[str, tuple]] = []
+
+    class _EmptyExplicitMemoriesPool:
+        def lease(self, timeout=5.0):
+            class _Cur:
+                rowcount = 0
+
+                def execute(self, sql, params=None):
+                    sl = " ".join(str(sql).split()).lower()
+                    if sl.startswith("delete "):
+                        executed_deletes.append((sl, tuple(params or ())))
+
+                def fetchone(self):
+                    return None
+
+            class _Conn:
+                autocommit = True
+
+                def cursor(self):
+                    return _Cur()
+
+                def commit(self):
+                    pass
+
+                def rollback(self):
+                    pass
+
+            return SimpleNamespace(connection=_Conn(), close=lambda: None)
+
+    # Seed legacy SQLite card and local markdown file
+    sqlite_store = SqliteCardStore(tmp_path)
+    sqlite_store.write_card("legacy_card_1", "note", "Legacy Card", "LEGACY_CONTENT")
+    sqlite_store.write_card("12345", "note", "Numeric Card", "NUMERIC_CONTENT")
+    cards_dir = tmp_path / "cards"
+    cards_dir.mkdir(parents=True, exist_ok=True)
+    legacy_file = cards_dir / "legacy_card_1.md"
+    legacy_file.write_text("do not unlink", encoding="utf-8")
+
+    delete_card_calls: list[str] = []
+
+    def _spy_delete_card(self, source_id, on_topics_commit=None, actor=None):
+        delete_card_calls.append(source_id)
+        return 1
+
+    monkeypatch.setattr(PgEmbedStore, "delete_card", _spy_delete_card)
+
+    pool = _EmptyExplicitMemoriesPool()
+    scoped_cfg = {
+        "basePath": str(tmp_path),
+        "body": {"project_id": "proj-a", "agent_id": "ag-a"},
+    }
+    core = V3Core.__new__(V3Core)
+    core._config = scoped_cfg
+    core._pg = None
+    core._pg_pool = pool
+    core._active_session_id = "sess-a"
+
+    for sid, hard in (("legacy_card_1", False), ("legacy_card_1", True), ("12345", False)):
+        res = json.loads(
+            handle_v3_delete(
+                {"source_id": sid, "yes": True, "hard": hard},
+                core=core,
+                effective_config=scoped_cfg,
+                pool=pool,
+            )
+        )
+        assert res["success"] is False
+        assert res["mode"] == "scope_ownership_conflict"
+        assert res["durable_store"] == "explicit_memories"
+        assert res["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert res["code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert res["error"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    # Legacy SQLite cards, local files, PG topics, and conversation_stream must be untouched
+    card_row = sqlite_store.read_card("legacy_card_1")
+    assert card_row is not None
+    numeric_row = sqlite_store.read_card("12345")
+    assert numeric_row is not None
+    assert legacy_file.exists()
+    assert delete_card_calls == []
+    assert executed_deletes == []
+
+
+def test_v3_delete_preserves_legacy_fallback_for_unscoped_and_unrestricted_callers(
+    tmp_path: Path, monkeypatch
+):
+    from types import SimpleNamespace
+    from v3core import V3Core, memory_scope
+    from v3core.pg_store import PgEmbedStore
+    from v3core.sqlite_store import SqliteCardStore
+    from v3core.tools.api_delete import handle_v3_delete
+
+    executed_deletes: list[tuple[str, tuple]] = []
+
+    class _EmptyExplicitMemoriesPool:
+        def lease(self, timeout=5.0):
+            class _Cur:
+                rowcount = 1
+
+                def execute(self, sql, params=None):
+                    sl = " ".join(str(sql).split()).lower()
+                    if sl.startswith("delete "):
+                        executed_deletes.append((sl, tuple(params or ())))
+
+                def fetchone(self):
+                    return None
+
+            class _Conn:
+                autocommit = True
+
+                def cursor(self):
+                    return _Cur()
+
+                def commit(self):
+                    pass
+
+                def rollback(self):
+                    pass
+
+            return SimpleNamespace(connection=_Conn(), close=lambda: None)
+
+    sqlite_store = SqliteCardStore(tmp_path)
+    sqlite_store.write_card("legacy_unscoped", "note", "Legacy Unscoped", "body")
+    sqlite_store.write_card("legacy_unrestricted", "note", "Legacy Unrestricted", "body")
+
+    delete_card_calls: list[str] = []
+
+    def _spy_delete_card(self, source_id, on_topics_commit=None, actor=None):
+        delete_card_calls.append(source_id)
+        return 1
+
+    monkeypatch.setattr(PgEmbedStore, "delete_card", _spy_delete_card)
+
+    pool = _EmptyExplicitMemoriesPool()
+
+    # 1. Unscoped local-first profile (actor is None) still runs legacy fallback
+    unscoped_cfg = {"basePath": str(tmp_path)}
+    unscoped_core = V3Core.__new__(V3Core)
+    unscoped_core._config = unscoped_cfg
+    unscoped_core._pg = None
+    unscoped_core._pg_pool = pool
+    unscoped_core._active_session_id = ""
+
+    res_unscoped = json.loads(
+        handle_v3_delete(
+            {"source_id": "legacy_unscoped", "yes": True},
+            core=unscoped_core,
+            effective_config=unscoped_cfg,
+            pool=pool,
+        )
+    )
+    assert res_unscoped["success"] is True
+    assert res_unscoped["durable_store"] == "sqlite_or_filesystem"
+    assert res_unscoped["mode"] == "archive"
+    assert "legacy_unscoped" in delete_card_calls
+    assert any("delete from conversation_stream" in sql for sql, _ in executed_deletes)
+
+    # 2. Explicit unrestricted actor (actor.unrestricted is True) also preserves legacy fallback
+    monkeypatch.setattr(
+        memory_scope.ReadContext,
+        "from_config",
+        classmethod(
+            lambda cls, cfg, *, session_id="": ReadContext(
+                project_id="proj-a", unrestricted=True, session_id=session_id
+            )
+        ),
+    )
+    res_unrestricted = json.loads(
+        handle_v3_delete(
+            {"source_id": "legacy_unrestricted", "yes": True},
+            core=unscoped_core,
+            effective_config={"basePath": str(tmp_path), "body": {"project_id": "proj-a"}},
+            pool=pool,
+        )
+    )
+    assert res_unrestricted["success"] is True
+    assert res_unrestricted["durable_store"] == "sqlite_or_filesystem"
+    assert "legacy_unrestricted" in delete_card_calls
+
+
+def test_pg_embed_store_delete_card_enforces_scope_guard(monkeypatch):
+    from v3core.memory_scope import ScopeEnforcementError
+    from v3core.pg_store import PgEmbedStore
+
+    lease_entered = 0
+    executed: list[tuple[str, tuple]] = []
+
+    class _FakeCur:
+        rowcount = 2
+
+        def execute(self, sql, params=()):
+            executed.append((" ".join(str(sql).split()), tuple(params or ())))
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCur()
+
+        def commit(self):
+            pass
+
+    store = PgEmbedStore({"storage": {"pg": {}}})
+
+    @contextlib.contextmanager
+    def _fake_lease(timeout=None):
+        nonlocal lease_entered
+        lease_entered += 1
+        yield _FakeConn()
+
+    monkeypatch.setattr(store, "lease", _fake_lease)
+
+    # Scoped actors must fail closed before acquiring a DB lease
+    for scoped_actor in (
+        ReadContext(project_id="proj-a"),
+        ReadContext(agent_id="ag-a"),
+        ReadContext(project_id="proj-a", agent_id="ag-a", session_id="sess-a"),
+    ):
+        with pytest.raises(ScopeEnforcementError) as exc_info:
+            store.delete_card("topic_1", actor=scoped_actor)
+        assert exc_info.value.error_code == ERR_SCOPE_OWNERSHIP_CONFLICT
+
+    assert lease_entered == 0
+    assert executed == []
+
+    # Default actor=None preserves existing unscoped delete behavior
+    removed_default = store.delete_card("topic_1")
+    assert removed_default == 4
+    assert lease_entered == 1
+    assert executed == [
+        ("DELETE FROM topic_entries WHERE topic_id = %s", ("topic_1",)),
+        ("DELETE FROM topics WHERE topic_id = %s", ("topic_1",)),
+    ]
+
+    # Explicit unrestricted actor also remains allowed
+    executed.clear()
+    removed_unrestricted = store.delete_card(
+        "topic_2", actor=ReadContext(project_id="proj-a", unrestricted=True)
+    )
+    assert removed_unrestricted == 4
+    assert lease_entered == 2
+    assert executed == [
+        ("DELETE FROM topic_entries WHERE topic_id = %s", ("topic_2",)),
+        ("DELETE FROM topics WHERE topic_id = %s", ("topic_2",)),
+    ]
+
+
+def test_v3_update_delete_requires_explicit_yes_confirmation(tmp_path: Path):
+    from types import SimpleNamespace
+    from v3core import V3Core
+    from v3core.tools.api_update import V3_UPDATE_SCHEMA, handle_v3_update
+
+    # Schema exposes optional boolean `yes` (default False) while keeping additionalProperties=False
+    params_schema = V3_UPDATE_SCHEMA["parameters"]
+    assert params_schema["additionalProperties"] is False
+    assert "yes" in params_schema["properties"]
+    assert params_schema["properties"]["yes"]["type"] == "boolean"
+    assert params_schema["properties"]["yes"]["default"] is False
+
+    class _Pool:
+        def __init__(self, row_present: bool = True):
+            self.row_present = row_present
+            self.lease_calls = 0
+            self.updates = 0
+
+        def lease(self, timeout=5.0):
+            pool = self
+            pool.lease_calls += 1
+
+            class _Cur:
+                def __init__(self):
+                    self._one = None
+
+                def execute(self, sql, params=None):
+                    sl = " ".join(str(sql).split()).lower()
+                    if sl.startswith("update "):
+                        pool.updates += 1
+                    if "from public.explicit_memories" in sl:
+                        if pool.row_present:
+                            self._one = ("mem_own", "active", {"scope": "project", "project_id": "proj-a"})
+                        else:
+                            self._one = None
+
+                def fetchone(self):
+                    return self._one
+
+            class _Conn:
+                autocommit = True
+
+                def cursor(self):
+                    return _Cur()
+
+                def commit(self):
+                    pass
+
+                def rollback(self):
+                    pass
+
+            return SimpleNamespace(connection=_Conn(), close=lambda: None)
+
+    scoped_cfg = {
+        "basePath": str(tmp_path),
+        "body": {"project_id": "proj-a", "agent_id": "ag-a"},
+    }
+
+    def _make_core(pool):
+        c = V3Core.__new__(V3Core)
+        c._config = scoped_cfg
+        c._pg = None
+        c._pg_pool = pool
+        c._active_session_id = "sess-a"
+        return c
+
+    # 1. Omitting `yes` returns confirmation error without touching DB
+    pool_omit = _Pool(row_present=True)
+    res_omit = json.loads(
+        handle_v3_update(
+            {"action": "delete", "source_id": "mem_own"},
+            core=_make_core(pool_omit),
+            effective_config=scoped_cfg,
+            pool=pool_omit,
+        )
+    )
+    assert res_omit["success"] is False
+    assert "yes=true" in res_omit["error"]
+    assert pool_omit.lease_calls == 0
+    assert pool_omit.updates == 0
+
+    # 2. Explicit yes=False returns confirmation error without touching DB
+    pool_false = _Pool(row_present=True)
+    res_false = json.loads(
+        handle_v3_update(
+            {"action": "delete", "source_id": "mem_own", "yes": False},
+            core=_make_core(pool_false),
+            effective_config=scoped_cfg,
+            pool=pool_false,
+        )
+    )
+    assert res_false["success"] is False
+    assert "yes=true" in res_false["error"]
+    assert pool_false.lease_calls == 0
+    assert pool_false.updates == 0
+
+    # 3. Explicit yes=True archives an owned explicit memory
+    pool_ok = _Pool(row_present=True)
+    res_ok = json.loads(
+        handle_v3_update(
+            {"action": "delete", "source_id": "mem_own", "yes": True},
+            core=_make_core(pool_ok),
+            effective_config=scoped_cfg,
+            pool=pool_ok,
+        )
+    )
+    assert res_ok["success"] is True
+    assert res_ok["mode"] == "archived"
+    assert pool_ok.updates == 1
+
+    # 4. Explicit yes=True on explicit_memories miss still fails closed for scoped caller
+    pool_miss = _Pool(row_present=False)
+    res_miss = json.loads(
+        handle_v3_update(
+            {"action": "delete", "source_id": "legacy_card_only", "yes": True},
+            core=_make_core(pool_miss),
+            effective_config=scoped_cfg,
+            pool=pool_miss,
+        )
+    )
+    assert res_miss["success"] is False
+    assert res_miss["mode"] == "scope_ownership_conflict"
+    assert res_miss["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+    assert pool_miss.updates == 0
+
+
