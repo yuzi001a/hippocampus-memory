@@ -69,7 +69,7 @@ def test_select_relevant_claims_excludes_superseded_and_ranks_by_relevance_and_t
     ]
 
     selected = select_relevant_claims("什么时候决定 PgPool 超时先排空队列", claims, max_claims=2)
-    assert [c["claim_id"] for c in selected] == ["c_rel", "c_noise"]
+    assert [c["claim_id"] for c in selected] == ["c_rel"]
     assert all(c["status"] == "active" for c in selected)
 
     block = format_claim_enriched_topic_content("PgPool", "连接池治理", selected)

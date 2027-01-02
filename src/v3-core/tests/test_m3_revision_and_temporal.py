@@ -221,8 +221,8 @@ def test_apply_note_respects_proposal_verdict_and_reinstatement():
 
 def test_claim_recall_misstatement_label_legacy_seed_and_scope_guard():
     claims = [
-        {"claim_id": "c_seed", "claim_text": "历史遗留未版本化正文", "kind": "legacy_seed", "status": "active"},
-        {"claim_id": "c_ver", "claim_text": "版本化事实", "kind": "fact", "status": "active", "effective_at": "2026-12-02T00:00:00Z"},
+        {"claim_id": "c_seed", "claim_text": "历史遗留未版本化方案正文", "kind": "legacy_seed", "status": "active"},
+        {"claim_id": "c_ver", "claim_text": "版本化方案事实", "kind": "fact", "status": "active", "effective_at": "2026-12-02T00:00:00Z"},
     ]
     sel = select_relevant_claims(
         "之前用什么方案", claims, temporal_intent=TemporalIntent(mode="historical")

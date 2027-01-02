@@ -255,6 +255,7 @@ class SelectionOutcome:
     missing_rerank_ids: list[str]
     deduped_count: int
     complementary_kept_count: int
+    below_threshold_count: int = 0
 
 
 def _validity_rank(status: str) -> int:
@@ -274,11 +275,18 @@ def select_effective_evidence(
     limit: int,
     dedupe_sources: bool = True,
     suppress_stale: bool = True,
+    abstention_enabled: bool = True,
+    min_rerank_score: float = 0.15,
+    min_score: float | None = None,
 ) -> SelectionOutcome:
     """Select effective evidence while deduplicating only provenance-verified duplicates.
 
     - ``invalidated`` and ``withdrawn`` items are always suppressed.
     - ``superseded`` items are suppressed when an active item is available.
+    - When ``abstention_enabled`` is True, candidates with
+      ``rerank_score < min_rerank_score`` (or ``score < min_score`` when
+      ``rerank_score`` is ``None`` and ``min_score`` is provided) are dropped
+      with reason ``"below_threshold"``.
     - Source dedupe activates ONLY when ``source_status == "ok"`` and ``source_family``
       is non-empty. Candidates with distinct ``part_key`` values (complementary
       segments of the same source) are preserved.
@@ -287,6 +295,7 @@ def select_effective_evidence(
     """
     dropped: list[tuple[EvidenceCandidate, str]] = []
     surviving: list[EvidenceCandidate] = []
+    below_threshold_count = 0
 
     has_active = any(str(c.validity_status or "").lower() == "active" for c in candidates)
     active_families = {
@@ -305,6 +314,15 @@ def select_effective_evidence(
         ):
             dropped.append((cand, "superseded"))
             continue
+        if abstention_enabled:
+            if cand.rerank_score is not None and float(cand.rerank_score) < float(min_rerank_score):
+                dropped.append((cand, "below_threshold"))
+                below_threshold_count += 1
+                continue
+            if cand.rerank_score is None and min_score is not None and float(cand.score) < float(min_score):
+                dropped.append((cand, "below_threshold"))
+                below_threshold_count += 1
+                continue
         surviving.append(cand)
 
     deduped_count = 0
@@ -388,6 +406,7 @@ def select_effective_evidence(
         missing_rerank_ids=missing_rerank_ids,
         deduped_count=deduped_count,
         complementary_kept_count=complementary_kept_count,
+        below_threshold_count=below_threshold_count,
     )
 
 

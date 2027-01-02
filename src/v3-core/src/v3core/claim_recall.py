@@ -457,6 +457,9 @@ def fetch_active_claims_for_topics(
     )
 
 
+DEFAULT_MIN_CLAIM_LEX_SCORE = 0.05
+
+
 def select_relevant_claims(
     query: str,
     claims: Sequence[dict[str, Any]],
@@ -465,6 +468,7 @@ def select_relevant_claims(
     max_chars: int = 900,
     temporal_intent: TemporalIntent | None = None,
     now: datetime | None = None,
+    min_lex_score: float = DEFAULT_MIN_CLAIM_LEX_SCORE,
 ) -> list[dict[str, Any]]:
     """Rank and select top active claims relevant to ``query`` within char budget."""
     active = [c for c in (claims or ()) if str(c.get("status") or "active").lower() == "active"
@@ -473,11 +477,15 @@ def select_relevant_claims(
         return []
 
     q_str = str(query or "").strip()
-    q_terms = filter_stopwords([t.lower() for t in build_query_tokens(q_str) if t])
-    if not q_terms and q_str:
-        q_terms = filter_stopwords([t.lower() for t in q_str.split() if len(t) >= 2])
+    raw_terms = filter_stopwords([t.lower() for t in build_query_tokens(q_str) if t])
+    if not raw_terms and q_str:
+        raw_terms = filter_stopwords([t.lower() for t in q_str.split() if len(t) >= 2])
+    q_terms = [t for t in raw_terms if any(ch.isalnum() for ch in t)]
     q_matchers = _compile_claim_term_matchers(q_terms)
     q_bigrams = _cjk_bigrams(q_str)
+    lex_floor = max(0.0, float(min_lex_score))
+    if lex_floor > 0.0 and not q_terms and not q_bigrams:
+        return []
     is_temporal = bool(_TEMPORAL_QUERY_RE.search(q_str))
     intent = temporal_intent or classify_temporal_intent(q_str, now=now)
     if intent.mode in ("time_range", "historical"):
@@ -513,6 +521,9 @@ def select_relevant_claims(
             if c_bi:
                 bi_hits = len(q_bigrams & c_bi)
                 lex_score = max(lex_score, bi_hits / max(1, len(q_bigrams)))
+
+        if lex_floor > 0.0 and (lex_score <= 0.0 or lex_score < lex_floor):
+            continue
 
         ev_count = len(c.get("evidence_qa_ids") or ())
         ev_bonus = min(0.25, 0.08 * ev_count)
@@ -736,6 +747,7 @@ def enrich_topic_hits_with_claims(
     deadline: Any = None,
     now: datetime | None = None,
     read_context: ReadContext | None = None,
+    min_lex_score: float = DEFAULT_MIN_CLAIM_LEX_SCORE,
 ) -> int:
     """Enrich selected ``kind='topic'`` hits with relevant active (or historical) claims."""
     if pg is None or not hits or limits_recall(read_context):
@@ -779,6 +791,7 @@ def enrich_topic_hits_with_claims(
                 max_chars=560,
                 temporal_intent=intent,
                 now=now,
+                min_lex_score=min_lex_score,
             )
             superseded = select_historical_superseded_claims(
                 query, raw_claims, max_claims=3, max_chars=480
@@ -790,6 +803,7 @@ def enrich_topic_hits_with_claims(
                 max_claims=max_claims_per_topic,
                 temporal_intent=intent,
                 now=now,
+                min_lex_score=min_lex_score,
             )
             superseded = []
         if not selected and not superseded:

@@ -791,6 +791,7 @@ class TopicRecall:
         max_claims_per_topic: int = 5,
         deadline=None,
         now=None,
+        min_lex_score: float | None = None,
     ) -> list:
         """Enrich matched ``(sim, topic_dict)`` pairs with temporal-intent-aware claims."""
         if not matches:
@@ -800,6 +801,7 @@ class TopicRecall:
             return matches
         try:
             from .claim_recall import (
+                DEFAULT_MIN_CLAIM_LEX_SCORE,
                 classify_temporal_intent,
                 fetch_claims_for_topics,
                 format_claim_enriched_topic_content,
@@ -807,6 +809,11 @@ class TopicRecall:
                 select_relevant_claims,
             )
 
+            eff_min_lex = (
+                DEFAULT_MIN_CLAIM_LEX_SCORE
+                if min_lex_score is None
+                else float(min_lex_score)
+            )
             intent = classify_temporal_intent(query, now=now)
             tids = [str(t.get("id") or "") for _, t in matches if t.get("id") is not None]
             claims_map = fetch_claims_for_topics(
@@ -836,6 +843,7 @@ class TopicRecall:
                             max_chars=560,
                             temporal_intent=intent,
                             now=now,
+                            min_lex_score=eff_min_lex,
                         )
                         if raw_claims
                         else []
@@ -855,6 +863,7 @@ class TopicRecall:
                             max_claims=max_claims_per_topic,
                             temporal_intent=intent,
                             now=now,
+                            min_lex_score=eff_min_lex,
                         )
                         if raw_claims
                         else []

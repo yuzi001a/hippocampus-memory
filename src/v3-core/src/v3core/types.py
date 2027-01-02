@@ -82,6 +82,8 @@ class RecallHit:
     matched_span: dict[str, int] | None = None
     # Unlike cosine (also used for vector similarity), only set on provider success.
     rerank_score: float | None = field(default=None, compare=False, repr=False)
+    # Pre-rerank vector cosine captured before _rerank overwrites cosine.
+    pre_rerank_cosine: float | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict:
         return {
