@@ -646,6 +646,82 @@ def _apply_via_cli(old_install):
     return 0
 
 
+_REQUIRED_OK_DOCTOR_CHECKS: tuple[str, ...] = (
+    "db_reachable",
+    "pg_version",
+    "pgvector_available",
+    "schema_tables",
+    "schema_columns_and_ledger",
+    "pg_indexes_valid",
+    "db_backlogs",
+)
+
+# Explicit allowlist for environment-only optional adapters/config warnings
+# and the baseline scope_tables schema alignment warning.
+_ALLOWED_DOCTOR_WARNS: frozenset[str] = frozenset({
+    "scope_tables",
+    "mcp_http_auth",
+    "host_adapters",
+    "hermes_adapter",
+    "runtime_integrity",
+    "providers_config",
+})
+
+
+def _assert_all_public_indexes_valid(conn) -> None:
+    """Assert every index in public schema has pg_index.indisvalid = true and indisready = true."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.relname, i.indisvalid, i.indisready
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+            ORDER BY c.relname
+            """
+        )
+        rows = cur.fetchall()
+    assert rows, "expected at least one public index after upgrade"
+    invalid = [name for name, is_valid, _ in rows if not is_valid]
+    not_ready = [name for name, _, is_ready in rows if not is_ready]
+    assert not invalid, f"invalid public indexes after upgrade: {invalid}"
+    assert not not_ready, f"not-ready public indexes after upgrade: {not_ready}"
+
+
+def _assert_unified_doctor_healthy(dsn: str) -> dict:
+    """Execute read-only run_unified_doctor against upgraded PG16 and assert zero fails/unexpected warns."""
+    from v3core.doctor_registry import run_unified_doctor
+
+    report = run_unified_doctor(dsn=dsn)
+    assert report.get("command") == "doctor", report
+    assert report.get("mode") == "unified", report
+
+    checks = report.get("checks") or []
+    by_id = {c["id"]: c for c in checks}
+
+    for cid in _REQUIRED_OK_DOCTOR_CHECKS:
+        assert cid in by_id, f"missing required unified doctor check: {cid}"
+        assert by_id[cid]["status"] == "ok", (
+            f"unified doctor check {cid} expected ok, got {by_id[cid]}"
+        )
+
+    fails = [c for c in checks if c.get("status") == "fail"]
+    skips = [c for c in checks if c.get("status") == "skip"]
+    unexpected_warns = [
+        c for c in checks
+        if c.get("status") == "warn" and c.get("id") not in _ALLOWED_DOCTOR_WARNS
+    ]
+    assert report.get("summary", {}).get("fail", -1) == 0 and not fails, (
+        f"run_unified_doctor reported fail checks: {fails}"
+    )
+    assert not skips, f"run_unified_doctor reported unexpected skip checks: {skips}"
+    assert not unexpected_warns, (
+        f"run_unified_doctor reported unallowlisted warn checks: {unexpected_warns}"
+    )
+    return report
+
+
 def test_formal_upgrade_migrates_the_old_install(old_install):
     from v3core import schema_contract as sc
 
@@ -677,7 +753,9 @@ def test_formal_upgrade_migrates_the_old_install(old_install):
         cur.execute("SELECT count(*) FROM public.topics")
         assert cur.fetchone()[0] == 1
 
+    # Verify every public index is valid and unified doctor passes over read-only connection.
     _assert_all_public_indexes_valid(conn)
+    _assert_unified_doctor_healthy(old_install["dsn"])
 
 
 def test_formal_upgrade_migrates_intermediate_v4_install(intermediate_v4_install):
@@ -754,3 +832,5 @@ def test_upgrade_is_idempotent(old_install):
         assert cur.fetchall() == ledger_once
 
     assert _probe(conn).ready
+    _assert_all_public_indexes_valid(conn)
+    _assert_unified_doctor_healthy(old_install["dsn"])
