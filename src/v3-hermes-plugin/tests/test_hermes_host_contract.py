@@ -1831,6 +1831,70 @@ def test_hermes_prefetch_and_sync_turn_info_logs_scrub_raw_user_text(caplog):
     assert query_fingerprint("") in joined
 
 
+def test_hermes_handle_tool_call_blocks_scoped_timeline_handbook_and_moc(monkeypatch):
+    import json as _json
+
+    dispatched: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        v3hermes,
+        "_handle_tool",
+        lambda name, args, **kw: dispatched.append((name, dict(args))) or _json.dumps({"success": True}),
+    )
+
+    class _ScopedCore:
+        config = {"body": {"project_id": "proj-alpha", "agent_id": "hermes-1"}}
+        pg_pool = object()
+        _active_session_id = "s-hermes"
+
+    scoped_provider = _provider(core=_ScopedCore())
+    scoped_provider._current_session_id = "s-hermes"
+
+    # topic_timeline -> SCOPE_UNAUTHORIZED
+    res_tl = _json.loads(
+        scoped_provider.handle_tool_call("v3_get", {"target": "topic_timeline", "topic_id": "t1"})
+    )
+    assert res_tl["success"] is False
+    assert res_tl["error_code"] == "SCOPE_UNAUTHORIZED"
+    assert res_tl["error"] == "SCOPE_UNAUTHORIZED"
+
+    # shared v3_get targets and MOC tools -> SCOPE_OWNERSHIP_CONFLICT
+    for tool_name, tool_args in (
+        ("v3_get", {"target": "handbook", "key": "k1"}),
+        ("v3_get", {"target": "overview"}),
+        ("v3_get", {"target": "hand帐", "key": "m1"}),
+        ("v3_moc_overview", {}),
+        ("v3_moc_get", {"key": "m1"}),
+    ):
+        res = _json.loads(scoped_provider.handle_tool_call(tool_name, tool_args))
+        assert res["success"] is False, (tool_name, tool_args)
+        assert res["error_code"] == "SCOPE_OWNERSHIP_CONFLICT", (tool_name, tool_args)
+        assert res["error"] == "SCOPE_OWNERSHIP_CONFLICT", (tool_name, tool_args)
+
+    assert dispatched == []
+
+    # Unscoped local Hermes provider with active session_id retains normal dispatch
+    class _UnscopedCore:
+        config = {}
+        pg_pool = object()
+        _active_session_id = "s-local"
+
+    unscoped_provider = _provider(core=_UnscopedCore())
+    unscoped_provider._current_session_id = "s-local"
+
+    for tool_name, tool_args in (
+        ("v3_get", {"target": "topic_timeline", "topic_id": "t1"}),
+        ("v3_get", {"target": "handbook", "key": "k1"}),
+        ("v3_get", {"target": "overview"}),
+        ("v3_moc_overview", {}),
+        ("v3_moc_get", {"key": "m1"}),
+    ):
+        res = _json.loads(unscoped_provider.handle_tool_call(tool_name, tool_args))
+        assert res["success"] is True, (tool_name, tool_args)
+
+    assert len(dispatched) == 5
+
+
+
 
 
 

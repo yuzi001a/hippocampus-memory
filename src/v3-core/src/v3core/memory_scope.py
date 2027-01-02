@@ -19,10 +19,21 @@ logger = logging.getLogger("v3core.memory_scope")
 VALID_SCOPES: tuple[str, ...] = ("global", "project", "agent", "session")
 DEFAULT_SCOPE: str = "global"
 ERR_SCOPE_OWNERSHIP_CONFLICT: str = "SCOPE_OWNERSHIP_CONFLICT"
+ERR_SCOPE_UNAUTHORIZED: str = "SCOPE_UNAUTHORIZED"
 ERR_SCOPE_VALIDATION_FAILED: str = "SCOPE_VALIDATION_FAILED"
 ERR_INVALID_SCOPE: str = "INVALID_SCOPE"
 
 SCOPED_WRITE_TOOL_NAMES: tuple[str, ...] = ("v3_store", "v3_add", "hm_write")
+SHARED_ONLY_TOOL_NAMES: tuple[str, ...] = (
+    "v3_moc_overview",
+    "v3_moc_get",
+    "v3_moc_sync",
+    "hm_handbook_get",
+    "hm_handbook_list",
+    "hm_handbook_set",
+    "hm_handbook_del",
+)
+SHARED_ONLY_V3_GET_TARGETS: tuple[str, ...] = ("handbook", "overview", "hand帐")
 SCOPED_TOOL_NAMES: tuple[str, ...] = (
     "v3_store",
     "v3_add",
@@ -32,6 +43,7 @@ SCOPED_TOOL_NAMES: tuple[str, ...] = (
     "v3_get_message_context",
     "v3_moc_overview",
     "v3_moc_get",
+    "v3_moc_sync",
     "hm_get",
     "hm_handbook_get",
     "hm_handbook_list",
@@ -409,32 +421,61 @@ def enforce_tool_scope(
 
     eff_sid = str(session_id or patched.get("session_id") or "").strip()
     configured = ReadContext.from_config(cfg, session_id=eff_sid)
-    if not (configured.project_id or configured.agent_id):
-        return patched
-
+    profile_scoped = bool(configured.project_id or configured.agent_id)
     req_project = str(patched.get("project_id") or "").strip()
     req_agent = str(patched.get("agent_id") or "").strip()
-    req_scope = str(patched.get("scope") or "").strip().lower()
-    scope_err = ""
-    eff_scope = ""
-    if tool_name in SCOPED_WRITE_TOOL_NAMES:
-        eff_scope, scope_err = resolve_scoped_write_scope(
-            cfg,
-            configured,
-            req_scope,
-            session_id=eff_sid,
-        )
+    caller_scoped = bool(profile_scoped or req_project or req_agent or patched.get("include_scopes") is not None)
 
-    if (
-        (req_project and req_project != configured.project_id)
-        or (req_agent and req_agent != configured.agent_id)
-        or scope_err
-    ):
-        raise ScopeEnforcementError(
-            "scope conflicts with the bridge profile",
-            error_code=ERR_SCOPE_OWNERSHIP_CONFLICT,
-            http_status=403,
-        )
+    if profile_scoped:
+        req_scope = str(patched.get("scope") or "").strip().lower()
+        scope_err = ""
+        eff_scope = ""
+        if tool_name in SCOPED_WRITE_TOOL_NAMES:
+            eff_scope, scope_err = resolve_scoped_write_scope(
+                cfg,
+                configured,
+                req_scope,
+                session_id=eff_sid,
+            )
+
+        if (
+            (req_project and req_project != configured.project_id)
+            or (req_agent and req_agent != configured.agent_id)
+            or scope_err
+        ):
+            raise ScopeEnforcementError(
+                "scope conflicts with the bridge profile",
+                error_code=ERR_SCOPE_OWNERSHIP_CONFLICT,
+                http_status=403,
+            )
+    else:
+        req_scope = ""
+        eff_scope = ""
+
+    if caller_scoped:
+        if tool_name in SHARED_ONLY_TOOL_NAMES:
+            raise ScopeEnforcementError(
+                f"{tool_name} is unavailable to scoped callers",
+                error_code=ERR_SCOPE_OWNERSHIP_CONFLICT,
+                http_status=403,
+            )
+        if tool_name == "v3_get":
+            target = str(patched.get("target") or "status").strip()
+            if target in SHARED_ONLY_V3_GET_TARGETS:
+                raise ScopeEnforcementError(
+                    f"v3_get target {target!r} is unavailable to scoped callers",
+                    error_code=ERR_SCOPE_OWNERSHIP_CONFLICT,
+                    http_status=403,
+                )
+            if target == "topic_timeline":
+                raise ScopeEnforcementError(
+                    "unauthorized historical topic read",
+                    error_code=ERR_SCOPE_UNAUTHORIZED,
+                    http_status=403,
+                )
+
+    if not profile_scoped:
+        return patched
 
     if configured.project_id and not req_project:
         patched["project_id"] = configured.project_id

@@ -1155,7 +1155,17 @@ def test_pg_legacy_quote_enters_yin_without_forging_support(pg_pool, tmp_path, m
     assert entry["user_quote"]["qa_id"] == qid and entry["user_quote"]["spoken_at"]
     assert entry["evidence_qa_ids"] == []
     assert "user_quote" not in timeline(cfg, as_of=datetime.now(timezone.utc).isoformat())
-    assert "user_quote" not in timeline({**cfg, "body": {"project_id": "one"}})
+    scoped_timeline = json.loads(
+        handle_v3_get(
+            {"target": "topic_timeline", "topic_id": "topic_" + tid},
+            effective_config={**cfg, "body": {"project_id": "one"}},
+            pool=pg_pool,
+            runtime_context=True,
+        )
+    )
+    assert scoped_timeline["success"] is False
+    assert scoped_timeline["error_code"] == "SCOPE_UNAUTHORIZED"
+    assert scoped_timeline["claims"] == []
     initial = audit(_TEST_DSN)
     assert initial["verified_legacy_user_quotes"] == 1
     assert not _revision_rows(pg_pool)
