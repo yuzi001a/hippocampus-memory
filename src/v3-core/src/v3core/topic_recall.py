@@ -1209,7 +1209,7 @@ class TopicRecall:
                                     has_source_qa_col = False
                                     entries_data = []  # 列缺失 → 走旧 SQL
                             if not entries_data:
-                                # 旧语义兜底 (无向量 / 无 source_qa_id 列): seq LIMIT 5
+                                # 最新 5 条兜底 (无向量 / 无 source_qa_id 列): seq DESC LIMIT 5
                                 seq_rows = None
                                 if has_source_qa_col:
                                     try:
@@ -1219,14 +1219,14 @@ class TopicRecall:
                                                     "SELECT seq, question, answer, timestamp, source_qa_id "
                                                     "FROM topic_entries WHERE topic_id=%s "
                                                     "AND (source_qa_id IS NULL OR NOT (source_qa_id = ANY(%s))) "
-                                                    "ORDER BY seq LIMIT 5",
+                                                    "ORDER BY seq DESC LIMIT 5",
                                                     (tid, inv_qa_list),
                                                 )
                                             else:
                                                 _cur.execute(
                                                     "SELECT seq, question, answer, timestamp, source_qa_id "
                                                     "FROM topic_entries WHERE topic_id=%s "
-                                                    "ORDER BY seq LIMIT 5",
+                                                    "ORDER BY seq DESC LIMIT 5",
                                                     (tid,),
                                                 )
                                             seq_rows = _cur.fetchall()
@@ -1251,7 +1251,7 @@ class TopicRecall:
                                     with _pg.cursor() as _cur:
                                         _cur.execute(
                                             "SELECT seq, question, answer, timestamp "
-                                            "FROM topic_entries WHERE topic_id=%s ORDER BY seq LIMIT 5",
+                                            "FROM topic_entries WHERE topic_id=%s ORDER BY seq DESC LIMIT 5",
                                             (tid,)
                                         )
                                         for r in _cur.fetchall():
@@ -1268,7 +1268,7 @@ class TopicRecall:
                     try:
                         rows = self._store.conn.execute(
                             'SELECT seq, question, answer, timestamp '
-                            'FROM topic_entries WHERE topic_id=? ORDER BY seq LIMIT 5',
+                            'FROM topic_entries WHERE topic_id=? ORDER BY seq DESC LIMIT 5',
                             (tid,)
                         ).fetchall()
                         entries_data = [{'seq': r[0], 'q': (r[1] or '')[:200], 'a': (r[2] or '')[:200]} for r in rows]
