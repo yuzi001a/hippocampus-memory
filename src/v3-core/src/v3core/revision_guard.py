@@ -465,10 +465,15 @@ def invalidate_recall_caches(pg_or_pool: Any) -> dict[str, bool]:
                 if not isinstance(slot, dict):
                     continue
                 slot_lock = slot.get("lock")
+                in_flight = None
                 if slot_lock is not None:
                     with slot_lock:
                         slot["version"] = None
                         slot["rows"] = None
+                        slot["invalidation_epoch"] = int(slot.get("invalidation_epoch", 0)) + 1
+                        in_flight = slot.get("in_flight")
+                        if in_flight is not None:
+                            slot["in_flight"] = None
                         if "term_cache" in slot:
                             slot["term_cache"] = {}
                         if "scope_key" in slot:
@@ -476,18 +481,31 @@ def invalidate_recall_caches(pg_or_pool: Any) -> dict[str, bool]:
                 else:
                     slot["version"] = None
                     slot["rows"] = None
+                    slot["invalidation_epoch"] = int(slot.get("invalidation_epoch", 0)) + 1
+                    in_flight = slot.get("in_flight")
+                    if in_flight is not None:
+                        slot["in_flight"] = None
                     if "term_cache" in slot:
                         slot["term_cache"] = {}
+                if in_flight is not None:
+                    ev = getattr(in_flight, "event", None)
+                    if ev is not None:
+                        ev.set()
             cleared["qa_snapshot"] = True
         for attr, key in attr_map:
             cache = getattr(owner, attr, None)
             if not isinstance(cache, dict):
                 continue
             lock = cache.get("lock")
+            in_flight = None
             if lock is not None:
                 with lock:
                     cache["version"] = None
                     cache["rows"] = None
+                    cache["invalidation_epoch"] = int(cache.get("invalidation_epoch", 0)) + 1
+                    in_flight = cache.get("in_flight")
+                    if in_flight is not None:
+                        cache["in_flight"] = None
                     if "scope_key" in cache:
                         cache["scope_key"] = None
                     if "params" in cache:
@@ -495,6 +513,14 @@ def invalidate_recall_caches(pg_or_pool: Any) -> dict[str, bool]:
             else:
                 cache["version"] = None
                 cache["rows"] = None
+                cache["invalidation_epoch"] = int(cache.get("invalidation_epoch", 0)) + 1
+                in_flight = cache.get("in_flight")
+                if in_flight is not None:
+                    cache["in_flight"] = None
+            if in_flight is not None:
+                ev = getattr(in_flight, "event", None)
+                if ev is not None:
+                    ev.set()
             cleared[key] = True
         if hasattr(owner, "_identity_block"):
             owner._identity_block = None
