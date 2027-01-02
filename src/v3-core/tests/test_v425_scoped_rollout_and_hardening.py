@@ -129,7 +129,7 @@ def test_qa_scope_sql_filter_uses_index_friendly_equality_and_inv_cache():
     sql_a, params_a = qa_scope_sql_filter(r_a, alias="q")
     assert "lower(btrim(q.scope))" not in sql_a
     assert "q.scope = 'project' AND q.project_id = %s" in sql_a
-    assert params_a == ("proj-a", "ag-1", "s-1")
+    assert params_a == ("proj-a", "ag-1", "s-1", "proj-a", "ag-1")
 
     clear_scoped_qa_invalidation_cache()
 

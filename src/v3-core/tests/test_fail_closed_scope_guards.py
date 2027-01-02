@@ -269,7 +269,8 @@ def test_load_scoped_explicit_evidence_pushes_sql_scope_predicates_before_limit(
     assert "m.provenance" not in sql_ag
     assert "provenance->>'agent_id'" in sql_ag
     assert "provenance->>'session_id'" in sql_ag
-    assert params_ag == ("ag-1", "s-1")
+    assert "IS NULL" in sql_ag  # agent-only reader fails closed on project-attributed session rows
+    assert params_ag == ("ag-1", "s-1", "ag-1")
 
 
 # ── Requirement 4 & 5: Checkpoint scope isolation (PG + local JSON + HTTP) ───

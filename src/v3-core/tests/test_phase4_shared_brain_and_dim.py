@@ -71,6 +71,21 @@ def test_memory_scope_validation_visibility_and_mutation():
     assert is_visible(MemoryScope(scope="agent", agent_id="hermes-desktop"), r_b) is False
     assert is_visible(MemoryScope(scope="session", session_id="s-1"), r_a) is True
     assert is_visible(MemoryScope(scope="session", session_id="s-1"), r_b) is False
+    # Colliding session_id owned by another project or agent must fail closed
+    r_same_sess_other_proj = ReadContext(agent_id="hermes-desktop", project_id="proj-y", session_id="s-1")
+    r_same_sess_agent_only = ReadContext(agent_id="hermes-desktop", session_id="s-1")
+    assert is_visible(
+        MemoryScope(scope="session", session_id="s-1", project_id="proj-x", agent_id="hermes-desktop"),
+        r_a,
+    ) is True
+    assert is_visible(
+        MemoryScope(scope="session", session_id="s-1", project_id="proj-x", agent_id="hermes-desktop"),
+        r_same_sess_other_proj,
+    ) is False
+    assert is_visible(
+        MemoryScope(scope="session", session_id="s-1", project_id="proj-x", agent_id="hermes-desktop"),
+        r_same_sess_agent_only,
+    ) is False
 
     # Mutation ownership guard
     ok, err = can_mutate(MemoryScope(scope="agent", agent_id="hermes-desktop"), r_b)
