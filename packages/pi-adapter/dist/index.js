@@ -69,7 +69,13 @@ export default function hippocampusExtension(pi) {
         // if the user or the assistant had said it. It IS displayed, because
         // the user explicitly asked to see this traced original.
         const result = await adapter.readSource(value);
-        if (!result.ok) { notify(ctx, "hippocampus: source read unavailable (backend did not answer)", "warning"); return; }
+        if (!result.ok) {
+          const message = result.reason === "scopes-unsupported"
+            ? "hippocampus: source read unavailable (backend does not support scoped memory)"
+            : "hippocampus: source read unavailable (backend did not answer)";
+          notify(ctx, message, "warning");
+          return;
+        }
         if (!result.found) { notify(ctx, `hippocampus: no stored source for id ${value}`, "warning"); return; }
         pi.sendMessage({ customType: MEMORY_CUSTOM_TYPE, display: true, content: result.text,
           details: { origin: "source", sourceId: value } });
