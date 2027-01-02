@@ -485,7 +485,7 @@ class MCPStreamableHTTPDispatcher:
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {
                     "name": "hippocampus-v3-memory",
-                    "version": str(caps.get("core_package_version") or "4.26.1"),
+                    "version": str(caps.get("core_package_version") or "4.27.0"),
                 },
                 "instructions": (
                     "Hippocampus scoped memory gateway. Recalled content carries read-only "

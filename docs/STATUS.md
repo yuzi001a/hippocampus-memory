@@ -1,12 +1,12 @@
 # Current status
 
-_Last updated: 2026-12-23_
+_Last updated: 2027-01-02_
 
 This page is the maintained public snapshot of what Hippocampus currently supports. It intentionally separates **current product capability** from older milestone/evidence documents retained in the repository.
 
 ## Project stage
 
-Hippocampus is a **public alpha**. It is not presented as production-ready infrastructure.
+Hippocampus is a **public beta (`v4.27.0`)**. It is self-hosted, local-first software with strong automated CI coverage (Linux/PG16+pgvector, Node 22, Windows, and macOS), though first-party interactive use is still primarily developer-focused.
 
 The project has completed its first major host-adapter phase:
 
@@ -24,9 +24,10 @@ One-click history import, explicit-memory correction, and **M03 derived correcti
 
 | Host | Support | Tested version / evidence | Notes |
 | --- | --- | --- | --- |
-| DeepSeek Harness (DSH) | **AUTO** | `@deepseek-ai/dsh@0.2.0-rc.2`, upstream `639ed015397290b3745d163aafe02ffee4aa3f84`; 39 adapter unit tests plus real-host isolated integration with **18/18 checks PASS** | Automatic user/assistant capture, current-turn recall through `agent/pre-step`, once-per-turn latch, self-recapture exclusion, fail-open. |
-| pi | **AUTO** | pi `0.99.2` (adapter), `1.0.0` (session format, import); Node `24.21.0`; real host load + isolated PostgreSQL ingest/recall/source-trace PASS | Automatic persisted-message capture and one additive recall per user input; historical sessions importable — see [`docs/IMPORT.md`](IMPORT.md). |
-| Hermes Agent | Provider / tools | Existing `v3-hermes-plugin` contract and 13-tool public surface | Existing integration; its public evidence boundary is older and narrower than the current DSH/pi automatic-memory acceptance. |
+| **MCP Clients** (Claude Code, Codex, Cursor, Antigravity) | **SCOPED GATEWAY** | `v3-core mcp --transport stdio\|http` (`2025-03-26` / `2025-06-18`); loopback & Bearer-token tests in CI | 7 focused tools (`memory_recall`, `memory_remember`, `memory_correct`, `memory_checkpoint`, `memory_handoff`, `memory_timeline`, `memory_status`), server-pinned identity/project/tier (`read_only` / `scoped_write` / `full`), centralized anti-echo envelopes. |
+| DeepSeek Harness (DSH) | **AUTO** | `@deepseek-ai/dsh@0.2.0-rc.2`, upstream `639ed015397290b3745d163aafe02ffee4aa3f84`; 54 adapter unit tests + real-host isolated integration (**18/18 checks PASS**) | Automatic user/assistant capture, current-turn recall through `agent/pre-step`, handshake scope gating, 5xx/timeout transport classification, once-per-turn latch, self-recapture exclusion, fail-open. |
+| pi | **AUTO** | pi `0.99.2` (adapter), `1.0.0` (session format, import); Node `24.21.0`; real host load + isolated PostgreSQL ingest/recall/source-trace PASS | Automatic persisted-message capture, handshake scope gating, 5xx/timeout transport classification, one additive recall per user input; historical sessions importable — see [`docs/IMPORT.md`](IMPORT.md). |
+| Hermes Agent | Provider / tools | Existing `v3-hermes-plugin` contract and 13-tool public surface | Hardened lifecycle guards, cold-start deadline deduction, and scoped tool blocking for shared-only targets (`topic_timeline`, `handbook`, `MOC`). |
 
 ### DSH
 
@@ -144,10 +145,15 @@ The host-adapter milestone is complete enough to stop making integrations the de
 - **Universal Scoped MCP Gateway (`v4.26.0`–`v4.26.1`)**:
   - **Focused 7-Tool Kernel (`v4.26.0`)**: `v3core.mcp_gateway` exposes `memory_recall`, `memory_remember`, `memory_correct`, `memory_checkpoint`, `memory_handoff`, `memory_timeline`, and `memory_status` with server-pinned `body_id`/`project_id`/`permission_tier` (`read_only` / `scoped_write` / `full`) and anti-echo provenance envelopes.
   - **Streamable HTTP Transport (`v4.26.1`)**: `v3core.mcp_http` adds zero-dependency Streamable HTTP (`POST /mcp`, `DELETE /mcp`, `GET /health`) with SHA-256 Bearer token-to-identity binding, `Mcp-Session-Id` ownership enforcement, and Host/Origin CSRF protection so multiple hosts share one `V3Core` + `PgPool`.
+- **Public Beta Hardening (`v4.27.0`, PR #169–#220)**:
+  - **Reliability & Zero Silent Loss**: fixed history-import SQL `%` escaping & multi-profile DB routing, canonical provider `event_id` shadow anchoring, periodic disk outbox redrive sweep (15s), per-job LiveBuffer fallback deduplication, and 6-stage PG16+pgvector E2E lifecycle acceptance tests.
+  - **Security, Isolation & Anti-Echo**: centralized `v3core.anti_echo` (fail-closed unclosed-tag truncation + adapter recall banner detection across all write paths), symmetric `session` owner checks across read paths, fail-closed blocking of scoped access to `topic_timeline`/`handbook`/`MOC`/checkpoints/legacy deletes, Host/Origin guards on `v3core.serve`, pinned MCP session conflict checks, substantive-quote `revision_guard`, post-commit cache invalidation + invalidated-topic merge blocking, and centralized error/traceback/home-path log redaction across 20 core modules.
+  - **Concurrency & Host Stability**: single-flight snapshot coalescing with monotonic `write_seq`/`invalidation_epoch`, lock-free `PgPool` closes, non-blocking vector executor teardown with reservation-token callbacks, bounded HTTP/MCP servers (503 shedding, socket/chunked timeouts, timed drain), Hermes lifecycle deadlock prevention, and Pi/DSH handshake scope gating + 5xx/timeout transport classification.
+  - **Unified Release Tagging & Cross-Platform CI**: `main` push triggers enabled; Linux/PG16/Node, Windows, and macOS packaging/smoke checks all green.
 
 **Next milestone:**
 
-1. **Beta / v1.0 Stabilization**: production soak validation across Phase 3/4 surfaces and formal Beta tag release.
+1. **v1.0 Stabilization & Modularization**: staged extraction of oversized core modules (`v3core/__init__.py`, `recall_pool.py`), real-world recall quality evaluation, and streamlined onboarding UX.
 
 ## Research signal
 
