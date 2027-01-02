@@ -210,20 +210,21 @@ def handle_hm_write(args: dict, **kw) -> str:
         if not card_success or not card_durable:
             # explicit-memory boundary: PG 真值失败 — 整 receipt 都标失败, 不写 handbook,
             # 不让派生副作用覆盖源真值.
-            return json.dumps(
-                {
-                    "success": False,
-                    "durable": False,
-                    "durable_store": str(getattr(card_result, "durable_store", "") or ""),
-                    "source_id": str(getattr(card_result, "source_id", "") or ""),
-                    "status": str(getattr(card_result, "status", "DURABLE_FAILED") or "DURABLE_FAILED"),
-                    "error": str(getattr(card_result, "error", "PG canonical write failed") or "PG canonical write failed"),
-                    "path": str(getattr(card_result, "path", "") or ""),
-                    "card": getattr(card_result, "card", None),
-                    "warnings": list(getattr(card_result, "warnings", []) or []),
-                },
-                ensure_ascii=False,
-            )
+            fail_payload = {
+                "success": False,
+                "durable": False,
+                "durable_store": str(getattr(card_result, "durable_store", "") or ""),
+                "source_id": str(getattr(card_result, "source_id", "") or ""),
+                "status": str(getattr(card_result, "status", "DURABLE_FAILED") or "DURABLE_FAILED"),
+                "error": str(getattr(card_result, "error", "PG canonical write failed") or "PG canonical write failed"),
+                "path": str(getattr(card_result, "path", "") or ""),
+                "card": getattr(card_result, "card", None),
+                "warnings": list(getattr(card_result, "warnings", []) or []),
+            }
+            err_code = str(getattr(card_result, "error_code", "") or "")
+            if err_code:
+                fail_payload["error_code"] = err_code
+            return json.dumps(fail_payload, ensure_ascii=False)
 
         # PG 真值成功 — 构造成功 receipt
         warnings: list[str] = list(getattr(card_result, "warnings", []) or [])

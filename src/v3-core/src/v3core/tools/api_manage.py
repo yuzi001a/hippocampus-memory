@@ -176,6 +176,7 @@ def handle_v3_manage(args: dict, **kw) -> str:
                 "dry_run": args.get("dry_run", True),
             }, **kw)
         elif action == "checkpoint":
+            from ..anti_echo import ERR_ECHO_RECAPTURE_REJECTED, sanitize_checkpoint_fields
             from ..memory_scope import ScopeEnforcementError, enforce_checkpoint_write_scope
 
             core = kw.get("core")
@@ -189,6 +190,17 @@ def handle_v3_manage(args: dict, **kw) -> str:
                           "agent_id", "project_id", "scope")
                 if k in args and args[k] is not None
             }
+            fields, had_echo, provided_count, remaining_nonempty = sanitize_checkpoint_fields(fields)
+            if had_echo and provided_count > 0 and not remaining_nonempty:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error_code": ERR_ECHO_RECAPTURE_REJECTED,
+                        "code": ERR_ECHO_RECAPTURE_REJECTED,
+                        "error": "checkpoint save contained only recalled-memory anti-echo envelope or adapter banner text",
+                    },
+                    ensure_ascii=False,
+                )
             if core is not None and callable(getattr(core, "save_session_checkpoint", None)):
                 try:
                     fields = enforce_checkpoint_write_scope(
@@ -204,6 +216,11 @@ def handle_v3_manage(args: dict, **kw) -> str:
                     trigger=str(args.get("trigger") or "manual"),
                     **fields,
                 )
+                if had_echo and isinstance(res, dict) and res.get("success", True):
+                    warns = list(res.get("warnings") or [])
+                    if "stripped_recalled_memory_envelope" not in warns:
+                        warns.append("stripped_recalled_memory_envelope")
+                    res = {**res, "warnings": warns}
                 return json.dumps(res, ensure_ascii=False)
             from ..config import _resolve_data_dir
             from ..session_checkpoint import SessionCheckpoint, save_checkpoint
@@ -219,6 +236,11 @@ def handle_v3_manage(args: dict, **kw) -> str:
             cp_payload = {"session_id": sid, "parent_session_id": str(args.get("parent_session_id") or ""), "trigger": str(args.get("trigger") or "manual")}
             cp_payload.update(fields)
             res = save_checkpoint(SessionCheckpoint.from_dict(cp_payload), pg=pg_target, state_dir=state_dir)
+            if had_echo and isinstance(res, dict) and res.get("success", True):
+                warns = list(res.get("warnings") or [])
+                if "stripped_recalled_memory_envelope" not in warns:
+                    warns.append("stripped_recalled_memory_envelope")
+                res = {**res, "warnings": warns}
             return json.dumps(res, ensure_ascii=False)
         elif action == "checkpoint_delete":
             from ..memory_scope import ScopeEnforcementError, enforce_read_scope
