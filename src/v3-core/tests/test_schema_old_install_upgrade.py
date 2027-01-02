@@ -652,7 +652,6 @@ _REQUIRED_OK_DOCTOR_CHECKS: tuple[str, ...] = (
     "pgvector_available",
     "schema_tables",
     "schema_columns_and_ledger",
-    "db_backlogs",
 )
 
 # The 19 v0.2 base-table indexes intentionally omitted by _OLD_INSTALL_SQL.
@@ -684,6 +683,7 @@ _V0_2_OMITTED_BASE_INDEXES: frozenset[str] = frozenset({
 _ALLOWED_DOCTOR_WARNS: frozenset[str] = frozenset({
     "scope_tables",
     "pg_indexes_valid",
+    "db_backlogs",
     "mcp_http_auth",
     "host_adapters",
     "hermes_adapter",
@@ -739,6 +739,18 @@ def _assert_unified_doctor_healthy(dsn: str) -> dict:
     assert pg_ev.get("invalid_pgvector_indexes") == [], pg_idx
     if pg_idx["status"] == "warn":
         assert set(pg_ev.get("missing_canonical") or ()) <= _V0_2_OMITTED_BASE_INDEXES, pg_idx
+
+    # #269 added null_embeddings counting to db_backlogs; _OLD_INSTALL_SQL seeds rows without embeddings.
+    assert "db_backlogs" in by_id, "missing required unified doctor check: db_backlogs"
+    bl = by_id["db_backlogs"]
+    assert bl["status"] in ("ok", "warn"), bl
+    bl_ev = bl.get("evidence") or {}
+    assert (bl_ev.get("embedding_failures") or {}).get("unresolved_total") == 0, bl
+    inv_ev = bl_ev.get("derived_memory_invalidations") or {}
+    assert inv_ev.get("unresolved") == 0 and inv_ev.get("pending_rebuild") == 0 and inv_ev.get("stale") == 0, bl
+    if bl["status"] == "warn":
+        null_tables = set((bl_ev.get("null_embeddings") or {}).get("tables_with_nulls") or ())
+        assert null_tables <= {"conversation_stream", "qa_pairs", "topics"}, bl
 
     fails = [c for c in checks if c.get("status") == "fail"]
     skips = [c for c in checks if c.get("status") == "skip"]
