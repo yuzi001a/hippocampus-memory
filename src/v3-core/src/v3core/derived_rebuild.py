@@ -824,12 +824,14 @@ def _embed_rebuilt_topic(
                 cls.value,
                 recorded,
             )
+            from .reliability.redaction import format_safe_exception
+
             return None, fp, status.value, {
                 "status": status.value,
                 "error_class": cls.value,
                 "retryable": cls.retryable,
                 "marker_recorded": recorded,
-                "detail": f"{type(exc).__name__}: {exc}",
+                "detail": format_safe_exception(exc),
                 "model_fingerprint": fp,
             }
 
@@ -1154,9 +1156,11 @@ def _reconcile_deduplicated_rebuild(
                 try:
                     conn.rollback()
                 except Exception as rollback_exc:  # pragma: no cover
+                    from .reliability.redaction import format_safe_exception
+
                     logger.warning(
-                        "derived_rebuild 去重恢复事务 rollback 失败: %r",
-                        rollback_exc,
+                        "derived_rebuild 去重恢复事务 rollback 失败: %s",
+                        format_safe_exception(rollback_exc),
                     )
                 raise
         finally:
@@ -1250,9 +1254,11 @@ def _rebuild_one(
                             embed_model=emb_fp,
                         )
                     except Exception as exc:  # noqa: BLE001
+                        from .reliability.redaction import format_safe_exception
+
                         logger.warning(
-                            "derived_rebuild 去重回填 embedding 失败 (非阻塞): %r",
-                            exc,
+                            "derived_rebuild 去重回填 embedding 失败 (非阻塞): %s",
+                            format_safe_exception(exc),
                         )
         return _result(
             status=REBUILD_DEDUPLICATED, success=True,
@@ -1318,10 +1324,12 @@ def _rebuild_one(
             except _MissingSidecarTable:
                 raise
             except Exception as exc:  # noqa: BLE001
+                from .reliability.redaction import format_safe_exception
+
                 return _result(
                     status=REBUILD_FAILED, success=False,
                     rebuild_state=REBUILD_STATE_PENDING, row=row,
-                    error=f"去重恢复更新侧车/向量失败: {exc!r}",
+                    error=f"去重恢复更新侧车/向量失败: {format_safe_exception(exc)}",
                 )
         return _result(
             status=REBUILD_DEDUPLICATED, success=True,
