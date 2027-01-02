@@ -4975,7 +4975,7 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
             _comp_cands, _ = fetch_bounded_complements(
                 final,
                 reader=read_context,
-                provider=PgBoundedComplementProvider(pg, read_context),
+                provider=PgBoundedComplementProvider(pg, read_context, deadline=deadline),
                 max_hops=1,
                 max_complements=min(2, cap - len(final)),
             )

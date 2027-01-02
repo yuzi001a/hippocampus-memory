@@ -8,6 +8,14 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
 
+from ._deadline import (
+    DeadlinePoolView,
+    PrefetchDeadline,
+    PrefetchDeadlineExceeded,
+    bind_store_deadline,
+    coerce_deadline,
+    is_statement_timeout_error,
+)
 from .memory_scope import (
     MemoryScope,
     ReadContext,
@@ -536,26 +544,58 @@ class PgBoundedComplementProvider:
       ``derived_memory_invalidations``).
     """
 
-    def __init__(self, pg: Any, reader: ReadContext | None = None) -> None:
+    def __init__(
+        self,
+        pg: Any,
+        reader: ReadContext | None = None,
+        deadline: Any = None,
+    ) -> None:
         self._pg = pg
         self._reader = reader
+        self._deadline: PrefetchDeadline | None = coerce_deadline(deadline)
+
+    def _check_deadline(self, context: str) -> None:
+        if self._deadline is not None:
+            self._deadline.check(context=context)
 
     def _lease_conn(self):
         if self._pg is None:
             return None, None
-        lease_fn = getattr(self._pg, "lease", None)
+        bound = self._deadline
+        pg = self._pg
+        if bound is not None:
+            bound.check(context="PgBoundedComplementProvider.lease")
+            pg = bind_store_deadline(pg, bound)
+        pool = getattr(pg, "pool", None)
+        target = pool if (pool is not None and callable(getattr(pool, "lease", None))) else pg
+        lease_fn = getattr(target, "lease", None)
         if callable(lease_fn):
-            cm = lease_fn(timeout=2.0)
+            raw_target = target._pool if isinstance(target, DeadlinePoolView) else target
+            if bound is not None and not isinstance(target, DeadlinePoolView):
+                target = DeadlinePoolView(target, bound)
+            try:
+                cm = target.lease(timeout=2.0)
+            except TypeError:
+                if bound is not None:
+                    bound.check(context="PgBoundedComplementProvider.lease")
+                if target is not raw_target:
+                    try:
+                        cm = raw_target.lease(timeout=2.0)
+                    except TypeError:
+                        cm = raw_target.lease()
+                else:
+                    cm = raw_target.lease()
             if hasattr(cm, "__enter__"):
                 obj = cm.__enter__()
                 return cm, getattr(obj, "connection", obj)
             return cm, getattr(cm, "connection", cm)
-        connect_fn = getattr(self._pg, "_connect", None)
+        connect_fn = getattr(pg, "_connect", None)
         if callable(connect_fn):
             return None, connect_fn()
         return None, None
 
     def fetch_for_anchors(self, anchors: Sequence[Any]) -> list[ComplementCandidate]:
+        self._check_deadline("PgBoundedComplementProvider.fetch_for_anchors")
         mem_ids = [
             str(getattr(a, "source_id", "") or "")
             for a in anchors
@@ -570,24 +610,42 @@ class PgBoundedComplementProvider:
         if not mem_ids and not qa_ids:
             return []
 
+        self._check_deadline("PgBoundedComplementProvider.lease")
         cm, conn = self._lease_conn()
-        if conn is None:
-            return []
 
         out: list[ComplementCandidate] = []
         try:
+            if conn is None:
+                return []
             with conn.cursor() as cur:
                 if mem_ids:
+                    self._check_deadline("PgBoundedComplementProvider.memory_relations")
                     out.extend(self._fetch_memory_relations(cur, mem_ids))
                 if qa_ids:
+                    self._check_deadline("PgBoundedComplementProvider.adjacent_qas")
                     out.extend(self._fetch_adjacent_qas(cur, qa_ids))
-        except Exception as exc:
-            logger.debug("PgBoundedComplementProvider skipped: %s", exc)
+        except PrefetchDeadlineExceeded:
             try:
-                if getattr(conn, "autocommit", None) is not True:
+                if conn is not None and getattr(conn, "autocommit", None) is not True:
                     conn.rollback()
             except Exception:
                 pass
+            raise
+        except Exception as exc:
+            try:
+                if conn is not None and getattr(conn, "autocommit", None) is not True:
+                    conn.rollback()
+            except Exception:
+                pass
+            if self._deadline is not None and (
+                is_statement_timeout_error(exc) or self._deadline.is_exceeded()
+            ):
+                raise PrefetchDeadlineExceeded(
+                    f"prefetch internal deadline exceeded in PgBoundedComplementProvider: {exc}",
+                    deadline=self._deadline,
+                    context="PgBoundedComplementProvider.fetch_for_anchors",
+                ) from exc
+            logger.debug("PgBoundedComplementProvider skipped: %s", exc)
             return []
         finally:
             if cm is not None:
@@ -599,10 +657,12 @@ class PgBoundedComplementProvider:
         return out
 
     def _fetch_memory_relations(self, cur: Any, mem_ids: list[str]) -> list[ComplementCandidate]:
+        self._check_deadline("PgBoundedComplementProvider.memory_relations.regclass")
         cur.execute("SELECT to_regclass('public.memory_relations'), to_regclass('public.explicit_memories')")
         row = cur.fetchone()
         if not row or not row[0] or not row[1]:
             return []
+        self._check_deadline("PgBoundedComplementProvider.memory_relations.select")
         cur.execute(
             """
             SELECT r.from_memory_id, r.to_memory_id, r.relation_type,
@@ -642,6 +702,7 @@ class PgBoundedComplementProvider:
         return results
 
     def _fetch_adjacent_qas(self, cur: Any, qa_ids: list[int]) -> list[ComplementCandidate]:
+        self._check_deadline("PgBoundedComplementProvider.adjacent_qas.regclass")
         cur.execute("SELECT to_regclass('public.qa_pairs'), to_regclass('public.derived_memory_invalidations')")
         tbl_row = cur.fetchone()
         if not tbl_row or not tbl_row[0]:
@@ -661,6 +722,7 @@ class PgBoundedComplementProvider:
             if has_scope
             else "NULL::text, NULL::text, NULL::text"
         )
+        self._check_deadline("PgBoundedComplementProvider.adjacent_qas.select")
         cur.execute(
             f"""
             WITH anchors AS (

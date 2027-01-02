@@ -529,3 +529,327 @@ def test_m2_source_dedupe_preserves_rerank_and_tv2_order_and_suppresses_stale(mo
     )
     assert "qa_300" in shadow_non_hist["dropped_ids"]
     assert "qa_300" not in shadow_hist["dropped_ids"]
+
+
+def test_pg_bounded_complement_provider_propagates_deadline_exceeded_and_releases_lease():
+    from v3core._deadline import PrefetchDeadline, PrefetchDeadlineExceeded
+    from v3core.evidence_selection import PgBoundedComplementProvider
+
+    events: list[str] = []
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            events.append("execute")
+            raise PrefetchDeadlineExceeded("cursor timed out")
+
+    class _FakeConn:
+        autocommit = False
+
+        def cursor(self):
+            return _FakeCursor()
+
+        def rollback(self):
+            events.append("rollback")
+
+    class _FakeLease:
+        def __init__(self):
+            self.connection = _FakeConn()
+
+        def __enter__(self):
+            events.append("lease_enter")
+            return self
+
+        def __exit__(self, *args):
+            events.append("lease_exit")
+            return False
+
+    class _FakePool:
+        def lease(self, timeout=None, *, deadline=None):
+            events.append(f"pool_lease:{timeout}:{deadline is not None}")
+            return _FakeLease()
+
+    class _FakeStore:
+        def __init__(self):
+            self._pool = _FakePool()
+
+        @property
+        def pool(self):
+            return self._pool
+
+    store = _FakeStore()
+    dl = PrefetchDeadline(budget_s=5.0)
+    provider = PgBoundedComplementProvider(store, deadline=dl)
+    anchors = [SimpleNamespace(source_id="qa_42", kind="qa")]
+
+    with pytest.raises(PrefetchDeadlineExceeded, match="cursor timed out"):
+        provider.fetch_for_anchors(anchors)
+
+    assert events == [
+        "pool_lease:2.0:True",
+        "lease_enter",
+        "execute",
+        "rollback",
+        "lease_exit",
+    ]
+
+
+def test_pg_bounded_complement_provider_aborts_immediately_on_expired_deadline():
+    from v3core._deadline import PrefetchDeadline, PrefetchDeadlineExceeded
+    from v3core.evidence_selection import PgBoundedComplementProvider
+
+    touched = {"pool": False, "store_lease": False, "connect": False}
+
+    class _NeverTouchPool:
+        def lease(self, *args, **kwargs):
+            touched["pool"] = True
+            raise AssertionError("pool.lease must not be called on expired deadline")
+
+    class _NeverTouchStore:
+        pool = _NeverTouchPool()
+
+        def lease(self, *args, **kwargs):
+            touched["store_lease"] = True
+            raise AssertionError("store.lease must not be called on expired deadline")
+
+        def _connect(self):
+            touched["connect"] = True
+            raise AssertionError("_connect must not be called on expired deadline")
+
+    anchors = [SimpleNamespace(source_id="mem_1", kind="active_memory")]
+
+    expired_dl = PrefetchDeadline(deadline=time.monotonic() - 1.0)
+    provider = PgBoundedComplementProvider(_NeverTouchStore(), deadline=expired_dl)
+    with pytest.raises(PrefetchDeadlineExceeded):
+        provider.fetch_for_anchors(anchors)
+
+    # Raw monotonic float deadline is also coerced and enforced.
+    provider_float = PgBoundedComplementProvider(
+        _NeverTouchStore(), deadline=time.monotonic() - 1.0
+    )
+    with pytest.raises(PrefetchDeadlineExceeded):
+        provider_float.fetch_for_anchors(anchors)
+
+    assert touched == {"pool": False, "store_lease": False, "connect": False}
+
+
+def test_pg_bounded_complement_provider_routes_through_pool_lease_without_mutating_store():
+    from v3core._deadline import DeadlinePoolView, PrefetchDeadline
+    from v3core.evidence_selection import PgBoundedComplementProvider
+
+    seen_calls: list[tuple[float | None, object]] = []
+    released = {"count": 0}
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            return None
+
+        def fetchone(self):
+            return (None, None)
+
+    class _FakeConn:
+        autocommit = True
+
+        def cursor(self):
+            return _FakeCursor()
+
+    class _FakeLease:
+        def __init__(self):
+            self.connection = _FakeConn()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            released["count"] += 1
+            return False
+
+    class _FakePool:
+        def lease(self, timeout=None, *, deadline=None):
+            seen_calls.append((timeout, deadline))
+            return _FakeLease()
+
+    class _FakeStore:
+        def __init__(self):
+            self._pool = _FakePool()
+
+        @property
+        def pool(self):
+            return self._pool
+
+        def lease(self, *args, **kwargs):
+            raise AssertionError("pg.lease should not be called when pg.pool.lease exists")
+
+    store = _FakeStore()
+    orig_pool = store._pool
+    dl = PrefetchDeadline(budget_s=5.0)
+    provider = PgBoundedComplementProvider(store, deadline=dl)
+
+    out = provider.fetch_for_anchors([SimpleNamespace(source_id="qa_7", kind="qa")])
+    assert out == []
+    assert seen_calls == [(2.0, dl)]
+    assert released["count"] == 1
+    assert store._pool is orig_pool
+    assert not isinstance(store.pool, DeadlinePoolView)
+
+
+def test_pg_bounded_complement_provider_translates_statement_timeout_and_releases_lease():
+    from v3core._deadline import PrefetchDeadline, PrefetchDeadlineExceeded
+    from v3core.evidence_selection import PgBoundedComplementProvider
+
+    class _FakeQueryCanceled(Exception):
+        pgcode = "57014"
+
+    events: list[str] = []
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            raise _FakeQueryCanceled("canceling statement due to statement timeout")
+
+    class _FakeConn:
+        autocommit = False
+
+        def cursor(self):
+            return _FakeCursor()
+
+        def rollback(self):
+            events.append("rollback")
+
+    class _FakeLease:
+        def __init__(self):
+            self.connection = _FakeConn()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            events.append("lease_exit")
+            return False
+
+    class _FakePool:
+        def lease(self, timeout=None, *, deadline=None):
+            return _FakeLease()
+
+    store = SimpleNamespace(pool=_FakePool())
+    anchors = [SimpleNamespace(source_id="mem_9", kind="active_memory")]
+
+    dl = PrefetchDeadline(budget_s=5.0)
+    with pytest.raises(PrefetchDeadlineExceeded) as exc_info:
+        PgBoundedComplementProvider(store, deadline=dl).fetch_for_anchors(anchors)
+    assert isinstance(exc_info.value.__cause__, _FakeQueryCanceled)
+    assert events == ["rollback", "lease_exit"]
+
+    # Without a deadline, SQL errors keep fail-open [] behavior.
+    events.clear()
+    assert PgBoundedComplementProvider(store).fetch_for_anchors(anchors) == []
+    assert events == ["rollback", "lease_exit"]
+
+
+def test_pg_bounded_complement_provider_fail_open_on_non_deadline_error_and_legacy_lease():
+    from v3core._deadline import PrefetchDeadline
+    from v3core.evidence_selection import PgBoundedComplementProvider
+
+    events: list[str] = []
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            raise RuntimeError("transient sql error")
+
+    class _FakeConn:
+        autocommit = False
+
+        def cursor(self):
+            return _FakeCursor()
+
+        def rollback(self):
+            events.append("rollback")
+
+    class _LegacyLease:
+        def __init__(self):
+            self.connection = _FakeConn()
+
+        def close(self):
+            events.append("lease_close")
+
+    class _LegacyStore:
+        # Legacy fake whose lease() accepts neither deadline nor timeout.
+        def lease(self):
+            events.append("legacy_lease")
+            return _LegacyLease()
+
+    dl = PrefetchDeadline(budget_s=5.0)
+    provider = PgBoundedComplementProvider(_LegacyStore(), deadline=dl)
+    out = provider.fetch_for_anchors([SimpleNamespace(source_id="qa_12", kind="qa")])
+    assert out == []
+    assert events == ["legacy_lease", "rollback", "lease_close"]
+
+
+def test_recall_pool_m2_bounded_complement_forwards_deadline_and_propagates_exceeded():
+    from v3core import recall_pool as rp
+    from v3core._deadline import PrefetchDeadline, PrefetchDeadlineExceeded
+
+    pool_touched = {"called": False}
+
+    class _FakePool:
+        def lease(self, timeout=None, *, deadline=None):
+            pool_touched["called"] = True
+            raise AssertionError("should abort before leasing on expired deadline")
+
+    hit = RecallHit(
+        source_id="qa_100",
+        title="anchor",
+        content_preview="anchor",
+        content="anchor content",
+        kind="qa",
+        rrf_score=0.9,
+    )
+    expired = PrefetchDeadline(deadline=time.monotonic() - 1.0)
+    state = SimpleNamespace(
+        query="anchor",
+        pg=SimpleNamespace(pool=_FakePool()),
+        config={"prefetch": {"m2_bounded_complement": True}},
+        read_context=None,
+        deadline=expired,
+        rerank_top_n=10,
+        rerank_cfg={},
+        limit=5,
+        injection_passages=None,
+        trace=None,
+        meta={},
+        timings={},
+        hits={hit.source_id: hit},
+        scored=[hit],
+        demoted_sids=set(),
+        tv2_guard_info={},
+        t_fus0=0.0,
+        top_explicit_passage_id=None,
+        pg_fail=False,
+    )
+
+    with pytest.raises(PrefetchDeadlineExceeded):
+        rp._rerank_select_and_enrich(state)
+    assert pool_touched["called"] is False
+
