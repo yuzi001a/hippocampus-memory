@@ -109,12 +109,12 @@ def _alpha_snapshot():
 
 # With rare_limit=4, per_term_limit=3, freq_limit=5 and freq=22 (> 3):
 #   C = max(per_term_limit, min(freq, freq_limit)) = max(3, min(22, 5)) = 5
-#   head = ids 1..5, high-rank tail(T=3) = ids 18..20
+#   recency-first (id DESC): head = ids 20..16, tail(T=3) = ids 15..13
 _RARE_LIMIT = 4
 _PER_TERM_LIMIT = 3
 _FREQ_LIMIT = 5
-_HEAD = [1, 2, 3, 4, 5]
-_TAIL3 = [6, 7, 8]
+_HEAD = [20, 19, 18, 17, 16]
+_TAIL3 = [15, 14, 13]
 
 
 def _lookup_alpha(tail_quota):
@@ -162,10 +162,10 @@ class TestSnapshotHeadTailAdmission:
             assert len(ids) == len(set(ids)), f"duplicate rows at T={t}: {ids}"
         # T larger than the remaining eligible pool is clamped to that pool.
         _, ids100 = _lookup_alpha(100)
-        assert ids100 == list(range(1, 21))
+        assert ids100 == list(range(20, 0, -1))
 
     def test_mid_ranks_41_through_80_survive_when_frequency_is_far_above_cap(self):
-        """A superset tail must not evict the middle of the old head."""
+        """A superset tail must not evict the middle of the head."""
         rows = [_row(i, f"alpha fact {i}", f"answer {i}") for i in range(1, 101)]
         freqs, rows_by_term = recall_pool._qa_snapshot_lookup(
             {"rows": rows}, ["alpha"],
@@ -174,12 +174,12 @@ class TestSnapshotHeadTailAdmission:
         ids = [row[0] for row in rows_by_term[0]]
 
         assert freqs["alpha"] == 100
-        assert ids == list(range(1, 84))
-        assert ids[40:80] == list(range(41, 81)), "ranks 41-80 must remain admitted"
-        assert ids[80:] == [81, 82, 83], "T must append only the next three ranks"
+        assert ids == list(range(100, 17, -1))
+        assert ids[40:80] == list(range(60, 20, -1)), "ranks 41-80 must remain admitted"
+        assert ids[80:] == [20, 19, 18], "T must append only the next three ranks"
 
         # Production-shaped caps: injection uses C=64; the prefetch/rerank
-        # window uses C=40. In either case T=3 is exactly C+1..C+3.
+        # window uses C=40. In either case T=3 is the next three ranks in id DESC.
         for rare_limit, per_term_limit, freq_limit, head_cap in (
             (24, 10, 64, 64),
             (30, 30, 40, 40),
@@ -193,8 +193,8 @@ class TestSnapshotHeadTailAdmission:
             )
             admitted = [row[0] for row in by_term[0]]
             assert freqs["alpha"] == 100
-            assert admitted == list(range(1, head_cap + 4))
-            assert admitted[head_cap:] == [head_cap + 1, head_cap + 2, head_cap + 3]
+            assert admitted == list(range(100, 100 - (head_cap + 3), -1))
+            assert admitted[head_cap:] == [100 - head_cap, 99 - head_cap, 98 - head_cap]
 
     def test_tail_respects_the_same_eligibility_as_the_head(self):
         _, ids3 = _lookup_alpha(3)
@@ -224,9 +224,9 @@ class TestSnapshotHeadTailAdmission:
         ids0 = [r[0] for r in rows0[0]]
         ids3 = [r[0] for r in rows3[0]]
 
-        assert ids0 == [21], "rare-term head cap changed"
+        assert ids0 == [23], "rare-term head cap changed"
         assert ids3[: len(ids0)] == ids0
-        assert ids3 == [21, 22, 23]
+        assert ids3 == [23, 22, 21]
 
 
 class TestTailQuotaConfig:
@@ -954,8 +954,8 @@ class TestY400CombinedSqlTailAdmission:
                 ids0 = [row[0] for row in rows0[0]]
                 ids3 = [row[0] for row in rows3[0]]
                 assert freq0["alpha"] == freq3["alpha"] == 100
-                assert ids0 == list(range(1, head + 1))
-                assert ids3 == list(range(1, head + 4))
+                assert ids0 == list(range(100, 100 - head, -1))
+                assert ids3 == list(range(100, 100 - (head + 3), -1))
                 assert ids3[:head] == ids0, "production-shaped T must preserve the head"
         finally:
             try:

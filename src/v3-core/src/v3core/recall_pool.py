@@ -865,7 +865,7 @@ def _qa_legacy_keyword_lookup(
         "AND answer IS NOT NULL "
         "AND session_id NOT LIKE '%%.trajectory%%' "
         f"{scope_and}"
-        "ORDER BY id ASC LIMIT %s",
+        "ORDER BY id DESC LIMIT %s",
         [f'%{term}%', f'%{term}%', *scope_params, head + tail],
     )
     return list(cursor.fetchall())
@@ -928,7 +928,7 @@ def _combined_qa_keyword_lookup(
         ranked AS (
             SELECT m.ord, m.id, m.timestamp,
                    s.freq,
-                   row_number() OVER (PARTITION BY m.ord ORDER BY m.id ASC) AS rn
+                   row_number() OVER (PARTITION BY m.ord ORDER BY m.id DESC) AS rn
             FROM matches AS m
             JOIN stats AS s ON s.ord = m.ord
             WHERE m.answer_present
@@ -948,7 +948,7 @@ def _combined_qa_keyword_lookup(
         LEFT JOIN stats AS s ON s.ord = t.ord
         LEFT JOIN limited AS r ON r.ord = t.ord
         LEFT JOIN qa_pairs AS q ON q.id = r.id
-        ORDER BY t.ord, r.id
+        ORDER BY t.ord, r.id DESC
     """
     params: list[Any] = []
     for index, term in enumerate(terms):
@@ -982,10 +982,10 @@ def _combined_topic_rare_keyword_lookup(cursor, terms: list[str], limit: int) ->
     values_sql = ",".join("(%s, %s)" for _ in terms)
     sql = f"""
         WITH term_list(ord, term) AS (VALUES {values_sql})
-        SELECT t.ord, r.topic_id, r.title, r.summary, r.body
+        SELECT t.ord, r.topic_id, r.title, r.summary, r.body, r.ts
         FROM term_list AS t
         CROSS JOIN LATERAL (
-            SELECT topic_id, title, summary, body
+            SELECT topic_id, title, summary, body, COALESCE(updated_at, created_at) AS ts
             FROM topics
             WHERE status='active'
               AND (
@@ -2219,7 +2219,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                                 _params.extend([f'%{_t}%', f'%{_t}%', f'%{_t}%', f'%{_t}%'])
                             _params.append(max(rerank_top_n or 0, limit * 3))
                             _fb_cur.execute(
-                                f"SELECT topic_id, title, summary, body FROM topics "
+                                f"SELECT topic_id, title, summary, body, COALESCE(updated_at, created_at) FROM topics "
                                 f"WHERE status='active' AND ({' OR '.join(_wheres)}) LIMIT %s",
                                 _params
                             )
@@ -2251,7 +2251,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                                             _kw_topics.append(_et)
                                 for _rt in ([] if _topic_rare_batch is not None else _topic_rare_terms):
                                     _fb_cur.execute(
-                                        "SELECT topic_id, title, summary, body FROM topics "
+                                        "SELECT topic_id, title, summary, body, COALESCE(updated_at, created_at) FROM topics "
                                         "WHERE status='active' AND (title ILIKE %s OR body ILIKE %s OR summary ILIKE %s OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE %s)) LIMIT %s",
                                         [f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', max(rerank_top_n or 0, limit * 3)]
                                     )
@@ -2638,6 +2638,12 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                     raise
                 except Exception:
                     pass
+                _raw_topic_ts = _r[4] if len(_r) > 4 else None
+                _topic_created_at = (
+                    _raw_topic_ts.isoformat()
+                    if hasattr(_raw_topic_ts, "isoformat")
+                    else (str(_raw_topic_ts) if _raw_topic_ts else "")
+                )
                 hits[_sid] = RecallHit(
                     source_id=_sid,
                     title=_r[1] or '',
@@ -2647,7 +2653,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                     tags=[],
                     rrf_score=min(_t_score, 1.5),  # 2026-08-09: 上限 1.5 — 多词命中允许更高
                     kind='topic',
-                    created_at='',
+                    created_at=_topic_created_at,
                 )
 
             # 2026-08-09: QA 原文命中加入结果 (用户: 原文精确匹配就该兜住)
@@ -3043,34 +3049,48 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                                                 _emb_s = "[" + ",".join(str(x) for x in q_emb) + "]"
                                                 _obs_lim = max(limit, 3)
                                                 with _yn_conn.cursor() as _ncur:
-                                                    _obs_parent_rows = _execute_observation_notes_query(
-                                                        _ncur, _emb_s, _obs_lim
-                                                    )
-                                                    _obs_child_rows = _fetch_observation_child_candidates(_ncur, _emb_s, limit)
                                                     from .derived_suppression import (
                                                         DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
                                                         read_suppression_cursor as _m03_read_sup_cur,
                                                         table_installed as _m03_inv_table_installed,
                                                     )
+                                                    _obs_sup_ids = frozenset()
                                                     if _m03_inv_table_installed(_ncur):
                                                         _obs_sup = _m03_read_sup_cur(_ncur, _M03_KIND_OBS_NOTE)
                                                         if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
                                                             out["obs_sup_degraded"] = True
-                                                        if _obs_sup.ids:
-                                                            _kept_p = []
-                                                            for _pr in _obs_parent_rows:
-                                                                if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
-                                                                    out["obs_drops"].append(f"note:{_pr[1]}")
-                                                                    continue
-                                                                _kept_p.append(_pr)
-                                                            _obs_parent_rows = _kept_p
-                                                            _kept_c = []
-                                                            for _cr in _obs_child_rows:
-                                                                if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
-                                                                    out["obs_drops"].append(f"note:{_cr[1]}")
-                                                                    continue
-                                                                _kept_c.append(_cr)
-                                                            _obs_child_rows = _kept_c
+                                                        _obs_sup_ids = _obs_sup.ids
+                                                    if _obs_sup_ids:
+                                                        _obs_parent_rows = _execute_observation_notes_query(
+                                                            _ncur, _emb_s, _obs_lim,
+                                                            suppressed_ids=_obs_sup_ids,
+                                                        )
+                                                        _obs_child_rows = _fetch_observation_child_candidates(
+                                                            _ncur, _emb_s, limit,
+                                                            suppressed_ids=_obs_sup_ids,
+                                                        )
+                                                    else:
+                                                        _obs_parent_rows = _execute_observation_notes_query(
+                                                            _ncur, _emb_s, _obs_lim
+                                                        )
+                                                        _obs_child_rows = _fetch_observation_child_candidates(
+                                                            _ncur, _emb_s, limit
+                                                        )
+                                                    if _obs_sup_ids:
+                                                        _kept_p = []
+                                                        for _pr in _obs_parent_rows:
+                                                            if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup_ids:
+                                                                out["obs_drops"].append(f"note:{_pr[1]}")
+                                                                continue
+                                                            _kept_p.append(_pr)
+                                                        _obs_parent_rows = _kept_p
+                                                        _kept_c = []
+                                                        for _cr in _obs_child_rows:
+                                                            if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup_ids:
+                                                                out["obs_drops"].append(f"note:{_cr[1]}")
+                                                                continue
+                                                            _kept_c.append(_cr)
+                                                        _obs_child_rows = _kept_c
                                                 out["obs_hits"] = _merge_observation_note_hits(
                                                     _obs_parent_rows, _obs_child_rows, limit=limit
                                                 )
@@ -3871,35 +3891,48 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                             emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
                             _obs_lim = max(limit, 3)
                             with _yn_conn.cursor() as cur:
-                                _obs_parent_rows = _execute_observation_notes_query(
-                                    cur, emb_str, _obs_lim
-                                )
-                                _obs_child_rows = _fetch_observation_child_candidates(
-                                    cur, emb_str, limit)
                                 from .derived_suppression import (
                                     DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
                                     read_suppression_cursor as _m03_read_sup_cur,
                                     table_installed as _m03_inv_table_installed,
                                 )
+                                _obs_sup_ids = frozenset()
                                 if _m03_inv_table_installed(cur):
                                     _obs_sup = _m03_read_sup_cur(cur, _M03_KIND_OBS_NOTE)
                                     if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
                                         _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool observation_notes lane)')
-                                    if _obs_sup.ids:
-                                        _kept_parents = []
-                                        for _pr in _obs_parent_rows:
-                                            if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
-                                                _probe(trace, 'drop', f"note:{_pr[1]}", 'M03_INVALIDATED', stage='suppression')
-                                                continue
-                                            _kept_parents.append(_pr)
-                                        _obs_parent_rows = _kept_parents
-                                        _kept_children = []
-                                        for _cr in _obs_child_rows:
-                                            if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
-                                                _probe(trace, 'drop', f"note:{_cr[1]}", 'M03_INVALIDATED', stage='suppression')
-                                                continue
-                                            _kept_children.append(_cr)
-                                        _obs_child_rows = _kept_children
+                                    _obs_sup_ids = _obs_sup.ids
+                                if _obs_sup_ids:
+                                    _obs_parent_rows = _execute_observation_notes_query(
+                                        cur, emb_str, _obs_lim,
+                                        suppressed_ids=_obs_sup_ids,
+                                    )
+                                    _obs_child_rows = _fetch_observation_child_candidates(
+                                        cur, emb_str, limit,
+                                        suppressed_ids=_obs_sup_ids,
+                                    )
+                                else:
+                                    _obs_parent_rows = _execute_observation_notes_query(
+                                        cur, emb_str, _obs_lim
+                                    )
+                                    _obs_child_rows = _fetch_observation_child_candidates(
+                                        cur, emb_str, limit
+                                    )
+                                if _obs_sup_ids:
+                                    _kept_parents = []
+                                    for _pr in _obs_parent_rows:
+                                        if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup_ids:
+                                            _probe(trace, 'drop', f"note:{_pr[1]}", 'M03_INVALIDATED', stage='suppression')
+                                            continue
+                                        _kept_parents.append(_pr)
+                                    _obs_parent_rows = _kept_parents
+                                    _kept_children = []
+                                    for _cr in _obs_child_rows:
+                                        if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup_ids:
+                                            _probe(trace, 'drop', f"note:{_cr[1]}", 'M03_INVALIDATED', stage='suppression')
+                                            continue
+                                        _kept_children.append(_cr)
+                                    _obs_child_rows = _kept_children
                             for _obs_hit in _merge_observation_note_hits(
                                     _obs_parent_rows, _obs_child_rows, limit=limit):
                                 _sid = _obs_hit.source_id
@@ -4275,6 +4308,14 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
         except Exception:
             pass
 
+    _temporal_mode = "normal"
+    try:
+        from .claim_recall import classify_temporal_intent as _classify_temporal_intent
+        _temporal_mode = _classify_temporal_intent(query).mode
+    except Exception:
+        _temporal_mode = "normal"
+
+    _now_utc = datetime.now(timezone.utc)
     scored = []
     for sid, hit in hits.items():
         rrf = 0.0
@@ -4282,39 +4323,47 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
             if sid in rank_map:
                 rrf += w / (K + rank_map[sid])
         hit.rrf_score = round(rrf, 6)
-        # Apply exponential time decay — half_life from config (P3) or default
-        # 2026-08-09: 原文精确命中 (kind='qa') 跳过衰减 —
-        # 关键词精确匹配 = 用户明确要找的信号, 时间衰减是语义召回(近的优先)的工具,
-        # 不该惩罚"用户明确要的原文" (否则 3 年前的关键信息永远召不回)
-        if hit.created_at and hit.kind != 'qa':
-            try:
-                cat_str = hit.created_at.replace("Z", "+00:00")
-                card_time = datetime.fromisoformat(cat_str)
-                if card_time.tzinfo is None:
-                    card_time = card_time.replace(tzinfo=timezone.utc)
-                else:
-                    card_time = card_time.astimezone(timezone.utc)
-                age_days = max(0, (datetime.now(timezone.utc) - card_time).days)
-                decay = math.exp(-age_days / half_life)
-                hit.rrf_score = round(hit.rrf_score * max(decay, 0.05), 6)
-                # A2 (G6B Slice B): record the temporal half-life decay
-                # in the trace when a real decay was applied.  Only emits
-                # when the ``try`` succeeded (no ValueError / TypeError).
+        # Intent-aware recency weighting:
+        # - historical queries skip time decay so older exact-match context stays intact;
+        # - latest (current-state) queries apply bounded recency weighting to QA hits
+        #   ([0.70, 1.0]) and half-life decay to non-QA hits;
+        # - normal / time_range queries preserve exact-match QA hits while decaying non-QA hits.
+        if hit.created_at and _temporal_mode != "historical":
+            if hit.kind != 'qa' or _temporal_mode == "latest":
                 try:
-                    _probe(
-                        trace,
-                        'score',
-                        hit.source_id,
-                        'temporal',
-                        hit.rrf_score,
-                        operation='half_life_decay',
-                        decay=round(decay, 6),
-                        age_days=age_days,
-                    )
-                except Exception:
+                    cat_str = hit.created_at.replace("Z", "+00:00")
+                    card_time = datetime.fromisoformat(cat_str)
+                    if card_time.tzinfo is None:
+                        card_time = card_time.replace(tzinfo=timezone.utc)
+                    else:
+                        card_time = card_time.astimezone(timezone.utc)
+                    if hit.kind == 'qa':
+                        age_days_f = max(0.0, (_now_utc - card_time).total_seconds() / 86400.0)
+                        decay = 0.70 + 0.30 * math.exp(-age_days_f / max(float(half_life), 14.0))
+                        hit.rrf_score = round(hit.rrf_score * max(decay, 0.70), 6)
+                        age_days = int(age_days_f)
+                    else:
+                        age_days = max(0, (_now_utc - card_time).days)
+                        decay = math.exp(-age_days / half_life)
+                        hit.rrf_score = round(hit.rrf_score * max(decay, 0.05), 6)
+                    # A2 (G6B Slice B): record the temporal half-life decay
+                    # in the trace when a real decay was applied.  Only emits
+                    # when the ``try`` succeeded (no ValueError / TypeError).
+                    try:
+                        _probe(
+                            trace,
+                            'score',
+                            hit.source_id,
+                            'temporal',
+                            hit.rrf_score,
+                            operation='half_life_decay',
+                            decay=round(decay, 6),
+                            age_days=age_days,
+                        )
+                    except Exception:
+                        pass
+                except (ValueError, TypeError):
                     pass
-            except (ValueError, TypeError):
-                pass
         scored.append(hit)
 
     # A1 (G6B Slice B): emit a fusion (rrf) score record for every scored

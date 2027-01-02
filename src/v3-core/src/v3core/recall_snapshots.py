@@ -90,16 +90,13 @@ def _resolve_qa_snapshot_min_terms(config) -> int:
     return value
 
 
-# 2026-10-08 P0-B3: additive QA-keyword candidate *tail quota* T.
-# Existing per-term head cap C is unchanged (first C eligible rows by id ASC);
-# T extends it with at most T further eligible rows (ranks C+1..C+T, id ASC).
-# The result is a strict superset of the pre-P0-B3 admission set — no head row
-# is ever evicted or reordered, and T=0 is byte-identical to the old output.
+# Recency-first QA-keyword candidate head cap C + bounded *tail quota* T.
+# Per-term head cap C admits the newest C eligible rows by id DESC;
+# T extends it with at most T further eligible rows (ranks C+1..C+T, id DESC),
+# mirroring ORDER BY id DESC in SQL with deterministic tie-breaking.
 #
-# Default 3 is derived ONLY from the deterministic synthetic B3 sweep; the
-# production corpus-wide frequency/rank distribution is NOT calibrated, so the
-# value is configurable/provisional. Explicit 0 disables it; a negative or
-# malformed value falls back to the default (never coerced through truthiness).
+# Explicit 0 disables the tail; a negative or malformed value falls back to the
+# default (never coerced through truthiness).
 _QA_TAIL_QUOTA_DEFAULT = 3
 
 
@@ -1080,7 +1077,9 @@ def _qa_snapshot_lookup_automaton(
         auto_iter = auto.iter
 
         if can_single_scan:
-            for _i, (rid, is_elig, qa_low) in enumerate(scan_rows):
+            n_scan_rows = len(scan_rows)
+            scan_iter = reversed(scan_rows) if ids_sorted else scan_rows
+            for _i, (rid, is_elig, qa_low) in enumerate(scan_iter):
                 if bound is not None and _QA_SNAPSHOT_SCAN_CHECK_EVERY and (
                     _i % _QA_SNAPSHOT_SCAN_CHECK_EVERY == 0
                 ):
@@ -1088,7 +1087,7 @@ def _qa_snapshot_lookup_automaton(
                 try:
                     seen = {idx for _end, idx in auto_iter(qa_low)}
                 except Exception:
-                    _r = rows[_i]
+                    _r = rows[n_scan_rows - 1 - _i] if ids_sorted else rows[_i]
                     _q_low, _a_low = _r[5], _r[6]
                     seen = {
                         _idx for _idx, _tl in enumerate(term_lower)
@@ -1114,7 +1113,8 @@ def _qa_snapshot_lookup_automaton(
                 if want_hits and (row_admitted or not ids_sorted):
                     per_row_hits[rid] = sorted(hit_indices)
         else:
-            for _i, (rid, _ts, _q, _a, sess, q_low, a_low) in enumerate(rows):
+            row_iter = reversed(rows) if ids_sorted else rows
+            for _i, (rid, _ts, _q, _a, sess, q_low, a_low) in enumerate(row_iter):
                 if bound is not None and _QA_SNAPSHOT_SCAN_CHECK_EVERY and (
                     _i % _QA_SNAPSHOT_SCAN_CHECK_EVERY == 0
                 ):
@@ -1177,7 +1177,7 @@ def _qa_snapshot_lookup_fast_nested(
     freq_by_idx = [0] * n_terms
     elig_by_idx: list[list[int]] = [[] for _ in range(n_terms)]
     indexed = list(enumerate(unique_terms))
-    for _i, (rid, is_elig, qa_low) in enumerate(scan_rows):
+    for _i, (rid, is_elig, qa_low) in enumerate(reversed(scan_rows)):
         if bound is not None and _QA_SNAPSHOT_SCAN_CHECK_EVERY and (
             _i % _QA_SNAPSHOT_SCAN_CHECK_EVERY == 0
         ):
@@ -1320,17 +1320,18 @@ def _qa_snapshot_lookup(
                         resolved[tl] = (prev_freq, list(prev_elig[:max_admit]))
                     else:
                         new_freq = int(prev_freq)
-                        new_elig = list(prev_elig)
+                        delta_elig_desc: list[int] = []
                         delta_rows = scan_rows[scanned_len:]
-                        for _di, (rid, is_elig, qa_low) in enumerate(delta_rows):
+                        for _di, (rid, is_elig, qa_low) in enumerate(reversed(delta_rows)):
                             if bound is not None and _QA_SNAPSHOT_SCAN_CHECK_EVERY and (
                                 _di % _QA_SNAPSHOT_SCAN_CHECK_EVERY == 0
                             ):
                                 bound.check(context="qa_snapshot_lookup scan")
                             if tl in qa_low:
                                 new_freq += 1
-                                if is_elig and len(new_elig) < cap_limit:
-                                    new_elig.append(rid)
+                                if is_elig and len(delta_elig_desc) < cap_limit:
+                                    delta_elig_desc.append(rid)
+                        new_elig = (delta_elig_desc + list(prev_elig))[:cap_limit]
                         updated_entries[tl] = (n_scan, new_freq, new_elig, cap_limit)
                         resolved[tl] = (new_freq, list(new_elig[:max_admit]))
             if updated_entries:
@@ -1430,11 +1431,18 @@ def _qa_snapshot_lookup(
         else {row[0]: row for row in rows}
     )
     ids_sorted_flag = bool(snapshot.get("ids_sorted"))
+    already_desc = bool(can_single_scan or (not can_single_scan and auto_result is not None and ids_sorted_flag))
     tail = _clamp_qa_tail_quota(tail_quota)
     rows_by_term = []
     admitted_rids: set[int] = set()
     for idx, ids in enumerate(eligible_per_term):
-        ids_sorted = ids if ids_sorted_flag else sorted(ids)  # id ASC, mirror ORDER BY id ASC in SQL
+        # Recency-first id DESC, mirroring ORDER BY m.id DESC in SQL
+        if already_desc:
+            ids_desc = ids
+        elif ids_sorted_flag:
+            ids_desc = list(reversed(ids))
+        else:
+            ids_desc = sorted(ids, reverse=True)
         freq = frequencies[term_lower[idx]]
         if freq <= 3:
             cap = max(int(rare_limit), 1)
@@ -1443,10 +1451,9 @@ def _qa_snapshot_lookup(
                 cap = max(int(per_term_limit), min(freq, int(freq_limit)))
             else:
                 cap = max(int(per_term_limit), 1)
-        # 2026-10-08 P0-B3: head cap C + bounded tail T, contiguous id ASC.
-        # T=0 -> ids_sorted[:cap] (byte-identical to the pre-P0-B3 slice).
+        # Head cap C + bounded tail T, contiguous id DESC.
         admitted = cap + tail
-        chosen_ids = ids_sorted[:admitted]
+        chosen_ids = ids_desc[:admitted]
         if matched_terms_out is not None and can_single_scan:
             admitted_rids.update(chosen_ids)
         rows_by_term.append(
@@ -1581,8 +1588,8 @@ def _topic_snapshot_fetch_raw(pool, cursor, version, *, deadline=None, hooks: An
                 bound.check(context="topic_snapshot_load SELECT")
             cur = cursor
             cur.execute(
-                "SELECT topic_id, title, summary, body, keywords FROM topics "
-                "WHERE status='active'"
+                "SELECT topic_id, title, summary, body, keywords, COALESCE(updated_at, created_at) "
+                "FROM topics WHERE status='active'"
             )
             raw_rows = list(cur.fetchall())
             from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
@@ -1666,6 +1673,12 @@ def _topic_snapshot_build_from_raw(version, fetch_result, *, deadline=None, hook
                 kw_list = [str(k) for k in raw_kw if k is not None]
             else:
                 kw_list = [str(raw_kw)]
+            raw_ts = row[5] if len(row) > 5 else None
+            ts_str = (
+                raw_ts.isoformat()
+                if hasattr(raw_ts, "isoformat")
+                else (str(raw_ts) if raw_ts else "")
+            )
             prepped.append((
                 tid,
                 title,
@@ -1675,6 +1688,7 @@ def _topic_snapshot_build_from_raw(version, fetch_result, *, deadline=None, hook
                 summary.lower(),
                 body.lower(),
                 [k.lower() for k in kw_list],
+                ts_str,
             ))
 
         _acquire_snapshot_lock(lock, bound, context="topic_snapshot_load lock")
@@ -1785,7 +1799,10 @@ def _topic_snapshot_lookup(snapshot, terms, *, limit):
                 if tid in main_seen:
                     break
                 main_seen.add(tid)
-                main_rows.append((tid, row[1], row[2], row[3]))
+                if len(row) > 8 and row[8]:
+                    main_rows.append((tid, row[1], row[2], row[3], row[8]))
+                else:
+                    main_rows.append((tid, row[1], row[2], row[3]))
                 break  # one term is enough for the OR — match next row
         if len(main_rows) >= cap:
             break
@@ -1803,7 +1820,10 @@ def _topic_snapshot_lookup(snapshot, terms, *, limit):
             if tid in seen_for_term:
                 continue
             seen_for_term.add(tid)
-            rare_rows[idx].append((tid, row[1], row[2], row[3]))
+            if len(row) > 8 and row[8]:
+                rare_rows[idx].append((tid, row[1], row[2], row[3], row[8]))
+            else:
+                rare_rows[idx].append((tid, row[1], row[2], row[3]))
             if len(rare_rows[idx]) >= cap:
                 break
     return main_rows, rare_rows
