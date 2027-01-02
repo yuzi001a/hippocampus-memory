@@ -138,6 +138,9 @@ def _build_receipt(result, *, remind: str = "", auto_warning: str | None = None)
     if not success:
         payload["message"] = ""
         payload["error"] = str(getattr(result, "error", "") or "")
+        err_code = str(getattr(result, "error_code", "") or "")
+        if err_code:
+            payload["error_code"] = err_code
     return payload
 
 

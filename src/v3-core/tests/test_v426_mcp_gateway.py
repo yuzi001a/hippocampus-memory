@@ -300,13 +300,13 @@ def test_anti_echo_hardened_headers_scanner_and_wrapper():
     assert "Recalled one" not in cleaned
     assert "Recalled two" not in cleaned
 
-    # Unclosed begin marker without an end marker strips only the marker and flags had_envelope
-    unclosed = 'User prefix <!-- hippocampus:recalled_memory version="1" --> user suffix'
+    # Unclosed begin marker without an end marker fails closed: strips from opening tag through EOF
+    unclosed = 'User prefix <!-- hippocampus:recalled_memory version="1" --> trailing recalled body'
     cleaned, had = strip_anti_echo_envelopes(unclosed)
     assert had is True
     assert not contains_anti_echo_envelope(cleaned)
-    assert "User prefix" in cleaned
-    assert "user suffix" in cleaned
+    assert cleaned == "User prefix"
+    assert "trailing recalled body" not in cleaned
 
     # wrap_anti_echo_envelope neutralizes embedded markers before wrapping
     poisoned = (
