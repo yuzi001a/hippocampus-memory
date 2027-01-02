@@ -148,7 +148,7 @@ def run_full_checks(
 
     # ── 9–10. Hermes host discovery ────────────────────────────────────
     checks.append(_check_hermes_provider_discovery())
-    checks.append(_check_hermes_home())
+    checks.append(_check_hermes_home(profile_dir=profile_dir))
 
     # ── 11. Write probe (gated) ────────────────────────────────────────
     if allow_write:
@@ -1577,8 +1577,10 @@ def _check_hermes_provider_discovery() -> dict[str, Any]:
 # ── 10. hermes_home ─────────────────────────────────────────────────────────
 
 
-def _check_hermes_home() -> dict[str, Any]:
+def _check_hermes_home(profile_dir: Path | None = None) -> dict[str, Any]:
     def _do() -> dict[str, Any]:
+        from .doctor_registry import inspect_pending_qa_backlog
+
         home = os.environ.get("HERMES_HOME", "") or ""
         evidence: dict[str, Any] = {"HERMES_HOME": home or None}
         # Attach the runtime provenance block to the hermes_home check
@@ -1588,34 +1590,18 @@ def _check_hermes_home() -> dict[str, Any]:
         # report self-contained when only HERMES_HOME is set.
         evidence["runtime_provenance"] = _runtime_provenance()
         config_env = os.environ.get("V3CORE_CONFIG") or os.environ.get("V3CORE_CONFIG_PATH")
+        base_path: Path | None = None
         if config_env:
-            pending_dir = Path(config_env).expanduser().parent / "j" / "pending_qa"
-            marker_summary: dict[str, Any] = {
-                "path": str(pending_dir),
-                "exists": pending_dir.is_dir(),
-                "total": 0,
-                "by_status": {},
-                "by_error_class": {},
-                "missing_accounting_fields": 0,
-            }
-            if pending_dir.is_dir():
-                for marker in sorted(pending_dir.glob("*.json")):
-                    try:
-                        data = json.loads(marker.read_text(encoding="utf-8"))
-                        marker_summary["total"] += 1
-                        status = str(data.get("embedding_status") or "pending")
-                        marker_summary["by_status"][status] = marker_summary["by_status"].get(status, 0) + 1
-                        error_class = data.get("error_class")
-                        if error_class:
-                            key = str(error_class)
-                            marker_summary["by_error_class"][key] = marker_summary["by_error_class"].get(key, 0) + 1
-                        if status in {"failed", "poisoned", "in_flight", "embedding_succeeded_pending_db"} and not all(
-                            field in data for field in ("embedding_attempts", "error_fingerprint", "retryable")
-                        ):
-                            marker_summary["missing_accounting_fields"] += 1
-                    except Exception:
-                        marker_summary["missing_accounting_fields"] += 1
-            evidence["qa_embedding_failure_accounting"] = marker_summary
+            base_path = Path(config_env).expanduser().parent
+        elif profile_dir is not None:
+            base_path = Path(profile_dir).expanduser()
+        qa_backlog = inspect_pending_qa_backlog(base_path)
+        if base_path is not None:
+            evidence["qa_embedding_failure_accounting"] = qa_backlog["summary"]
+
+        backlog_status = qa_backlog["status"] if base_path is not None else "ok"
+        backlog_detail = qa_backlog["detail"] if base_path is not None else ""
+
         if home:
             p = Path(home).expanduser()
             evidence["exists"] = p.exists()
@@ -1623,11 +1609,19 @@ def _check_hermes_home() -> dict[str, Any]:
             if not p.exists():
                 return {
                     "id": "hermes_home",
-                    "status": "warn",
+                    "status": "fail" if backlog_status == "fail" else "warn",
                     "detail": (
                         f"HERMES_HOME is set to {home!r} but the path does "
                         "not exist. Doctor will continue without a hermes home."
+                        + (f" ({backlog_detail})" if backlog_status in ("warn", "fail") else "")
                     ),
+                    "evidence": evidence,
+                }
+            if backlog_status in ("warn", "fail"):
+                return {
+                    "id": "hermes_home",
+                    "status": backlog_status,
+                    "detail": f"HERMES_HOME resolves to {p}, but {backlog_detail}",
                     "evidence": evidence,
                 }
             return {
@@ -1636,7 +1630,14 @@ def _check_hermes_home() -> dict[str, Any]:
                 "detail": f"HERMES_HOME resolves to {p}",
                 "evidence": evidence,
             }
-        # No HERMES_HOME — fine for source-checkout use.
+        # No HERMES_HOME — still surface pending_qa failures/warnings.
+        if backlog_status in ("warn", "fail"):
+            return {
+                "id": "hermes_home",
+                "status": backlog_status,
+                "detail": f"HERMES_HOME is not set; {backlog_detail}",
+                "evidence": evidence,
+            }
         return {
             "id": "hermes_home",
             "status": "skip",

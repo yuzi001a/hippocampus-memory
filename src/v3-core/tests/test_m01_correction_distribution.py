@@ -117,11 +117,15 @@ def test_doctor_reports_the_relation_artifact_and_table_as_required():
     assert f'"{RELATION_ARTIFACT}"' in body[doctor_start:doctor_end], (
         "doctor 的 packaged SQL 检查未包含 memory_relations.sql"
     )
-    # live required-table probe
-    req_start = body.index('for table in ("explicit_memories"')
+    # live required-table probe derives directly from schema_contract.load_contract().required_tables()
+    req_start = body.index("for table in _schema_contract.load_contract().required_tables()")
     req_end = body.index("information_schema.tables", req_start)
-    assert f'"{RELATION_TABLE}"' in body[req_start:req_end], (
-        "doctor 的 live required_tables 未包含 memory_relations"
+    assert "required_tables()" in body[req_start:req_end], (
+        "doctor 的 live required_tables 必须来自 schema_contract.load_contract().required_tables()"
+    )
+    from v3core import schema_contract as _sc
+    assert RELATION_TABLE in _sc.load_contract().required_tables(), (
+        "schema_contract.load_contract().required_tables() 未包含 memory_relations"
     )
 
 

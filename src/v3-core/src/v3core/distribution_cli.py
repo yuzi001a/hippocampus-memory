@@ -681,15 +681,9 @@ def _doctor_probe_database(explicit_dsn: str | None) -> dict[str, Any]:
                 }
             except Exception as e:
                 info["pgvector"] = {"installed": False, "error": _safe_repr(e)}
-            for table in ("explicit_memories", "qa_pairs", "topics",
-                          "topic_entries", "observation_notes",
-                          "conversation_stream", "yin_paragraphs",
-                          "embedding_failures", "memory_relations",
-                          "derived_memory_invalidations",
-                          "assistant_deliveries",
-                          "topic_claims",
-                          "topic_claim_evidence",
-                          "topic_v2_state"):
+            from v3core import schema_contract as _schema_contract
+
+            for table in _schema_contract.load_contract().required_tables():
                 try:
                     cur.execute(
                         "SELECT 1 FROM information_schema.tables "
@@ -2873,7 +2867,39 @@ def _build_parser() -> argparse.ArgumentParser:
     doctor.add_argument(
         "--profiles-dir",
         default=None,
-        help="With --scope: override the profiles directory (defaults to ~/.v3-core/profiles).",
+        help="With --scope / --all: override the profiles directory (defaults to ~/.v3-core/profiles).",
+    )
+    doctor.add_argument(
+        "--all",
+        dest="doctor_all",
+        action="store_true",
+        help=(
+            "Run the unified composable doctor check registry across all 16 "
+            "runtime and scope subsystems over a single read-only connection."
+        ),
+    )
+    doctor.add_argument(
+        "--groups",
+        default=None,
+        help=(
+            "Comma-separated subset of composable doctor check groups to run "
+            "(database,schema,indexes,scope,bridge,adapters,backlogs,runtime,providers)."
+        ),
+    )
+    doctor.add_argument(
+        "--mcp-tokens-file",
+        default=None,
+        help="Optional path to MCP HTTP tokens file for bridge auth validation.",
+    )
+    doctor.add_argument(
+        "--pi-config",
+        default=None,
+        help="Optional path override for Pi adapter hippocampus.json validation.",
+    )
+    doctor.add_argument(
+        "--dsh-config",
+        default=None,
+        help="Optional path override for DSH adapter hippocampus.json validation.",
     )
 
     return parser
@@ -3465,28 +3491,26 @@ def cmd_doctor_scope(args) -> int:
     db_check: dict[str, Any] = {"checked": False}
     if dsn_raw:
         try:
+            parsed_dsn = _parse_dsn(dsn_raw)
+            _enforce_production_boundary(parsed_dsn)
             import psycopg2  # type: ignore
+
+            from v3core.doctor_registry import probe_scope_tables
 
             conn = psycopg2.connect(dsn_raw, connect_timeout=5, options="-c default_transaction_read_only=on")
             try:
                 with conn.cursor() as cur:
-                    cs_ready = bool(has_table_scope_columns(cur, "conversation_stream"))
-                    qa_ready = bool(has_table_scope_columns(cur, "qa_pairs"))
-                    cur.execute("SELECT to_regclass('public.task_events') IS NOT NULL")
-                    te_row = cur.fetchone()
-                    task_events_ready = bool(te_row and te_row[0] is True)
-                db_check = {
-                    "checked": True,
-                    "conversation_stream_scope": cs_ready,
-                    "qa_pairs_scope": qa_ready,
-                    "m1_scope_ready": bool(cs_ready and qa_ready),
-                    "task_events_ready": task_events_ready,
-                }
-                if (any(p["mode"] == "scoped" for p in profiles) or mixed_mode_shared_db) and not db_check["m1_scope_ready"]:
+                    db_check = probe_scope_tables(cur)
+                needs_scope = any(p["mode"] == "scoped" for p in profiles) or mixed_mode_shared_db
+                if needs_scope and not db_check["m1_scope_ready"]:
                     all_warnings.append("m1_scope_columns_missing")
+                if needs_scope and not db_check["explicit_memories_scope"]:
+                    all_warnings.append("explicit_memories_scope_columns_missing")
+                if needs_scope and not db_check["session_checkpoints_scope"]:
+                    all_warnings.append("session_checkpoints_scope_columns_missing")
             finally:
                 conn.close()
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             errors.append(f"dsn_probe_failed: {_safe_repr(exc)}")
             db_check = {"checked": True, "error": _safe_repr(exc)}
 
@@ -3516,17 +3540,68 @@ def cmd_doctor_scope(args) -> int:
     return 0 if (not all_warnings and not errors) else 1
 
 
+def _doctor_unified(args) -> int:
+    """Run the unified composable doctor check registry (--all or --groups)."""
+    from v3core.doctor_registry import run_unified_doctor
+
+    raw_groups = getattr(args, "groups", None)
+    groups: list[str] | None = None
+    if raw_groups:
+        groups = [g.strip() for g in str(raw_groups).split(",") if g.strip()]
+
+    raw_profiles_dir = getattr(args, "profiles_dir", None)
+    profiles_dir = Path(raw_profiles_dir).expanduser() if raw_profiles_dir else None
+
+    try:
+        report = run_unified_doctor(
+            groups=groups,
+            dsn=getattr(args, "dsn", None),
+            static=bool(getattr(args, "static", False)),
+            profiles_dir=profiles_dir,
+            wheel=getattr(args, "wheel", None),
+            tag=getattr(args, "tag", None),
+            runtime_deep=bool(getattr(args, "runtime_deep", False)),
+            mcp_tokens_file=getattr(args, "mcp_tokens_file", None),
+            pi_config_path=getattr(args, "pi_config", None),
+            dsh_config_path=getattr(args, "dsh_config", None),
+        )
+    except ValueError as exc:
+        print(
+            json.dumps(
+                {
+                    "schema_version": "1",
+                    "command": "doctor",
+                    "status": "error",
+                    "detail": str(exc),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    return int(report.get("exit_code", 0))
+
+
+def _dispatch_doctor(args) -> int:
+    """Route all ``hippocampus doctor`` modes through the shared dispatcher."""
+    if getattr(args, "doctor_all", False) or getattr(args, "groups", None):
+        return _doctor_unified(args)
+    if getattr(args, "scope", False):
+        return cmd_doctor_scope(args)
+    if getattr(args, "runtime", False):
+        return _doctor_runtime(args)
+    if getattr(args, "full", False):
+        return _doctor_full(args)
+    return _doctor(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     if args.command == "doctor":
-        if getattr(args, "scope", False):
-            return cmd_doctor_scope(args)
-        if getattr(args, "runtime", False):
-            return _doctor_runtime(args)
-        if getattr(args, "full", False):
-            return _doctor_full(args)
-        return _doctor(args)
+        return _dispatch_doctor(args)
     if args.command == "bootstrap":
         return _bootstrap(args)
     if args.command == "upgrade":
