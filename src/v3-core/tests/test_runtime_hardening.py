@@ -64,6 +64,7 @@ def test_topic_v2_worker_busy_lock_schedules_bounded_recovery():
     core._topic_v2_recovery_cooldown_s = 0.02
     core._topic_v2_recovery_max_s = 0.05
     core._topic_v2_max_recovery_cycles = 2
+    core._topic_v2_paused_probe_interval_s = 0.05
     core._topic_v2_stop_requested = False
 
     calls = {"n": 0}
@@ -84,16 +85,95 @@ def test_topic_v2_worker_busy_lock_schedules_bounded_recovery():
         while time.monotonic() < deadline:
             if getattr(core, "_topic_v2_pending_recovery", False):
                 saw_pending_recovery["v"] = True
-            if getattr(core, "_topic_v2_paused_reason", "") == "recovery_budget_exhausted":
+            if calls["n"] >= 5:
                 break
             time.sleep(0.005)
-        assert saw_pending_recovery["v"] is True, "worker never scheduled recovery backoff"
-        assert core._topic_v2_paused_reason == "recovery_budget_exhausted"
-        assert core._topic_v2_pending_recovery is False
-        # 3 immediate attempts + 2 bounded recovery probes = 5
-        assert calls["n"] == 5
+        assert saw_pending_recovery["v"] is True, "worker never scheduled lock-busy backoff"
+        # Lock-busy contention MUST NOT exhaust the recovery budget or pause the worker.
+        assert core._topic_v2_paused_reason == ""
+        assert calls["n"] >= 5
     finally:
         core._stop_topic_v2_worker(timeout=1.0)
+
+
+def test_topic_v2_worker_paused_probe_recovers_after_exhaustion():
+    core = V3Core.__new__(V3Core)
+    core._config = {"prefetch": {"topic_v2_mode": True}}
+    core._topic_v2_retry_base_s = 0.005
+    core._topic_v2_recovery_cooldown_s = 0.015
+    core._topic_v2_recovery_max_s = 0.02
+    core._topic_v2_max_recovery_cycles = 1
+    core._topic_v2_paused_probe_interval_s = 0.04
+    core._topic_v2_stop_requested = False
+
+    state = {"fail": True, "calls": 0, "saw_paused": False}
+
+    def _flaky(**kwargs):
+        state["calls"] += 1
+        if state["fail"]:
+            raise RuntimeError("transient outage")
+        return {"processed_qas": 1, "topics_touched": 1}
+
+    core.consolidate_topics_v2 = _flaky  # type: ignore[method-assign]
+    try:
+        core._on_live_flush([{"id": 11}])
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if getattr(core, "_topic_v2_paused_reason", "") == "recovery_budget_exhausted":
+                state["saw_paused"] = True
+                state["fail"] = False
+            if state["saw_paused"] and getattr(core, "_topic_v2_paused_reason", "") == "":
+                break
+            time.sleep(0.005)
+        assert state["saw_paused"] is True, "worker never paused after exhausting recovery budget"
+        assert core._topic_v2_paused_reason == "", "paused recovery probe failed to clear pause state"
+    finally:
+        core._stop_topic_v2_worker(timeout=1.0)
+
+
+def test_rollback_connection_issues_sql_rollback_under_autocommit():
+    from v3core.pg_pool import rollback_connection
+
+    class _Cur:
+        def __init__(self, log: list[str]) -> None:
+            self._log = log
+
+        def execute(self, sql: str) -> None:
+            self._log.append(f"sql:{sql}")
+
+        def close(self) -> None:
+            self._log.append("cur:close")
+
+    class _FakeStatus:
+        def __init__(self, in_tx: bool) -> None:
+            self.in_transaction = in_tx
+
+    class _FakeConn:
+        def __init__(self, autocommit: bool, in_tx: bool) -> None:
+            self.autocommit = autocommit
+            self.status = _FakeStatus(in_tx)
+            self.log: list[str] = []
+
+        def cursor(self) -> _Cur:
+            return _Cur(self.log)
+
+        def rollback(self) -> None:
+            self.log.append("driver:rollback")
+
+    # Active manual BEGIN under autocommit=True -> SQL ROLLBACK + cursor close.
+    c_active = _FakeConn(autocommit=True, in_tx=True)
+    rollback_connection(c_active)
+    assert c_active.log == ["sql:ROLLBACK", "cur:close"]
+
+    # Idle autocommit=True -> zero round-trips.
+    c_idle = _FakeConn(autocommit=True, in_tx=False)
+    rollback_connection(c_idle)
+    assert c_idle.log == []
+
+    # Non-autocommit -> driver-level rollback().
+    c_tx = _FakeConn(autocommit=False, in_tx=True)
+    rollback_connection(c_tx)
+    assert c_tx.log == ["driver:rollback"]
 
 
 # ---------------------------------------------------------------------------

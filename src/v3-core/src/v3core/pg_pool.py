@@ -260,7 +260,7 @@ def _compute_statement_timeout_ms(deadline: "Optional[PrefetchDeadline]") -> Opt
 
 def _rollback_quietly(conn: Any) -> None:
     try:
-        conn.rollback()
+        rollback_connection(conn)
     except Exception:
         logger.debug("pg_pool: rollback failed after statement timeout", exc_info=True)
 
@@ -454,6 +454,32 @@ def _connection_in_transaction(conn: Any) -> bool:
         except Exception:
             return True  # 状态未知 → 按"可能有脏事务"处理, 宁可多一次 rollback
     return False
+
+
+def rollback_connection(conn: Any) -> None:
+    """Roll back an open or aborted transaction, including manual BEGIN under autocommit.
+
+    Under ``autocommit=True``, psycopg2's driver-level ``conn.rollback()`` is a silent
+    no-op when a caller opened a manual SQL ``BEGIN``. Issue cursor SQL ``ROLLBACK``
+    only when ``_connection_in_transaction(conn)`` is True so idle autocommit
+    connections pay zero extra round-trips.
+    """
+    if conn is None:
+        return
+    if bool(getattr(conn, "autocommit", False)):
+        if not _connection_in_transaction(conn):
+            return
+        cur = conn.cursor()
+        try:
+            cur.execute("ROLLBACK")
+        finally:
+            close_fn = getattr(cur, "close", None)
+            if callable(close_fn):
+                close_fn()
+        return
+    rollback_fn = getattr(conn, "rollback", None)
+    if callable(rollback_fn):
+        rollback_fn()
 
 
 def _close_quietly(conn: Any) -> None:
@@ -1101,9 +1127,9 @@ class PgPool:
             logger.debug("pg_pool: physically closed connection; discarding")
             return False
         try:
-            # 1) 存在未完成事务 → 先 rollback
+            # 1) 存在未完成事务 → 先 rollback (autocommit 下用 SQL ROLLBACK 清理手动 BEGIN)
             if _connection_in_transaction(conn):
-                conn.rollback()
+                rollback_connection(conn)
             # 2) 恢复 autocommit=True (必须在 rollback 之后)
             if getattr(conn, "autocommit", True) is not True:
                 conn.autocommit = True

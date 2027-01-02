@@ -863,11 +863,15 @@ class _Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-            opts = {}
-            if foreground_signal_enabled():
-                opts["deadline"] = PrefetchDeadline(
-                    budget_s=resolve_internal_prefetch_budget(getattr(self.core, "config", None)), foreground=True,
+            _prefetch_budget_s = resolve_internal_prefetch_budget(
+                getattr(self.core, "config", None)
+            )
+            opts = {
+                "deadline": PrefetchDeadline(
+                    budget_s=_prefetch_budget_s,
+                    foreground=foreground_signal_enabled(),
                 )
+            }
             import inspect as _inspect
 
             def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
@@ -890,7 +894,7 @@ class _Handler(BaseHTTPRequestHandler):
                             http_status=500,
                         )
                     try:
-                        prefetch_opts = dict(opts)
+                        prefetch_opts = dict(opts) if _accepts_kwarg(self.core.prefetch, "deadline") else {}
                         if _trace_sink is not None and _accepts_kwarg(self.core.prefetch, "trace"):
                             prefetch_opts["trace"] = _trace_sink
                         if _accepts_kwarg(self.core.prefetch, "recall_meta"):
@@ -920,7 +924,7 @@ class _Handler(BaseHTTPRequestHandler):
                             http_status=500,
                         ) from exc
                 else:
-                    ctx_opts = dict(opts)
+                    ctx_opts = dict(opts) if _accepts_kwarg(self.core.prefetch_to_context_block, "deadline") else {}
                     if _trace_sink is not None and _accepts_kwarg(self.core.prefetch_to_context_block, "trace"):
                         ctx_opts["trace"] = _trace_sink
                     if _accepts_kwarg(self.core.prefetch_to_context_block, "recall_meta"):
@@ -938,12 +942,50 @@ class _Handler(BaseHTTPRequestHandler):
                     if isinstance(last_meta, dict):
                         recall_meta.update(last_meta)
             except PrefetchDeadlineExceeded as _pde:
+                from .reliability.redaction import query_fingerprint
+
+                _timeout_ctx = str(getattr(_pde, "context", "") or "")
                 _record_delivery(
                     delivered_chars=0,
                     timed_out=True,
-                    timeout_context=str(getattr(_pde, "context", "") or ""),
+                    timeout_context=_timeout_ctx,
                 )
-                raise
+                logger.warning(
+                    "prefetch deadline exceeded (fail-open HTTP 200, %s, elapsed=%.1fms, budget=%.3fs, context=%s)",
+                    query_fingerprint(query),
+                    (time.monotonic() - _t0) * 1000.0,
+                    float(_prefetch_budget_s),
+                    _timeout_ctx,
+                )
+                if not include_diagnostics:
+                    self._send_json(200, {"ok": True, "block": ""})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "block": "",
+                        "references": [],
+                        "diagnostics": {
+                            "protocol_version": BRIDGE_PROTOCOL_VERSION,
+                            "scope_bound": profile_scoped,
+                            "project_id": configured.project_id,
+                            "agent_id": configured.agent_id,
+                            "block_chars": 0,
+                            "hit_count": 0,
+                            "empty_reason": "deadline_exceeded",
+                            "abstention": {
+                                "enabled": False,
+                                "dropped_count": 0,
+                                "surviving_count": 0,
+                                "abstained": False,
+                                "rerank_ran": False,
+                            },
+                            "temporal_mode": str(recall_meta.get("temporal_mode") or "normal"),
+                        },
+                    },
+                )
+                return
 
             _record_delivery(delivered_chars=len(block or ""))
 

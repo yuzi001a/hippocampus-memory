@@ -355,18 +355,12 @@ class PgAdvisoryLock:
             except Exception:
                 is_closed = False
             if not is_closed:
-                autocommit = False
                 try:
-                    autocommit = bool(getattr(conn, "autocommit", False))
+                    from .pg_pool import rollback_connection
+
+                    rollback_connection(conn)
                 except Exception:
-                    autocommit = False
-                if not autocommit:
-                    rollback = getattr(conn, "rollback", None)
-                    if callable(rollback):
-                        try:
-                            rollback()
-                        except Exception:
-                            pass
+                    pass
                 self._run(conn, "SELECT pg_advisory_unlock(hashtext(%s))", (key,))
         except Exception as e:
             logger.warning(
