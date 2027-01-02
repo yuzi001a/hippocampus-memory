@@ -3500,6 +3500,42 @@ def _has_qa_embedding_chunks_table(cur: Any) -> bool:
     return present
 
 
+def _call_topic_match(
+    topic_recaller: Any,
+    query: str,
+    *,
+    threshold: float,
+    top_k: int,
+    query_embedding: Any,
+    deadline: Optional[PrefetchDeadline],
+    suppress_invalidated: bool,
+    exclude_ids: Any,
+) -> list:
+    """Invoke ``topic_recaller.match`` while preserving compatibility with test fakes."""
+    match_fn = topic_recaller.match
+    all_kwargs: dict[str, Any] = {
+        "threshold": threshold,
+        "top_k": top_k,
+        "query_embedding": query_embedding,
+        "deadline": deadline,
+        "suppress_invalidated": suppress_invalidated,
+        "exclude_ids": exclude_ids,
+    }
+    try:
+        sig = inspect.signature(match_fn)
+        params = sig.parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if has_var_kw:
+            call_kwargs = all_kwargs
+        else:
+            call_kwargs = {k: v for k, v in all_kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        call_kwargs = all_kwargs
+    return match_fn(query, **call_kwargs)
+
+
 def recall_pool(
     query,
     card_index=None,
@@ -3782,6 +3818,17 @@ def _recall_pool_impl(
     topic_ids = set()
     yin_ids = set()
     notes_ids = set()
+    _m03_topic_sup = None
+    _m03_topic_sup_loaded = False
+
+    def _get_topic_suppression():
+        nonlocal _m03_topic_sup, _m03_topic_sup_loaded
+        if not _m03_topic_sup_loaded:
+            _m03_topic_sup = _m03_read_suppression(pg, _M03_KIND_TOPIC)
+            _m03_topic_sup_loaded = True
+        return _m03_topic_sup
+
+    _shared_topic_matches: Optional[list] = None
     _total_qa = 0  # 2026-08-12 A-1: keyword 分支填充, 保送阈值归一化用 (未执行时保送走绝对下限 3)
     # 2026-08-17: include_keyword=False 时下面 keyword 分支不会执行, 但 line 664 `if _rare_bonus:`
     # 和 line 678 `if _qa_boost_sig:` 仍引用这两个名字 — 在函数级先初始化为 {} 避免 UnboundLocalError,
@@ -4921,6 +4968,8 @@ def _recall_pool_impl(
                 # outside the ``if include_card_vector:`` branch.
                 _vec_mult = int((config.get("recall") or {}).get("vector_top_mult", 4)) if isinstance(config, dict) else 4
                 if include_topic:
+                    from .topic_recall import MATCH_THRESHOLD as _TOPIC_MATCH_THRESHOLD
+
                     _emb_cfg = _extract_embed(config) if config is not None else None
                     # Runtime cache when a real runtime-backed Core is passed; legacy
                     # core._topic_recall and core=None temporary fallback unchanged.
@@ -4928,17 +4977,26 @@ def _recall_pool_impl(
                         _tr = _resolve_topic_recall(core, _emb_cfg, pg)
                     else:
                         _tr = _resolve_topic_recall(core, _emb_cfg, pg, deadline=deadline)
+                    _card_top_k = max(rerank_top_n or 0, limit * _vec_mult)
+                    _topic_top_k = max(rerank_top_n or 0, limit * 2)
+                    _topic_sup = _get_topic_suppression()
                     # 2026-08-17: 把上游已算好的 q_emb 透传给 TopicRecall.match,
                     # 避免长 query (>1000 字符) 因 cache key 与上游 call_embedding 不同
                     # 而再次调 provider embedding (实测多耗 0.5-1.9s). q_emb 缺失时
                     # match 仍走旧路径 (内部 call_embedding(query[:1000], ...)).
-                    _tm = _tr.match(
+                    _shared_topic_matches = _call_topic_match(
+                        _tr,
                         query,
-                        threshold=0.4,
-                        top_k=max(rerank_top_n or 0, limit * _vec_mult),
+                        threshold=min(0.4, _TOPIC_MATCH_THRESHOLD),
+                        top_k=max(_card_top_k, _topic_top_k),
                         query_embedding=q_emb,
                         deadline=deadline,
+                        suppress_invalidated=False,
+                        exclude_ids=_topic_sup.ids if _topic_sup is not None else (),
                     )
+                    _tm = [
+                        (_s, _t) for _s, _t in _shared_topic_matches if float(_s) >= 0.4
+                    ][:_card_top_k]
                     for _sim, _t in _tm:
                         _tid = _t.get('id')
                         if _tid is None:
@@ -5405,23 +5463,38 @@ def _recall_pool_impl(
         if deadline is not None:
             deadline.check(context="topic path")
         try:
-            embed_cfg = _extract_embed(config) if config is not None else None
-            # Runtime cache when a real runtime-backed Core is passed; legacy
-            # core._topic_recall and core=None temporary fallback unchanged.
-            if deadline is None:
-                topic_recaller = _resolve_topic_recall(core, embed_cfg, pg)
+            from .topic_recall import MATCH_THRESHOLD as _TOPIC_MATCH_THRESHOLD
+
+            _topic_top_k = max(rerank_top_n or 0, limit * 2)
+            if _shared_topic_matches is not None:
+                topic_matches = [
+                    (_s, _t)
+                    for _s, _t in _shared_topic_matches
+                    if float(_s) >= _TOPIC_MATCH_THRESHOLD
+                ][:_topic_top_k]
             else:
-                topic_recaller = _resolve_topic_recall(core, embed_cfg, pg, deadline=deadline)
-            # 2026-08-17: 把上游已算好的 q_emb 透传给 TopicRecall.match,
-            # 避免长 query (>1000 字符) 因 cache key 与上游 call_embedding 不同
-            # 而再次调 provider embedding (实测多耗 0.5-1.9s). q_emb 缺失时
-            # match 仍走旧路径 (内部 call_embedding(query[:1000], ...)).
-            topic_matches = topic_recaller.match(
-                query,
-                top_k=max(rerank_top_n or 0, limit * 2),
-                query_embedding=q_emb,
-                deadline=deadline,
-            )
+                embed_cfg = _extract_embed(config) if config is not None else None
+                # Runtime cache when a real runtime-backed Core is passed; legacy
+                # core._topic_recall and core=None temporary fallback unchanged.
+                if deadline is None:
+                    topic_recaller = _resolve_topic_recall(core, embed_cfg, pg)
+                else:
+                    topic_recaller = _resolve_topic_recall(core, embed_cfg, pg, deadline=deadline)
+                _topic_sup = _get_topic_suppression()
+                # 2026-08-17: 把上游已算好的 q_emb 透传给 TopicRecall.match,
+                # 避免长 query (>1000 字符) 因 cache key 与上游 call_embedding 不同
+                # 而再次调 provider embedding (实测多耗 0.5-1.9s). q_emb 缺失时
+                # match 仍走旧路径 (内部 call_embedding(query[:1000], ...)).
+                topic_matches = _call_topic_match(
+                    topic_recaller,
+                    query,
+                    threshold=_TOPIC_MATCH_THRESHOLD,
+                    top_k=_topic_top_k,
+                    query_embedding=q_emb,
+                    deadline=deadline,
+                    suppress_invalidated=False,
+                    exclude_ids=_topic_sup.ids if _topic_sup is not None else (),
+                )
             for sim, t in topic_matches:
                 tid = t.get("id")
                 if tid is None:
@@ -5837,7 +5910,7 @@ def _recall_pool_impl(
     # layer is touched: non-invalidated candidates and every rank map / score
     # computation below are unchanged, and Recall V2 is not rewritten. A sidecar
     # read failure fails OPEN (keeps injecting) but is made visible.
-    _m03_sup = _m03_read_suppression(pg, _M03_KIND_TOPIC)
+    _m03_sup = _get_topic_suppression()
     if _m03_log_degraded(_m03_sup, "recall_pool topic lane", logger):
         _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool topic lane)')
     for _m03_sid in _m03_suppress_topic_hits(hits, _m03_sup):
@@ -5852,14 +5925,17 @@ def _recall_pool_impl(
                     _qa_hit_ids[int(_num)] = _sid
         if _qa_hit_ids:
             try:
-                with _lease_pg_connection(pg) as _qa_inv_conn:
+                with _lease_pg_connection(pg, deadline=deadline) as _qa_inv_conn:
                     if _qa_inv_conn is not None:
                         with _qa_inv_conn.cursor() as _qa_inv_cur:
-                            _qa_inv_cur.execute(
-                                "SELECT to_regclass('public.derived_memory_invalidations')"
-                            )
-                            _inv_reg = _qa_inv_cur.fetchone()
-                            if _inv_reg and _inv_reg[0]:
+                            _inv_table_ok = bool(_m03_sup is not None and not _m03_sup.degraded)
+                            if not _inv_table_ok:
+                                _qa_inv_cur.execute(
+                                    "SELECT to_regclass('public.derived_memory_invalidations')"
+                                )
+                                _inv_reg = _qa_inv_cur.fetchone()
+                                _inv_table_ok = bool(_inv_reg and _inv_reg[0])
+                            if _inv_table_ok:
                                 _qa_inv_cur.execute(
                                     "SELECT DISTINCT canonical_qa_id "
                                     "FROM public.derived_memory_invalidations "

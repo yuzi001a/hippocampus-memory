@@ -8,7 +8,12 @@ from __future__ import annotations
 import inspect
 import logging
 from typing import Any
-from ._deadline import DeadlinePoolView, PrefetchDeadlineExceeded, coerce_deadline
+from ._deadline import (
+    DeadlinePoolView,
+    PrefetchDeadlineExceeded,
+    bind_store_deadline,
+    coerce_deadline,
+)
 
 logger = logging.getLogger("v3core.injector")
 
@@ -219,9 +224,14 @@ class MemoryInjector:
         try:
             identity = self._get_identity(context)
             situation = self._get_situation(context)  # 手帐机制 C
-            checkpoint_id_candidate, checkpoint_block = self._get_session_checkpoint(
-                session_id, context
-            )
+            if deadline is None:
+                checkpoint_id_candidate, checkpoint_block = self._get_session_checkpoint(
+                    session_id, context
+                )
+            else:
+                checkpoint_id_candidate, checkpoint_block = self._get_session_checkpoint(
+                    session_id, context, deadline=deadline
+                )
             if deadline is not None:
                 deadline.check(context="after identity/situation")
         except PrefetchDeadlineExceeded:
@@ -527,11 +537,14 @@ class MemoryInjector:
             return [recall, situation, identity, first]
         return [identity, situation, recall, first]
 
-    def _get_session_checkpoint(self, session_id: str, context=None) -> tuple[str, str]:
+    def _get_session_checkpoint(self, session_id: str, context=None, *, deadline=None) -> tuple[str, str]:
         """Read latest session/parent checkpoint and dedupe by checkpoint_id."""
         if not session_id:
             return "", ""
+        bound = coerce_deadline(deadline)
         try:
+            if bound is not None:
+                bound.check(context="session checkpoint")
             cfg = getattr(self._core, "_config", None) or getattr(self._core, "config", None)
             pf = cfg.get("prefetch") if isinstance(cfg, dict) else getattr(cfg, "prefetch", None)
             if pf is not None:
@@ -542,7 +555,22 @@ class MemoryInjector:
             if not callable(getter):
                 return "", ""
             parent_sid = getattr(context, "parent_session_id", "") if context is not None else ""
-            raw = getter(session_id, parent_session_id=parent_sid, include_parent=True)
+            getter_kwargs: dict[str, Any] = {
+                "parent_session_id": parent_sid,
+                "include_parent": True,
+            }
+            if bound is not None:
+                try:
+                    sig = inspect.signature(getter)
+                    accepts_deadline = "deadline" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_deadline = False
+                if accepts_deadline:
+                    getter_kwargs["deadline"] = bound
+            raw = getter(session_id, **getter_kwargs)
             if not isinstance(raw, dict):
                 return "", ""
             cp_id = str(raw.get("checkpoint_id") or "").strip()
@@ -555,13 +583,21 @@ class MemoryInjector:
             )
             if cp_id == last_id:
                 return "", ""
+            if bound is not None:
+                bound.check(context="session checkpoint suppression")
             from .derived_invalidation import DERIVED_KIND_TOPIC
             from .derived_suppression import read_suppression
+            from .pg_pool import PgPool
             from .revision_guard import filter_stale_checkpoint
             from .session_checkpoint import SessionCheckpoint
 
             pg_store = getattr(self._core, "pg", None) or getattr(self._core, "_pg", None)
             if pg_store is not None:
+                if bound is not None:
+                    if isinstance(pg_store, PgPool):
+                        pg_store = DeadlinePoolView(pg_store, bound)
+                    else:
+                        pg_store = bind_store_deadline(pg_store, bound)
                 sup = read_suppression(pg_store, DERIVED_KIND_TOPIC)
                 if not sup.degraded and sup.ids:
                     is_stale, _ = filter_stale_checkpoint(raw, invalidated_topic_ids=sup.ids)
@@ -570,6 +606,8 @@ class MemoryInjector:
 
             block = SessionCheckpoint.from_dict(raw).format_context_block(max_chars=1800)
             return (cp_id, block) if block else ("", "")
+        except PrefetchDeadlineExceeded:
+            raise
         except Exception as exc:
             logger.debug("injector _get_session_checkpoint 跳过: %s", exc)
             return "", ""
