@@ -253,7 +253,14 @@ def _parse_premise_ids(content: str) -> list[str]:
     return [s.strip() for s in raw.split(",") if s.strip()]
 
 
-def _chain_premise_lookup(pg, premise_ids: list[str], limit: int, *, deadline=None) -> list[dict]:
+def _chain_premise_lookup(
+    pg,
+    premise_ids: list[str],
+    limit: int,
+    *,
+    deadline=None,
+    suppressed_topic_ids=None,
+) -> list[dict]:
     """Exact-match lookup: pull topics rows by topic_id (ANY semantics).
 
     2026-08-06: 从 v3_cards 改查 topics (premise ID = 观察者 topic_id)
@@ -265,17 +272,64 @@ def _chain_premise_lookup(pg, premise_ids: list[str], limit: int, *, deadline=No
         return []
     if hasattr(pg, "is_connected") and not _pg_is_connected(pg, deadline):
         return []
+
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context="_chain_premise_lookup")
+
+    excluded_topic_set: set[str] = set()
+    if suppressed_topic_ids is None:
+        from .chain_recall import _read_chain_topic_suppression
+
+        sup = _read_chain_topic_suppression(
+            pg, deadline=bound, where="recall_pool._chain_premise_lookup"
+        )
+        excluded_topic_set.update(str(x) for x in sup.ids if x is not None)
+    else:
+        excluded_topic_set.update(str(x) for x in suppressed_topic_ids if x is not None)
+
+    filtered_ids = [pid for pid in premise_ids if str(pid) not in excluded_topic_set]
+    if not filtered_ids:
+        return []
+
+    max_limit = max(int(limit), 1)
     try:
-        with _lease_pg_connection(pg, deadline=deadline) as conn:
+        with _lease_pg_connection(pg, deadline=bound) as conn:
             if not conn:
                 return []
+            from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+
+            try:
+                with conn.cursor() as probe_cur:
+                    if _has_pg_claims_tables(probe_cur):
+                        excluded_topic_set.update(
+                            str(x)
+                            for x in legacy_candidate_topic_ids(probe_cur, topic_ids=filtered_ids)
+                            if x is not None
+                        )
+            except PrefetchDeadlineExceeded:
+                raise
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                logger.debug(
+                    "_chain_premise_lookup: legacy_candidate_topic_ids probe failed: %s",
+                    _safe_err(exc)[:120],
+                )
+
+            query_ids = [pid for pid in filtered_ids if str(pid) not in excluded_topic_set]
+            if not query_ids:
+                return []
+
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT topic_id, COALESCE(title, ''), "
                     " COALESCE(summary, '') || COALESCE(body, '')"
                     " FROM topics WHERE topic_id = ANY(%s) AND status='active'"
                     " LIMIT %s",
-                    (list(premise_ids), max(int(limit), 1)),
+                    (list(query_ids), max_limit),
                 )
                 rows = cur.fetchall()
     except PrefetchDeadlineExceeded:
@@ -285,6 +339,8 @@ def _chain_premise_lookup(pg, premise_ids: list[str], limit: int, *, deadline=No
         return []
     out: list[dict] = []
     for row in rows:
+        if row and row[0] is not None and str(row[0]) in excluded_topic_set:
+            continue
         out.append({
             "source_id": row[0],
             "title": row[1] or "",
@@ -294,6 +350,8 @@ def _chain_premise_lookup(pg, premise_ids: list[str], limit: int, *, deadline=No
             "kind": "topic",
             "matched_by": "premise",
         })
+        if len(out) >= max_limit:
+            break
     return out
 
 

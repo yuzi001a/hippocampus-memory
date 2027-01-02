@@ -274,9 +274,21 @@ class TopicRecall:
                 })
             self._emb_matrix = emb_matrix
             self._emb_norms = emb_norms
+            raw_edges = meta.get("edges")
+            restored_edges = []
+            if isinstance(raw_edges, list):
+                for item in raw_edges:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                        try:
+                            w = float(item[2]) if len(item) > 2 and item[2] is not None else 0.5
+                        except (TypeError, ValueError):
+                            w = 0.5
+                        restored_edges.append((item[0], item[1], w))
+            self._edges = restored_edges
             logger.info(
-                "topic_recall: loaded %d topics from npz cache (fast path)",
+                "topic_recall: loaded %d topics (%d edges) from npz cache (fast path)",
                 len(self._topics),
+                len(self._edges),
             )
             return True
         except PrefetchDeadlineExceeded:
@@ -324,6 +336,7 @@ class TopicRecall:
                 "titles": titles,
                 "summaries": summaries,
                 "bodies": bodies,
+                "edges": [[str(s), str(t), float(w)] for s, t, w in self._edges],
                 "dim": int(self._emb_matrix.shape[1]) if self._emb_matrix.ndim == 2 else 0,
                 "saved_at": _time.time(),
             }
@@ -408,6 +421,96 @@ class TopicRecall:
         wm = self._pg_active_watermark()
         return int(wm["count"]) if wm is not None else None
 
+    def _load_edges_for_pg(self, cur: Any, pg: Any) -> list:
+        """Read-only probe for topic edges in PostgreSQL mode (no DDL/migrations).
+
+        Checks existing sources in order:
+          1. ``public.topic_edges`` (via ``to_regclass``)
+          2. ``public.v3_graph_edges`` + ``public.v3_graph_nodes`` (via ``to_regclass``)
+          3. Local SQLite ``topic_edges`` at ``DB_PATH()`` when present
+        """
+        edges: list = []
+        # 1. Existing PG public.topic_edges
+        try:
+            cur.execute("SELECT to_regclass('public.topic_edges')")
+            reg = cur.fetchone()
+            if reg and reg[0]:
+                cur.execute("SELECT source_id, target_id, weight FROM public.topic_edges")
+                for r in cur.fetchall() or ():
+                    if r and len(r) >= 2 and r[0] is not None and r[1] is not None:
+                        w = float(r[2]) if len(r) > 2 and r[2] is not None else 0.5
+                        edges.append((r[0], r[1], w))
+                if edges:
+                    return edges
+        except PrefetchDeadlineExceeded:
+            raise
+        except Exception as exc:
+            try:
+                pg.rollback()
+            except Exception:
+                pass
+            logger.debug("topic_recall: public.topic_edges probe skipped: %s", _safe_err(exc)[:100])
+
+        # 2. Existing PG public.v3_graph_edges + public.v3_graph_nodes
+        try:
+            cur.execute(
+                "SELECT to_regclass('public.v3_graph_edges'), to_regclass('public.v3_graph_nodes')"
+            )
+            reg = cur.fetchone()
+            if reg and len(reg) >= 2 and reg[0] and reg[1]:
+                cur.execute(
+                    "SELECT n1.source_id, n2.source_id, COUNT(*)::float AS weight "
+                    "FROM public.v3_graph_edges e1 "
+                    "JOIN public.v3_graph_edges e2 ON e2.from_node = e1.from_node "
+                    "JOIN public.v3_graph_nodes n1 ON n1.node_id = e1.to_node "
+                    "JOIN public.v3_graph_nodes n2 ON n2.node_id = e2.to_node "
+                    "WHERE e1.edge_type = 'MENTIONS_TOPIC' "
+                    "  AND e2.edge_type = 'MENTIONS_TOPIC' "
+                    "  AND n1.source_table = 'topics' "
+                    "  AND n2.source_table = 'topics' "
+                    "  AND n1.source_id < n2.source_id "
+                    "GROUP BY n1.source_id, n2.source_id"
+                )
+                for r in cur.fetchall() or ():
+                    if r and len(r) >= 2 and r[0] is not None and r[1] is not None:
+                        w = float(r[2]) if len(r) > 2 and r[2] is not None else 0.5
+                        edges.append((r[0], r[1], w))
+                if edges:
+                    return edges
+        except PrefetchDeadlineExceeded:
+            raise
+        except Exception as exc:
+            try:
+                pg.rollback()
+            except Exception:
+                pass
+            logger.debug("topic_recall: v3_graph_edges probe skipped: %s", _safe_err(exc)[:100])
+
+        # 3. Local SQLite topic_edges fallback (read-only)
+        db = DB_PATH()
+        if os.path.exists(db):
+            import sqlite3
+
+            conn = None
+            try:
+                conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                rows = conn.execute(
+                    "SELECT source_id, target_id, weight FROM topic_edges"
+                ).fetchall()
+                for r in rows or ():
+                    if r and len(r) >= 2 and r[0] is not None and r[1] is not None:
+                        w = float(r[2]) if len(r) > 2 and r[2] is not None else 0.5
+                        edges.append((r[0], r[1], w))
+            except Exception as exc:
+                logger.debug("topic_recall: sqlite topic_edges probe skipped: %s", _safe_err(exc)[:100])
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return edges
+
     def _load_from_source(self):
         """全量加载 topics — 包含原 _ensure_loaded 的 PG + SQLite 主体逻辑.
 
@@ -419,6 +522,7 @@ class TopicRecall:
         失败仅记录日志, 不抛异常 — _ensure_loaded 仍会继续到 save cache 步骤.
         """
         self._pg_watermark = None
+        self._edges = []
 
         # 优先从 PG topics 表加载
         try:
@@ -466,7 +570,12 @@ class TopicRecall:
                                         'body': (body or '')[:500],
                                     })
                             if self._topics:
-                                logger.info("topic_recall: loaded %d topics from PG", len(self._topics))
+                                self._edges = self._load_edges_for_pg(cur, pg)
+                                logger.info(
+                                    "topic_recall: loaded %d topics, %d edges from PG",
+                                    len(self._topics),
+                                    len(self._edges),
+                                )
                                 # 优化: 构建矩阵索引（match() 矩阵化用）
                                 self._build_matrix()
                                 return
@@ -772,24 +881,59 @@ class TopicRecall:
             logger.debug("topic_recall claim enrichment skipped: %s", _safe_err(exc)[:100])
             return matches
 
-    def get_related_topics(self, topic_id: int, max_count: int = MAX_SUBTOPICS) -> list:
-        """沿边找关联主题"""
-        related = []
+    def get_related_topics(
+        self,
+        topic_id: Any,
+        max_count: int = MAX_SUBTOPICS,
+        *,
+        suppress_invalidated: bool = True,
+        suppressed_ids: Optional[Iterable[str]] = None,
+        deadline=None,
+    ) -> list:
+        """沿边找关联主题（过滤 M03 已失效主题）"""
+        if not self._edges or max_count <= 0:
+            return []
+        tid_str = str(topic_id)
+        candidates = []
         for src, tgt, w in self._edges:
-            if src == topic_id:
+            if src == topic_id or str(src) == tid_str:
                 t = self._find_topic(tgt)
                 if t:
-                    related.append((w, t))
-            elif tgt == topic_id:
+                    candidates.append((float(w), t))
+            elif tgt == topic_id or str(tgt) == tid_str:
                 t = self._find_topic(src)
                 if t:
-                    related.append((w, t))
-        related.sort(key=lambda x: x[0], reverse=True)
-        return related[:max_count]
+                    candidates.append((float(w), t))
+        if not candidates:
+            return []
 
-    def _find_topic(self, tid: int) -> dict:
+        excluded: set[str] = set()
+        if suppressed_ids is not None:
+            for item in suppressed_ids:
+                if item is not None:
+                    excluded.add(str(item))
+        elif suppress_invalidated:
+            excluded.update(self._read_suppressed_topic_ids(deadline=deadline))
+
+        related = []
+        seen_ids: set[str] = set()
+        for w, t in sorted(candidates, key=lambda x: (-x[0], str(x[1].get("id", "")))):
+            nid = t.get("id")
+            nid_str = str(nid) if nid is not None else ""
+            if excluded and nid_str in excluded:
+                continue
+            if nid_str in seen_ids:
+                continue
+            seen_ids.add(nid_str)
+            related.append((w, t))
+            if len(related) >= max_count:
+                break
+        return related
+
+    def _find_topic(self, tid: Any) -> dict:
+        tid_str = str(tid)
         for t in self._topics:
-            if t['id'] == tid:
+            if t['id'] == tid or str(t['id']) == tid_str:
                 return t
         return None
 
@@ -798,13 +942,17 @@ class TopicRecall:
         if not matches:
             return ''
 
+        suppressed_ids: Optional[set[str]] = None
+        if self._edges:
+            suppressed_ids = self._read_suppressed_topic_ids()
+
         parts = []
         total_chars = 0
 
         for sim, topic in matches:
             if total_chars > MAX_CONTEXT_CHARS:
                 break
-            block = self._format_single_topic(topic, sim)
+            block = self._format_single_topic(topic, sim, suppressed_ids=suppressed_ids)
             parts.append(block)
             total_chars += len(block)
 
@@ -813,13 +961,19 @@ class TopicRecall:
             return '\n\n'.join(parts)
         return ''
 
-    def _format_single_topic(self, topic: dict, sim: float) -> str:
+    def _format_single_topic(
+        self,
+        topic: dict,
+        sim: float,
+        *,
+        suppressed_ids: Optional[Iterable[str]] = None,
+    ) -> str:
         title = topic['title']
         summary = topic['summary']
         body = topic['body']
 
         # 找关联子簇
-        related = self.get_related_topics(topic['id'])
+        related = self.get_related_topics(topic['id'], suppressed_ids=suppressed_ids)
         related_text = ''
         if related:
             related_text = '\n  关联主题: ' + ', '.join(
