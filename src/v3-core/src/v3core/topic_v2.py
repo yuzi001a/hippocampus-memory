@@ -2765,6 +2765,8 @@ def _topic_write_guard(pg: Any, state_dir: str | Path | None = None, *, skip_if_
 
 def _has_pg_claims_tables(cur: Any, *, strict: bool = False) -> bool:
     """Missing both tables is legacy mode; a broken authority is not legacy."""
+    from ._deadline import PrefetchDeadlineExceeded
+
     try:
         cur.execute(
             "SELECT to_regclass('public.topic_claims'), to_regclass('public.topic_claim_evidence')"
@@ -2773,6 +2775,8 @@ def _has_pg_claims_tables(cur: Any, *, strict: bool = False) -> bool:
         if strict and (row is None or len(row) != 2 or bool(row[0]) != bool(row[1])):
             raise RuntimeError("Incomplete Topic V2 claims/evidence schema; refusing to write")
         return bool(row and len(row) >= 2 and row[0] and row[1])
+    except PrefetchDeadlineExceeded:
+        raise
     except Exception:
         if strict:
             raise

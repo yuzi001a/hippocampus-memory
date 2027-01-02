@@ -23,6 +23,7 @@ to avoid circular imports and preserve existing test monkeypatches.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any
 
@@ -116,7 +117,132 @@ def _trim(s, n=200):
     return s[:n].strip()
 
 
-def _chain_search_by_embedding(pg, emb, table, kind, limit, exclude_qa_ids=None, *, hooks=None):
+class _ConnLeaseAdapter:
+    """Thin lease adapter for raw/direct DBAPI connections passed to derived_suppression."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    @contextlib.contextmanager
+    def lease(self, timeout: float | None = None):
+        yield self._conn
+
+
+def _read_chain_topic_suppression(pg: Any, *, deadline=None, where: str = "chain_recall"):
+    """Read M03 topic suppressions via derived_suppression.read_suppression.
+
+    Preserves PrefetchDeadlineExceeded propagation and emits visible
+    ``suppression_degraded=True`` warnings on sidecar read failures.
+    """
+    from .derived_invalidation import DERIVED_KIND_TOPIC
+    from .derived_suppression import DerivedSuppression, log_degraded, read_suppression
+
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context=f"{where} topic suppression")
+        pg = bind_store_deadline(pg, bound)
+
+    if pg is None:
+        return read_suppression(None, DERIVED_KIND_TOPIC)
+
+    if callable(getattr(pg, "lease", None)) or callable(getattr(pg, "open_side_connection", None)):
+        sup = read_suppression(pg, DERIVED_KIND_TOPIC)
+    elif callable(getattr(pg, "_connect", None)) or hasattr(pg, "cursor"):
+        try:
+            conn = pg._connect() if callable(getattr(pg, "_connect", None)) else pg
+        except PrefetchDeadlineExceeded:
+            raise
+        except Exception as exc:
+            sup = DerivedSuppression(
+                DERIVED_KIND_TOPIC, frozenset(), True, f"{type(exc).__name__}: {exc}"[:200]
+            )
+        else:
+            if conn is None:
+                sup = DerivedSuppression(DERIVED_KIND_TOPIC, frozenset(), True, "no connection")
+            else:
+                sup = read_suppression(_ConnLeaseAdapter(conn), DERIVED_KIND_TOPIC)
+    else:
+        sup = read_suppression(pg, DERIVED_KIND_TOPIC)
+
+    log_degraded(sup, where, logger)
+    return sup
+
+
+def _read_chain_invalidated_qa_ids(pg: Any, *, hooks: Any, deadline=None) -> tuple[frozenset[int], bool]:
+    """Read permanently suppressed canonical_qa_id values from public.derived_memory_invalidations.
+
+    Returns ``(qa_ids, degraded)``. Fails open visibly via
+    ``derived_suppression.log_degraded`` on read errors and always propagates
+    ``PrefetchDeadlineExceeded``.
+    """
+    from .derived_invalidation import _INVALIDATION_TABLE
+    from .derived_suppression import DerivedSuppression, log_degraded
+
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context="chain_recall.traces qa suppression")
+        pg = bind_store_deadline(pg, bound)
+
+    if pg is None:
+        return frozenset(), False
+
+    try:
+        with hooks._lease_pg_connection(pg, deadline=bound) as conn:
+            if not conn:
+                sup = DerivedSuppression("qa_pair", frozenset(), True, "no connection")
+                log_degraded(sup, "chain_recall.traces", logger)
+                return frozenset(), True
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT DISTINCT canonical_qa_id FROM {_INVALIDATION_TABLE} "
+                        f"WHERE canonical_qa_id IS NOT NULL"
+                    )
+                    rows = cur.fetchall()
+            except PrefetchDeadlineExceeded:
+                raise
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                sup = DerivedSuppression(
+                    "qa_pair", frozenset(), True, f"{type(exc).__name__}: {exc}"[:200]
+                )
+                log_degraded(sup, "chain_recall.traces", logger)
+                return frozenset(), True
+    except PrefetchDeadlineExceeded:
+        raise
+    except Exception as exc:
+        sup = DerivedSuppression(
+            "qa_pair", frozenset(), True, f"{type(exc).__name__}: {exc}"[:200]
+        )
+        log_degraded(sup, "chain_recall.traces", logger)
+        return frozenset(), True
+
+    qa_ids: set[int] = set()
+    for row in rows or ():
+        if row and row[0] is not None:
+            try:
+                qa_ids.add(int(row[0]))
+            except (TypeError, ValueError):
+                continue
+    return frozenset(qa_ids), False
+
+
+def _chain_search_by_embedding(
+    pg,
+    emb,
+    table,
+    kind,
+    limit,
+    exclude_qa_ids=None,
+    *,
+    hooks=None,
+    suppressed_topic_ids=None,
+    legacy_candidate_ids=None,
+    deadline=None,
+):
     """Search the current chain tables and return compact vector hits.
 
     ``topics`` supplies the anchor/card layer and ``topic_entries`` supplies
@@ -125,50 +251,108 @@ def _chain_search_by_embedding(pg, emb, table, kind, limit, exclude_qa_ids=None,
     if not pg or not emb:
         return []
     h = _resolve_hooks(hooks)
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context=f"chain_recall._chain_search_by_embedding:{table}")
+        pg = bind_store_deadline(pg, bound)
+
     excluded_list = [int(x) for x in (exclude_qa_ids or [])]
     excluded_set = set(excluded_list)
+    excluded_topic_set: set[str] = set()
+
     if table == "topics":
-        # topics 是观察者链的唯一锚点/主题卡索引
-        sql = (
-            "SELECT topic_id, COALESCE(title, %s), "
-            " LEFT(COALESCE(summary, '') || COALESCE(body, ''), 500),"
-            " 1 - (embedding <=> %s::vector) AS cosine,"
-            " COALESCE(body, '')"
-            " FROM topics WHERE status='active' AND embedding IS NOT NULL"
-            " ORDER BY embedding <=> %s::vector LIMIT %s"
-        )
-        sql_params = (chr(34), None, None, limit)
-    elif table == "topic_entries":
-        # 2026-08-06: chain traces 用 topic_entries (QA 原文 + embedding)
-        if excluded_list:
-            sql = (
-                "SELECT topic_id, LEFT(COALESCE(question, %s), 200),"
-                " LEFT(COALESCE(question, '') || ' ' || COALESCE(answer, ''), 500),"
-                " 1 - (embedding <=> %s::vector) AS cosine,"
-                " source_qa_id"
-                " FROM topic_entries WHERE embedding IS NOT NULL"
-                " AND (source_qa_id IS NULL OR NOT (source_qa_id = ANY(%s)))"
-                " ORDER BY embedding <=> %s::vector LIMIT %s"
+        if suppressed_topic_ids is None:
+            sup = _read_chain_topic_suppression(
+                pg, deadline=bound, where="chain_recall._chain_search_by_embedding"
             )
-            sql_params = (chr(34), None, excluded_list, None, limit + len(excluded_list))
+            excluded_topic_set.update(str(x) for x in sup.ids if x is not None)
         else:
-            sql = (
-                "SELECT topic_id, LEFT(COALESCE(question, %s), 200),"
-                " LEFT(COALESCE(question, '') || ' ' || COALESCE(answer, ''), 500),"
-                " 1 - (embedding <=> %s::vector) AS cosine,"
-                " source_qa_id"
-                " FROM topic_entries WHERE embedding IS NOT NULL"
-                " ORDER BY embedding <=> %s::vector LIMIT %s"
-            )
-            sql_params = (chr(34), None, None, limit)
-    else:
+            excluded_topic_set.update(str(x) for x in suppressed_topic_ids if x is not None)
+        if legacy_candidate_ids is not None:
+            excluded_topic_set.update(str(x) for x in legacy_candidate_ids if x is not None)
+    elif table != "topic_entries":
         return []
+
     emb_str = "[" + ",".join(str(x) for x in emb) + "]"
-    resolved_params = tuple(emb_str if p is None else p for p in sql_params)
     try:
-        with h._lease_pg_connection(pg) as conn:
+        with h._lease_pg_connection(pg, deadline=bound) as conn:
             if not conn:
                 return []
+            if table == "topics" and legacy_candidate_ids is None:
+                from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+
+                try:
+                    with conn.cursor() as probe_cur:
+                        if _has_pg_claims_tables(probe_cur):
+                            excluded_topic_set.update(
+                                str(x) for x in legacy_candidate_topic_ids(probe_cur) if x is not None
+                            )
+                except PrefetchDeadlineExceeded:
+                    raise
+                except Exception as exc:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    logger.debug(
+                        "chain_recall: legacy_candidate_topic_ids probe failed: %s",
+                        h._safe_err(exc)[:120],
+                    )
+
+            if table == "topics":
+                excluded_topic_list = sorted(excluded_topic_set)
+                if excluded_topic_list:
+                    sql = (
+                        "SELECT topic_id, COALESCE(title, %s), "
+                        " LEFT(COALESCE(summary, '') || COALESCE(body, ''), 500),"
+                        " 1 - (embedding <=> %s::vector) AS cosine,"
+                        " COALESCE(body, '')"
+                        " FROM topics WHERE status='active' AND embedding IS NOT NULL"
+                        " AND NOT (topic_id = ANY(%s))"
+                        " ORDER BY embedding <=> %s::vector LIMIT %s"
+                    )
+                    sql_params = (
+                        chr(34),
+                        None,
+                        excluded_topic_list,
+                        None,
+                        limit + len(excluded_topic_list),
+                    )
+                else:
+                    sql = (
+                        "SELECT topic_id, COALESCE(title, %s), "
+                        " LEFT(COALESCE(summary, '') || COALESCE(body, ''), 500),"
+                        " 1 - (embedding <=> %s::vector) AS cosine,"
+                        " COALESCE(body, '')"
+                        " FROM topics WHERE status='active' AND embedding IS NOT NULL"
+                        " ORDER BY embedding <=> %s::vector LIMIT %s"
+                    )
+                    sql_params = (chr(34), None, None, limit)
+            else:
+                # 2026-08-06: chain traces 用 topic_entries (QA 原文 + embedding)
+                if excluded_list:
+                    sql = (
+                        "SELECT topic_id, LEFT(COALESCE(question, %s), 200),"
+                        " LEFT(COALESCE(question, '') || ' ' || COALESCE(answer, ''), 500),"
+                        " 1 - (embedding <=> %s::vector) AS cosine,"
+                        " source_qa_id"
+                        " FROM topic_entries WHERE embedding IS NOT NULL"
+                        " AND (source_qa_id IS NULL OR NOT (source_qa_id = ANY(%s)))"
+                        " ORDER BY embedding <=> %s::vector LIMIT %s"
+                    )
+                    sql_params = (chr(34), None, excluded_list, None, limit + len(excluded_list))
+                else:
+                    sql = (
+                        "SELECT topic_id, LEFT(COALESCE(question, %s), 200),"
+                        " LEFT(COALESCE(question, '') || ' ' || COALESCE(answer, ''), 500),"
+                        " 1 - (embedding <=> %s::vector) AS cosine,"
+                        " source_qa_id"
+                        " FROM topic_entries WHERE embedding IS NOT NULL"
+                        " ORDER BY embedding <=> %s::vector LIMIT %s"
+                    )
+                    sql_params = (chr(34), None, None, limit)
+
+            resolved_params = tuple(emb_str if p is None else p for p in sql_params)
             with conn.cursor() as cur:
                 cur.execute(sql, resolved_params)
                 rows = cur.fetchall()
@@ -179,6 +363,9 @@ def _chain_search_by_embedding(pg, emb, table, kind, limit, exclude_qa_ids=None,
         return []
     out = []
     for row in rows:
+        if kind == "topic" and excluded_topic_set and row and row[0] is not None:
+            if str(row[0]) in excluded_topic_set:
+                continue
         if kind == "entry" and len(row) > 4 and row[4] is not None and excluded_set:
             try:
                 if int(row[4]) in excluded_set:
@@ -261,9 +448,22 @@ def chain_recall(query, pg=None, q_emb=None,
     # Path 1: PG + embedding available -> try Path A
     if pg and h._pg_is_connected(pg, deadline) and q_emb:
         try:
+            topic_sup = _read_chain_topic_suppression(
+                pg, deadline=deadline, where="chain_recall"
+            )
+            suppressed_topic_ids = set(topic_sup.ids)
+            suppression_degraded = bool(topic_sup.degraded)
+
             # Step 1: topics 锚点 top-1 (2026-08-06: 观察者 v2 后 topics 是唯一索引, 旧 v3_effective 退役)
             eff_hits = _chain_search_by_embedding(
-                pg, q_emb, "topics", "topic", _CHAIN_ANCHOR_TOP_N, hooks=h
+                pg,
+                q_emb,
+                "topics",
+                "topic",
+                _CHAIN_ANCHOR_TOP_N,
+                hooks=h,
+                suppressed_topic_ids=suppressed_topic_ids,
+                deadline=deadline,
             )
             if not eff_hits:
                 return _chain_fallback_b(query, pg, q_emb, reason="no anchor in v3_effective", config=config, core=core, deadline=deadline, hooks=h)
@@ -282,16 +482,29 @@ def chain_recall(query, pg=None, q_emb=None,
 
             # Step 1.5: 从 anchor 解析 premise 标注的卡片 ID (e1.py 注入的 HTML 注释)
             # premise 精确匹配 = 锚定"印里明引用的卡一定召回", cosine=1.0
-            anchor_content = anchor.get("content_preview", "") or ""
+            anchor_content = anchor.get("raw_body") or anchor.get("content_preview") or ""
             premise_ids = h._parse_premise_ids(anchor_content)
+            if suppressed_topic_ids and premise_ids:
+                premise_ids = [pid for pid in premise_ids if str(pid) not in suppressed_topic_ids]
             premise_cards = h._chain_premise_lookup(pg, premise_ids, cards_top_n, deadline=deadline) if premise_ids else []
+            if suppressed_topic_ids and premise_cards:
+                premise_cards = [
+                    c for c in premise_cards if str(c.get("source_id", "")) not in suppressed_topic_ids
+                ]
 
             # Step 2: query embedding -> topics top-N (premise + vector 双路径)
             # 双路径: premise 命中的卡必在前; 向量召回填补剩余槽位.
             # 如果 premise 命中 2 张, 这 2 张排在最前, 最多 3 张由向量搜索补齐.
             # 若 premise 未命中, 行为与原来完全一致 (纯向量搜索).
             card_hits = _chain_search_by_embedding(
-                pg, q_emb, "topics", "topic", cards_top_n, hooks=h
+                pg,
+                q_emb,
+                "topics",
+                "topic",
+                cards_top_n,
+                hooks=h,
+                suppressed_topic_ids=suppressed_topic_ids,
+                deadline=deadline,
             )
             if premise_cards:
                 existing_ids = {c["source_id"] for c in premise_cards}
@@ -340,19 +553,36 @@ def chain_recall(query, pg=None, q_emb=None,
                 if not is_hist_query and fresh_cards and legacy_cards:
                     card_hits = fresh_cards + legacy_cards
 
+            m03_inv_qa_ids, qa_sup_degraded = _read_chain_invalidated_qa_ids(
+                pg, hooks=h, deadline=deadline
+            )
+            if qa_sup_degraded:
+                suppression_degraded = True
+
+            merged_exclude_qas: set[int] = set(m03_inv_qa_ids)
+            if tv2_enabled and not is_hist_query and tv2_superseded_qa_ids:
+                merged_exclude_qas.update(tv2_superseded_qa_ids)
+
             traces = {}
-            exclude_qas = sorted(tv2_superseded_qa_ids) if (tv2_enabled and not is_hist_query and tv2_superseded_qa_ids) else None
+            exclude_qas = sorted(merged_exclude_qas) if merged_exclude_qas else None
             for card in card_hits:
                 card_emb = _get_topic_embedding(pg, card["source_id"], hooks=h)
                 if not card_emb:
                     continue
                 msg_hits = _chain_search_by_embedding(
-                    pg, card_emb, "topic_entries", "entry", traces_per_card, exclude_qa_ids=exclude_qas, hooks=h
+                    pg,
+                    card_emb,
+                    "topic_entries",
+                    "entry",
+                    traces_per_card,
+                    exclude_qa_ids=exclude_qas,
+                    hooks=h,
+                    deadline=deadline,
                 )
                 if msg_hits:
                     traces[card["source_id"]] = msg_hits
 
-            return {
+            result = {
                 "query": query,
                 "type": "chain",
                 "anchor": {
@@ -373,6 +603,9 @@ def chain_recall(query, pg=None, q_emb=None,
                 ],
                 "traces": traces,
             }
+            if suppression_degraded:
+                result["suppression_degraded"] = True
+            return result
         except PrefetchDeadlineExceeded:
             raise
         except Exception as e:
