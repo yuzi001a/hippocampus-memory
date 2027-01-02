@@ -102,9 +102,8 @@ def _real_connect(**kwargs):
         return _c_connect(make_dsn(**dsn_kwargs))
 
 
-@pytest.fixture()
-def old_install(monkeypatch):
-    """A database shaped like the pre-upgrade production install."""
+def _setup_disposable_install(monkeypatch, seed_fn):
+    """Connect to the disposable hpmig* database, reset public, and seed it."""
     if not DSN:
         pytest.skip(f"{DSN_ENV} not set — real-PG upgrade cases are opt-in")
     if _REJECTION:
@@ -128,6 +127,29 @@ def old_install(monkeypatch):
         cur.execute("DROP SCHEMA IF EXISTS public CASCADE")
         cur.execute("CREATE SCHEMA public")
         cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        seed_fn(cur)
+    # Stays in autocommit: an idle read transaction here would hold ACCESS
+    # SHARE on the fixture tables and deadlock the upgrade's ALTER TABLE.
+
+    # The tests-wide guard blocks psycopg2.connect; every consumer
+    # (schema_contract.probe via doctor / upgrade / health) goes through it.
+    import psycopg2
+
+    def _factory(*args, **kwargs):
+        if args or not kwargs:
+            return _real_connect(**parsed)
+        kwargs.pop("database", None)
+        return _real_connect(**{**kwargs, "dbname": parsed["database"]})
+
+    monkeypatch.setattr(psycopg2, "connect", _factory)
+    return {"parsed": parsed, "conn": conn, "dsn": DSN}
+
+
+@pytest.fixture()
+def old_install(monkeypatch):
+    """A database shaped like the pre-upgrade v0.2 production install."""
+
+    def _seed(cur):
         for statement in _OLD_INSTALL_SQL:
             cur.execute(statement)
         for artifact in ("explicit_memories.sql", "qa_embedding_chunks.sql"):
@@ -152,26 +174,89 @@ def old_install(monkeypatch):
             "INSERT INTO public.topics (topic_id, title, summary, body) "
             "VALUES ('t_old', '旧主题', '摘要', '正文')"
         )
-    # Stays in autocommit: an idle read transaction here would hold ACCESS
-    # SHARE on the fixture tables and deadlock the upgrade's ALTER TABLE.
 
-    # The tests-wide guard blocks psycopg2.connect; every consumer
-    # (schema_contract.probe via doctor / upgrade / health) goes through it.
-    import psycopg2
-
-    def _factory(*args, **kwargs):
-        if args or not kwargs:
-            return _real_connect(**parsed)
-        kwargs.pop("database", None)
-        return _real_connect(**{**kwargs, "dbname": parsed["database"]})
-
-    monkeypatch.setattr(psycopg2, "connect", _factory)
-
+    env = _setup_disposable_install(monkeypatch, _seed)
     try:
-        yield {"parsed": parsed, "conn": conn, "dsn": DSN}
+        yield env
     finally:
         try:
-            conn.close()
+            env["conn"].close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+@pytest.fixture()
+def intermediate_v4_install(monkeypatch):
+    """An intermediate v4.x database that already has post-v0.2 tables without later columns.
+
+    Models an existing install that already created ``derived_memory_invalidations``
+    (pre-v4.27.0, without ``rebuilt_from_memory_id``), ``session_checkpoints``
+    (v4.6.0, without ``agent_id``/``project_id``/``scope``), ``topic_claims``
+    (without ``effective_at``/``recorded_superseded_at``/``recorded_payload_at``),
+    ``topic_v2_state`` (without ``reprocess_qa_ids``/``reprocess_qa_versions``/
+    ``dead_letter_qa_ids``), and ``topics`` (without ``created_at``), with a
+    v0.4 ledger.
+    """
+
+    def _seed(cur):
+        for statement in _INTERMEDIATE_V4_SQL:
+            cur.execute(statement)
+        from v3core.distribution_cli import _package_sql
+        for artifact in (
+            "explicit_memories.sql",
+            "memory_relations.sql",
+            "qa_embedding_chunks.sql",
+            "observation_embedding_chunks.sql",
+            "embedding_failures.sql",
+            "assistant_deliveries.sql",
+        ):
+            cur.execute(_package_sql(artifact))
+        for ver, desc in (
+            ("v0.2", "v0.2 base"),
+            ("v0.3", "v0.3 memory_relations"),
+            ("v0.4", "v0.4 cumulative contract"),
+        ):
+            cur.execute(
+                "INSERT INTO public.schema_versions (version, description) "
+                "VALUES (%s, %s)",
+                (ver, desc),
+            )
+        # Seed rows across base and post-v0.2 tables to confirm zero data loss.
+        cur.execute(
+            "INSERT INTO public.qa_pairs (session_id, question, answer) "
+            "VALUES ('sess-v4', '当前阶段是什么', 'v4中间版本')"
+        )
+        cur.execute(
+            "INSERT INTO public.topics (topic_id, title, summary, body) "
+            "VALUES ('t_v4', 'v4主题', '摘要', '正文')"
+        )
+        cur.execute(
+            "INSERT INTO public.derived_memory_invalidations "
+            "(invalidation_id, correction_id, derived_kind, derived_id, "
+            "source_memory_id, state) VALUES "
+            "('inv_v4_1', 'cor_v4_1', 'topic', 't_v4', 'mem_a', 'stale')"
+        )
+        cur.execute(
+            "INSERT INTO public.session_checkpoints "
+            "(checkpoint_id, session_id, goal, summary) VALUES "
+            "('chk_v4_1', 'sess-v4', '保留上下文', 'v4检查点')"
+        )
+        cur.execute(
+            "INSERT INTO public.topic_claims "
+            "(claim_id, topic_id, claim_text) VALUES "
+            "('clm_v4_1', 't_v4', '旧版声明')"
+        )
+        cur.execute(
+            "INSERT INTO public.topic_v2_state (state_key, last_qa_id, topic_count) "
+            "VALUES ('global', 42, 1)"
+        )
+
+    env = _setup_disposable_install(monkeypatch, _seed)
+    try:
+        yield env
+    finally:
+        try:
+            env["conn"].close()
         except Exception:  # noqa: BLE001
             pass
 
@@ -262,6 +347,203 @@ _OLD_INSTALL_SQL = (
 )
 
 
+_INTERMEDIATE_V4_SQL = (
+    """
+    CREATE TABLE public.qa_pairs (
+        id BIGSERIAL PRIMARY KEY,
+        source_id TEXT,
+        source_host TEXT,
+        source_event_id TEXT,
+        session_id TEXT,
+        turn_id INTEGER,
+        question TEXT NOT NULL,
+        answer TEXT,
+        chars INTEGER,
+        timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        source TEXT NOT NULL DEFAULT 'live_sync',
+        tool_calls JSONB NOT NULL DEFAULT '[]'::jsonb,
+        tool_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+        merged_event_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+        embedding VECTOR(1024),
+        embed_model TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE public.conversation_stream (
+        id BIGSERIAL PRIMARY KEY,
+        session_id TEXT,
+        role TEXT,
+        content TEXT,
+        trigger TEXT,
+        turn_id INTEGER,
+        timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        source TEXT,
+        embedding VECTOR(1024),
+        tool_calls JSONB NOT NULL DEFAULT '[]'::jsonb,
+        tool_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+        host TEXT,
+        event_id TEXT,
+        host_turn_id TEXT
+    )
+    """,
+    """
+    CREATE TABLE public.topics (
+        topic_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL DEFAULT '',
+        keywords TEXT[] NOT NULL DEFAULT '{}'::text[],
+        embedding VECTOR(1024),
+        embed_model TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        note_ref TEXT,
+        last_observer_ts TIMESTAMPTZ
+    )
+    """,
+    """
+    CREATE TABLE public.topic_entries (
+        id BIGSERIAL PRIMARY KEY,
+        topic_id TEXT NOT NULL,
+        seq INTEGER NOT NULL DEFAULT 0,
+        question TEXT NOT NULL DEFAULT '',
+        answer TEXT NOT NULL DEFAULT '',
+        source TEXT DEFAULT 'user',
+        timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        embedding VECTOR(1024),
+        embed_model TEXT,
+        source_qa_id BIGINT,
+        message_id TEXT,
+        confidence REAL DEFAULT 0.5
+    )
+    """,
+    """
+    CREATE TABLE public.observation_notes (
+        id BIGSERIAL PRIMARY KEY,
+        version TEXT NOT NULL,
+        content TEXT NOT NULL,
+        source_qa_range INT8RANGE,
+        prev_id BIGINT,
+        links JSONB NOT NULL DEFAULT '[]'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        embedding VECTOR(1024),
+        embed_model TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE public.yin_paragraphs (
+        id SERIAL PRIMARY KEY,
+        yin_version TEXT,
+        section TEXT,
+        content TEXT,
+        embedding VECTOR(1024),
+        embed_model TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE public.derived_memory_invalidations (
+        invalidation_id TEXT PRIMARY KEY,
+        correction_id TEXT NOT NULL,
+        relation_id TEXT,
+        canonical_qa_id BIGINT,
+        input_source_kind TEXT CHECK (input_source_kind IN ('conversation_stream', 'qa_pairs')),
+        input_source_id TEXT,
+        derived_kind TEXT NOT NULL CHECK (derived_kind IN ('topic', 'observer_note', 'yin_paragraph')),
+        derived_id TEXT NOT NULL,
+        source_memory_id TEXT NOT NULL,
+        replacement_memory_id TEXT,
+        state TEXT NOT NULL CHECK (state IN ('stale', 'pending_rebuild', 'rebuilt', 'unresolved')),
+        reason TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        resolved_at TIMESTAMPTZ,
+        replacement_derived_id TEXT
+    )
+    """,
+    """
+    CREATE TABLE public.session_checkpoints (
+        checkpoint_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        parent_session_id TEXT NOT NULL DEFAULT '',
+        host TEXT NOT NULL DEFAULT 'legacy',
+        trigger TEXT NOT NULL DEFAULT 'manual',
+        goal TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        decisions JSONB NOT NULL DEFAULT '[]'::jsonb,
+        completed_steps JSONB NOT NULL DEFAULT '[]'::jsonb,
+        open_questions JSONB NOT NULL DEFAULT '[]'::jsonb,
+        next_steps JSONB NOT NULL DEFAULT '[]'::jsonb,
+        active_entities JSONB NOT NULL DEFAULT '[]'::jsonb,
+        evidence_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE public.topic_claims (
+        claim_id TEXT PRIMARY KEY,
+        topic_id TEXT NOT NULL,
+        claim_text TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'fact',
+        status TEXT NOT NULL DEFAULT 'active',
+        replaced_by_claim_id TEXT NOT NULL DEFAULT '',
+        supersede_reason TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        superseded_at TIMESTAMPTZ
+    )
+    """,
+    """
+    CREATE TABLE public.topic_claim_evidence (
+        claim_id TEXT NOT NULL,
+        topic_id TEXT NOT NULL,
+        qa_id BIGINT NOT NULL,
+        relation TEXT NOT NULL DEFAULT 'supports',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (claim_id, qa_id, relation)
+    )
+    """,
+    """
+    CREATE TABLE public.topic_v2_state (
+        state_key TEXT PRIMARY KEY,
+        last_qa_id BIGINT NOT NULL DEFAULT 0,
+        topic_count INTEGER NOT NULL DEFAULT 0,
+        failed_qa_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE public.schema_versions (
+        version TEXT PRIMARY KEY,
+        description TEXT NOT NULL DEFAULT '',
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        applied_by TEXT NOT NULL DEFAULT 'hippocampus upgrade'
+    )
+    """,
+)
+
+
+def _assert_all_public_indexes_valid(conn) -> None:
+    """Assert every index in pg_index for schema 'public' has indisvalid = true."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.relname, i.indisvalid
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+            ORDER BY c.relname
+            """
+        )
+        rows = cur.fetchall()
+    assert rows, "expected indexes in public schema after upgrade"
+    invalid = [name for name, valid in rows if not valid]
+    assert not invalid, f"invalid indexes found in pg_index after upgrade: {invalid}"
+
+
 def _probe(conn):
     from v3core import schema_contract as sc
     return sc.probe(conn)
@@ -284,7 +566,7 @@ def test_old_install_is_not_ready_and_blocks_writes(old_install):
         assert table in status.missing_tables
     # The ledger is there but does not describe this schema.
     assert status.ledger_table_present
-    assert status.missing_ledger_versions == ("v0.3", "v0.4")
+    assert status.missing_ledger_versions == ("v0.3", "v0.4", "v0.5")
 
 
 def test_only_merged_event_ids_missing_blocks_writes(old_install):
@@ -321,7 +603,7 @@ def test_doctor_and_health_report_the_gap(old_install):
 
     migration = doctor_full._check_migration_state(parsed, 5.0)
     assert migration["status"] == "fail"
-    assert {"v0.3", "v0.4"} <= set(migration["evidence"]["missing"])
+    assert {"v0.3", "v0.4", "v0.5"} <= set(migration["evidence"]["missing"])
 
     missing = health._missing_columns(
         old_install["conn"], sc.load_contract().required_columns()
@@ -394,6 +676,61 @@ def test_formal_upgrade_migrates_the_old_install(old_install):
             assert chars is None
         cur.execute("SELECT count(*) FROM public.topics")
         assert cur.fetchone()[0] == 1
+
+    _assert_all_public_indexes_valid(conn)
+
+
+def test_formal_upgrade_migrates_intermediate_v4_install(intermediate_v4_install):
+    """Intermediate v4.x DB with pre-existing post-v0.2 tables upgrades cleanly."""
+    from v3core import schema_contract as sc
+
+    conn = intermediate_v4_install["conn"]
+    before_status = _probe(conn)
+    assert not before_status.ready
+    assert "rebuilt_from_memory_id" in before_status.missing_columns.get(
+        "derived_memory_invalidations", ()
+    )
+    assert "project_id" in before_status.missing_columns.get("session_checkpoints", ())
+    assert "created_at" in before_status.missing_columns.get("topics", ())
+    assert before_status.missing_ledger_versions == ("v0.5",)
+
+    _apply_via_cli(intermediate_v4_install)
+
+    status = _probe(conn)
+    assert status.ready, status.summary()
+    assert not status.write_blocked
+    assert status.missing_ledger_versions == ()
+    assert sc.CONTRACT_VERSION in status.ledger_versions
+    assert set(sc.LEDGER_REQUIRED_VERSIONS) <= set(status.ledger_versions)
+
+    # Verify all pre-existing rows survived untouched and new columns are readable.
+    with conn.cursor() as cur:
+        cur.execute("SELECT question, answer, scope FROM public.qa_pairs")
+        assert cur.fetchall() == [("当前阶段是什么", "v4中间版本", None)]
+        cur.execute("SELECT topic_id, title, created_at IS NOT NULL FROM public.topics")
+        assert cur.fetchall() == [("t_v4", "v4主题", True)]
+        cur.execute(
+            "SELECT invalidation_id, rebuilt_from_memory_id "
+            "FROM public.derived_memory_invalidations"
+        )
+        assert cur.fetchall() == [("inv_v4_1", None)]
+        cur.execute(
+            "SELECT checkpoint_id, agent_id, project_id, scope "
+            "FROM public.session_checkpoints"
+        )
+        assert cur.fetchall() == [("chk_v4_1", "", "", "session")]
+        cur.execute(
+            "SELECT claim_id, effective_at, recorded_superseded_at, recorded_payload_at "
+            "FROM public.topic_claims"
+        )
+        assert cur.fetchall() == [("clm_v4_1", None, None, None)]
+        cur.execute(
+            "SELECT state_key, last_qa_id, reprocess_qa_ids, dead_letter_qa_ids "
+            "FROM public.topic_v2_state"
+        )
+        assert cur.fetchall() == [("global", 42, [], [])]
+
+    _assert_all_public_indexes_valid(conn)
 
 
 def test_upgrade_is_idempotent(old_install):

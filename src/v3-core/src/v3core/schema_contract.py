@@ -54,12 +54,12 @@ from typing import Any, Iterable, Mapping
 
 #: Ledger version recorded by the upgrade once it has brought a database to
 #: this contract. Bump together with a new DDL batch.
-CONTRACT_VERSION = "v0.4"
+CONTRACT_VERSION = "v0.5"
 
 #: Ledger rows a fully migrated install must carry, oldest first. An install
 #: that has only ``v0.2`` is behind even if it happens to be structurally
 #: complete (someone applied DDL by hand) — that is reported, not hidden.
-LEDGER_REQUIRED_VERSIONS: tuple[str, ...] = ("v0.2", "v0.3", "v0.4")
+LEDGER_REQUIRED_VERSIONS: tuple[str, ...] = ("v0.2", "v0.3", "v0.4", "v0.5")
 
 BOOTSTRAP_ARTIFACT = "alpha_bootstrap.sql"
 UPGRADE_ARTIFACT = "upgrade_v0_2.sql"
@@ -122,6 +122,91 @@ V0_2_BASE_COLUMNS: Mapping[str, tuple[str, ...]] = {
     ),
     "yin_paragraphs": (
         "id", "yin_version", "section", "content", "embedding", "created_at",
+    ),
+}
+
+#: Earliest shipped column sets for tables introduced after v0.2 (created by
+#: ``upgrade_v0_2.sql`` or its included sidecars). Frozen on purpose so the
+#: schema contract and DDL ordering gates can detect when a later column is
+#: added to ``CREATE TABLE IF NOT EXISTS`` without a matching
+#: ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS`` guard for existing installs
+#: that already created the table in an earlier v4.x release.
+UPGRADE_TABLE_INITIAL_COLUMNS: Mapping[str, tuple[str, ...]] = {
+    "assistant_deliveries": (
+        "id", "source_id", "host", "session_id", "trigger_event_id",
+        "trigger_kind", "content", "event_ids", "started_at", "embedding",
+        "embed_model", "created_at",
+    ),
+    "derived_memory_invalidations": (
+        "invalidation_id", "correction_id", "relation_id", "canonical_qa_id",
+        "input_source_kind", "input_source_id", "derived_kind", "derived_id",
+        "source_memory_id", "replacement_memory_id", "state", "reason",
+        "created_at", "resolved_at", "replacement_derived_id",
+    ),
+    "embedding_failures": (
+        "id", "entity_table", "entity_id", "phase", "error_class", "retryable",
+        "provider_status", "attempts", "timeout_policy", "timeout_seconds",
+        "max_retries", "elapsed_ms", "model", "model_fingerprint",
+        "error_fingerprint", "resolved_at", "resolution", "first_failed_at",
+        "last_failed_at", "updated_at",
+    ),
+    "explicit_memories": (
+        "memory_id", "category", "title", "content", "tags", "provenance",
+        "status", "created_at", "updated_at", "embedding", "embed_model",
+    ),
+    "explicit_memory_embedding_chunks": (
+        "memory_id", "chunk_index", "source_start", "source_end",
+        "source_sha256", "token_count", "representation_version",
+        "embed_model", "embedding",
+    ),
+    "memory_relations": (
+        "relation_id", "relation_type", "from_memory_id", "to_memory_id",
+        "correction_id", "authority", "correction_reason",
+        "correction_source_id", "provenance", "effective_at", "recorded_at",
+        "request",
+    ),
+    "observation_embedding_chunks": (
+        "id", "observation_id", "observation_version", "chunk_index",
+        "source_start", "source_end", "source_sha256", "chunk_sha256",
+        "token_count", "representation_version", "embedding", "embed_model",
+        "content", "created_at", "updated_at",
+    ),
+    "qa_embedding_chunks": (
+        "id", "qa_id", "chunk_index", "source_field", "source_start",
+        "source_end", "source_sha256", "token_count", "representation_version",
+        "embedding", "embed_model", "content", "created_at",
+    ),
+    "schema_versions": (
+        "version", "description", "applied_at", "applied_by",
+    ),
+    "session_checkpoints": (
+        "checkpoint_id", "session_id", "parent_session_id", "host", "trigger",
+        "goal", "summary", "decisions", "completed_steps", "open_questions",
+        "next_steps", "active_entities", "evidence_refs", "turn_count",
+        "message_count", "created_at",
+    ),
+    "topic_claim_evidence": (
+        "claim_id", "topic_id", "qa_id", "relation", "created_at",
+    ),
+    "topic_claims": (
+        "claim_id", "topic_id", "claim_text", "kind", "status",
+        "replaced_by_claim_id", "supersede_reason", "created_at", "updated_at",
+        "superseded_at",
+    ),
+    "topic_v2_state": (
+        "state_key", "last_qa_id", "topic_count", "failed_qa_ids",
+        "updated_at",
+    ),
+    "yin": (
+        "id", "version", "title", "content", "created_at", "is_current",
+    ),
+    "yin_history": (
+        "id", "version", "title", "content", "created_at", "is_current",
+    ),
+    "yin_topic_revisions": (
+        "revision_id", "topic_id", "claim_id", "revision_kind", "fingerprint",
+        "qa_ids", "successor_id", "recorded_at", "consumed_version",
+        "consumed_at",
     ),
 }
 
@@ -485,6 +570,7 @@ __all__ = [
     "WRITE_REQUIRED_COLUMNS",
     "WRITE_CRITICAL_TABLES",
     "V0_2_BASE_COLUMNS",
+    "UPGRADE_TABLE_INITIAL_COLUMNS",
     "SchemaContract",
     "SchemaStatus",
     "TableSpec",

@@ -507,7 +507,7 @@ jobs:
           python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
           python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
           # Apply the formal idempotent upgrade to v3test_isolated so the
-          # public.schema_versions ledger (v0.2/v0.3/v0.4) is populated for
+          # public.schema_versions ledger (v0.2/v0.3/v0.4/v0.5) is populated for
           # ST03_schema_ledger reliability checks.
           python - <<'PY'
           import json
@@ -539,6 +539,8 @@ jobs:
           #   - f2src: dedicated database for F2 idempotency tests (which DELETE from conversation_stream)
           #   - hpmig_ci: dedicated database for schema old-install upgrade tests (which DROP/RECREATE public)
           #   - g5b_eval_ci: dedicated database for G5b Lane B PG16 recall regression gate
+          #   - v3test_legacy_ci: dedicated legacy-shape database omitting explicit_memories,
+          #     qa_embedding_chunks, and schema_versions for reliability legacy-detection tests
           python - <<'PY'
           import psycopg2
 
@@ -548,7 +550,7 @@ jobs:
           conn.autocommit = True
           try:
               with conn.cursor() as cur:
-                  for dbname in ("f2src", "hpmig_ci", "g5b_eval_ci"):
+                  for dbname in ("f2src", "hpmig_ci", "g5b_eval_ci", "v3test_legacy_ci"):
                       cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
                       if cur.fetchone() is None:
                           cur.execute(f'CREATE DATABASE "{dbname}" OWNER v3test')
@@ -557,6 +559,104 @@ jobs:
                           print(f"Disposable CI database already exists: {dbname}")
           finally:
               conn.close()
+
+          # Seed minimal legacy-shape tables in v3test_legacy_ci while omitting
+          # explicit_memories, qa_embedding_chunks, and schema_versions.
+          legacy_conn = psycopg2.connect(
+              "host=127.0.0.1 port=55432 dbname=v3test_legacy_ci user=v3test password=v3test_disposable_ci"
+          )
+          legacy_conn.autocommit = True
+          try:
+              with legacy_conn.cursor() as cur:
+                  cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                  cur.execute(
+                      """
+                      CREATE TABLE IF NOT EXISTS public.qa_pairs (
+                          id BIGSERIAL PRIMARY KEY,
+                          session_id TEXT,
+                          question TEXT NOT NULL,
+                          answer TEXT,
+                          timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                          embedding VECTOR(1024)
+                      )
+                      """
+                  )
+                  cur.execute(
+                      """
+                      CREATE TABLE IF NOT EXISTS public.conversation_stream (
+                          id BIGSERIAL PRIMARY KEY,
+                          session_id TEXT,
+                          role TEXT,
+                          content TEXT,
+                          trigger TEXT,
+                          turn_id INTEGER,
+                          timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                          source TEXT,
+                          embedding VECTOR(1024),
+                          tool_calls JSONB NOT NULL DEFAULT '[]'::jsonb,
+                          tool_results JSONB NOT NULL DEFAULT '[]'::jsonb
+                      )
+                      """
+                  )
+                  cur.execute(
+                      """
+                      CREATE TABLE IF NOT EXISTS public.topics (
+                          topic_id TEXT PRIMARY KEY,
+                          title TEXT NOT NULL DEFAULT '',
+                          summary TEXT NOT NULL DEFAULT '',
+                          body TEXT NOT NULL DEFAULT '',
+                          keywords TEXT[] NOT NULL DEFAULT '{}'::text[],
+                          embedding VECTOR(1024),
+                          status TEXT NOT NULL DEFAULT 'active',
+                          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                      )
+                      """
+                  )
+                  cur.execute(
+                      """
+                      CREATE TABLE IF NOT EXISTS public.topic_entries (
+                          id BIGSERIAL PRIMARY KEY,
+                          topic_id TEXT NOT NULL,
+                          seq INTEGER NOT NULL DEFAULT 0,
+                          question TEXT NOT NULL DEFAULT '',
+                          answer TEXT NOT NULL DEFAULT '',
+                          source TEXT DEFAULT 'user',
+                          timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                          embedding VECTOR(1024),
+                          message_id TEXT,
+                          confidence REAL DEFAULT 0.5
+                      )
+                      """
+                  )
+                  cur.execute(
+                      """
+                      CREATE TABLE IF NOT EXISTS public.observation_notes (
+                          id BIGSERIAL PRIMARY KEY,
+                          version TEXT NOT NULL,
+                          content TEXT NOT NULL,
+                          source_qa_range INT8RANGE,
+                          prev_id BIGINT,
+                          links JSONB NOT NULL DEFAULT '[]'::jsonb,
+                          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                          embedding VECTOR(1024)
+                      )
+                      """
+                  )
+                  cur.execute(
+                      """
+                      CREATE TABLE IF NOT EXISTS public.yin_paragraphs (
+                          id SERIAL PRIMARY KEY,
+                          yin_version TEXT,
+                          section TEXT,
+                          content TEXT,
+                          embedding VECTOR(1024),
+                          created_at TIMESTAMP NOT NULL DEFAULT NOW()
+                      )
+                      """
+                  )
+          finally:
+              legacy_conn.close()
           PY
           python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=f2src user=v3test password=v3test_disposable_ci"
           python src/v3-core/scripts/bootstrap_alpha_db.py --dsn "host=127.0.0.1 port=55432 dbname=g5b_eval_ci user=v3test password=v3test_disposable_ci"
@@ -577,6 +677,7 @@ jobs:
           V3CORE_TEST_MODE: ""
           V3CORE_CONFIG: ""
           HIPPOCAMPUS_CI_PG_DSN: "host=127.0.0.1 port=55432 dbname=v3test_isolated user=v3test password=v3test_disposable_ci"
+          HIPPOCAMPUS_RELIABILITY_TEST_DSN_LEGACY: "host=127.0.0.1 port=55432 dbname=v3test_legacy_ci user=v3test password=v3test_disposable_ci"
           F2_PG_DSN: "postgresql://v3test:v3test_disposable_ci@127.0.0.1:55432/f2src"
         run: |
           set -euo pipefail
@@ -632,11 +733,7 @@ jobs:
                   if pat.search(p.read_text(encoding="utf-8"))
               }
 
-          ALLOWED_PER_TEST_SKIPS: dict[str, str] = {
-              "test_reliability_pg_integration.py::test_legacy_shape_flags_missing_objects": (
-                  "Requires optional HIPPOCAMPUS_RELIABILITY_TEST_DSN_LEGACY legacy-schema DB"
-              ),
-          }
+          ALLOWED_PER_TEST_SKIPS: dict[str, str] = {}
 
           def testcase_node_id(classname: str, name: str, mod: str) -> str:
               parts = [p for p in classname.split(".") if p]

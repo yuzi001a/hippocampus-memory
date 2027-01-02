@@ -191,6 +191,8 @@ ALTER TABLE public.topics
     ADD COLUMN IF NOT EXISTS last_observer_ts TIMESTAMPTZ;
 ALTER TABLE public.topics
     ADD COLUMN IF NOT EXISTS embed_model      TEXT;
+ALTER TABLE public.topics
+    ADD COLUMN IF NOT EXISTS created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 ALTER TABLE public.topic_entries
     ADD COLUMN IF NOT EXISTS source_qa_id BIGINT;
@@ -318,6 +320,17 @@ ALTER TABLE public.derived_memory_invalidations
 CREATE INDEX IF NOT EXISTS derived_memory_invalidations_rebuilt_from_memory_id_idx
     ON public.derived_memory_invalidations (rebuilt_from_memory_id)
     WHERE rebuilt_from_memory_id IS NOT NULL;
+
+-- -----------------------------------------------------------------------------
+-- v0.5 — cumulative post-v0.4 schema contract: M1 scope attribution, Topic V2
+-- claims/state, session_checkpoints, yin/yin_history,
+-- derived_memory_invalidations.rebuilt_from_memory_id, and topics.created_at.
+-- Recorded LAST inside the transaction so the row exists only if every
+-- statement above committed.
+-- -----------------------------------------------------------------------------
+INSERT INTO public.schema_versions (version, description)
+VALUES ('v0.5', 'cumulative existing-install contract: M1 scope attribution + Topic V2 claims/state + session_checkpoints + yin/yin_history + derived_memory_invalidations.rebuilt_from_memory_id + topics.created_at guard')
+ON CONFLICT (version) DO NOTHING;
 
 COMMIT;
 
