@@ -883,8 +883,14 @@ class PgEmbedStore:
         if committed:
             self._fire_topics_commit(on_topics_commit)
 
-    def delete_card(self, source_id: str, on_topics_commit=None):
+    def delete_card(self, source_id: str, on_topics_commit=None, actor: ReadContext | None = None):
         """删除主题卡及其 topic_entries，返回删除的总行数。"""
+        if actor is not None and not getattr(actor, "unrestricted", False):
+            from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ScopeEnforcementError
+            raise ScopeEnforcementError(
+                "Scoped delete_card is not permitted on unscoped topics/topic_entries tables",
+                error_code=ERR_SCOPE_OWNERSHIP_CONFLICT,
+            )
         removed = 0
         committed = False
         with self.lease() as conn:
