@@ -49,7 +49,15 @@ export function createMemoryRuntime({
   maxSessions = undefined,
   now = Date.now,
 } = {}) {
-  const client = config ? new BridgeClient({ baseUrl: config.bridgeUrl, timeoutMs: config.timeoutMs, fetchImpl }) : null;
+  const client = config
+    ? new BridgeClient({
+        baseUrl: config.bridgeUrl,
+        timeoutMs: config.timeoutMs,
+        token: config.token,
+        tokenEnv: config.tokenEnv,
+        fetchImpl,
+      })
+    : null;
   const effectiveMaxPending = Number.isInteger(maxPending) && maxPending > 0 ? maxPending : DEFAULT_MAX_PENDING;
   const effectiveWarnThrottleMs = Number.isInteger(warnThrottleMs) && warnThrottleMs >= 0
     ? warnThrottleMs

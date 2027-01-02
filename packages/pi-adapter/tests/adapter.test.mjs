@@ -362,12 +362,16 @@ test("owned backend starts lazily, uses the real ready port and closes only its 
   const baseUrl = await owned.start();
   assert.equal(baseUrl, "http://127.0.0.1:51789");
   assert.deepEqual(spawned[0].args, ["-u", "-m", "v3core", "serve", "--host", "127.0.0.1", "--port", "0",
-    "--profile", "test", "--ready-json"]);
+    "--profile", "test", "--token-env", "V3CORE_SERVE_TOKEN", "--require-auth", "--ready-json"]);
   assert.equal(spawned[0].opts.env.V3CORE_CONFIG, "/abs/cfg.yaml");
+  assert.equal(typeof spawned[0].opts.env.V3CORE_SERVE_TOKEN, "string");
+  assert.ok(spawned[0].opts.env.V3CORE_SERVE_TOKEN.length >= 32, "ephemeral token provisioned");
+  assert.equal(spawned[0].opts.env.V3CORE_SERVE_TOKEN, owned.getAuthToken());
   assert.equal(spawned[0].opts.stdio[0], "ignore");
   await owned.close();
   assert.equal(child.killed, true);
   assert.equal(owned.child, null);
+  assert.equal(owned.getAuthToken(), "");
 });
 
 test("an owned backend that exits early or times out is cleaned up and reported unavailable", async () => {
@@ -1375,3 +1379,77 @@ test("pi preserves JSON 400, 403, and 409 responses without false transportError
     assert.ok(adapter.client, `HTTP ${status} readSource keeps client active`);
   }
 });
+
+test("pi BridgeClient sends Authorization Bearer when configured and omits it when unconfigured", async () => {
+  const seenHeaders = [];
+  const captureFetch = async (_url, init) => {
+    seenHeaders.push({ ...(init?.headers || {}) });
+    return {
+      status: 200,
+      json: async () => ({ ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, block: "ok", status: "accepted" }),
+    };
+  };
+
+  // Unconfigured: no Authorization header
+  const unauth = new BridgeClient({ baseUrl: "http://127.0.0.1:1234", fetchImpl: captureFetch });
+  await unauth.handshake();
+  assert.equal("authorization" in seenHeaders[0], false);
+
+  // Direct token config
+  const direct = new BridgeClient({ baseUrl: "http://127.0.0.1:1234", token: "pi-secret-direct", fetchImpl: captureFetch });
+  await direct.prefetch("hello", "s1");
+  assert.equal(seenHeaders[1].authorization, "Bearer pi-secret-direct");
+  assert.equal(JSON.stringify(direct).includes("pi-secret-direct"), false, "token must not be enumerable/serialized");
+
+  // Token from environment variable
+  const fromEnv = new BridgeClient({
+    baseUrl: "http://127.0.0.1:1234",
+    tokenEnv: "PI_TEST_BRIDGE_TOKEN",
+    env: { PI_TEST_BRIDGE_TOKEN: "pi-secret-env" },
+    fetchImpl: captureFetch,
+  });
+  await fromEnv.sendEvent({ host: "pi", session_id: "s1", event_id: "e1", role: "user", content: "hi" });
+  assert.equal(seenHeaders[2].authorization, "Bearer pi-secret-env");
+  assert.equal(JSON.stringify(fromEnv).includes("pi-secret-env"), false);
+});
+
+test("pi MemoryAdapter in owned mode authenticates with ephemeral token without leaking secrets", async () => {
+  let spawnedToken = "";
+  const seenAuth = [];
+  const warnings = [];
+  const child = fakeChild({
+    ready: { event: "ready", service: "v3core-serve", host: "127.0.0.1", port: 51901, pid: 1234, profile: "test" },
+  });
+  const adapter = new MemoryAdapter({
+    config: {
+      mode: "owned",
+      pythonExecutable: "/abs/python",
+      coreConfig: "/abs/cfg.yaml",
+      profile: "test",
+      timeoutMs: 5000,
+      memoryBudgetChars: 8000,
+    },
+    spawnImpl: (_exe, _args, opts) => {
+      spawnedToken = opts.env.V3CORE_SERVE_TOKEN;
+      return child;
+    },
+    fetchImpl: async (url, init) => {
+      seenAuth.push(init?.headers?.authorization || "");
+      const pathname = new URL(url).pathname;
+      if (pathname === "/health") {
+        return { status: 200, json: async () => ({ ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: {} }) };
+      }
+      return { status: 200, json: async () => ({ ok: true, status: "accepted", source_id: "src_1" }) };
+    },
+    warn: (m) => warnings.push(m),
+  });
+
+  await adapter.drain(ctxFor([userEntry("u1", null, "remember me")]));
+  assert.ok(spawnedToken.length >= 32);
+  assert.ok(seenAuth.length >= 2);
+  assert.ok(seenAuth.every((h) => h === `Bearer ${spawnedToken}`));
+  assert.equal(adapter.status().includes(spawnedToken), false);
+  assert.equal(warnings.join("\n").includes(spawnedToken), false);
+  await adapter.shutdown(ctxFor([]));
+});
+
