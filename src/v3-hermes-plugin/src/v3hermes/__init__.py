@@ -225,7 +225,8 @@ class V3HermesProvider(MemoryProvider):
         self._shutdown_deferred = False
         self._summary_generation = 0
         self._summary_enqueued_jobs: set[str] = set()
-        self._summary_completed_jobs: set[str] = set()
+        self._summary_completed_jobs: dict[str, None] = {}
+        self._summary_completed_jobs_cap = 1000
         self._warmup_lock = threading.Lock()
         self._warmup_stop = threading.Event()
         self._warmup_thread: threading.Thread | None = None
@@ -445,6 +446,7 @@ class V3HermesProvider(MemoryProvider):
                 with self._summary_lock:
                     old_worker = self._summary_worker
                     if old_worker is not None and old_worker.is_alive():
+                        self._init_attempted = False
                         self._init_skip_reason = "summary_worker_running"
                         logger.warning("V3HermesProvider initialize aborted: summary worker still running")
                         return
@@ -542,6 +544,8 @@ class V3HermesProvider(MemoryProvider):
         if not acquired:
             return self._core
         try:
+            if getattr(self, "_shutdown_deferred", False):
+                return None
             core = self._core
             if core is not None:
                 return core
@@ -1040,10 +1044,17 @@ class V3HermesProvider(MemoryProvider):
                 lifecycle = context.summary_lifecycle
                 lifecycle["pending"] = int(lifecycle.get("pending", 0)) + 1
             if self._summary_worker is None or not self._summary_worker.is_alive():
-                self._summary_worker = _spawn_background_job(
+                new_worker = _spawn_background_job(
                     self._summary_worker_loop, name="v3-summary",
                 )
-                self._summary_worker.start()
+                try:
+                    new_worker.start()
+                except Exception:
+                    if context is not None:
+                        lifecycle = context.summary_lifecycle
+                        lifecycle["pending"] = max(0, int(lifecycle.get("pending", 0)) - 1)
+                    raise
+                self._summary_worker = new_worker
             self._summary_enqueued_jobs.add(job_id)
             # Capture the generation HERE, with the job: the worker must be
             # judged against the Runtime that accepted the job, not against
@@ -1067,6 +1078,8 @@ class V3HermesProvider(MemoryProvider):
             if not self._summary_accepting:
                 return False
             runtime = self._runtime if self._runtime_held else None
+            if getattr(self, "_shutdown_deferred", False):
+                return None
             core = self._core
         try:
             if runtime is None or core is None:
@@ -1099,7 +1112,10 @@ class V3HermesProvider(MemoryProvider):
         if completed and self._summary_runtime_is_current(generation, runtime):
             self._clear_summary_pending(job_id)
             with self._summary_lock:
-                self._summary_completed_jobs.add(job_id)
+                self._summary_completed_jobs[job_id] = None
+                cap = max(1, int(getattr(self, "_summary_completed_jobs_cap", 1000)))
+                while len(self._summary_completed_jobs) > cap:
+                    self._summary_completed_jobs.pop(next(iter(self._summary_completed_jobs)))
             return True
         return False
 
@@ -1131,7 +1147,11 @@ class V3HermesProvider(MemoryProvider):
                     if self._release_runtime_binding():
                         with self._summary_lock:
                             self._shutdown_deferred = False
-                        self._init_skip_reason = "shutdown"
+                        if getattr(self, "_init_skip_reason", "") == "summary_worker_running":
+                            self._init_attempted = False
+                            self._init_skip_reason = ""
+                        else:
+                            self._init_skip_reason = "shutdown"
                         logger.info(
                             "V3HermesProvider deferred shutdown completed after summary worker exit"
                         )
@@ -1239,17 +1259,24 @@ class V3HermesProvider(MemoryProvider):
             )
             return
 
-        # 消息计数 — 每 SUMMARY_THRESHOLD 条调一次摘要
+        # 消息计数 — 每 SUMMARY_THRESHOLD 条调一次摘要 (fail-open)
         if not session_id:
             return
-        context = self.get_session_context(session_id)
-        if context is None:
-            return
-        context.msg_counter += 1
-        context.summary_lifecycle["state"] = "active"
-        count = context.msg_counter
-        if count % self._SUMMARY_THRESHOLD == 0 and messages:
-            self._submit_summary(session_id, messages)
+        try:
+            context = self.get_session_context(session_id)
+            if context is None:
+                return
+            context.msg_counter += 1
+            context.summary_lifecycle["state"] = "active"
+            count = context.msg_counter
+            if count % self._SUMMARY_THRESHOLD == 0 and messages:
+                self._submit_summary(session_id, messages)
+        except Exception as exc:
+            logger.warning(
+                "sync_turn post-sync summary dispatch 失败 (fail-open, session=%s): %s",
+                session_id,
+                _safe_err(exc),
+            )
 
     def shutdown(self) -> None:
         """Quiesce summary dispatch, preserve jobs, then release the owner Runtime."""
@@ -1343,6 +1370,8 @@ class V3HermesProvider(MemoryProvider):
         """压缩前 — 先卸大工具输出，持久化 SessionCheckpoint，再返回高信号连续性块"""
         if not self._core:
             return ""
+        session_id = ""
+        context = None
         try:
             session_id = getattr(self, "_current_session_id", "") or ""
             context = self.get_session_context(session_id, create=False) if session_id else None
@@ -1368,13 +1397,14 @@ class V3HermesProvider(MemoryProvider):
                 except Exception as cp_exc:
                     logger.debug("on_pre_compress checkpoint 保存跳过: %s", _safe_err(cp_exc))
             snippets = self._core.get_high_signal_snippets(messages)
-            if context is not None:
-                context.summary_lifecycle["state"] = "active"
             parts = [p for p in (cp_block, snippets) if p]
             return "\n\n".join(parts)
         except Exception as e:
             logger.debug("on_pre_compress 失败: %s", _safe_err(e))
             return ""
+        finally:
+            if context is not None:
+                context.summary_lifecycle["state"] = "active"
 
     def on_tool_result(
         self,

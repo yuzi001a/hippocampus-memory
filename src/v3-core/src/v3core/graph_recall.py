@@ -177,66 +177,40 @@ def fetch_related_topics(pg, topic_ids: list[str], limit: int = 5, *, deadline=N
     from .derived_suppression import log_degraded, read_suppression
 
     try:
+        pooled_sup = None
+        if callable(getattr(pg, "lease", None)) or callable(getattr(pg, "open_side_connection", None)):
+            pooled_sup = read_suppression(pg, DERIVED_KIND_TOPIC)
+            log_degraded(pooled_sup, "graph_recall.fetch_related_topics", logger)
+
         with _graph_conn_ctx(pg, deadline=bound) as conn:
             if not conn:
                 return []
-            if callable(getattr(pg, "lease", None)) or callable(getattr(pg, "open_side_connection", None)):
-                sup = read_suppression(pg, DERIVED_KIND_TOPIC)
+            if pooled_sup is not None:
+                sup = pooled_sup
             else:
                 sup = read_suppression(_ConnLeaseAdapter(conn), DERIVED_KIND_TOPIC)
-            log_degraded(sup, "graph_recall.fetch_related_topics", logger)
+                log_degraded(sup, "graph_recall.fetch_related_topics", logger)
             suppressed_ids = {str(x) for x in sup.ids if x is not None}
 
             fetch_limit = max(max_limit * 3, max_limit + len(suppressed_ids) + 5)
-            cur = conn.cursor()
-            # 1. 找输入 topic 的节点 ID
-            cur.execute(
-                "SELECT node_id FROM v3_graph_nodes "
-                "WHERE source_table='topics' AND source_id = ANY(%s) LIMIT %s",
-                (list(topic_ids), max(len(topic_ids) * 2, 10)),
-            )
-            node_ids = [r[0] for r in (cur.fetchall() or ())]
-            if not node_ids:
-                return []
-            # 2. 两跳共现: topic → note (反向 MENTIONS_TOPIC) → 其他 topic (正向)
-            #    同一印里被一起提炼的主题 = 共现关联 (观察者候选召回的代码真值)
-            cur.execute(
-                "SELECT n2.source_id, n2.title, COUNT(DISTINCT e1.from_node) AS co_occurrence_count "
-                "FROM v3_graph_edges e1 "
-                "JOIN v3_graph_edges e2 ON e2.from_node = e1.from_node "
-                "JOIN v3_graph_nodes n2 ON n2.node_id = e2.to_node "
-                "WHERE e1.edge_type = 'MENTIONS_TOPIC' "
-                "  AND e2.edge_type = 'MENTIONS_TOPIC' "
-                "  AND e1.to_node = ANY(%s) "
-                "  AND n2.source_table = 'topics' "
-                "  AND n2.source_id <> ALL(%s) "
-                "GROUP BY n2.source_id, n2.title "
-                "ORDER BY COUNT(DISTINCT e1.from_node) DESC, n2.source_id ASC "
-                "LIMIT %s",
-                (node_ids, list(topic_ids), fetch_limit),
-            )
-            rows = cur.fetchall() or ()
-            candidates = [
-                {
-                    "topic_id": row[0],
-                    "title": (row[1] or "") if len(row) > 1 else "",
-                    "co_occurrence_count": int(row[2]) if len(row) > 2 and row[2] is not None else 1,
-                }
-                for row in rows
-                if row and len(row) >= 2
-            ]
-            out = _hydrate_and_filter(
-                cur, candidates, suppressed_ids=suppressed_ids, limit=max_limit
-            )
-            # 3. 若共现为空, 兜底 OBSERVED_IN 一跳: topic 所在印覆盖的 QA 关联其他 topic
-            #    (同一观察窗口内出现的主题, 间接共现; MENTIONS_TOPIC 方向为 entry -> topic)
-            if not out:
+            with conn.cursor() as cur:
+                # 1. 找输入 topic 的节点 ID
+                cur.execute(
+                    "SELECT node_id FROM v3_graph_nodes "
+                    "WHERE source_table='topics' AND source_id = ANY(%s) LIMIT %s",
+                    (list(topic_ids), max(len(topic_ids) * 2, 10)),
+                )
+                node_ids = [r[0] for r in (cur.fetchall() or ())]
+                if not node_ids:
+                    return []
+                # 2. 两跳共现: topic → note (反向 MENTIONS_TOPIC) → 其他 topic (正向)
+                #    同一印里被一起提炼的主题 = 共现关联 (观察者候选召回的代码真值)
                 cur.execute(
                     "SELECT n2.source_id, n2.title, COUNT(DISTINCT e1.from_node) AS co_occurrence_count "
                     "FROM v3_graph_edges e1 "
                     "JOIN v3_graph_edges e2 ON e2.from_node = e1.from_node "
                     "JOIN v3_graph_nodes n2 ON n2.node_id = e2.to_node "
-                    "WHERE e1.edge_type = 'OBSERVED_IN' "
+                    "WHERE e1.edge_type = 'MENTIONS_TOPIC' "
                     "  AND e2.edge_type = 'MENTIONS_TOPIC' "
                     "  AND e1.to_node = ANY(%s) "
                     "  AND n2.source_table = 'topics' "
@@ -259,7 +233,38 @@ def fetch_related_topics(pg, topic_ids: list[str], limit: int = 5, *, deadline=N
                 out = _hydrate_and_filter(
                     cur, candidates, suppressed_ids=suppressed_ids, limit=max_limit
                 )
-            return out
+                # 3. 若共现为空, 兜底 OBSERVED_IN 一跳: topic 所在印覆盖的 QA 关联其他 topic
+                #    (同一观察窗口内出现的主题, 间接共现; MENTIONS_TOPIC 方向为 entry -> topic)
+                if not out:
+                    cur.execute(
+                        "SELECT n2.source_id, n2.title, COUNT(DISTINCT e1.from_node) AS co_occurrence_count "
+                        "FROM v3_graph_edges e1 "
+                        "JOIN v3_graph_edges e2 ON e2.from_node = e1.from_node "
+                        "JOIN v3_graph_nodes n2 ON n2.node_id = e2.to_node "
+                        "WHERE e1.edge_type = 'OBSERVED_IN' "
+                        "  AND e2.edge_type = 'MENTIONS_TOPIC' "
+                        "  AND e1.to_node = ANY(%s) "
+                        "  AND n2.source_table = 'topics' "
+                        "  AND n2.source_id <> ALL(%s) "
+                        "GROUP BY n2.source_id, n2.title "
+                        "ORDER BY COUNT(DISTINCT e1.from_node) DESC, n2.source_id ASC "
+                        "LIMIT %s",
+                        (node_ids, list(topic_ids), fetch_limit),
+                    )
+                    rows = cur.fetchall() or ()
+                    candidates = [
+                        {
+                            "topic_id": row[0],
+                            "title": (row[1] or "") if len(row) > 1 else "",
+                            "co_occurrence_count": int(row[2]) if len(row) > 2 and row[2] is not None else 1,
+                        }
+                        for row in rows
+                        if row and len(row) >= 2
+                    ]
+                    out = _hydrate_and_filter(
+                        cur, candidates, suppressed_ids=suppressed_ids, limit=max_limit
+                    )
+                return out
     except PrefetchDeadlineExceeded:
         raise
     except Exception as e:

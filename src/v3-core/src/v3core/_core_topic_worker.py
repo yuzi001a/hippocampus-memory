@@ -110,7 +110,12 @@ class _TopicV2WorkerMixin:
                 backfill_history=backfill_history,
                 auto_effective_at=auto_effective_at,
             )
-        if not dry_run and not (result.get("failed_qa_ids") or []):
+        if (
+            not dry_run
+            and not (result.get("failed_qa_ids") or [])
+            and not result.get("skipped")
+            and not result.get("skipped_reason")
+        ):
             self._topic_v2_paused_reason = ""
             self._topic_v2_pending_recovery = False
             self._topic_v2_recovery_reset = True
@@ -273,6 +278,7 @@ class _TopicV2WorkerMixin:
         recovery_base = float(getattr(self, "_topic_v2_recovery_cooldown_s", 30.0))
         recovery_max = float(getattr(self, "_topic_v2_recovery_max_s", 300.0))
         max_recovery_cycles = int(getattr(self, "_topic_v2_max_recovery_cycles", 5))
+        paused_probe_interval = float(getattr(self, "_topic_v2_paused_probe_interval_s", 900.0))
         override_poll = getattr(self, "_topic_v2_poll_interval_s", None)
         if override_poll is not None:
             poll_interval = max(0.0, float(override_poll))
@@ -282,8 +288,10 @@ class _TopicV2WorkerMixin:
         last_poll_at = time.monotonic()
         pending_retry_at: float | None = None
         cooldown_step = 0
+        lock_busy_step = 0
         recovery_cycles = 0
         is_recovery_wake = False
+        is_paused_probe = False
         last_failed_qa_ids: tuple[int, ...] = ()
         self._topic_v2_pending_recovery = False
         self._topic_v2_paused_reason = ""
@@ -296,7 +304,10 @@ class _TopicV2WorkerMixin:
                 remaining = pending_retry_at - time.monotonic()
                 if remaining <= 0.0:
                     pending_retry_at = None
-                    is_recovery_wake = True
+                    if getattr(self, "_topic_v2_paused_reason", "") == "recovery_budget_exhausted":
+                        is_paused_probe = True
+                    else:
+                        is_recovery_wake = True
                     wake_ev.set()
                 else:
                     wait_s = min(wait_s, remaining)
@@ -304,7 +315,10 @@ class _TopicV2WorkerMixin:
                 if not wake_ev.wait(timeout=wait_s):
                     if pending_retry_at is not None and time.monotonic() >= pending_retry_at:
                         pending_retry_at = None
-                        is_recovery_wake = True
+                        if getattr(self, "_topic_v2_paused_reason", "") == "recovery_budget_exhausted":
+                            is_paused_probe = True
+                        else:
+                            is_recovery_wake = True
                         wake_ev.set()
                     elif (
                         poll_interval > 0.0
@@ -327,10 +341,19 @@ class _TopicV2WorkerMixin:
                     self._topic_v2_recovery_reset = False
                     recovery_cycles = 0
                     cooldown_step = 0
+                    lock_busy_step = 0
                     pending_retry_at = None
+                    is_paused_probe = False
                     last_failed_qa_ids = ()
                     self._topic_v2_paused_reason = ""
-                if is_recovery_wake:
+                current_is_paused_probe = False
+                if is_paused_probe:
+                    is_paused_probe = False
+                    current_is_paused_probe = True
+                    if getattr(self, "_topic_v2_paused_reason", "") != "recovery_budget_exhausted":
+                        wake_ev.clear()
+                        continue
+                elif is_recovery_wake:
                     is_recovery_wake = False
                 else:
                     # External flushes must never clear recovery_cycles/cooldown_step or bypass pause.
@@ -346,8 +369,9 @@ class _TopicV2WorkerMixin:
                     retry_attempt = 0
                     batches = 0
                     exhausted_failure = False
+                    lock_busy_defer = False
                     deterministic_abort = False
-                    in_ongoing_recovery = recovery_cycles > 0
+                    in_ongoing_recovery = recovery_cycles > 0 or current_is_paused_probe
                     while not stop_ev.is_set() and not getattr(self, "_topic_v2_stop_requested", False):
                         try:
                             res = self.consolidate_topics_v2(dry_run=False, batch_limit=batch_size) or {}
@@ -388,7 +412,7 @@ class _TopicV2WorkerMixin:
                                 retry_attempt,
                             )
                             if in_ongoing_recovery or retry_attempt >= 2:
-                                exhausted_failure = True
+                                lock_busy_defer = True
                                 break
                             if stop_ev.wait(timeout=retry_base * (2 ** retry_attempt)):
                                 break
@@ -396,6 +420,7 @@ class _TopicV2WorkerMixin:
                             continue
                         retry_attempt = 0
                         cooldown_step = 0
+                        lock_busy_step = 0
                         recovery_cycles = 0
                         last_failed_qa_ids = ()
                         pending_retry_at = None
@@ -410,19 +435,46 @@ class _TopicV2WorkerMixin:
                             continue
                         break
                     if (
+                        lock_busy_defer
+                        and not deterministic_abort
+                        and not stop_ev.is_set()
+                        and not getattr(self, "_topic_v2_stop_requested", False)
+                    ):
+                        if current_is_paused_probe and paused_probe_interval > 0.0:
+                            pending_retry_at = time.monotonic() + max(0.01, paused_probe_interval)
+                        else:
+                            delay = min(recovery_base * (2 ** lock_busy_step), recovery_max)
+                            pending_retry_at = time.monotonic() + max(0.01, delay)
+                            lock_busy_step = min(lock_busy_step + 1, 6)
+                            self._topic_v2_pending_recovery = True
+                            logger.debug(
+                                "_topic_v2_worker deferred on pg_advisory_lock_busy; next retry in %.1fs (step=%d)",
+                                delay,
+                                lock_busy_step,
+                            )
+                    elif (
                         exhausted_failure
                         and not deterministic_abort
                         and not stop_ev.is_set()
                         and not getattr(self, "_topic_v2_stop_requested", False)
                     ):
                         if max_recovery_cycles > 0 and recovery_cycles >= max_recovery_cycles:
-                            pending_retry_at = None
-                            self._topic_v2_pending_recovery = False
                             self._topic_v2_paused_reason = "recovery_budget_exhausted"
-                            logger.warning(
-                                "_topic_v2_worker exhausted %d recovery cycles; pausing auto-recovery until manual reset",
-                                max_recovery_cycles,
-                            )
+                            if paused_probe_interval > 0.0:
+                                pending_retry_at = time.monotonic() + max(0.01, paused_probe_interval)
+                                self._topic_v2_pending_recovery = True
+                                logger.warning(
+                                    "_topic_v2_worker exhausted %d recovery cycles; pausing with recovery probe in %.1fs",
+                                    max_recovery_cycles,
+                                    paused_probe_interval,
+                                )
+                            else:
+                                pending_retry_at = None
+                                self._topic_v2_pending_recovery = False
+                                logger.warning(
+                                    "_topic_v2_worker exhausted %d recovery cycles; pausing auto-recovery until manual reset",
+                                    max_recovery_cycles,
+                                )
                         else:
                             delay = min(recovery_base * (2 ** cooldown_step), recovery_max)
                             pending_retry_at = time.monotonic() + max(0.01, delay)

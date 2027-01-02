@@ -678,3 +678,56 @@ def test_serve_post_valid_content_length_and_chunked_json_succeed():
         server.server_close()
         server.drain_active_requests(timeout=0.5)
         thread.join(timeout=2.0)
+
+
+def test_serve_prefetch_deadline_exceeded_fails_open_http_200(caplog):
+    import logging
+    from v3core._deadline import PrefetchDeadlineExceeded
+    from v3core.serve import make_server
+
+    class _SlowCore:
+        config = {"prefetch": {"internal_budget_s": 0.5}}
+
+        def prefetch_to_context_block(self, query, session_id="", **kwargs):
+            raise PrefetchDeadlineExceeded("slow db query", context="SQL")
+
+    server = make_server("127.0.0.1", 0, _SlowCore())
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with caplog.at_level(logging.WARNING, logger="v3core.serve"):
+            body_plain = json.dumps({"query": "PRIVATE_SECRET_QUERY_TOKEN", "sessionId": "s1"}).encode("utf-8")
+            with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+                sock.sendall(
+                    f"POST /prefetch HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(body_plain)}\r\n"
+                    f"Connection: close\r\n\r\n".encode("utf-8") + body_plain
+                )
+                raw = _read_all_until_close(sock, timeout=2.0)
+            st, _hdrs, data = _parse_raw_http_response(raw)
+            assert st == 200
+            assert data == {"ok": True, "block": ""}
+
+            body_diag = json.dumps(
+                {"query": "PRIVATE_SECRET_QUERY_TOKEN", "sessionId": "s1", "includeDiagnostics": True}
+            ).encode("utf-8")
+            with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+                sock.sendall(
+                    f"POST /prefetch HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(body_diag)}\r\n"
+                    f"Connection: close\r\n\r\n".encode("utf-8") + body_diag
+                )
+                raw_d = _read_all_until_close(sock, timeout=2.0)
+            st_d, _hdrs_d, data_d = _parse_raw_http_response(raw_d)
+            assert st_d == 200
+            assert data_d["ok"] is True
+            assert data_d["block"] == ""
+            assert data_d["references"] == []
+            assert data_d["diagnostics"]["empty_reason"] == "deadline_exceeded"
+            assert not any("PRIVATE_SECRET_QUERY_TOKEN" in rec.getMessage() for rec in caplog.records)
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.drain_active_requests(timeout=0.5)
+        thread.join(timeout=2.0)

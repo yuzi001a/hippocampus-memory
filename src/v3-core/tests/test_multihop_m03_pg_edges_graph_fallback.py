@@ -653,6 +653,17 @@ class _GraphFakePg:
         class _Cur:
             def __init__(self) -> None:
                 self._rows: list[tuple] = []
+                self.closed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+                return False
+
+            def close(self) -> None:
+                self.closed = True
 
             def execute(self, sql: Any, params: Any = None) -> None:
                 q = " ".join(str(sql).split()).lower()
@@ -824,3 +835,65 @@ def test_graph_recall_fails_open_visibly_and_propagates_deadline(caplog):
     expired = PrefetchDeadline(deadline=time.monotonic() - 1.0)
     with pytest.raises(PrefetchDeadlineExceeded):
         gr_mod.fetch_related_topics(pg, ["t_in"], limit=5, deadline=expired)
+
+
+def test_fetch_related_topics_single_connection_pool_no_deadlock_and_closes_cursor():
+    import contextlib
+    from v3core import graph_recall as gr_mod
+
+    state = {"leased": 0, "max_concurrent": 0, "cursors": []}
+
+    class _TrackedCur:
+        def __init__(self) -> None:
+            self.closed = False
+            self._rows: list[tuple] = []
+            state["cursors"].append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+            return False
+
+        def close(self) -> None:
+            self.closed = True
+
+        def execute(self, sql: Any, params: Any = None) -> None:
+            q = " ".join(str(sql).split()).lower()
+            if "derived_memory_invalidations" in q:
+                self._rows = []
+            elif "select node_id from v3_graph_nodes" in q:
+                self._rows = []
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def fetchone(self):
+            return None
+
+    class _SingleLeaseConn:
+        def cursor(self):
+            return _TrackedCur()
+
+        def rollback(self):
+            pass
+
+    class _SingleConnPool:
+        @contextlib.contextmanager
+        def lease(self, timeout=None):
+            assert state["leased"] == 0, "nested pool lease detected (would deadlock max_connections=1)"
+            state["leased"] += 1
+            state["max_concurrent"] = max(state["max_concurrent"], state["leased"])
+            try:
+                yield _SingleLeaseConn()
+            finally:
+                state["leased"] -= 1
+
+    out = gr_mod.fetch_related_topics(_SingleConnPool(), ["t_in"], limit=5)
+    assert out == []
+    assert state["max_concurrent"] == 1
+    assert state["leased"] == 0
+    assert state["cursors"] and all(c.closed for c in state["cursors"])

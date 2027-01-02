@@ -2475,3 +2475,45 @@ def test_hermes_prefetch_logs_distinct_abstention_vs_empty_miss(caplog):
 
 
 
+
+
+def test_sync_turn_post_sync_fail_open_and_on_pre_compress_finally(monkeypatch):
+    class _BoomCore:
+        def sync_turn(self, session_id, messages, **kwargs):
+            return None
+
+        def offload_messages(self, session_id, messages):
+            raise RuntimeError("disk full")
+
+        def get_high_signal_snippets(self, messages):
+            return ""
+
+    p = _provider(runtime=_runtime(), core=_BoomCore())
+    monkeypatch.setattr(p, "get_session_context", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("ctx boom")))
+    # Post-sync failure must never escape sync_turn into Hermes host.
+    p.sync_turn(
+        user_content="hello",
+        assistant_content="world",
+        session_id="s-fail-open",
+    )
+
+    # Restore real get_session_context and verify on_pre_compress always resets state to active.
+    monkeypatch.undo()
+    ctx = p.get_session_context("s-comp")
+    p._current_session_id = "s-comp"
+    assert p.on_pre_compress([]) == ""
+    assert ctx.summary_lifecycle["state"] == "active"
+
+
+def test_summary_completed_jobs_fifo_bounded_and_deferred_read_guard():
+    p = _provider(runtime=_runtime(), core=_FakeCore())
+    p._summary_completed_jobs_cap = 3
+    for i in range(5):
+        p._summary_completed_jobs[f"j{i}"] = None
+        while len(p._summary_completed_jobs) > p._summary_completed_jobs_cap:
+            p._summary_completed_jobs.pop(next(iter(p._summary_completed_jobs)))
+    assert list(p._summary_completed_jobs.keys()) == ["j2", "j3", "j4"]
+
+    # While _shutdown_deferred is True, reads must not return the shutting-down core.
+    p._shutdown_deferred = True
+    assert p._ensure_core_for_read(allow_lazy_init=True) is None
