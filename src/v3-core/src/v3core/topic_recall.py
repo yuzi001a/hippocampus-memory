@@ -792,6 +792,7 @@ class TopicRecall:
         deadline=None,
         now=None,
         min_lex_score: float | None = None,
+        read_context: Any = None,
     ) -> list:
         """Enrich matched ``(sim, topic_dict)`` pairs with temporal-intent-aware claims."""
         if not matches:
@@ -822,6 +823,7 @@ class TopicRecall:
                 include_superseded=(intent.mode == "historical"),
                 max_claims_per_topic=max(25, max_claims_per_topic * 4),
                 deadline=deadline,
+                read_context=read_context,
             )
             if not claims_map:
                 return [

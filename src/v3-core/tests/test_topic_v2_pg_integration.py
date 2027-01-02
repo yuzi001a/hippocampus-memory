@@ -5000,11 +5000,21 @@ def test_pg_v411_temporal_intelligence_compaction_and_lifecycle(
                 "VALUES ('c_v411_sup', %s, '早期使用 Memcached-V411', 'decision', 'superseded', 'c_v411_bf', '内存碎片过高', NOW())",
                 (target_tid,),
             )
+            cur.execute(
+                "INSERT INTO public.topic_claim_evidence (claim_id, topic_id, qa_id, relation) "
+                "VALUES ('c_v411_sup', %s, %s, 'supports') ON CONFLICT DO NOTHING",
+                (target_tid, qa_dated),
+            )
             for idx in range(12):
                 cur.execute(
                     "INSERT INTO public.topic_claims (claim_id, topic_id, claim_text, kind, status) "
                     "VALUES (%s, %s, %s, 'fact', 'active') ON CONFLICT DO NOTHING",
                     (f"c_v411_dense_{idx}", target_tid, f"高密度活跃结论 #{idx}：" + ("系统稳定运行参数记录 " * 6)),
+                )
+                cur.execute(
+                    "INSERT INTO public.topic_claim_evidence (claim_id, topic_id, qa_id, relation) "
+                    "VALUES (%s, %s, %s, 'supports') ON CONFLICT DO NOTHING",
+                    (f"c_v411_dense_{idx}", target_tid, qa_dated),
                 )
             lease.connection.commit()
 
