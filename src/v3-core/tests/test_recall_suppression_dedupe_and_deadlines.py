@@ -330,6 +330,7 @@ def test_recall_pool_deduplicates_topic_match_and_suppression(monkeypatch):
     sup_queries = [
         q for q, _ in pool.queries
         if "derived_memory_invalidations" in q.lower()
+        and "topic_claims" not in q.lower()
     ]
     assert len(sup_queries) == 1
     assert "SELECT derived_id FROM public.derived_memory_invalidations" in sup_queries[0]

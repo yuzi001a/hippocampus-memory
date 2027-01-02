@@ -470,3 +470,58 @@ def test_mcp_http_ready_json_includes_event_ready_and_drains_before_core_shutdow
     assert fake_core.shutdown_called.is_set()
     assert fake_core.prefetch_finished_at is not None and fake_core.shutdown_at is not None
     assert fake_core.prefetch_finished_at <= fake_core.shutdown_at
+
+
+def test_shared_body_reader_contract_and_socket_timeout_restoration():
+    import io
+
+    assert mcp_http._HTTPBodyError is http_transport.HTTPBodyError
+    assert mcp_http.MAX_HTTP_BODY_BYTES == http_transport.MAX_HTTP_BODY_BYTES == 4 * 1024 * 1024
+
+    class _FakeConn:
+        def __init__(self, initial: float | None = 7.5) -> None:
+            self.current = initial
+            self.history: list[float | None] = []
+
+        def gettimeout(self) -> float | None:
+            return self.current
+
+        def settimeout(self, val: float | None) -> None:
+            self.current = val
+            self.history.append(val)
+
+    # 1) Valid fixed-length read restores original socket timeout in finally
+    conn_ok = _FakeConn(7.5)
+    body = http_transport.read_request_body(
+        io.BytesIO(b'{"ok":true}'),
+        {"Content-Length": "11"},
+        connection=conn_ok,
+        timeout=2.0,
+    )
+    assert body == b'{"ok":true}'
+    assert conn_ok.current == 7.5
+    assert conn_ok.history[-1] == 7.5
+
+    # 2) Oversized body raises HTTPBodyError(413) and restores original socket timeout
+    conn_413 = _FakeConn(None)
+    with pytest.raises(http_transport.HTTPBodyError) as exc_413:
+        http_transport.read_request_body(
+            io.BytesIO(b""),
+            {"Content-Length": str(http_transport.MAX_HTTP_BODY_BYTES + 1)},
+            connection=conn_413,
+            timeout=None,
+        )
+    assert exc_413.value.status == 413
+    assert conn_413.current is None
+
+    # 3) Incomplete body raises HTTPBodyError(400) and restores original socket timeout
+    conn_400 = _FakeConn(5.0)
+    with pytest.raises(http_transport.HTTPBodyError) as exc_400:
+        http_transport.read_request_body(
+            io.BytesIO(b"abc"),
+            {"Content-Length": "10"},
+            connection=conn_400,
+            timeout=1.0,
+        )
+    assert exc_400.value.status == 400
+    assert conn_400.current == 5.0

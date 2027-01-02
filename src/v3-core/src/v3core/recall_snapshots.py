@@ -22,13 +22,17 @@ from ._deadline import (
     coerce_deadline,
 )
 from .memory_scope import (
+    QaScopeFilterResolution,
     ReadContext,
+    has_table_scope_columns,
     qa_scope_sql_filter,
     read_context_cache_key,
+    resolve_qa_scope_sql_filter,
 )
 from .pg_pool import PgPool
 
 logger = logging.getLogger("v3core.recall_pool")
+_DEFAULT_HAS_TABLE_SCOPE_COLUMNS = has_table_scope_columns
 
 
 def _resolve_hooks(hooks: Any = None) -> Any:
@@ -158,18 +162,36 @@ def _resolve_qa_tail_quota(config) -> int:
     return value
 
 
+def _resolve_qa_scope_for_snapshot(
+    cursor,
+    read_context: ReadContext | None = None,
+    *,
+    hooks: Any = None,
+) -> QaScopeFilterResolution:
+    """Resolve fail-closed ``qa_pairs`` scope filtering while respecting hook monkeypatches."""
+    h = _resolve_hooks(hooks)
+    hook_checker = getattr(h, "has_table_scope_columns", None)
+    if hook_checker is not None and hook_checker is not _DEFAULT_HAS_TABLE_SCOPE_COLUMNS:
+        return resolve_qa_scope_sql_filter(
+            cursor,
+            read_context,
+            has_scope_columns=bool(hook_checker(cursor, "qa_pairs")),
+        )
+    return resolve_qa_scope_sql_filter(cursor, read_context)
+
+
 def _qa_scope_where_clause(
     cursor,
     read_context: ReadContext | None = None,
     *,
     hooks: Any = None,
 ) -> tuple[str, tuple[Any, ...]]:
-    """Return ``(where_clause, params)`` applying ``qa_scope_sql_filter`` when scope columns exist."""
-    h = _resolve_hooks(hooks)
-    if h.has_table_scope_columns(cursor, "qa_pairs"):
-        scope_sql, scope_params = qa_scope_sql_filter(read_context)
-        if scope_sql:
-            return f" WHERE {scope_sql}", tuple(scope_params)
+    """Return ``(where_clause, params)`` with fail-closed filtering for scoped readers."""
+    resolved = _resolve_qa_scope_for_snapshot(cursor, read_context, hooks=hooks)
+    if resolved.fail_closed:
+        return " WHERE FALSE", ()
+    if resolved.sql:
+        return f" WHERE {resolved.sql}", resolved.params
     return "", ()
 
 
@@ -386,10 +408,11 @@ def _qa_snapshot_fetch_raw(
         lock.release()
 
     try:
-        has_scope = h.has_table_scope_columns(cursor, "qa_pairs")
-        scope_sql, scope_params = (
-            qa_scope_sql_filter(read_context) if has_scope else ("", ())
-        )
+        resolved = _resolve_qa_scope_for_snapshot(cursor, read_context, hooks=h)
+        if resolved.fail_closed:
+            _release_snapshot_handle(cache, handle)
+            return None
+        scope_sql, scope_params = resolved.sql, resolved.params
         scope_and = f" AND {scope_sql}" if scope_sql else ""
         scope_where = f" WHERE {scope_sql}" if scope_sql else ""
 
@@ -696,7 +719,11 @@ def warm_qa_snapshot(
             if not conn:
                 return False
             with conn.cursor() as cur:
-                scope_where, scope_params = _qa_scope_where_clause(cur, read_context, hooks=h)
+                resolved = _resolve_qa_scope_for_snapshot(cur, read_context, hooks=h)
+                if resolved.fail_closed:
+                    return False
+                scope_where = f" WHERE {resolved.sql}" if resolved.sql else ""
+                scope_params = resolved.params
                 ver_sql = f"SELECT count(*), COALESCE(max(id), 0) FROM qa_pairs{scope_where}"
                 if scope_params:
                     cur.execute(ver_sql, scope_params)

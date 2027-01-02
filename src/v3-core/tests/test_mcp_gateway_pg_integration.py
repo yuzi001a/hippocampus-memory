@@ -683,18 +683,32 @@ def test_mcp_gateway_pg16_timeline_scope_isolation_and_intervals(tmp_path: Path)
             assert miss_res["success"] is False
             assert miss_res["error_code"] == "NOT_FOUND"
 
-            # E) Unscoped full-tier caller receives unchanged EFFECTIVE_TIME_INDETERMINATE diagnostics
-            for target_id in (_PREFIX + "tl_b1", _PREFIX + "tl_def1"):
-                u_res = json.loads(unscoped_gw.call_tool("memory_timeline", {
-                    "target": "memory",
-                    "memory_id": target_id,
-                    "as_of": t_after,
-                    "basis": "effective",
-                }))
-                assert u_res["success"] is False
-                assert u_res["error_code"] == ERR_EFFECTIVE_TIME_INDETERMINATE
-                assert u_res["requested"]["memory_id"] == target_id
-                assert u_res["indeterminate_edge"] is not None
+            # E) Unscoped full-tier caller is denied project-scoped tl_b1 (fail-closed)
+            #    while still receiving EFFECTIVE_TIME_INDETERMINATE diagnostics for legacy unscoped tl_def1
+            raw_ub = unscoped_gw.call_tool("memory_timeline", {
+                "target": "memory",
+                "memory_id": _PREFIX + "tl_b1",
+                "as_of": t_after,
+                "basis": "effective",
+            })
+            u_b = json.loads(raw_ub)
+            assert u_b["success"] is False
+            assert u_b["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+            assert "requested" not in u_b
+            assert "segments" not in u_b
+            assert "timeline" not in u_b
+            assert "BetaIndetSecretTitle" not in raw_ub
+
+            u_res = json.loads(unscoped_gw.call_tool("memory_timeline", {
+                "target": "memory",
+                "memory_id": _PREFIX + "tl_def1",
+                "as_of": t_after,
+                "basis": "effective",
+            }))
+            assert u_res["success"] is False
+            assert u_res["error_code"] == ERR_EFFECTIVE_TIME_INDETERMINATE
+            assert u_res["requested"]["memory_id"] == _PREFIX + "tl_def1"
+            assert u_res["indeterminate_edge"] is not None
         finally:
             _cleanup(conn)
 

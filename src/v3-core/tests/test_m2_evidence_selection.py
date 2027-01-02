@@ -531,6 +531,207 @@ def test_m2_source_dedupe_preserves_rerank_and_tv2_order_and_suppresses_stale(mo
     assert "qa_300" not in shadow_hist["dropped_ids"]
 
 
+def test_unscoped_visible_fails_closed_for_restricted_and_unknown_scopes():
+    from v3core.evidence_selection import _unscoped_visible
+
+    # Only None and explicit global scope are visible to unscoped readers.
+    assert _unscoped_visible(None) is True
+    assert _unscoped_visible(MemoryScope(scope="global")) is True
+    assert _unscoped_visible(MemoryScope(scope="GLOBAL")) is True
+    assert _unscoped_visible(MemoryScope(scope=" global ")) is True
+
+    # Restricted scopes with empty owner IDs MUST fail closed.
+    assert _unscoped_visible(MemoryScope(scope="project")) is False
+    assert _unscoped_visible(MemoryScope(scope="agent")) is False
+    assert _unscoped_visible(MemoryScope(scope="session")) is False
+
+    # Restricted scopes with owner IDs also fail closed.
+    assert _unscoped_visible(MemoryScope(scope="project", project_id="proj-a")) is False
+    assert _unscoped_visible(MemoryScope(scope="agent", agent_id="ag-1")) is False
+    assert _unscoped_visible(MemoryScope(scope="session", session_id="s-1")) is False
+
+    # Unknown and empty scopes fail closed.
+    assert _unscoped_visible(MemoryScope(scope="unknown")) is False
+    assert _unscoped_visible(MemoryScope(scope="")) is False
+
+
+def test_decode_provenance_scope_handles_json_strings_and_malformed_fail_closed(caplog):
+    import logging
+    from v3core.evidence_selection import _decode_provenance_scope
+
+    assert _decode_provenance_scope(None) is None
+    assert _decode_provenance_scope("") is None
+    assert _decode_provenance_scope("   ") is None
+    assert _decode_provenance_scope({}) is None
+    assert _decode_provenance_scope("{}") is None
+    assert _decode_provenance_scope({"source": "manual"}) is None
+
+    proj_from_dict = _decode_provenance_scope({"scope": "project", "project_id": "proj-a"})
+    assert proj_from_dict == MemoryScope(scope="project", project_id="proj-a")
+
+    proj_from_str = _decode_provenance_scope('{"scope": "project", "project_id": "proj-a"}')
+    assert proj_from_str == MemoryScope(scope="project", project_id="proj-a")
+
+    agent_from_str = _decode_provenance_scope('{"scope": "agent", "agent_id": "ag-1"}')
+    assert agent_from_str == MemoryScope(scope="agent", agent_id="ag-1")
+
+    sess_from_str = _decode_provenance_scope('{"scope": "session", "session_id": "s-1"}')
+    assert sess_from_str == MemoryScope(scope="session", session_id="s-1")
+
+    global_from_str = _decode_provenance_scope('{"scope": "global"}')
+    assert global_from_str == MemoryScope(scope="global")
+
+    # Malformed JSON or non-mapping values fail closed without logging raw payloads.
+    caplog.set_level(logging.DEBUG, logger="v3core.evidence_selection")
+    secret_malformed = '{invalid_json "secret": "TOP_SECRET_PAYLOAD_999"}'
+    assert _decode_provenance_scope(secret_malformed) == MemoryScope(scope="unknown")
+    assert _decode_provenance_scope('["project", "SECRET_LIST_888"]') == MemoryScope(scope="unknown")
+    assert _decode_provenance_scope("123") == MemoryScope(scope="unknown")
+    assert _decode_provenance_scope('"project"') == MemoryScope(scope="unknown")
+    assert _decode_provenance_scope("null") == MemoryScope(scope="unknown")
+    assert _decode_provenance_scope(["project"]) == MemoryScope(scope="unknown")
+    assert _decode_provenance_scope(42) == MemoryScope(scope="unknown")
+
+    combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "TOP_SECRET_PAYLOAD_999" not in combined_logs
+    assert "SECRET_LIST_888" not in combined_logs
+
+
+def test_pg_bounded_complement_provider_blocks_string_and_malformed_provenance_leaks(caplog):
+    import contextlib
+    import logging
+    from v3core.evidence_selection import PgBoundedComplementProvider
+
+    rows = [
+        (
+            "mem_global", "mem_proj_str", "supersedes", "mem_proj_str",
+            "Proj secret", "PRIVATE_PROJ_TEXT", "active",
+            '{"scope": "project", "project_id": "proj-a"}',
+        ),
+        (
+            "mem_global", "mem_agent_str", "withdraws", "mem_agent_str",
+            "Agent secret", "PRIVATE_AGENT_TEXT", "active",
+            '{"scope": "agent", "agent_id": "ag-1"}',
+        ),
+        (
+            "mem_global", "mem_sess_str", "supersedes", "mem_sess_str",
+            "Session secret", "PRIVATE_SESS_TEXT", "active",
+            '{"scope": "session", "session_id": "s-1"}',
+        ),
+        (
+            "mem_global", "mem_proj_empty", "withdraws", "mem_proj_empty",
+            "Empty owner proj", "PRIVATE_EMPTY_OWNER", "active",
+            '{"scope": "project"}',
+        ),
+        (
+            "mem_global", "mem_bad_json", "supersedes", "mem_bad_json",
+            "Bad json", "PRIVATE_BAD_JSON", "active",
+            '{bad_json "token": "RAW_PROV_SECRET"}',
+        ),
+        (
+            "mem_global", "mem_non_map", "withdraws", "mem_non_map",
+            "Non map", "PRIVATE_NON_MAP", "active",
+            '["project", "proj-a"]',
+        ),
+        (
+            "mem_global", "mem_global_str", "supersedes", "mem_global_str",
+            "Global ok", "PUBLIC_GLOBAL_TEXT", "active",
+            '{"scope": "global"}',
+        ),
+    ]
+
+    class _FakeCur:
+        def __init__(self) -> None:
+            self._last_sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            self._last_sql = sql
+
+        def fetchone(self):
+            return ("public.memory_relations", "public.explicit_memories")
+
+        def fetchall(self):
+            return list(rows)
+
+    class _FakePg:
+        @contextlib.contextmanager
+        def lease(self, timeout=2.0):
+            yield type("_Conn", (), {"cursor": lambda _self: _FakeCur(), "autocommit": True})()
+
+    anchors = [SimpleNamespace(source_id="mem_global", kind="active_memory")]
+
+    # 1. Unscoped reader: only mem_global_str is visible; all restricted/malformed rows fail closed.
+    caplog.set_level(logging.DEBUG, logger="v3core.evidence_selection")
+    unscoped_acc, unscoped_dec = fetch_bounded_complements(
+        anchors,
+        reader=None,
+        provider=PgBoundedComplementProvider(_FakePg(), reader=None),
+        max_hops=1,
+        max_complements=10,
+    )
+    assert [c.source_id for c in unscoped_acc] == ["mem_global_str"]
+    unscoped_reasons = {d["source_id"]: (d["status"], d["reason"]) for d in unscoped_dec}
+    for blocked_id in (
+        "mem_proj_str",
+        "mem_agent_str",
+        "mem_sess_str",
+        "mem_proj_empty",
+        "mem_bad_json",
+        "mem_non_map",
+    ):
+        assert unscoped_reasons[blocked_id] == ("rejected", "scope_denied")
+
+    # Decisions and logs must never expose private memory text or raw provenance payloads.
+    serialized_decisions = json.dumps(unscoped_dec, ensure_ascii=False)
+    for secret in (
+        "PRIVATE_PROJ_TEXT",
+        "PRIVATE_AGENT_TEXT",
+        "PRIVATE_SESS_TEXT",
+        "PRIVATE_EMPTY_OWNER",
+        "PRIVATE_BAD_JSON",
+        "PRIVATE_NON_MAP",
+        "RAW_PROV_SECRET",
+    ):
+        assert secret not in serialized_decisions
+    assert "RAW_PROV_SECRET" not in "\n".join(rec.getMessage() for rec in caplog.records)
+
+    # 2. Matching scoped project reader sees own project string-provenance row + global,
+    #    while empty-owner, other-scope, and malformed rows still fail closed.
+    reader_a = ReadContext(project_id="proj-a")
+    scoped_a_acc, scoped_a_dec = fetch_bounded_complements(
+        anchors,
+        reader=reader_a,
+        provider=PgBoundedComplementProvider(_FakePg(), reader=reader_a),
+        max_hops=1,
+        max_complements=10,
+    )
+    assert [c.source_id for c in scoped_a_acc] == ["mem_proj_str", "mem_global_str"]
+    scoped_a_reasons = {d["source_id"]: (d["status"], d["reason"]) for d in scoped_a_dec}
+    for blocked_id in ("mem_agent_str", "mem_sess_str", "mem_proj_empty", "mem_bad_json", "mem_non_map"):
+        assert scoped_a_reasons[blocked_id] == ("rejected", "scope_denied")
+
+    # 3. Cross-project reader is denied mem_proj_str as well as malformed rows.
+    reader_b = ReadContext(project_id="proj-b")
+    scoped_b_acc, scoped_b_dec = fetch_bounded_complements(
+        anchors,
+        reader=reader_b,
+        provider=PgBoundedComplementProvider(_FakePg(), reader=reader_b),
+        max_hops=1,
+        max_complements=10,
+    )
+    assert [c.source_id for c in scoped_b_acc] == ["mem_global_str"]
+    scoped_b_reasons = {d["source_id"]: (d["status"], d["reason"]) for d in scoped_b_dec}
+    assert scoped_b_reasons["mem_proj_str"] == ("rejected", "scope_denied")
+    assert scoped_b_reasons["mem_bad_json"] == ("rejected", "scope_denied")
+    assert scoped_b_reasons["mem_non_map"] == ("rejected", "scope_denied")
+
+
 def test_pg_bounded_complement_provider_propagates_deadline_exceeded_and_releases_lease():
     from v3core._deadline import PrefetchDeadline, PrefetchDeadlineExceeded
     from v3core.evidence_selection import PgBoundedComplementProvider

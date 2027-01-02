@@ -26,6 +26,10 @@ logger = logging.getLogger("v3core.http_transport")
 DEFAULT_SOCKET_TIMEOUT_S: float = 10.0
 DEFAULT_MAX_WORKERS: int = 64
 DEFAULT_SHUTDOWN_DRAIN_S: float = 1.0
+MAX_HTTP_BODY_BYTES: int = 4 * 1024 * 1024
+BODY_READ_CHUNK_BYTES: int = 65536
+MAX_CHUNK_HEADER_LINE_BYTES: int = 8192
+MAX_CHUNK_TRAILER_LINES: int = 64
 
 # Shared bounded session-to-token binding defaults.
 MAX_HTTP_SESSIONS: int = 256
@@ -220,6 +224,188 @@ def build_ready_payload(
                 continue
             payload[k] = v
     return payload
+
+
+class HTTPBodyError(Exception):
+    """Structured HTTP body read/framing error with status code and safe message."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = int(status)
+        self.message = str(message)
+
+
+def set_socket_timeout(connection: Any, timeout_s: float | None) -> None:
+    """Safely update socket timeout on a handler connection if present."""
+    if connection is None:
+        return
+    try:
+        connection.settimeout(timeout_s)
+    except OSError:
+        pass
+
+
+def read_exact_with_deadline(
+    rfile: Any,
+    length: int,
+    deadline: float,
+    *,
+    connection: Any = None,
+    chunk_bytes: int = BODY_READ_CHUNK_BYTES,
+) -> bytes:
+    """Read exactly ``length`` bytes from ``rfile`` within a monotonic ``deadline``."""
+    buf = bytearray()
+    read_fn = getattr(rfile, "read1", rfile.read)
+    step = max(1, int(chunk_bytes))
+    while len(buf) < length:
+        remaining_s = deadline - time.monotonic()
+        if remaining_s <= 0:
+            raise TimeoutError("request body read timed out")
+        set_socket_timeout(connection, remaining_s)
+        to_read = min(length - len(buf), step)
+        chunk = read_fn(to_read)
+        if not chunk:
+            raise HTTPBodyError(400, "incomplete request body")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def readline_with_deadline(
+    rfile: Any,
+    deadline: float,
+    *,
+    connection: Any = None,
+    max_len: int = MAX_CHUNK_HEADER_LINE_BYTES,
+) -> bytes:
+    """Read a single CRLF-delimited line from ``rfile`` within a monotonic ``deadline``."""
+    remaining_s = deadline - time.monotonic()
+    if remaining_s <= 0:
+        raise TimeoutError("request body read timed out")
+    set_socket_timeout(connection, remaining_s)
+    line = rfile.readline(max_len + 1)
+    if len(line) > max_len:
+        raise HTTPBodyError(400, "chunked header line too long")
+    return line
+
+
+def read_chunked_body(
+    rfile: Any,
+    deadline: float,
+    *,
+    connection: Any = None,
+    max_bytes: int = MAX_HTTP_BODY_BYTES,
+    empty_error: str = "non-empty JSON body required",
+) -> bytes:
+    """Read an HTTP/1.1 ``Transfer-Encoding: chunked`` body within ``deadline`` and ``max_bytes``."""
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while True:
+        line = readline_with_deadline(rfile, deadline, connection=connection)
+        if not line or not line.endswith(b"\r\n"):
+            raise HTTPBodyError(400, "malformed chunked encoding")
+        size_part = line[:-2].split(b";", 1)[0].strip()
+        if not size_part or not all(c in b"0123456789abcdefABCDEF" for c in size_part):
+            raise HTTPBodyError(400, "invalid chunk size")
+        chunk_size = int(size_part, 16)
+        if chunk_size == 0:
+            trailer_lines = 0
+            while True:
+                tline = readline_with_deadline(rfile, deadline, connection=connection)
+                if tline == b"\r\n":
+                    break
+                if not tline or not tline.endswith(b"\r\n"):
+                    raise HTTPBodyError(400, "malformed chunked trailer")
+                trailer_lines += 1
+                if trailer_lines > MAX_CHUNK_TRAILER_LINES:
+                    raise HTTPBodyError(400, "too many chunked trailer headers")
+            break
+        if total_bytes + chunk_size > max_bytes:
+            raise HTTPBodyError(413, "request body exceeds 4MB limit")
+        data = read_exact_with_deadline(rfile, chunk_size, deadline, connection=connection)
+        crlf = read_exact_with_deadline(rfile, 2, deadline, connection=connection)
+        if crlf != b"\r\n":
+            raise HTTPBodyError(400, "malformed chunk terminator")
+        chunks.append(data)
+        total_bytes += chunk_size
+    raw = b"".join(chunks)
+    if not raw:
+        raise HTTPBodyError(400, empty_error)
+    return raw
+
+
+def read_request_body(
+    rfile: Any,
+    headers: Any,
+    *,
+    connection: Any = None,
+    timeout: float | None = DEFAULT_SOCKET_TIMEOUT_S,
+    default_timeout: float = DEFAULT_SOCKET_TIMEOUT_S,
+    max_bytes: int = MAX_HTTP_BODY_BYTES,
+    empty_error: str = "non-empty JSON body required",
+) -> bytes:
+    """Validate RFC 9112 framing headers and read a deadline-bounded HTTP request body.
+
+    Enforces:
+      - Rejects conflicting ``Transfer-Encoding`` and ``Content-Length`` headers (400).
+      - Rejects duplicate ``Content-Length`` headers (400).
+      - Rejects unsupported ``Transfer-Encoding`` codings (400; only ``chunked`` is allowed).
+      - Rejects bodies exceeding ``max_bytes`` before reading the full payload (413).
+      - Enforces a single monotonic total-body deadline across chunked reads (``TimeoutError``).
+      - Restores the original socket timeout in a ``finally`` block.
+    """
+    te_values = get_header_values(headers, "Transfer-Encoding")
+    cl_values = get_header_values(headers, "Content-Length")
+
+    if te_values and cl_values:
+        raise HTTPBodyError(400, "conflicting Transfer-Encoding and Content-Length headers")
+    if len(cl_values) > 1:
+        raise HTTPBodyError(400, "duplicate Content-Length header")
+
+    orig_timeout: float | None = None
+    has_orig_timeout = False
+    if connection is not None and callable(getattr(connection, "gettimeout", None)):
+        try:
+            orig_timeout = connection.gettimeout()
+            has_orig_timeout = True
+        except OSError:
+            pass
+
+    body_timeout = float(timeout) if timeout is not None else float(default_timeout)
+    deadline = time.monotonic() + max(0.001, body_timeout)
+    try:
+        if te_values:
+            codings = [
+                part.strip().lower()
+                for val in te_values
+                for part in val.split(",")
+                if part.strip()
+            ]
+            if codings != ["chunked"]:
+                raise HTTPBodyError(400, "unsupported Transfer-Encoding; only chunked is supported")
+            return read_chunked_body(
+                rfile,
+                deadline,
+                connection=connection,
+                max_bytes=max_bytes,
+                empty_error=empty_error,
+            )
+
+        if not cl_values:
+            raise HTTPBodyError(400, empty_error)
+        raw_cl = cl_values[0].strip()
+        if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+            raise HTTPBodyError(400, empty_error)
+        length = int(raw_cl)
+        if length <= 0:
+            raise HTTPBodyError(400, empty_error)
+        if length > max_bytes:
+            raise HTTPBodyError(413, "request body exceeds 4MB limit")
+        return read_exact_with_deadline(rfile, length, deadline, connection=connection)
+    finally:
+        if has_orig_timeout:
+            set_socket_timeout(connection, orig_timeout)
+        elif timeout is not None:
+            set_socket_timeout(connection, float(timeout))
 
 
 class SessionTokenBinder:
@@ -476,11 +662,16 @@ class BoundedLocalHTTPServer(ThreadingHTTPServer):
 
 
 __all__ = [
+    "BODY_READ_CHUNK_BYTES",
     "BoundedLocalHTTPServer",
     "DEFAULT_MAX_WORKERS",
     "DEFAULT_SHUTDOWN_DRAIN_S",
     "DEFAULT_SOCKET_TIMEOUT_S",
+    "HTTPBodyError",
     "LOOPBACK_HOSTS",
+    "MAX_CHUNK_HEADER_LINE_BYTES",
+    "MAX_CHUNK_TRAILER_LINES",
+    "MAX_HTTP_BODY_BYTES",
     "MAX_HTTP_SESSIONS",
     "MAX_HTTP_SESSIONS_PER_TOKEN",
     "SESSION_IDLE_TTL_S",
@@ -496,5 +687,10 @@ __all__ = [
     "is_allowed_host",
     "is_allowed_origin",
     "is_valid_port",
+    "read_chunked_body",
+    "read_exact_with_deadline",
+    "read_request_body",
+    "readline_with_deadline",
+    "set_socket_timeout",
     "verify_bearer_token",
 ]
