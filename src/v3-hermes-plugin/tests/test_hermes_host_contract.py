@@ -770,15 +770,27 @@ def test_hermes_sync_turn_falls_back_for_legacy_core_without_host_kwarg():
     assert "session_source" not in calls[0][1][0]
 
 
-def test_hermes_sync_turn_propagates_internal_type_error():
+def test_hermes_sync_turn_propagates_internal_type_error(caplog):
+    calls: list[tuple] = []
+
     class _BrokenCore:
         def sync_turn(self, session_id, messages=None, host=None):
+            calls.append((session_id, host))
             raise TypeError("internal type mismatch")
 
     provider = v3hermes.V3HermesProvider()
     provider._core = _BrokenCore()
-    with pytest.raises(TypeError, match="internal type mismatch"):
+    with caplog.at_level(logging.WARNING, logger="v3hermes"):
         provider.sync_turn("hi", "hello", session_id="s-err")
+
+    # Must not retry the legacy signature (called once) and must fail open.
+    assert calls == [("s-err", "hermes")]
+    assert provider.get_session_context("s-err", create=False) is None
+    assert any(
+        "sync_turn 失败" in r.getMessage() and "internal type mismatch" in r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING
+    )
 
 
 def test_hermes_sync_turn_real_core_produces_canonical_qa_and_session_source(tmp_path, monkeypatch):
@@ -1829,6 +1841,408 @@ def test_hermes_prefetch_and_sync_turn_info_logs_scrub_raw_user_text(caplog):
     assert query_fingerprint(secret_query) in joined
     assert query_fingerprint(secret_user) in joined
     assert query_fingerprint("") in joined
+
+
+# ── Lifecycle guard hardening tests ────────────────────────────────────────
+
+def test_sync_turn_cold_start_lazy_init_and_inflight_wait(monkeypatch):
+    # Part A: cold-start sync_turn lazily initializes and syncs the first turn
+    synced: list[tuple[str, list, str | None]] = []
+
+    class _RecordingCore:
+        def sync_turn(self, session_id, messages, host=None):
+            synced.append((session_id, messages, host))
+
+    provider = v3hermes.V3HermesProvider()
+    init_calls: list[tuple[str, dict]] = []
+    monkeypatch.setattr(provider, "is_available", lambda: True)
+
+    def _fake_init(session_id, **kwargs):
+        init_calls.append((session_id, kwargs))
+        provider._init_attempted = True
+        provider._core = _RecordingCore()
+        provider._initialized = True
+
+    monkeypatch.setattr(provider, "initialize", _fake_init)
+    provider.sync_turn("cold user", "cold assistant", session_id="s-cold-sync")
+
+    assert len(init_calls) == 1
+    assert init_calls[0][0] == "s-cold-sync"
+    assert len(synced) == 1
+    assert synced[0][0] == "s-cold-sync"
+    assert synced[0][2] == "hermes"
+    ctx = provider.get_session_context("s-cold-sync", create=False)
+    assert ctx is not None and ctx.msg_counter == 1
+
+    # Part B: sync_turn waits for an in-flight initialize() holding _init_lock
+    provider2 = v3hermes.V3HermesProvider()
+    entered_init = threading.Event()
+    release_init = threading.Event()
+    waited_synced: list[str] = []
+
+    class _WaitCore:
+        def sync_turn(self, session_id, messages, host=None):
+            waited_synced.append(session_id)
+
+    def _slow_init():
+        with provider2._init_lock:
+            provider2._init_attempted = True
+            entered_init.set()
+            release_init.wait(timeout=2.0)
+            provider2._core = _WaitCore()
+            provider2._initialized = True
+
+    t_init = threading.Thread(target=_slow_init, daemon=True)
+    t_init.start()
+    assert entered_init.wait(timeout=2.0)
+
+    t_sync = threading.Thread(
+        target=lambda: provider2.sync_turn("q", "a", session_id="s-wait-sync"),
+        daemon=True,
+    )
+    t_sync.start()
+    time.sleep(0.05)
+    release_init.set()
+    t_init.join(timeout=2.0)
+    t_sync.join(timeout=2.0)
+
+    assert waited_synced == ["s-wait-sync"]
+    ctx2 = provider2.get_session_context("s-wait-sync", create=False)
+    assert ctx2 is not None and ctx2.msg_counter == 1
+
+
+def test_sync_turn_skips_early_without_incrementing_counter_when_core_unavailable(monkeypatch, caplog):
+    submitted: list[tuple] = []
+
+    # Non-primary context -> DEBUG log only, no counter increment, no summary
+    provider_sub = v3hermes.V3HermesProvider()
+    provider_sub._SUMMARY_THRESHOLD = 1
+    provider_sub.initialize("s-sub-sync", agent_context="subagent", platform="cli")
+    monkeypatch.setattr(provider_sub, "_submit_summary", lambda *a, **k: submitted.append(a))
+
+    with caplog.at_level(logging.DEBUG, logger="v3hermes"):
+        provider_sub.sync_turn("u", "a", session_id="s-sub-sync")
+
+    assert provider_sub.get_session_context("s-sub-sync", create=False) is None
+    assert submitted == []
+    assert any(
+        r.levelno == logging.DEBUG and "sync_turn 跳过: 非主上下文" in r.getMessage()
+        for r in caplog.records
+    )
+    assert not any(
+        r.levelno >= logging.WARNING and "sync_turn 跳过" in r.getMessage()
+        for r in caplog.records
+    )
+
+    # Unavailable primary context -> WARNING log, no counter increment, no summary
+    caplog.clear()
+    provider_unavail = v3hermes.V3HermesProvider()
+    provider_unavail._SUMMARY_THRESHOLD = 1
+    monkeypatch.setattr(provider_unavail, "is_available", lambda: False)
+    monkeypatch.setattr(provider_unavail, "_submit_summary", lambda *a, **k: submitted.append(a))
+
+    with caplog.at_level(logging.WARNING, logger="v3hermes"):
+        provider_unavail.sync_turn("u", "a", session_id="s-miss-sync")
+
+    assert provider_unavail.get_session_context("s-miss-sync", create=False) is None
+    assert submitted == []
+    assert any(
+        r.levelno == logging.WARNING
+        and "sync_turn 跳过: V3Core 未初始化" in r.getMessage()
+        and "not_initialized" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_sync_turn_fail_open_on_db_error_preserves_counter_and_zero_pii(monkeypatch, caplog):
+    submitted: list[tuple] = []
+
+    class _DbErrorCore:
+        def sync_turn(self, session_id, messages, host=None):
+            raise RuntimeError("pg connection pool exhausted")
+
+    provider = v3hermes.V3HermesProvider()
+    provider._core = _DbErrorCore()
+    provider._SUMMARY_THRESHOLD = 1
+    monkeypatch.setattr(provider, "_submit_summary", lambda *a, **k: submitted.append(a))
+
+    secret_user = "SECRET-USER-PAYLOAD-12345"
+    secret_assistant = "SECRET-ASSISTANT-PAYLOAD-67890"
+    with caplog.at_level(logging.WARNING, logger="v3hermes"):
+        provider.sync_turn(secret_user, secret_assistant, session_id="s-db-fail")
+
+    assert provider.get_session_context("s-db-fail", create=False) is None
+    assert submitted == []
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("sync_turn 失败" in msg and "s-db-fail" in msg and "pg connection pool exhausted" in msg for msg in warnings)
+    joined = "\n".join(warnings)
+    assert secret_user not in joined
+    assert secret_assistant not in joined
+
+
+def test_shutdown_defers_runtime_release_until_slow_summary_worker_exits(monkeypatch):
+    import v3core.session_summary as summary_mod
+    from v3core.runtime import RuntimeIdentity
+
+    entered_summary = threading.Event()
+    release_summary = threading.Event()
+    released_identities: list[object] = []
+    core_shutdowns: list[int] = []
+
+    def _slow_summarize(session_id, messages=None, config=None, force=False, pool=None):
+        entered_summary.set()
+        release_summary.wait(timeout=5.0)
+        return "ok"
+
+    monkeypatch.setattr(summary_mod, "summarize_from_messages", _slow_summarize)
+    monkeypatch.setattr(v3hermes, "_SUMMARY_SHUTDOWN_JOIN_TIMEOUT", 0.05)
+    monkeypatch.setattr(v3hermes, "_release_runtime", lambda ident: released_identities.append(ident))
+
+    identity = RuntimeIdentity.from_values("default", None)
+    fake_core = SimpleNamespace(config={"c": 1}, shutdown=lambda: core_shutdowns.append(1))
+    provider = _provider(runtime=_runtime(), core=fake_core, held=True)
+    provider._runtime_identity = identity
+
+    provider._submit_summary("s-slow", [{"role": "user", "content": "hi"}])
+    assert entered_summary.wait(timeout=2.0)
+    worker = provider._summary_worker
+    assert worker is not None and worker.is_alive()
+
+    # shutdown() times out joining the slow worker -> must retain runtime binding
+    provider.shutdown()
+    assert provider._shutdown_deferred is True
+    assert provider._runtime_held is True
+    assert provider._core is fake_core
+    assert released_identities == []
+    assert core_shutdowns == []
+
+    # Once the worker exits, its finally block releases the runtime binding automatically
+    release_summary.set()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert provider._summary_worker is None
+    assert provider._shutdown_deferred is False
+    assert provider._runtime_held is False
+    assert provider._core is None
+    assert released_identities == [identity]
+    assert core_shutdowns == [1]
+    assert provider._init_skip_reason == "shutdown"
+
+
+def test_initialize_waits_for_finishing_summary_worker_and_recovers_cleanly(monkeypatch):
+    import v3core.session_summary as summary_mod
+    from v3core.runtime import RuntimeIdentity
+
+    entered_summary = threading.Event()
+    release_summary = threading.Event()
+    released_identities: list[object] = []
+    acquired: list[tuple[str, str]] = []
+
+    def _slow_summarize(session_id, messages=None, config=None, force=False, pool=None):
+        entered_summary.set()
+        release_summary.wait(timeout=5.0)
+        return "ok"
+
+    class _FakeCore:
+        def __init__(self, effective_config=None, **_kw):
+            self.config = effective_config or {}
+            self._active_session_id = ""
+            self._session_contexts = {}
+
+        def initialize(self):
+            return None
+
+        def get_session_context(self, sid, create=True):
+            return SimpleNamespace(summary_lifecycle={})
+
+        def shutdown(self):
+            return None
+
+    monkeypatch.setattr(summary_mod, "summarize_from_messages", _slow_summarize)
+    monkeypatch.setattr(v3hermes, "_SUMMARY_SHUTDOWN_JOIN_TIMEOUT", 0.04)
+    monkeypatch.setattr(v3hermes, "_SUMMARY_INIT_JOIN_TIMEOUT", 0.5)
+    monkeypatch.setattr(v3hermes, "_release_runtime", lambda ident: released_identities.append(ident))
+    monkeypatch.setattr(v3hermes, "V3Core", _FakeCore)
+
+    def _fake_acquire(profile, home):
+        acquired.append((profile, home))
+        return RuntimeIdentity.from_values(profile, home or None), _runtime(config={"profile": profile})
+
+    monkeypatch.setattr(v3hermes, "_acquire_runtime", _fake_acquire)
+
+    old_identity = RuntimeIdentity.from_values("old", None)
+    provider = _provider(runtime=_runtime(), core=_FakeCore(), held=True)
+    provider._runtime_identity = old_identity
+    monkeypatch.setattr(provider, "_restore_pending_summaries", lambda: None)
+
+    provider._submit_summary("s-reinit", [{"role": "user", "content": "hi"}])
+    assert entered_summary.wait(timeout=2.0)
+
+    # Deferred shutdown leaves worker running and runtime held
+    provider.shutdown()
+    assert provider._shutdown_deferred is True
+    assert provider._runtime_held is True
+
+    # Release worker shortly after initialize() begins waiting
+    def _unblock_soon():
+        time.sleep(0.05)
+        release_summary.set()
+
+    threading.Thread(target=_unblock_soon, daemon=True).start()
+    provider.initialize("s-reinit-2", profile="fresh", agent_context="primary", platform="cli")
+
+    assert provider._initialized is True
+    assert provider._init_skip_reason == ""
+    assert provider._shutdown_deferred is False
+    assert provider._summary_worker is None
+    assert old_identity in released_identities
+    assert acquired == [("fresh", "")]
+    provider.shutdown()
+
+    # Part B: worker that outlives _SUMMARY_INIT_JOIN_TIMEOUT still aborts cleanly
+    stuck_entered = threading.Event()
+    stuck_release = threading.Event()
+
+    def _stuck_summarize(session_id, messages=None, config=None, force=False, pool=None):
+        stuck_entered.set()
+        stuck_release.wait(timeout=5.0)
+        return "ok"
+
+    monkeypatch.setattr(summary_mod, "summarize_from_messages", _stuck_summarize)
+    monkeypatch.setattr(v3hermes, "_SUMMARY_INIT_JOIN_TIMEOUT", 0.04)
+
+    provider2 = _provider(runtime=_runtime(), core=_FakeCore(), held=True)
+    provider2._runtime_identity = RuntimeIdentity.from_values("stuck", None)
+    monkeypatch.setattr(provider2, "_restore_pending_summaries", lambda: None)
+    provider2._submit_summary("s-stuck", [{"role": "user", "content": "hi"}])
+    assert stuck_entered.wait(timeout=2.0)
+    worker2 = provider2._summary_worker
+
+    try:
+        provider2.shutdown()
+        assert provider2._shutdown_deferred is True
+        provider2.initialize("s-stuck-2", profile="fresh", agent_context="primary", platform="cli")
+        assert provider2._init_skip_reason == "summary_worker_running"
+        assert provider2._initialized is False
+    finally:
+        stuck_release.set()
+        if worker2 is not None:
+            worker2.join(timeout=2.0)
+
+
+def test_cold_start_prefetch_and_sync_turn_resolve_env_profile_and_home(monkeypatch):
+    seen_find_config: list[tuple[str, str]] = []
+    seen_init: list[tuple[str, str, str]] = []
+
+    def _fake_find_config(profile, hermes_home=""):
+        seen_find_config.append((profile, hermes_home))
+        return Path("/tmp/fake-config.yaml")
+
+    monkeypatch.setattr(v3hermes, "_find_config", _fake_find_config)
+
+    # Case 1: HERMES_PROFILE + HERMES_HOME take precedence over V3CORE_PROFILE
+    monkeypatch.setenv("HERMES_PROFILE", "work-profile")
+    monkeypatch.setenv("V3CORE_PROFILE", "fallback-profile")
+    monkeypatch.setenv("HERMES_HOME", "/tmp/hermes-work")
+
+    provider = v3hermes.V3HermesProvider()
+    fake_core = SimpleNamespace(
+        config={},
+        build_memory_context=lambda q, session_id="", deadline=None: "recalled",
+        sync_turn=lambda sid, msgs, host=None: None,
+    )
+
+    def _fake_init(session_id, **kwargs):
+        seen_init.append((session_id, kwargs.get("profile", ""), kwargs.get("hermes_home", "")))
+        provider._init_attempted = True
+        provider._core = fake_core
+        provider._initialized = True
+
+    monkeypatch.setattr(provider, "initialize", _fake_init)
+    assert provider.prefetch("hello", session_id="s-env-1") == "recalled"
+    assert seen_find_config == [("work-profile", "/tmp/hermes-work")]
+    assert seen_init == [("s-env-1", "work-profile", "/tmp/hermes-work")]
+
+    # Case 2: V3CORE_PROFILE used when HERMES_PROFILE is unset, via cold-start sync_turn
+    seen_find_config.clear()
+    seen_init.clear()
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    monkeypatch.setenv("V3CORE_PROFILE", "v3core-only")
+    monkeypatch.setenv("HERMES_HOME", "/tmp/hermes-v3core")
+
+    provider2 = v3hermes.V3HermesProvider()
+
+    def _fake_init2(session_id, **kwargs):
+        seen_init.append((session_id, kwargs.get("profile", ""), kwargs.get("hermes_home", "")))
+        provider2._init_attempted = True
+        provider2._core = fake_core
+        provider2._initialized = True
+
+    monkeypatch.setattr(provider2, "initialize", _fake_init2)
+    provider2.sync_turn("u", "a", session_id="s-env-2")
+    assert seen_find_config == [("v3core-only", "/tmp/hermes-v3core")]
+    assert seen_init == [("s-env-2", "v3core-only", "/tmp/hermes-v3core")]
+
+
+def test_prefetch_cold_start_deducts_init_time_and_respects_exhausted_budget(monkeypatch, caplog):
+    from v3core.config_model import PrefetchConfig, V3Config
+
+    # Part A: cold-start lazy init duration is deducted from PrefetchDeadline.budget_s
+    seen_budgets: list[float] = []
+
+    class _BudgetCore:
+        config = V3Config(prefetch=PrefetchConfig(internal_budget_seconds=5.0))
+
+        def build_memory_context(self, query, session_id="", deadline=None):
+            seen_budgets.append(deadline.budget_s)
+            return "ok"
+
+    provider = v3hermes.V3HermesProvider()
+    monkeypatch.setattr(provider, "is_available", lambda: True)
+
+    def _slow_init(session_id, **kwargs):
+        time.sleep(0.15)
+        provider._init_attempted = True
+        provider._core = _BudgetCore()
+        provider._initialized = True
+
+    monkeypatch.setattr(provider, "initialize", _slow_init)
+    assert provider.prefetch("hello", session_id="s-deduct", timeout=1.0) == "ok"
+    assert len(seen_budgets) == 1
+    assert 0.0 < seen_budgets[0] <= 0.90
+
+    # Part B: when lazy init exhausts the entire caller budget, return "" with warning and skip recall
+    called_recall: list[str] = []
+
+    class _NeverCalledCore:
+        config = V3Config(prefetch=PrefetchConfig(internal_budget_seconds=5.0))
+
+        def build_memory_context(self, query, session_id="", deadline=None):
+            called_recall.append(query)
+            return "should-not-run"
+
+    provider2 = v3hermes.V3HermesProvider()
+    monkeypatch.setattr(provider2, "is_available", lambda: True)
+
+    def _exhausting_init(session_id, **kwargs):
+        time.sleep(0.12)
+        provider2._init_attempted = True
+        provider2._core = _NeverCalledCore()
+        provider2._initialized = True
+
+    monkeypatch.setattr(provider2, "initialize", _exhausting_init)
+    with caplog.at_level(logging.WARNING, logger="v3hermes"):
+        res = provider2.prefetch("TOP-SECRET-COLD-QUERY", session_id="s-exhausted", timeout=0.08)
+
+    assert res == ""
+    assert called_recall == []
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "prefetch internal deadline exceeded during initialization" in msg
+        and "session_id=s-exhausted" in msg
+        for msg in warnings
+    )
+    assert all("TOP-SECRET-COLD-QUERY" not in msg for msg in warnings)
 
 
 

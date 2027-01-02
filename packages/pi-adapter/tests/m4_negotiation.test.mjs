@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
+import hippocampusExtension from "../src/index.js";
 import { MemoryAdapter } from "../src/adapter.js";
 import { REQUIRED_PROTOCOL } from "../src/bridge.js";
 
@@ -46,17 +51,51 @@ test("pi degrades cleanly on legacy server without prefetch_diagnostics or task_
   assert.equal(fetchImpl.calls.filter((c) => c.path === "/handoff").length, 0);
 });
 
-test("pi skips scoped prefetch with one generic warning when capabilities.scopes is absent", async () => {
+function fakeChild({ ready } = {}) {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stdout.resume = () => {};
+  child.stderr = new EventEmitter();
+  child.stderr.resume = () => {};
+  child.killed = false;
+  child.exitCode = null;
+  child.kill = () => {
+    if (child.exitCode !== null) return false;
+    child.killed = true;
+    setImmediate(() => {
+      if (child.exitCode !== null) return;
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+    });
+    return true;
+  };
+  if (ready) setImmediate(() => child.stdout.emit("data", `${JSON.stringify(ready)}\n`));
+  return child;
+}
+
+test("pi gates scoped sessions during handshake when capabilities.scopes is absent", async () => {
   const baseConfig = {
     mode: "external",
     bridgeUrl: "http://127.0.0.1:9",
     timeoutMs: 500,
     memoryBudgetChars: 8000,
   };
+  const entries = [
+    {
+      type: "message",
+      id: "u1",
+      parentId: null,
+      timestamp: "2026-10-02T01:00:00.000Z",
+      message: { role: "user", content: "private turn", timestamp: 1 },
+    },
+  ];
   for (const scopeOverride of [{ projectId: "proj-a" }, { agentId: "pi-1" }]) {
     const fetchImpl = fakeFetch({
-      "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: { events: "v1", prefetch: "v1" } } },
+      "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: { events: "v1", prefetch: "v1", task_handoff: "v1" } } },
+      "/events": { payload: { ok: true, status: "accepted" } },
       "/prefetch": { payload: { ok: true, block: "SHOULD-NOT-BE-FETCHED" } },
+      "/handoff": { payload: { ok: true, handoff: { task_id: "task:1" }, block: "SHOULD-NOT-BE-READ" } },
+      "/tool": { payload: { ok: true, result: JSON.stringify({ success: true, content: "SHOULD-NOT-BE-READ" }) } },
     });
     const warnings = [];
     const adapter = new MemoryAdapter({
@@ -65,18 +104,209 @@ test("pi skips scoped prefetch with one generic warning when capabilities.scopes
       warn: (m) => warnings.push(m),
     });
 
+    await adapter.drain(ctxFor(entries));
+
     adapter.recallArmed = true;
-    const msg1 = await adapter.onBeforeAgentStart({ prompt: "hello" }, ctxFor());
+    const msg1 = await adapter.onBeforeAgentStart({ prompt: "hello" }, ctxFor(entries));
     assert.equal(msg1, undefined);
     assert.equal(adapter.lastRecallDiagnostics, null);
 
     adapter.recallArmed = true;
-    const msg2 = await adapter.onBeforeAgentStart({ prompt: "again" }, ctxFor());
+    const msg2 = await adapter.onBeforeAgentStart({ prompt: "again" }, ctxFor(entries));
     assert.equal(msg2, undefined);
 
+    const handoff = await adapter.getHandoff({ taskId: "task:1", sessionId: "sess-pi" });
+    assert.equal(handoff.ok, false);
+    assert.equal(handoff.reason, "scopes-unsupported");
+
+    const source = await adapter.readSource("qa_1");
+    assert.equal(source.ok, false);
+    assert.equal(source.reason, "scopes-unsupported");
+
+    assert.equal(fetchImpl.calls.filter((c) => c.path === "/events").length, 0);
     assert.equal(fetchImpl.calls.filter((c) => c.path === "/prefetch").length, 0);
+    assert.equal(fetchImpl.calls.filter((c) => c.path === "/handoff").length, 0);
+    assert.equal(fetchImpl.calls.filter((c) => c.path === "/tool").length, 0);
+    assert.equal(adapter.seen.size, 0);
+    assert.equal(adapter.cursors.size, 0);
+    assert.equal(adapter.status(), "unavailable (scopes-unsupported)");
     assert.equal(warnings.length, 1);
     assert.doesNotMatch(warnings[0], /proj-a|pi-1|127\.0\.0\.1|http:\/\//);
+  }
+
+  // Unreachable bridge still returns reason: "unavailable" from getHandoff and readSource.
+  const unreachableAdapter = new MemoryAdapter({
+    config: { ...baseConfig, projectId: "proj-a" },
+    fetchImpl: async () => { throw new Error("ECONNREFUSED"); },
+  });
+  assert.equal((await unreachableAdapter.getHandoff({ taskId: "task:1", sessionId: "sess-pi" })).reason, "unavailable");
+  assert.equal((await unreachableAdapter.readSource("qa_1")).reason, "unavailable");
+});
+
+test("pi scoped owned mode closes spawned child process when bridge omits capabilities.scopes", async () => {
+  const child = fakeChild({
+    ready: { event: "ready", service: "v3core-serve", host: "127.0.0.1", port: 51888, pid: 4242, profile: "test" },
+  });
+  const fetchImpl = fakeFetch({
+    "/health": { payload: { ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: { events: "v1", prefetch: "v1" } } },
+    "/events": { payload: { ok: true, status: "accepted" } },
+  });
+  const warnings = [];
+  const adapter = new MemoryAdapter({
+    config: {
+      mode: "owned",
+      pythonExecutable: "/abs/python",
+      coreConfig: "/abs/cfg.yaml",
+      profile: "test",
+      timeoutMs: 500,
+      memoryBudgetChars: 8000,
+      projectId: "proj-owned",
+    },
+    spawnImpl: () => child,
+    fetchImpl,
+    warn: (m) => warnings.push(m),
+  });
+
+  await adapter.drain(ctxFor([{
+    type: "message",
+    id: "u1",
+    parentId: null,
+    timestamp: "2026-10-02T01:00:00.000Z",
+    message: { role: "user", content: "hello", timestamp: 1 },
+  }]));
+
+  assert.equal(child.killed, true);
+  assert.equal(adapter.owned, null);
+  assert.equal(adapter.client, null);
+  assert.equal(adapter.status(), "unavailable (scopes-unsupported)");
+  assert.equal(fetchImpl.calls.filter((c) => c.path === "/events").length, 0);
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0], /proj-owned|\/abs\/|127\.0\.0\.1|http:\/\//);
+});
+
+test("pi scoped session recovers after handshakeRetryMs when bridge advertises capabilities.scopes", async () => {
+  let clock = 1000;
+  let upgraded = false;
+  const entries = [
+    {
+      type: "message",
+      id: "u1",
+      parentId: null,
+      timestamp: "2026-10-02T01:00:00.000Z",
+      message: { role: "user", content: "hello", timestamp: 1 },
+    },
+  ];
+  const fetchImpl = fakeFetch({
+    "/health": () => ({
+      payload: {
+        ok: true,
+        bridge_protocol_version: REQUIRED_PROTOCOL,
+        capabilities: upgraded
+          ? { events: "v1", prefetch: "v1", scopes: "v1", task_handoff: "v1" }
+          : { events: "v1", prefetch: "v1", task_handoff: "v1" },
+      },
+    }),
+    "/events": { payload: { ok: true, status: "accepted" } },
+    "/prefetch": { payload: { ok: true, block: "RECOVERED-PI-BLOCK" } },
+    "/handoff": { payload: { ok: true, handoff: { task_id: "task:7", project_id: "proj-a" }, block: "HANDOFF" } },
+    "/tool": { payload: { ok: true, result: JSON.stringify({ success: true, content: "src" }) } },
+  });
+  const warnings = [];
+  const adapter = new MemoryAdapter({
+    config: {
+      mode: "external",
+      bridgeUrl: "http://127.0.0.1:9",
+      timeoutMs: 500,
+      memoryBudgetChars: 8000,
+      projectId: "proj-a",
+      agentId: "pi-1",
+    },
+    fetchImpl,
+    handshakeRetryMs: 5000,
+    now: () => clock,
+    warn: (m) => warnings.push(m),
+  });
+
+  await adapter.drain(ctxFor(entries));
+  assert.equal(adapter.status(), "unavailable (scopes-unsupported)");
+  assert.equal(adapter.seen.size, 0);
+  assert.equal(adapter.cursors.size, 0);
+  assert.equal(warnings.length, 1);
+
+  // Within backoff window: fast-fails without re-probing /health.
+  clock += 2000;
+  assert.equal((await adapter.readSource("qa_1")).reason, "scopes-unsupported");
+  assert.equal(fetchImpl.calls.filter((c) => c.path === "/health").length, 1);
+
+  // After backoff expires and bridge advertises scopes: all scoped operations resume.
+  upgraded = true;
+  clock += 3000;
+  adapter.recallArmed = true;
+  const msg = await adapter.onBeforeAgentStart({ prompt: "hello" }, ctxFor(entries));
+  const handoff = await adapter.getHandoff({ taskId: "task:7", sessionId: "sess-pi" });
+  const source = await adapter.readSource("qa_1");
+
+  assert.equal(adapter.seen.has("sess-pi::u1"), true);
+  assert.deepEqual(adapter.cursors.get("sess-pi"), { index: 1, lastId: "u1" });
+  assert.ok(msg.message.content.includes("RECOVERED-PI-BLOCK"));
+  assert.equal(handoff.ok, true);
+  assert.equal(source.ok, true);
+  assert.equal(fetchImpl.calls.filter((c) => c.path === "/events").length, 1);
+  assert.equal(fetchImpl.calls.filter((c) => c.path === "/prefetch").length, 1);
+  assert.equal(fetchImpl.calls.filter((c) => c.path === "/handoff").length, 1);
+  assert.equal(fetchImpl.calls.filter((c) => c.path === "/tool").length, 1);
+  assert.equal(adapter.status().startsWith("active (backend ready"), true);
+  assert.equal(warnings.length, 1);
+});
+
+test("pi /hippocampus source reports a generic warning when bridge omits capabilities.scopes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hippocampus-src-scope-"));
+  const configPath = join(dir, "hippocampus.json");
+  writeFileSync(configPath, JSON.stringify({
+    enabled: true,
+    mode: "external",
+    bridgeUrl: "http://127.0.0.1:9",
+    timeoutMs: 500,
+    projectId: "proj-secret",
+  }));
+  const commands = {};
+  const sentMessages = [];
+  const pi = {
+    on: () => {},
+    registerCommand: (n, o) => { commands[n] = o; },
+    sendMessage: (m) => { sentMessages.push(m); },
+  };
+  const notes = [];
+  const ctx = {
+    cwd: "/proj",
+    ui: { notify: (msg, type) => notes.push([msg, type]) },
+    sessionManager: { getSessionId: () => "sess-pi", getEntries: () => [] },
+  };
+  const previous = process.env.HIPPOCAMPUS_PI_CONFIG;
+  const originalFetch = globalThis.fetch;
+  const originalWarn = console.warn;
+  process.env.HIPPOCAMPUS_PI_CONFIG = configPath;
+  console.warn = () => {};
+  try {
+    globalThis.fetch = async (url) => {
+      const path = String(url).replace(/^https?:\/\/[^/]+/, "");
+      if (path === "/health") {
+        return { status: 200, json: async () => ({ ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities: { events: "v1", prefetch: "v1" } }) };
+      }
+      throw new Error(`unexpected fetch to ${path}`);
+    };
+    hippocampusExtension(pi);
+    await commands.hippocampus.handler("source qa_42", ctx);
+    assert.equal(sentMessages.length, 0);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0][1], "warning");
+    assert.match(notes[0][0], /scoped/i);
+    assert.doesNotMatch(notes[0][0], /proj-secret|127\.0\.0\.1|http:\/\//);
+  } finally {
+    console.warn = originalWarn;
+    globalThis.fetch = originalFetch;
+    if (previous === undefined) delete process.env.HIPPOCAMPUS_PI_CONFIG;
+    else process.env.HIPPOCAMPUS_PI_CONFIG = previous;
   }
 });
 

@@ -789,90 +789,104 @@ class PgPool:
         cond = self._cond
         deadline_ts = None if timeout is None else time.monotonic() + float(timeout)
         conn: Any = None
+        expired_conns: List[Any] = []
 
-        with cond:
-            while True:
-                if self._shutdown:
-                    raise PoolClosed("pg_pool: pool is shut down; new leases rejected")
+        try:
+            with cond:
+                while True:
+                    if self._shutdown:
+                        raise PoolClosed("pg_pool: pool is shut down; new leases rejected")
 
-                while self._idle:
-                    cand = self._idle.pop()
-                    idle_since = self._idle_since.pop(id(cand), None)
+                    while self._idle:
+                        cand = self._idle.pop()
+                        idle_since = self._idle_since.pop(id(cand), None)
+                        if (
+                            self._max_idle_age is not None
+                            and idle_since is not None
+                            and (time.monotonic() - idle_since) > self._max_idle_age
+                        ):
+                            expired_conns.append(cand)
+                            self._closed_count += 1
+                            self._evicted_idle_count += 1
+                            continue
+                        # 先从 idle 摘出并记入 in_use (锁内), normalize 在锁外做;
+                        # 期间该物理连接既不在 idle 也不会被 shutdown 关闭,
+                        # total == idle + in_use 计数保持一致。
+                        conn = cand
+                        self._in_use.add(conn)
+                        break
+                    if conn is not None:
+                        break
+
+                    # 预留创建槽位后必须在锁外调 factory, 否则会阻塞整个池。
+                    # 若剩余 deadline <= connect_timeout 且已有在用/在建连接，
+                    # 宁可等待它们归还到 idle，也不要抢占创建槽位后在 physical connection admission 自杀。
+                    connect_would_fail_admission = (
+                        deadline is not None
+                        and deadline.is_set()
+                        and self._connect_timeout is not None
+                        and deadline.remaining() <= self._connect_timeout
+                    )
                     if (
-                        self._max_idle_age is not None
-                        and idle_since is not None
-                        and (time.monotonic() - idle_since) > self._max_idle_age
+                        len(self._idle) + len(self._in_use) + self._creating
+                        < self._max_connections
+                        and not (
+                            connect_would_fail_admission
+                            and (len(self._in_use) > 0 or self._creating > 0)
+                        )
                     ):
-                        _close_quietly(cand)
-                        self._closed_count += 1
-                        self._evicted_idle_count += 1
+                        self._creating += 1
+                        break
+
+                    if deadline_ts is None:
+                        cond.wait()
                         continue
-                    # 先从 idle 摘出并记入 in_use (锁内), normalize 在锁外做;
-                    # 期间该物理连接既不在 idle 也不会被 shutdown 关闭,
-                    # total == idle + in_use 计数保持一致。
-                    conn = cand
-                    self._in_use.add(conn)
-                    break
-                if conn is not None:
-                    break
-
-                # 预留创建槽位后必须在锁外调 factory, 否则会阻塞整个池。
-                # 若剩余 deadline <= connect_timeout 且已有在用/在建连接，
-                # 宁可等待它们归还到 idle，也不要抢占创建槽位后在 physical connection admission 自杀。
-                connect_would_fail_admission = (
-                    deadline is not None
-                    and deadline.is_set()
-                    and self._connect_timeout is not None
-                    and deadline.remaining() <= self._connect_timeout
-                )
-                if (
-                    len(self._idle) + len(self._in_use) + self._creating
-                    < self._max_connections
-                    and not (
-                        connect_would_fail_admission
-                        and (len(self._in_use) > 0 or self._creating > 0)
-                    )
-                ):
-                    self._creating += 1
-                    break
-
-                if deadline_ts is None:
-                    cond.wait()
-                    continue
-                remaining = deadline_ts - time.monotonic()
-                if remaining <= 0:
-                    if deadline_limited_wait and deadline is not None:
-                        deadline.check(context="pool lease acquisition")
-                    raise PoolTimeout(
-                        "pg_pool: exhausted (%d/%d connections in use), "
-                        "gave up after explicit timeout=%gs"
-                        % (len(self._in_use), self._max_connections, timeout)
-                    )
-                cond.wait(remaining)  # 被 release/shutdown 唤醒后重查状态
+                    remaining = deadline_ts - time.monotonic()
+                    if remaining <= 0:
+                        if deadline_limited_wait and deadline is not None:
+                            deadline.check(context="pool lease acquisition")
+                        raise PoolTimeout(
+                            "pg_pool: exhausted (%d/%d connections in use), "
+                            "gave up after explicit timeout=%gs"
+                            % (len(self._in_use), self._max_connections, timeout)
+                        )
+                    cond.wait(remaining)  # 被 release/shutdown 唤醒后重查状态
+        finally:
+            for expired in expired_conns:
+                _close_quietly(expired)
 
         if conn is not None:
             # ---- 锁外: 交付前 normalize (idle 复用路径) ----
             try:
                 self._normalize_delivery(conn)
             except BaseException:
-                # fail-closed: 坏连接绝不外借、绝不回 idle; 回收计数并唤醒等待者。
-                with cond:
-                    self._in_use.discard(conn)
+                # fail-closed: 坏连接绝不外借、绝不回 idle; 锁外关闭后再回收计数并唤醒等待者。
+                try:
                     _close_quietly(conn)
-                    self._closed_count += 1
-                    cond.notify_all()
+                finally:
+                    with cond:
+                        self._in_use.discard(conn)
+                        self._closed_count += 1
+                        cond.notify_all()
                 raise
             # normalize 期间池可能已 shutdown: 不允许交付新 lease (race 语义)。
+            shutdown_during_prepare = False
             with cond:
                 if self._shutdown:
-                    self._in_use.discard(conn)
+                    shutdown_during_prepare = True
+                else:
+                    lease = PgLease(self, conn, deadline=deadline)
+            if shutdown_during_prepare:
+                try:
                     _close_quietly(conn)
-                    self._closed_count += 1
-                    cond.notify_all()  # 唤醒 shutdown 等待者
-                    raise PoolClosed(
-                        "pg_pool: pool shut down while preparing a lease"
-                    )
-                lease = PgLease(self, conn, deadline=deadline)
+                finally:
+                    with cond:
+                        self._in_use.discard(conn)
+                        self._closed_count += 1
+                        cond.notify_all()  # 唤醒 shutdown 等待者
+                raise PoolClosed(
+                    "pg_pool: pool shut down while preparing a lease"
+                )
             # Apply deadline-driven statement_timeout outside the pool lock;
             # this is a database round trip and must not block other leases.
             if deadline is not None and deadline.is_set():
@@ -936,11 +950,13 @@ class PgPool:
         # connection after the absolute deadline.  It is never deliverable;
         # discard it synchronously and release the reserved slot.
         if deadline is not None and deadline.is_exceeded():
-            with cond:
+            try:
                 _close_quietly(conn)
-                self._creating -= 1
-                self._closed_count += 1
-                cond.notify_all()
+            finally:
+                with cond:
+                    self._creating -= 1
+                    self._closed_count += 1
+                    cond.notify_all()
             deadline.check(context="physical connection")
 
         # ---- 锁外: 交付前 normalize (factory 新建路径) ----
@@ -948,35 +964,47 @@ class PgPool:
         try:
             self._normalize_delivery(conn)
         except BaseException:
-            with cond:
-                self._creating -= 1
+            try:
                 _close_quietly(conn)
-                self._closed_count += 1
-                cond.notify_all()
+            finally:
+                with cond:
+                    self._creating -= 1
+                    self._closed_count += 1
+                    cond.notify_all()
             raise
 
         # normalize is currently an attribute-only operation, but keep the
         # post-normalize guard at the delivery boundary so a future normalize
         # implementation cannot hand out a late connection accidentally.
         if deadline is not None and deadline.is_exceeded():
-            with cond:
+            try:
                 _close_quietly(conn)
-                self._creating -= 1
-                self._closed_count += 1
-                cond.notify_all()
+            finally:
+                with cond:
+                    self._creating -= 1
+                    self._closed_count += 1
+                    cond.notify_all()
             deadline.check(context="physical connection delivery")
 
+        shutdown_during_create = False
         with cond:
-            self._creating -= 1
             if self._shutdown:
-                # 创建/normalize 期间池被关闭: 立即销毁, 不入池、不外借。
-                _close_quietly(conn)
-                self._closed_count += 1
+                shutdown_during_create = True
+            else:
+                self._creating -= 1
+                self._in_use.add(conn)
+                lease = PgLease(self, conn, deadline=deadline)
                 cond.notify_all()
-                raise PoolClosed("pg_pool: pool shut down while creating a connection")
-            self._in_use.add(conn)
-            lease = PgLease(self, conn, deadline=deadline)
-            cond.notify_all()
+        if shutdown_during_create:
+            # 创建/normalize 期间池被关闭: 锁外立即销毁, 再回收槽位并唤醒等待者。
+            try:
+                _close_quietly(conn)
+            finally:
+                with cond:
+                    self._creating -= 1
+                    self._closed_count += 1
+                    cond.notify_all()
+            raise PoolClosed("pg_pool: pool shut down while creating a connection")
         if deadline is not None and deadline.is_set():
             ms = lease.statement_timeout_ms
             if ms is not None:
@@ -1003,14 +1031,18 @@ class PgPool:
     def _discard_unready_lease(self, lease: PgLease) -> None:
         """Discard a lease whose deadline setup failed before delivery."""
         conn = lease._connection
-        with self._cond:
+        cond = self._cond
+        with cond:
             if lease._closed:
                 return
             lease._closed = True
-            self._in_use.discard(conn)
+        try:
             _close_quietly(conn)
-            self._closed_count += 1
-            self._cond.notify_all()
+        finally:
+            with cond:
+                self._in_use.discard(conn)
+                self._closed_count += 1
+                cond.notify_all()
 
     def _release_lease(self, lease: PgLease) -> None:
         """lease 归还的唯一入口 (close() 与 __exit__ 共用); 幂等。
@@ -1020,30 +1052,47 @@ class PgPool:
         """
         conn = lease._connection
         cond = self._cond
+        should_close_now = False
         with cond:
             if lease._closed:
                 return
             lease._closed = True
             if self._shutdown:
-                # 池已关闭: 不再 reset/回池, 直接销毁并唤醒 shutdown 等待者。
-                self._in_use.discard(conn)
+                should_close_now = True
+
+        if should_close_now:
+            # 池已关闭: 不再 reset/回池, 锁外销毁后再回收槽位并唤醒 shutdown 等待者。
+            try:
                 _close_quietly(conn)
-                self._closed_count += 1
-                cond.notify_all()
-                return
+            finally:
+                with cond:
+                    self._in_use.discard(conn)
+                    self._closed_count += 1
+                    cond.notify_all()
+            return
 
         # 锁外执行 reset (真实 PG 上是网络往返, 不能持锁)。
         reset_ok = self._reset_session(conn)
 
-        with cond:
-            self._in_use.discard(conn)
-            if not reset_ok or self._shutdown:
-                _close_quietly(conn)
+        should_discard = not reset_ok
+        if not should_discard:
+            with cond:
+                if self._shutdown:
+                    should_discard = True
+                else:
+                    self._in_use.discard(conn)
+                    self._idle.append(conn)
+                    self._idle_since[id(conn)] = time.monotonic()
+                    cond.notify_all()  # 唤醒等待 lease 的线程
+                    return
+
+        try:
+            _close_quietly(conn)
+        finally:
+            with cond:
+                self._in_use.discard(conn)
                 self._closed_count += 1
-            else:
-                self._idle.append(conn)
-                self._idle_since[id(conn)] = time.monotonic()
-            cond.notify_all()  # 唤醒等待 lease 的线程与 shutdown 等待者
+                cond.notify_all()  # 唤醒等待 lease 的线程与 shutdown 等待者
 
     def _reset_session(self, conn: Any) -> bool:
         """§4.1 归还前 reset 顺序; 成功返回 True, 任何失败返回 False。"""
@@ -1105,13 +1154,18 @@ class PgPool:
         deadline = None if timeout is None else time.monotonic() + float(timeout)
         with cond:
             self._shutdown = True
-            # 立即关闭所有 idle 连接。
-            while self._idle:
-                _close_quietly(self._idle.pop())
-                self._closed_count += 1
+            # 摘出所有 idle 连接并在锁外关闭, 避免持锁阻塞其它线程。
+            idle_to_close = self._idle
+            self._idle = []
             self._idle_since.clear()
+            self._closed_count += len(idle_to_close)
             # 唤醒仍在等 lease 的线程, 让它们看到 PoolClosed 而非干等到自身超时。
             cond.notify_all()
+
+        for conn in idle_to_close:
+            _close_quietly(conn)
+
+        with cond:
             # 等待 active lease 自然释放 + 正在进行的 factory 调用收尾
             # (绝不跨线程强杀正在使用的连接 / 正在建连的调用)。
             while self._in_use or self._creating:

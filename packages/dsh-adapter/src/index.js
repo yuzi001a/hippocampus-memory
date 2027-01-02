@@ -57,6 +57,10 @@ export function createMemoryRuntime({
   const tracker = new TurnTracker({ maxSessions });
   const seen = new Set();          // `${sessionId}::${eventId}` — native identity only
   const lastWarnAt = new Map();
+  const hasScope = Boolean(
+    (typeof config?.projectId === "string" && config.projectId.trim()) ||
+    (typeof config?.agentId === "string" && config.agentId.trim())
+  );
   let chain = Promise.resolve();   // serial capture chain: emission order preserved
   let pendingCount = 0;
   let handshake = null;
@@ -102,6 +106,15 @@ export function createMemoryRuntime({
     if (handshake && !handshake.ok && now() < nextRetryAt) return null;
     handshakePromise = (async () => {
       const result = await client.handshake();
+      if (result.ok && hasScope && !result.capabilities?.scopes) {
+        handshake = { ok: false, reason: "scopes-unsupported" };
+        nextRetryAt = now() + handshakeRetryMs;
+        if (!scopesUnsupportedWarned) {
+          scopesUnsupportedWarned = true;
+          warn("hippocampus: memory backend does not support scoped memory; memory features are off");
+        }
+        return null;
+      }
       handshake = result;
       if (result.ok) {
         nextRetryAt = 0;
@@ -178,17 +191,6 @@ export function createMemoryRuntime({
     const session = payload?.agent?.session ?? null;
     const readyClient = await ensureReady();
     const caps = handshake?.capabilities || {};
-    const hasScope = Boolean(
-      (typeof config.projectId === "string" && config.projectId.trim()) ||
-      (typeof config.agentId === "string" && config.agentId.trim())
-    );
-    if (readyClient && hasScope && !caps.scopes) {
-      if (!scopesUnsupportedWarned) {
-        scopesUnsupportedWarned = true;
-        warn("hippocampus: memory backend does not support scoped recall; skipping memory injection");
-      }
-      return downstream;
-    }
     const includeDiagnostics = Boolean(caps.prefetch_diagnostics);
     const sendScope = Boolean(caps.scopes) && hasScope;
     const prefetchOptions = (includeDiagnostics || sendScope)
@@ -218,17 +220,22 @@ export function createMemoryRuntime({
 
   async function getHandoff({ taskId = "", sessionId = "", parentSessionId = "" } = {}) {
     const readyClient = await ensureReady();
-    if (!readyClient) return { ok: false, reason: "unavailable", handoff: null, block: "" };
+    if (!readyClient) {
+      const reason = (config && handshake?.reason === "scopes-unsupported") ? "scopes-unsupported" : "unavailable";
+      return { ok: false, reason, handoff: null, block: "" };
+    }
     if (!handshake?.capabilities?.task_handoff) {
       return { ok: false, reason: "unsupported", handoff: null, block: "" };
     }
-    return readyClient.getHandoff({
+    const result = await readyClient.getHandoff({
       taskId,
       sessionId,
       parentSessionId,
       projectId: config?.projectId || "",
       agentId: config?.agentId || "",
     });
+    if (!result?.ok && result?.transportError) invalidateHandshake();
+    return result;
   }
 
   // Observable idle point for tests; also what a host shutdown would await.

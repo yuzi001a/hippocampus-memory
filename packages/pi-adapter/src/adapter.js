@@ -157,7 +157,20 @@ export class MemoryAdapter {
       }
       const client = new BridgeClient({ baseUrl, timeoutMs: this.config.timeoutMs,
         fetchImpl: this.fetchImpl });
-      this.handshake = await client.handshake();
+      const result = await client.handshake();
+      const { projectId, agentId } = this.#resolveScope();
+      const hasScope = Boolean(projectId || agentId);
+      if (result.ok && hasScope && !result.capabilities?.scopes) {
+        this.handshake = { ok: false, reason: "scopes-unsupported" };
+        this.#tripBackoff();
+        if (!this._scopesUnsupportedWarned) {
+          this._scopesUnsupportedWarned = true;
+          this.warn("hippocampus: memory backend does not support scoped memory; memory features are off");
+        }
+        if (this.owned) { await this.owned.close(); this.owned = null; }
+        return null;
+      }
+      this.handshake = result;
       if (!this.handshake.ok) {
         this.#tripBackoff();
         if (!this._handshakeWarned) {
@@ -309,18 +322,13 @@ export class MemoryAdapter {
     await this.drain(ctx);
     return this.#serial(async () => {
       const client = await this.#ensureClient();
-      if (!client) return undefined;
-      const caps = this.handshake?.capabilities || {};
-      const { projectId, agentId } = this.#resolveScope();
-      const hasScope = Boolean(projectId || agentId);
-      if (hasScope && !caps.scopes) {
-        if (!this._scopesUnsupportedWarned) {
-          this._scopesUnsupportedWarned = true;
-          this.warn("hippocampus: memory backend does not support scoped recall; skipping memory injection");
-        }
+      if (!client) {
         this.lastRecallDiagnostics = null;
         return undefined;
       }
+      const caps = this.handshake?.capabilities || {};
+      const { projectId, agentId } = this.#resolveScope();
+      const hasScope = Boolean(projectId || agentId);
       const includeDiagnostics = Boolean(caps.prefetch_diagnostics);
       const sendScope = Boolean(caps.scopes) && hasScope;
       const result = (includeDiagnostics || sendScope)
@@ -356,29 +364,44 @@ export class MemoryAdapter {
 
   async getHandoff({ taskId = "", sessionId = "", parentSessionId = "" } = {}) {
     const client = await this.#ensureClient();
-    if (!client) return { ok: false, reason: "unavailable", handoff: null, block: "" };
+    if (!client) {
+      const reason = (this.config && this.sessionEnabled && !this.closed && this.handshake?.reason === "scopes-unsupported")
+        ? "scopes-unsupported"
+        : "unavailable";
+      return { ok: false, reason, handoff: null, block: "" };
+    }
     if (!this.handshake?.capabilities?.task_handoff) {
       return { ok: false, reason: "unsupported", handoff: null, block: "" };
     }
     const { projectId, agentId } = this.#resolveScope();
-    return client.getHandoff({
+    const result = await client.getHandoff({
       taskId,
       sessionId,
       parentSessionId,
       projectId,
       agentId,
     });
+    if (!result?.ok && result?.transportError) this.#tripBackoff();
+    return result;
   }
 
   async readSource(sourceId) {
     const client = await this.#ensureClient();
-    if (!client) return { ok: false, reason: "unavailable", found: false, text: "" };
+    if (!client) {
+      const reason = (this.config && this.sessionEnabled && !this.closed && this.handshake?.reason === "scopes-unsupported")
+        ? "scopes-unsupported"
+        : "unavailable";
+      return { ok: false, reason, found: false, text: "" };
+    }
     const { projectId, agentId } = this.#resolveScope();
     const toolArgs = { target: "message", source_id: sourceId };
     if (projectId) toolArgs.project_id = projectId;
     if (agentId) toolArgs.agent_id = agentId;
     const response = await client.tool("v3_get", toolArgs);
-    if (!response.ok) return { ok: false, reason: "failed", found: false, text: "" };
+    if (!response.ok) {
+      if (response.transportError) this.#tripBackoff();
+      return { ok: false, reason: "failed", found: false, text: "" };
+    }
     let found = true;
     if (typeof response.result === "string") {
       try {

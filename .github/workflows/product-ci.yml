@@ -38,6 +38,9 @@
 name: product-ci
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
     branches:
       - "**"
@@ -49,7 +52,7 @@ permissions:
 # Cancel in-flight runs on the same PR when a new commit is pushed.
 concurrency:
   group: product-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PYTHON_VERSION: "3.11"

@@ -1437,6 +1437,77 @@ class ActiveMemoryWriter:
             derived_receipt=derived_receipt,
         )
 
+    def _post_commit_cache_and_rebuild(
+        self,
+        *,
+        reason: str,
+        receipt: dict[str, Any],
+        applied: bool,
+    ) -> dict[str, Any]:
+        """Fail-open post-commit cache reset and durable derived rebuild enqueue.
+
+        Never raises and never rolls back a committed archive or correction.
+        Returns a shallow copy of ``receipt`` enriched with truthful status
+        fields (``caches_cleared``, ``derived_rebuild_requested``).
+        """
+        out = dict(receipt)
+
+        # 1. Clear pool-owner recall caches in-process (fail-open).
+        targets: list[Any] = []
+        for candidate in (self._pool, self._pg):
+            if candidate is not None and candidate not in targets:
+                targets.append(candidate)
+
+        caches_cleared: dict[str, bool] = {
+            "qa_snapshot": False,
+            "topic_snapshot": False,
+            "qa_keyword": False,
+        }
+        if targets:
+            try:
+                from .revision_guard import invalidate_recall_caches
+
+                for target in targets:
+                    res = invalidate_recall_caches(target)
+                    if isinstance(res, dict):
+                        for k, v in res.items():
+                            caches_cleared[k] = bool(caches_cleared.get(k, False) or v)
+            except Exception as exc:  # noqa: BLE001 - fail-open post-commit hook
+                from .reliability.redaction import sanitize_text
+
+                safe_exc = sanitize_text(repr(exc), max_len=200)
+                logger.warning(
+                    "post-commit invalidate_recall_caches failed for %s (write stays durable): %s",
+                    reason, safe_exc,
+                )
+                out["cache_invalidation_error"] = safe_exc
+        out["caches_cleared"] = caches_cleared
+
+        # 2. Enqueue durable derived rebuild when config is resolved and
+        #    propagation applied invalidations (fail-open).
+        rebuild_requested = False
+        if applied and self._config is not None:
+            try:
+                from .config import _config_base_path, _resolve_data_dir
+
+                if _config_base_path(self._config):
+                    base_path = _resolve_data_dir(self._config)
+                    from .derived_dependency import request_derived_rebuild
+
+                    request_derived_rebuild(base_path, reason=reason)
+                    rebuild_requested = True
+            except Exception as exc:  # noqa: BLE001 - fail-open post-commit hook
+                from .reliability.redaction import sanitize_text
+
+                safe_exc = sanitize_text(repr(exc), max_len=200)
+                logger.warning(
+                    "post-commit request_derived_rebuild failed for %s (write stays durable): %s",
+                    reason, safe_exc,
+                )
+                out["derived_rebuild_error"] = safe_exc
+        out["derived_rebuild_requested"] = rebuild_requested
+        return out
+
     def _maybe_propagate_after_archive(
         self, memory_id: str, source_provenance: Any
     ) -> tuple[str, dict]:
@@ -1448,6 +1519,7 @@ class ActiveMemoryWriter:
         from . import derived_invalidation as _di
 
         pg = self._pool if self._pool is not None else self._pg
+        reason = f"memory_archive:{memory_id}"
         try:
             receipt = _di.propagate_archive(
                 pg, memory_id=memory_id, provenance=source_provenance,
@@ -1460,25 +1532,42 @@ class ActiveMemoryWriter:
                 "M03 archive derived propagation failed for %s (archive stays durable): %s",
                 memory_id, safe_exc,
             )
-            return _di.DERIVED_PROPAGATION_PENDING, {
-                "status": _di.PROPAGATION_FAILED,
-                "success": False,
-                "correction_id": _di.archive_correction_id(memory_id),
-                "source_memory_id": memory_id,
-                "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
-                "error": f"archive derived propagation raised: {safe_exc}",
-            }
+            err_receipt = self._post_commit_cache_and_rebuild(
+                reason=reason,
+                receipt={
+                    "status": _di.PROPAGATION_FAILED,
+                    "success": False,
+                    "correction_id": _di.archive_correction_id(memory_id),
+                    "source_memory_id": memory_id,
+                    "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
+                    "error": f"archive derived propagation raised: {safe_exc}",
+                },
+                applied=False,
+            )
+            return _di.DERIVED_PROPAGATION_PENDING, err_receipt
         if not isinstance(receipt, dict):
-            return _di.DERIVED_PROPAGATION_PENDING, {
-                "status": _di.PROPAGATION_FAILED,
-                "success": False,
-                "correction_id": _di.archive_correction_id(memory_id),
-                "source_memory_id": memory_id,
-                "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
-                "error": "archive derived propagation returned an unusable receipt",
-            }
+            err_receipt = self._post_commit_cache_and_rebuild(
+                reason=reason,
+                receipt={
+                    "status": _di.PROPAGATION_FAILED,
+                    "success": False,
+                    "correction_id": _di.archive_correction_id(memory_id),
+                    "source_memory_id": memory_id,
+                    "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
+                    "error": "archive derived propagation returned an unusable receipt",
+                },
+                applied=False,
+            )
+            return _di.DERIVED_PROPAGATION_PENDING, err_receipt
         value = receipt.get("derived_propagation") or _di.DERIVED_PROPAGATION_PENDING
-        return value, receipt
+        inv_count = int(((receipt.get("counts") or {}).get("invalidated", 0)) or 0)
+        applied = value == _di.DERIVED_PROPAGATION_APPLIED or inv_count > 0
+        final_receipt = self._post_commit_cache_and_rebuild(
+            reason=reason,
+            receipt=receipt,
+            applied=applied,
+        )
+        return value, final_receipt
 
     # ── M01: explicit memory correction ───────────────────────────────
 
@@ -2045,6 +2134,7 @@ class ActiveMemoryWriter:
         """
         from . import derived_invalidation as _di
 
+        reason = f"memory_correct:{correction_id}"
         prov = source_provenance
         if isinstance(prov, str):
             try:
@@ -2054,14 +2144,19 @@ class ActiveMemoryWriter:
         if not _source_prov_declared(prov) and not (
             isinstance(prov, dict) and prov.get("corrected_from")
         ):
-            return _di.DERIVED_PROPAGATION_NONE, {
-                "status": _di.PROPAGATION_NO_LINEAGE,
-                "success": True,
-                "correction_id": correction_id,
-                "resolution_status": _di.NO_SOURCE,
-                "derived_propagation": _di.DERIVED_PROPAGATION_NONE,
-                "error": None,
-            }
+            noop_receipt = self._post_commit_cache_and_rebuild(
+                reason=reason,
+                receipt={
+                    "status": _di.PROPAGATION_NO_LINEAGE,
+                    "success": True,
+                    "correction_id": correction_id,
+                    "resolution_status": _di.NO_SOURCE,
+                    "derived_propagation": _di.DERIVED_PROPAGATION_NONE,
+                    "error": None,
+                },
+                applied=False,
+            )
+            return _di.DERIVED_PROPAGATION_NONE, noop_receipt
 
         pg = self._pool if self._pool is not None else self._pg
         try:
@@ -2071,23 +2166,40 @@ class ActiveMemoryWriter:
                 "M03 derived propagation failed for %s (correction stays durable): %r",
                 correction_id, exc,
             )
-            return _di.DERIVED_PROPAGATION_PENDING, {
-                "status": _di.PROPAGATION_FAILED,
-                "success": False,
-                "correction_id": correction_id,
-                "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
-                "error": f"derived propagation raised: {exc!r}",
-            }
+            err_receipt = self._post_commit_cache_and_rebuild(
+                reason=reason,
+                receipt={
+                    "status": _di.PROPAGATION_FAILED,
+                    "success": False,
+                    "correction_id": correction_id,
+                    "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
+                    "error": f"derived propagation raised: {exc!r}",
+                },
+                applied=False,
+            )
+            return _di.DERIVED_PROPAGATION_PENDING, err_receipt
         if not isinstance(receipt, dict):
-            return _di.DERIVED_PROPAGATION_PENDING, {
-                "status": _di.PROPAGATION_FAILED,
-                "success": False,
-                "correction_id": correction_id,
-                "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
-                "error": "derived propagation returned an unusable receipt",
-            }
+            err_receipt = self._post_commit_cache_and_rebuild(
+                reason=reason,
+                receipt={
+                    "status": _di.PROPAGATION_FAILED,
+                    "success": False,
+                    "correction_id": correction_id,
+                    "derived_propagation": _di.DERIVED_PROPAGATION_PENDING,
+                    "error": "derived propagation returned an unusable receipt",
+                },
+                applied=False,
+            )
+            return _di.DERIVED_PROPAGATION_PENDING, err_receipt
         value = receipt.get("derived_propagation") or _di.DERIVED_PROPAGATION_PENDING
-        return value, receipt
+        inv_count = int(((receipt.get("counts") or {}).get("invalidated", 0)) or 0)
+        applied = value == _di.DERIVED_PROPAGATION_APPLIED or inv_count > 0
+        final_receipt = self._post_commit_cache_and_rebuild(
+            reason=reason,
+            receipt=receipt,
+            applied=applied,
+        )
+        return value, final_receipt
 
 
     # ── M01 internals ────────────────────────────────────────────────
