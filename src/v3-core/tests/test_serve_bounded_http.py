@@ -443,3 +443,238 @@ def test_concurrency_cap_returns_503_when_saturated_and_recovers():
         server.server_close()
         server.drain_active_requests(timeout=1.0)
         thread.join(timeout=2.0)
+
+
+def _parse_raw_http_response(raw: bytes) -> tuple[int, dict[str, str], dict]:
+    assert b"\r\n\r\n" in raw, f"expected HTTP headers in response, got {raw!r}"
+    head, body = raw.split(b"\r\n\r\n", 1)
+    head_lines = head.decode("iso-8859-1").split("\r\n")
+    status = int(head_lines[0].split(" ", 2)[1])
+    headers: dict[str, str] = {}
+    for line in head_lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status, headers, json.loads(body.decode("utf-8"))
+
+
+def test_trickled_post_body_exceeding_total_deadline_returns_408_with_connection_close():
+    """Trickled POST body past socket_timeout fails with 408 and Connection: close."""
+    core = _StubCore()
+    handler_cls = serve_mod.build_handler(core, {}, socket_timeout=0.35)
+    server = serve_mod._BoundedThreadingHTTPServer(("127.0.0.1", 0), handler_cls, max_workers=4)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+
+    try:
+        payload = json.dumps({
+            "session_id": "s-trickle",
+            "event_id": "e-trickle-1",
+            "host": "pi",
+            "role": "user",
+            "content": "x" * 30,
+        }).encode("utf-8")
+        t0 = time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+            sock.sendall(
+                f"POST /events HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                f"\r\n".encode("utf-8")
+            )
+            for idx in range(0, len(payload), 4):
+                try:
+                    sock.sendall(payload[idx : idx + 4])
+                except OSError:
+                    break
+                time.sleep(0.08)
+                if time.monotonic() - t0 > 0.7:
+                    break
+            raw_resp = _read_all_until_close(sock, timeout=2.0)
+        elapsed = time.monotonic() - t0
+
+        status, hdrs, data = _parse_raw_http_response(raw_resp)
+        assert status == 408
+        assert hdrs.get("connection", "").lower() == "close"
+        assert data["ok"] is False
+        assert "timeout" in data["error"].lower()
+        assert elapsed < 2.0
+        assert _wait_for_active_empty(server, timeout=2.0) == (0, 0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.drain_active_requests(timeout=0.5)
+        thread.join(timeout=2.0)
+
+
+def test_serve_post_framing_conflicts_and_oversized_body_return_400_413_with_connection_close():
+    """RFC 9112 framing conflicts/duplicates return 400 and >4 MiB payloads return 413 with Connection: close."""
+    core = _StubCore()
+    handler_cls = serve_mod.build_handler(core, {}, socket_timeout=2.0)
+    server = serve_mod._BoundedThreadingHTTPServer(("127.0.0.1", 0), handler_cls, max_workers=4)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+
+    try:
+        valid_body = json.dumps({
+            "session_id": "s-frame",
+            "event_id": "e-frame-1",
+            "host": "pi",
+            "role": "user",
+            "content": "hello",
+        }).encode("utf-8")
+
+        # 1) Conflicting Transfer-Encoding + Content-Length -> 400 + Connection: close
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+            sock.sendall(
+                f"POST /events HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Content-Length: {len(valid_body)}\r\n"
+                f"\r\n".encode("utf-8")
+                + valid_body
+            )
+            raw_resp = _read_all_until_close(sock, timeout=2.0)
+        status, hdrs, data = _parse_raw_http_response(raw_resp)
+        assert status == 400
+        assert hdrs.get("connection", "").lower() == "close"
+        assert data["ok"] is False
+        assert "conflicting" in data["error"].lower()
+
+        # 2) Duplicate Content-Length -> 400 + Connection: close
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+            sock.sendall(
+                f"POST /events HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(valid_body)}\r\n"
+                f"Content-Length: {len(valid_body)}\r\n"
+                f"\r\n".encode("utf-8")
+                + valid_body
+            )
+            raw_resp = _read_all_until_close(sock, timeout=2.0)
+        status, hdrs, data = _parse_raw_http_response(raw_resp)
+        assert status == 400
+        assert hdrs.get("connection", "").lower() == "close"
+        assert data["ok"] is False
+        assert "duplicate" in data["error"].lower()
+
+        # 3) Unsupported Transfer-Encoding -> 400 + Connection: close
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+            sock.sendall(
+                f"POST /events HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: gzip\r\n"
+                f"\r\n".encode("utf-8")
+            )
+            raw_resp = _read_all_until_close(sock, timeout=2.0)
+        status, hdrs, data = _parse_raw_http_response(raw_resp)
+        assert status == 400
+        assert hdrs.get("connection", "").lower() == "close"
+        assert data["ok"] is False
+
+        # 4) Oversized Content-Length (> 4 MiB) -> 413 + Connection: close without reading full payload
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+            sock.sendall(
+                f"POST /events HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {5 * 1024 * 1024}\r\n"
+                f"\r\n".encode("utf-8")
+            )
+            raw_resp = _read_all_until_close(sock, timeout=2.0)
+        status, hdrs, data = _parse_raw_http_response(raw_resp)
+        assert status == 413
+        assert hdrs.get("connection", "").lower() == "close"
+        assert data["ok"] is False
+
+        # 5) Oversized chunked header (> 4 MiB) -> 413 + Connection: close
+        oversize_hex = f"{serve_mod.MAX_HTTP_BODY_BYTES + 1:x}"
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+            sock.sendall(
+                f"POST /events HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"\r\n"
+                f"{oversize_hex}\r\n".encode("utf-8")
+            )
+            raw_resp = _read_all_until_close(sock, timeout=2.0)
+        status, hdrs, data = _parse_raw_http_response(raw_resp)
+        assert status == 413
+        assert hdrs.get("connection", "").lower() == "close"
+        assert data["ok"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.drain_active_requests(timeout=0.5)
+        thread.join(timeout=2.0)
+
+
+def test_serve_post_valid_content_length_and_chunked_json_succeed():
+    """Both Content-Length and Transfer-Encoding: chunked JSON POST requests succeed on serve.py."""
+    core = _StubCore()
+    handler_cls = serve_mod.build_handler(core, {}, socket_timeout=3.0)
+    server = serve_mod._BoundedThreadingHTTPServer(("127.0.0.1", 0), handler_cls, max_workers=4)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+
+    try:
+        # 1) Valid Content-Length POST
+        st_cl, data_cl = _http_post(
+            port,
+            "/events",
+            {
+                "session_id": "s-valid",
+                "event_id": "e-cl-1",
+                "host": "pi",
+                "role": "user",
+                "content": "hello content-length",
+            },
+        )
+        assert st_cl == 200
+        assert data_cl["ok"] is True
+
+        # 2) Valid Transfer-Encoding: chunked POST
+        payload = json.dumps({
+            "session_id": "s-valid",
+            "event_id": "e-chunked-1",
+            "host": "pi",
+            "role": "user",
+            "content": "hello chunked",
+        }).encode("utf-8")
+        p1, p2 = payload[:19], payload[19:]
+        chunked_body = (
+            f"{len(p1):x};ext=1\r\n".encode("ascii")
+            + p1
+            + b"\r\n"
+            + f"{len(p2):X}\r\n".encode("ascii")
+            + p2
+            + b"\r\n"
+            + b"0\r\nX-Trailer: ok\r\n\r\n"
+        )
+        with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+            sock.sendall(
+                f"POST /events HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Connection: close\r\n"
+                f"\r\n".encode("utf-8")
+                + chunked_body
+            )
+            raw_resp = _read_all_until_close(sock, timeout=2.0)
+        st_ch, _hdrs, data_ch = _parse_raw_http_response(raw_resp)
+        assert st_ch == 200
+        assert data_ch["ok"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.drain_active_requests(timeout=0.5)
+        thread.join(timeout=2.0)

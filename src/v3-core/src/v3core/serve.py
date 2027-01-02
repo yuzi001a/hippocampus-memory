@@ -23,12 +23,16 @@ from .http_transport import (
     DEFAULT_MAX_WORKERS,
     DEFAULT_SHUTDOWN_DRAIN_S,
     DEFAULT_SOCKET_TIMEOUT_S,
+    HTTPBodyError,
+    MAX_HTTP_BODY_BYTES,
     SessionTokenBinder,
     build_ready_payload,
     check_transport_guards,
     get_header_values as _get_header_values,
     has_disallowed_origin as _has_disallowed_origin,
     is_allowed_host as _is_allowed_host,
+    read_request_body,
+    set_socket_timeout,
     verify_bearer_token,
 )
 from .reliability.redaction import (
@@ -192,16 +196,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _read_body(self) -> Optional[dict]:
         try:
-            length = int(self.headers.get("Content-Length", "0") or 0)
-        except (TypeError, ValueError):
-            return None
-        if length <= 0:
-            return None
-        if length > 4 * 1024 * 1024:  # 4MB 上限 — 防御恶意大 body
-            raise ValueError(f"body too large: {length}")
-        try:
-            raw = self.rfile.read(length)
-        except TimeoutError as e:
+            raw = read_request_body(
+                self.rfile,
+                self.headers,
+                connection=getattr(self, "connection", None),
+                timeout=self.timeout,
+                default_timeout=DEFAULT_SOCKET_TIMEOUT_S,
+                max_bytes=MAX_HTTP_BODY_BYTES,
+                empty_error="empty body",
+            )
+        except HTTPBodyError:
+            raise
+        except (TimeoutError, socket.timeout) as e:
             self.close_connection = True
             logger.warning("读取请求体超时: %s", _safe_err(e))
             raise
@@ -402,9 +408,22 @@ class _Handler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(404, {"ok": False, "error": f"not found: {sanitize_url(self.path)}"})
-        except TimeoutError:
+        except HTTPBodyError as e:
             self.close_connection = True
-            self._send_json(408, {"ok": False, "error": "request timeout"})
+            self._send_json(
+                e.status,
+                {"ok": False, "error": e.message},
+                extra_headers={"Connection": "close"},
+            )
+        except (TimeoutError, socket.timeout):
+            body_timeout = float(self.timeout) if self.timeout is not None else DEFAULT_SOCKET_TIMEOUT_S
+            set_socket_timeout(getattr(self, "connection", None), min(2.0, max(0.1, body_timeout)))
+            self.close_connection = True
+            self._send_json(
+                408,
+                {"ok": False, "error": "request timeout"},
+                extra_headers={"Connection": "close"},
+            )
         except ValueError as e:
             self._send_json(400, {"ok": False, "error": _safe_err(e)})
         except Exception as e:
