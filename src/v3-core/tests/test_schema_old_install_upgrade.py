@@ -652,14 +652,38 @@ _REQUIRED_OK_DOCTOR_CHECKS: tuple[str, ...] = (
     "pgvector_available",
     "schema_tables",
     "schema_columns_and_ledger",
-    "pg_indexes_valid",
     "db_backlogs",
 )
 
-# Explicit allowlist for environment-only optional adapters/config warnings
-# and the baseline scope_tables schema alignment warning.
+# The 19 v0.2 base-table indexes intentionally omitted by _OLD_INSTALL_SQL.
+_V0_2_OMITTED_BASE_INDEXES: frozenset[str] = frozenset({
+    "conversation_stream_embedding_ivfflat",
+    "conversation_stream_session_role_ts_idx",
+    "conversation_stream_session_ts_idx",
+    "observation_notes_created_at_idx",
+    "observation_notes_embedding_ivfflat",
+    "observation_notes_version_idx",
+    "qa_pairs_embedding_ivfflat",
+    "qa_pairs_session_ts_idx",
+    "qa_pairs_timestamp_idx",
+    "topic_entries_embedding_ivfflat",
+    "topic_entries_source_qa_id_idx",
+    "topic_entries_topic_idx",
+    "topic_entries_topic_seq_idx",
+    "topics_embedding_ivfflat",
+    "topics_keywords_gin",
+    "topics_status_active_idx",
+    "topics_updated_at_idx",
+    "yin_paragraphs_embedding_ivfflat",
+    "yin_paragraphs_yin_version_idx",
+})
+
+# Explicit allowlist for environment-only optional adapters/config warnings,
+# baseline scope_tables alignment warning, and pg_indexes_valid when only
+# v0.2 base-table indexes omitted by _OLD_INSTALL_SQL are absent.
 _ALLOWED_DOCTOR_WARNS: frozenset[str] = frozenset({
     "scope_tables",
+    "pg_indexes_valid",
     "mcp_http_auth",
     "host_adapters",
     "hermes_adapter",
@@ -705,6 +729,16 @@ def _assert_unified_doctor_healthy(dsn: str) -> dict:
         assert by_id[cid]["status"] == "ok", (
             f"unified doctor check {cid} expected ok, got {by_id[cid]}"
         )
+
+    assert "pg_indexes_valid" in by_id, "missing required unified doctor check: pg_indexes_valid"
+    pg_idx = by_id["pg_indexes_valid"]
+    assert pg_idx["status"] in ("ok", "warn"), pg_idx
+    pg_ev = pg_idx.get("evidence") or {}
+    assert pg_ev.get("invalid_indexes") == [], pg_idx
+    assert pg_ev.get("not_ready_indexes") == [], pg_idx
+    assert pg_ev.get("invalid_pgvector_indexes") == [], pg_idx
+    if pg_idx["status"] == "warn":
+        assert set(pg_ev.get("missing_canonical") or ()) <= _V0_2_OMITTED_BASE_INDEXES, pg_idx
 
     fails = [c for c in checks if c.get("status") == "fail"]
     skips = [c for c in checks if c.get("status") == "skip"]

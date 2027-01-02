@@ -89,7 +89,9 @@ def test_handle_v3_health_exposes_abstention_config_and_degrades_safely(monkeypa
         "min_rerank_score": 0.25,
         "min_rrf_score": 0.012,
         "min_vector_cosine": 0.42,
+        "min_keyword_score": 0.60,
         "min_claim_lex_score": 0.08,
+        "rerank_single_candidate": False,
     }
     assert data["checks"]["m2"]["shadow_mode"] is True
     assert data["checks"]["m2"]["source_dedupe"] is True

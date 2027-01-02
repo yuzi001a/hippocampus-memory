@@ -4543,11 +4543,10 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
 
     # Reuse the single temporal intent classification computed before RRF fusion.
     if state.meta is not None:
-        state.meta.setdefault(
-            "temporal_mode",
+        state.meta["temporal_mode"] = (
             str(getattr(_temporal_intent, "mode", "normal") or "normal")
             if "_temporal_intent" in locals()
-            else "normal",
+            else "normal"
         )
 
     _now_utc = datetime.now(timezone.utc)

@@ -2112,8 +2112,6 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                     _rp_extra: dict[str, Any] = {}
                     if trace is not None:
                         _rp_extra["trace"] = trace
-                    if V3Core._callable_accepts_kwarg(recall_pool, "recall_meta"):
-                        _rp_extra["recall_meta"] = _pool_meta
                     ret, _ = recall_pool(
                         query,
                         config=self.config,
