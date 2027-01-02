@@ -377,12 +377,20 @@ def query_with_exact_fallback(
 ) -> tuple[list[Any], bool]:
     """Run an ANN query and retry an empty result without index scans.
 
-    When the cursor belongs to an autocommit connection, this helper starts and
-    finishes a short transaction so SET LOCAL applies to the retry only. An
-    existing caller transaction is never committed or rolled back here.
+    The primary ANN query runs directly on the cursor so normal autocommit
+    searches avoid unnecessary BEGIN/COMMIT round-trips. When the primary query
+    returns no rows on an autocommit connection that is not already in a
+    transaction, this helper starts and finishes a short owned transaction so
+    SET LOCAL applies to the retry only. An existing caller transaction is
+    never committed or rolled back here.
     """
     if not isinstance(table, str) or table not in _ALLOWED_TABLES:
         raise ValueError(f"unsupported vector fallback table: {table!r}")
+
+    cur.execute(sql, params)
+    rows = cur.fetchall()
+    if rows:
+        return rows, False
 
     conn = getattr(cur, "connection", None)
     own_transaction = bool(getattr(conn, "autocommit", False))
@@ -397,28 +405,24 @@ def query_with_exact_fallback(
             cur.execute("BEGIN")
             transaction_started = True
 
+        cur.execute("SET LOCAL enable_indexscan = off")
+        cur.execute("SET LOCAL enable_seqscan = on")
         cur.execute(sql, params)
         rows = cur.fetchall()
-        used_fallback = not rows
-        if used_fallback:
-            cur.execute("SET LOCAL enable_indexscan = off")
-            cur.execute("SET LOCAL enable_seqscan = on")
-            cur.execute(sql, params)
-            rows = cur.fetchall()
-            cur.execute(f"SELECT EXISTS (SELECT 1 FROM {table})")
-            if cur.fetchone()[0]:
-                logger.warning(
-                    "vector ANN returned no rows for nonempty table; exact fallback used "
-                    "table=%s context=%s",
-                    table,
-                    context,
-                )
+        cur.execute(f"SELECT EXISTS (SELECT 1 FROM {table})")
+        if cur.fetchone()[0]:
+            logger.warning(
+                "vector ANN returned no rows for nonempty table; exact fallback used "
+                "table=%s context=%s",
+                table,
+                context,
+            )
 
         if transaction_started:
             # psycopg2 leaves SQL BEGIN open on an autocommit connection
             # when its driver-level commit()/rollback() methods are called.
             cur.execute("COMMIT")
-        return rows, used_fallback
+        return rows, True
     except BaseException:
         if transaction_started:
             try:

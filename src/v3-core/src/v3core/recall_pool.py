@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import contextlib
 import contextvars
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import copy
 import inspect
 import json
@@ -4698,6 +4698,9 @@ def _recall_pool_impl(
     _bg_vec_future = None
     _bg_vec_reservation = None
     _bg_vec_result = None
+    _bg_vec_cancel = threading.Event()
+    _bg_vec_release_cb = None
+    _bg_vec_release_bound = False
     try:
         if (
             not scoped
@@ -4724,7 +4727,21 @@ def _recall_pool_impl(
                     else _bg_owner.try_reserve_workers(desired=2, minimum=2)
                 )
                 if _bg_vec_reservation.granted >= 2:
-                    def _run_bg_vector_and_yin_notes() -> dict[str, Any]:
+                    _bg_res_token = _bg_vec_reservation.token
+                    _bg_release_lock = threading.Lock()
+                    _bg_released = False
+
+                    def _release_bg_vec_reservation(_fut: Any = None) -> None:
+                        nonlocal _bg_released
+                        with _bg_release_lock:
+                            if _bg_released:
+                                return
+                            _bg_released = True
+                        _bg_res_token.close()
+
+                    _bg_vec_release_cb = _release_bg_vec_reservation
+
+                    def _run_bg_vector_and_yin_notes(cancel_event: threading.Event) -> dict[str, Any]:
                         out: dict[str, Any] = {
                             "msg_hits": [],
                             "eff_hits": [],
@@ -4738,6 +4755,8 @@ def _recall_pool_impl(
                         }
                         _vec_lim = max(rerank_top_n or 0, limit * 3)
                         if include_message_vector:
+                            if cancel_event.is_set():
+                                return out
                             if deadline is not None:
                                 deadline.check(context="message vector path")
                             try:
@@ -4748,6 +4767,8 @@ def _recall_pool_impl(
                                 out["errors"].append(("vector", _me))
                                 out["msg_warn"] = _safe_err(_me)[:200]
                         if include_effective:
+                            if cancel_event.is_set():
+                                return out
                             if deadline is not None:
                                 deadline.check(context="effective path")
                             try:
@@ -4757,6 +4778,8 @@ def _recall_pool_impl(
                             except Exception as _ee:
                                 out["errors"].append(("vector", _ee))
                         if include_yin or include_notes:
+                            if cancel_event.is_set():
+                                return out
                             _t_bg_yn0 = time.perf_counter()
                             try:
                                 if deadline is not None:
@@ -4764,6 +4787,10 @@ def _recall_pool_impl(
                                 with _lease_pg_connection(pg) as _yn_conn:
                                     if _yn_conn:
                                         if include_yin:
+                                            if cancel_event.is_set():
+                                                return out
+                                            if deadline is not None:
+                                                deadline.check(context="yin path")
                                             try:
                                                 from .yin_pool import search_yin
                                                 out["yin_hits"] = list(
@@ -4778,6 +4805,8 @@ def _recall_pool_impl(
                                                     pass
                                                 out["errors"].append(("vector", _ye))
                                         if include_notes:
+                                            if cancel_event.is_set():
+                                                return out
                                             if deadline is not None:
                                                 deadline.check(context="observation notes path")
                                             try:
@@ -4825,8 +4854,11 @@ def _recall_pool_impl(
 
                     _bg_vec_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v3-vec")
                     _bg_vec_future = _bg_vec_executor.submit(
-                        contextvars.copy_context().run, _run_bg_vector_and_yin_notes
+                        contextvars.copy_context().run, _run_bg_vector_and_yin_notes, _bg_vec_cancel
                     )
+                    if hasattr(_bg_vec_future, "add_done_callback"):
+                        _bg_vec_future.add_done_callback(_release_bg_vec_reservation)
+                        _bg_vec_release_bound = True
                 else:
                     _bg_vec_reservation.token.close()
                     _bg_vec_reservation = None
@@ -5242,8 +5274,26 @@ def _recall_pool_impl(
         # Vector message path (j/) + noise filter
         if _bg_vec_future is not None:
             try:
-                _bg_vec_result = _bg_vec_future.result()
+                if deadline is not None:
+                    _bg_vec_result = _bg_vec_future.result(timeout=max(0.0, deadline.remaining()))
+                else:
+                    _bg_vec_result = _bg_vec_future.result()
+            except FuturesTimeoutError:
+                _bg_vec_cancel.set()
+                try:
+                    _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
+                except Exception:
+                    pass
+                _bg_rem = deadline.remaining() if deadline is not None else 0.0
+                raise PrefetchDeadlineExceeded(
+                    f"prefetch internal deadline exceeded "
+                    f"(remaining={_bg_rem:.3f}s, budget={getattr(deadline, 'budget_s', None)!r}, "
+                    f"context=background vector path)",
+                    deadline=deadline,
+                    context="background vector path",
+                ) from None
             except PrefetchDeadlineExceeded:
+                _bg_vec_cancel.set()
                 try:
                     _probe(trace, 'lane_finish', 'vector', timed_out=True, reason='deadline')
                 except Exception:
@@ -5389,12 +5439,23 @@ def _recall_pool_impl(
                         pass
                     logger.debug("effective recall failed: %s", _safe_err(e)[:100])
     finally:
+        _bg_still_running = _bg_vec_future is not None and not _bg_vec_future.done()
         try:
             if _bg_vec_executor is not None:
-                _bg_vec_executor.shutdown(wait=True)
+                if _bg_still_running:
+                    _bg_vec_cancel.set()
+                    try:
+                        _bg_vec_executor.shutdown(wait=False, cancel_futures=True)
+                    except TypeError:
+                        _bg_vec_executor.shutdown(wait=False)
+                else:
+                    _bg_vec_executor.shutdown(wait=True)
         finally:
-            if _bg_vec_reservation is not None:
-                _bg_vec_reservation.token.close()
+            if _bg_vec_reservation is not None and (not _bg_vec_release_bound or not _bg_still_running):
+                if _bg_vec_release_cb is not None:
+                    _bg_vec_release_cb()
+                else:
+                    _bg_vec_reservation.token.close()
 
     # Topic recall path (5th RRF path) — 层次化主题召回, 权重最高
     if _timings is not None:
