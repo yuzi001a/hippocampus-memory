@@ -844,18 +844,16 @@ class TestRerankEnabled:
 
 class TestRerankSkippedByBudget:
     """Rerank is skipped because the rerank condition is FALSE —
-    e.g. ``len(ranked) <= rerank_top_n`` after a controlled input.
+    e.g. ``len(ranked) <= 1`` after a controlled input.
     Both entries must record the skip and agree on the (un-ranked)
     output.
     """
 
     def test_rerank_skipped_parity(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Only 2 rows; rerank_top_n=10 ⇒ len <= rerank_top_n ⇒ skip.
+        # Only 1 row; len(ranked) <= 1 ⇒ skip.
         rows: list[tuple] = [
             (701, "2026-09-14T10:00:00+00:00",
              "short-q-1 needle", "short-a-1 needle"),
-            (702, "2026-09-14T10:00:01+00:00",
-             "short-q-2 needle", "short-a-2 needle"),
         ]
 
         def _fake_combined_lookup(*a, **k):
@@ -889,8 +887,8 @@ class TestRerankSkippedByBudget:
             f"_rerank was called {len(rerank_calls)} times — expected 0"
         )
         # Both entries agree on the (un-ranked) output.
-        assert len(legacy_hits) == 2
-        assert len(v2_result.hits) == 2
+        assert len(legacy_hits) == 1
+        assert len(v2_result.hits) == 1
 
 
 class TestEmptyResult:

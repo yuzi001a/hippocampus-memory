@@ -209,6 +209,12 @@ class PrefetchConfig:
     m2_last_slot_rerank: bool = True
     m2_extra_injection_passage: bool = True
     m2_qa_tail_reclaim: bool = True
+    # Unified confidence-gated abstention thresholds across recall, selection, and claims.
+    abstention_enabled: bool = True
+    min_rerank_score: float = 0.15
+    min_rrf_score: float = 0.005
+    min_vector_cosine: float = 0.30
+    min_claim_lex_score: float = 0.05
 
 
 @dataclass
@@ -486,6 +492,33 @@ def resolve_m2_option(cfg: Any = None, name: str = "", default: bool = False) ->
     return bool(default)
 
 
+def _resolve_prefetch_float(cfg: Any, name: str, default: float) -> float:
+    """Resolve a non-negative float ``prefetch.<name>`` option across dict or dataclass configs."""
+    if cfg is None or not name:
+        return float(default)
+    pf = cfg.get("prefetch") if isinstance(cfg, Mapping) else getattr(cfg, "prefetch", None)
+    raw = None
+    if isinstance(pf, Mapping) and name in pf:
+        raw = pf.get(name)
+    elif pf is not None and not isinstance(pf, Mapping) and hasattr(pf, name):
+        raw = getattr(pf, name, None)
+    if raw is None or isinstance(raw, bool):
+        return float(default)
+    val = _coerce_float(raw, default)
+    return float(val) if val >= 0.0 else float(default)
+
+
+def resolve_abstention_config(cfg: Any = None) -> dict[str, Any]:
+    """Resolve confidence-gated abstention settings from dict or dataclass configs."""
+    return {
+        "abstention_enabled": resolve_m2_option(cfg, "abstention_enabled", True),
+        "min_rerank_score": _resolve_prefetch_float(cfg, "min_rerank_score", 0.15),
+        "min_rrf_score": _resolve_prefetch_float(cfg, "min_rrf_score", 0.005),
+        "min_vector_cosine": _resolve_prefetch_float(cfg, "min_vector_cosine", 0.30),
+        "min_claim_lex_score": _resolve_prefetch_float(cfg, "min_claim_lex_score", 0.05),
+    }
+
+
 def from_legacy_dict(src: dict | None) -> V3Config:
     """从历史 raw dict (config.yaml + defaults merged) 构造 V3Config.
 
@@ -687,6 +720,27 @@ def from_legacy_dict(src: dict | None) -> V3Config:
         m2_last_slot_rerank=_coerce_bool(prefetch_raw.get("m2_last_slot_rerank"), True),
         m2_extra_injection_passage=_coerce_bool(prefetch_raw.get("m2_extra_injection_passage"), True),
         m2_qa_tail_reclaim=_coerce_bool(prefetch_raw.get("m2_qa_tail_reclaim"), True),
+        abstention_enabled=_coerce_bool(prefetch_raw.get("abstention_enabled"), True),
+        min_rerank_score=(
+            0.15
+            if isinstance(prefetch_raw.get("min_rerank_score"), bool)
+            else _coerce_float(prefetch_raw.get("min_rerank_score"), 0.15)
+        ),
+        min_rrf_score=(
+            0.005
+            if isinstance(prefetch_raw.get("min_rrf_score"), bool)
+            else _coerce_float(prefetch_raw.get("min_rrf_score"), 0.005)
+        ),
+        min_vector_cosine=(
+            0.30
+            if isinstance(prefetch_raw.get("min_vector_cosine"), bool)
+            else _coerce_float(prefetch_raw.get("min_vector_cosine"), 0.30)
+        ),
+        min_claim_lex_score=(
+            0.05
+            if isinstance(prefetch_raw.get("min_claim_lex_score"), bool)
+            else _coerce_float(prefetch_raw.get("min_claim_lex_score"), 0.05)
+        ),
     )
 
     # -- Ingest --
@@ -836,6 +890,15 @@ def validate_config(cfg: V3Config) -> list[str]:
     if getattr(cfg.prefetch, "warmup_budget_seconds", DEFAULT_WARMUP_BUDGET_SECONDS) <= 0:
         warnings.append("prefetch.warmup_budget_seconds 应为正数，使用默认 25.0")
 
+    for _thr_name, _thr_default in (
+        ("min_rerank_score", 0.15),
+        ("min_rrf_score", 0.005),
+        ("min_vector_cosine", 0.30),
+        ("min_claim_lex_score", 0.05),
+    ):
+        if getattr(cfg.prefetch, _thr_name, _thr_default) < 0:
+            warnings.append(f"prefetch.{_thr_name} 应为非负数，使用默认 {_thr_default}")
+
     if cfg.pg and cfg.pg.port and not (1 <= cfg.pg.port <= 65535):
         warnings.append(f"PG 端口异常: {cfg.pg.port}")
 
@@ -934,6 +997,7 @@ __all__ = [
     "IngestConfig",
     "V3Config",
     "from_legacy_dict",
+    "resolve_abstention_config",
     "resolve_topic_v2_auto_effective_at",
     "validate_config",
     "format_status",

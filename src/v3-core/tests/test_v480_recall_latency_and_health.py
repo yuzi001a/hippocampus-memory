@@ -764,7 +764,7 @@ def test_qa_snapshot_automaton_single_scan_and_cap_matches_nested_reference():
         tl = term.lower()
         freq = freq_nested[tl]
         cap = 4 if freq <= 3 else max(5, min(freq, 12))
-        expected_ids = sorted(elig_nested[idx])[: cap + 2]
+        expected_ids = sorted(elig_nested[idx], reverse=True)[: cap + 2]
         assert [r[0] for r in rows_auto[idx]] == expected_ids
         for rid in expected_ids:
             assert matched_auto[rid] == matched_nested[rid]
@@ -854,7 +854,7 @@ def test_qa_snapshot_incremental_term_cache_matches_nested_across_delta_append()
         )
         assert f1 == nf1
         for i in range(len(terms)):
-            assert [x[0] for x in r1[i]] == sorted(nel1[i])[: (4 if nf1[terms[i].lower()] <= 3 else max(5, min(nf1[terms[i].lower()], 12))) + 1]
+            assert [x[0] for x in r1[i]] == sorted(nel1[i], reverse=True)[: (4 if nf1[terms[i].lower()] <= 3 else max(5, min(nf1[terms[i].lower()], 12))) + 1]
             for x in r1[i]:
                 assert m1[x[0]] == nm1[x[0]]
 
@@ -875,7 +875,7 @@ def test_qa_snapshot_incremental_term_cache_matches_nested_across_delta_append()
         )
         assert f2 == nf2
         for i in range(len(terms)):
-            assert [x[0] for x in r2[i]] == sorted(nel2[i])[: (4 if nf2[terms[i].lower()] <= 3 else max(5, min(nf2[terms[i].lower()], 12))) + 1]
+            assert [x[0] for x in r2[i]] == sorted(nel2[i], reverse=True)[: (4 if nf2[terms[i].lower()] <= 3 else max(5, min(nf2[terms[i].lower()], 12))) + 1]
             for x in r2[i]:
                 assert m2[x[0]] == nm2[x[0]]
 

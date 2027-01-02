@@ -48,8 +48,19 @@ def _maybe_expand_query(query, pool=None, deadline=None):
                         refresh()
                     with _conn.cursor() as _cur:
                         _cur.execute(
-                            "SELECT title FROM topics WHERE status='active' AND title ILIKE %s LIMIT 1",
-                            (f'%{q}%',)
+                            "SELECT title FROM topics "
+                            "WHERE status='active' AND title ILIKE %s "
+                            "ORDER BY "
+                            "CASE "
+                            "WHEN LOWER(title) = LOWER(%s) THEN 0 "
+                            "WHEN title ILIKE %s THEN 1 "
+                            "ELSE 2 "
+                            "END ASC, "
+                            "LENGTH(title) ASC, "
+                            "LOWER(title) ASC, "
+                            "title ASC "
+                            "LIMIT 1",
+                            (f'%{q}%', q, f'{q}%')
                         )
                         _r = _cur.fetchone()
                         if _r:
@@ -74,8 +85,19 @@ def _maybe_expand_query(query, pool=None, deadline=None):
                         if deadline is not None:
                             deadline.check(context="glossary SQL")
                         _cur.execute(
-                            "SELECT title FROM topics WHERE status='active' AND title ILIKE %s LIMIT 1",
-                            (f'%{q}%',)
+                            "SELECT title FROM topics "
+                            "WHERE status='active' AND title ILIKE %s "
+                            "ORDER BY "
+                            "CASE "
+                            "WHEN LOWER(title) = LOWER(%s) THEN 0 "
+                            "WHEN title ILIKE %s THEN 1 "
+                            "ELSE 2 "
+                            "END ASC, "
+                            "LENGTH(title) ASC, "
+                            "LOWER(title) ASC, "
+                            "title ASC "
+                            "LIMIT 1",
+                            (f'%{q}%', q, f'{q}%')
                         )
                         _r = _cur.fetchone()
                         if _r:
@@ -92,14 +114,33 @@ def _maybe_expand_query(query, pool=None, deadline=None):
             _db = str(_resolve_data_dir() / 'v3_topic_full.db')  # 生产 db; 历史 8286.db 实验名已废弃
             if _os.path.exists(_db):
                 _c = _sqlite3.connect(_db)
-                _r = _c.execute("SELECT title FROM topic_blocks WHERE title LIKE ? LIMIT 1", (f'%{q}%',)).fetchone()
+                _r = _c.execute(
+                    "SELECT title FROM topic_blocks "
+                    "WHERE title LIKE ? "
+                    "ORDER BY "
+                    "CASE "
+                    "WHEN LOWER(title) = LOWER(?) THEN 0 "
+                    "WHEN LOWER(title) LIKE LOWER(?) THEN 1 "
+                    "ELSE 2 "
+                    "END ASC, "
+                    "LENGTH(title) ASC, "
+                    "LOWER(title) ASC, "
+                    "title ASC "
+                    "LIMIT 1",
+                    (f'%{q}%', q, f'{q}%')
+                ).fetchone()
                 if _r:
                     _title = _r[0]
                 _c.close()
 
         if _title:
             import logging
-            logging.getLogger(__name__).info("query_expand: glossary hit '%s' -> '%s'", q, _title)
+            from .reliability.redaction import query_fingerprint
+            logging.getLogger(__name__).info(
+                "query_expand: glossary hit %s -> %s",
+                query_fingerprint(q),
+                query_fingerprint(_title),
+            )
             return _title
     except PrefetchDeadlineExceeded:
         raise

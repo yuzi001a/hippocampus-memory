@@ -255,6 +255,7 @@ class SelectionOutcome:
     missing_rerank_ids: list[str]
     deduped_count: int
     complementary_kept_count: int
+    below_threshold_count: int = 0
 
 
 def _validity_rank(status: str) -> int:
@@ -274,11 +275,18 @@ def select_effective_evidence(
     limit: int,
     dedupe_sources: bool = True,
     suppress_stale: bool = True,
+    abstention_enabled: bool = True,
+    min_rerank_score: float = 0.15,
+    min_score: float | None = None,
 ) -> SelectionOutcome:
     """Select effective evidence while deduplicating only provenance-verified duplicates.
 
     - ``invalidated`` and ``withdrawn`` items are always suppressed.
     - ``superseded`` items are suppressed when an active item is available.
+    - When ``abstention_enabled`` is True, candidates with
+      ``rerank_score < min_rerank_score`` (or ``score < min_score`` when
+      ``rerank_score`` is ``None`` and ``min_score`` is provided) are dropped
+      with reason ``"below_threshold"``.
     - Source dedupe activates ONLY when ``source_status == "ok"`` and ``source_family``
       is non-empty. Candidates with distinct ``part_key`` values (complementary
       segments of the same source) are preserved.
@@ -287,6 +295,7 @@ def select_effective_evidence(
     """
     dropped: list[tuple[EvidenceCandidate, str]] = []
     surviving: list[EvidenceCandidate] = []
+    below_threshold_count = 0
 
     has_active = any(str(c.validity_status or "").lower() == "active" for c in candidates)
     active_families = {
@@ -305,11 +314,21 @@ def select_effective_evidence(
         ):
             dropped.append((cand, "superseded"))
             continue
+        if abstention_enabled:
+            if cand.rerank_score is not None and float(cand.rerank_score) < float(min_rerank_score):
+                dropped.append((cand, "below_threshold"))
+                below_threshold_count += 1
+                continue
+            if cand.rerank_score is None and min_score is not None and float(cand.score) < float(min_score):
+                dropped.append((cand, "below_threshold"))
+                below_threshold_count += 1
+                continue
         surviving.append(cand)
 
     deduped_count = 0
     complementary_kept_count = 0
     if dedupe_sources and surviving:
+        order_index = {id(c): idx for idx, c in enumerate(surviving)}
         grouped: dict[tuple[str, str], list[EvidenceCandidate]] = {}
         passthrough: list[EvidenceCandidate] = []
         for cand in surviving:
@@ -328,7 +347,8 @@ def select_effective_evidence(
                 key=lambda c: (
                     _validity_rank(c.validity_status),
                     1 if c.is_authoritative else 0,
-                    float(c.score),
+                    float(c.rerank_score) if c.rerank_score is not None else float(c.score),
+                    -order_index.get(id(c), 0),
                 ),
                 reverse=True,
             )
@@ -340,9 +360,8 @@ def select_effective_evidence(
         complementary_kept_count = sum(
             max(0, len(parts) - 1) for parts in family_parts.values() if len(parts) > 1
         )
-        # Preserve original relative score ordering across winners.
-        order_index = {id(c): idx for idx, c in enumerate(surviving)}
-        winners.sort(key=lambda c: (-float(c.score), order_index.get(id(c), 0)))
+        # Preserve incoming (post-rerank / Topic V2) relative ordering across winners.
+        winners.sort(key=lambda c: order_index.get(id(c), 0))
         surviving = winners
 
     cap = max(int(limit or 0), 0)
@@ -387,6 +406,7 @@ def select_effective_evidence(
         missing_rerank_ids=missing_rerank_ids,
         deduped_count=deduped_count,
         complementary_kept_count=complementary_kept_count,
+        below_threshold_count=below_threshold_count,
     )
 
 
@@ -698,6 +718,68 @@ class PgBoundedComplementProvider:
         return results
 
 
+_SINGLE_QA_RANGE_RE = re.compile(r"^[\[(]\s*(\d+)\s*,\s*(\d+)\s*[\])]$")
+
+
+def _single_qa_from_range(qa_range: Any) -> str | None:
+    """Extract a canonical QA id when ``qa_range`` represents exactly one QA."""
+    if qa_range is None:
+        return None
+    if isinstance(qa_range, str):
+        raw = qa_range.strip()
+        m = _SINGLE_QA_RANGE_RE.match(raw)
+        if not m:
+            return None
+        lo = int(m.group(1)) + (0 if raw[0] == "[" else 1)
+        hi = int(m.group(2)) - (0 if raw[-1] == "]" else 1)
+        return str(lo) if lo == hi else None
+    lower = getattr(qa_range, "lower", None)
+    upper = getattr(qa_range, "upper", None)
+    if isinstance(lower, int) and isinstance(upper, int):
+        lo = lower + (0 if getattr(qa_range, "lower_inc", True) else 1)
+        hi = upper - (0 if getattr(qa_range, "upper_inc", False) else 1)
+        return str(lo) if lo == hi else None
+    return None
+
+
+def _canonical_source_family_from_id(raw_id: str, kind: str = "") -> str:
+    """Normalize a cross-lane source identifier to a canonical ``source_family`` key."""
+    base = str(raw_id or "").split("#", 1)[0].strip()
+    if not base:
+        return ""
+    if base.startswith("qa_") and len(base) > 3:
+        return f"qa:{base[3:]}"
+    if base.startswith("qa:") and len(base) > 3:
+        return f"qa:{base[3:]}"
+    if base.startswith("mem_") and len(base) > 4:
+        return f"mem:{base}"
+    if base.startswith("mem:") and len(base) > 4:
+        return base
+    if base.startswith("topic_") and len(base) > 6:
+        return f"topic:{base[6:]}"
+    if base.startswith("topic:") and len(base) > 6:
+        return f"topic:{base[6:]}"
+    if base.startswith(("stream:", "doc:", "session:")):
+        return base
+    if kind == "card":
+        return f"topic:{base}"
+    return ""
+
+
+def hit_part_key(hit: Any) -> str:
+    """Derive a complementary segment key from ``matched_span`` (or explicit ``part_key``), else ``""``."""
+    explicit_part = getattr(hit, "part_key", None)
+    if isinstance(explicit_part, str) and explicit_part.strip():
+        return explicit_part.strip()
+    span = getattr(hit, "matched_span", None)
+    if isinstance(span, Mapping):
+        start = span.get("start")
+        end = span.get("end")
+        if start is not None or end is not None:
+            return f"span:{start}:{end}"
+    return ""
+
+
 def hit_provenance_tuple(hit: Any, *, demoted_sids: set[str] | None = None) -> tuple[str, str, str, str]:
     """Derive ``(source_family, source_status, validity_status, scope_status)`` without I/O."""
     sid = str(getattr(hit, "source_id", "") or "")
@@ -710,21 +792,55 @@ def hit_provenance_tuple(hit: Any, *, demoted_sids: set[str] | None = None) -> t
     else:
         scope_status = "unscoped"
 
-    if demoted_sids and sid in demoted_sids:
+    explicit_validity = str(getattr(hit, "validity_status", "") or "").strip().lower()
+    if explicit_validity in ("invalidated", "withdrawn", "superseded"):
+        validity_status = explicit_validity
+    elif demoted_sids and sid in demoted_sids:
         validity_status = "superseded"
     elif getattr(hit, "superseded_claims", None) and not getattr(hit, "active_claims", None):
         validity_status = "superseded"
     else:
         validity_status = "active"
 
-    if kind == "active_memory" and sid.startswith("mem_"):
-        source_family = f"mem:{sid}"
-        source_status = "ok"
-    elif kind == "topic" and sid.startswith("topic_"):
-        source_family = f"topic:{sid[6:]}"
-        source_status = "ok"
-    elif kind == "qa" and sid.startswith("qa_"):
-        source_family = f"qa:{sid[3:]}"
+    # 1. Explicit provenance fields on hit (highest priority).
+    explicit_family = str(getattr(hit, "source_family", "") or "").strip()
+    explicit_status = str(getattr(hit, "source_status", "") or "").strip()
+    if explicit_family:
+        norm_status = "ok" if (not explicit_status or explicit_status.lower() == "ok") else explicit_status
+        return explicit_family, norm_status, validity_status, scope_status
+    if explicit_status:
+        return "", explicit_status, validity_status, scope_status
+
+    # 2. Structured provenance mapping on hit (e.g., canonical stream/doc/QA provenance).
+    prov = getattr(hit, "provenance", None)
+    if isinstance(prov, Mapping):
+        prov_family = str(prov.get("source_family") or "").strip()
+        if prov_family:
+            return prov_family, "ok", validity_status, scope_status
+        p_host = str(prov.get("host") or "").strip()
+        p_sess = str(prov.get("session_id") or "").strip()
+        p_evt = str(prov.get("event_id") or "").strip()
+        if p_host and p_host.lower() != "legacy" and p_sess and p_evt:
+            return f"stream:{p_host}:{p_sess}:{p_evt}", "ok", validity_status, scope_status
+        p_qa = prov.get("source_qa_id")
+        if p_qa is not None and str(p_qa).strip():
+            return f"qa:{str(p_qa).strip()}", "ok", validity_status, scope_status
+        p_doc = str(prov.get("source_doc_id") or prov.get("parent_source_id") or "").strip()
+        if p_doc:
+            canon = _canonical_source_family_from_id(p_doc) or f"doc:{p_doc}"
+            return canon, "ok", validity_status, scope_status
+
+    # 3. Direct provenance attributes on hit (QA id or single-QA provenance range).
+    direct_qa_id = getattr(hit, "source_qa_id", None)
+    if direct_qa_id is not None and str(direct_qa_id).strip():
+        return f"qa:{str(direct_qa_id).strip()}", "ok", validity_status, scope_status
+    single_qa = _single_qa_from_range(getattr(hit, "source_qa_range", None))
+    if single_qa is not None:
+        return f"qa:{single_qa}", "ok", validity_status, scope_status
+
+    # 4. Canonical cross-lane source_id normalization; unknown when provenance is absent.
+    source_family = _canonical_source_family_from_id(sid, kind=kind)
+    if source_family:
         source_status = "ok"
     else:
         source_family = ""
@@ -742,6 +858,7 @@ def run_shadow_comparison(
     rerank_window: bool = True,
     dedupe_sources: bool = True,
     demoted_sids: set[str] | None = None,
+    is_historical: bool = False,
 ) -> dict[str, Any]:
     """Run a pure in-memory M2 shadow comparison over already-ranked hits.
 
@@ -759,6 +876,7 @@ def run_shadow_comparison(
         text = str(getattr(h, "content", "") or getattr(h, "content_preview", "") or "")
         fam, src_st, val_st, sc_st = hit_provenance_tuple(h, demoted_sids=demoted_sids)
         rr = getattr(h, "rerank_score", None)
+        eff_score = float(rr) if rr is not None else float(getattr(h, "rrf_score", 0.0) or 0.0)
         if rerank_window and idx < top_n and len(text) > 2000:
             long_docs_count += 1
             win = build_rerank_window(text, query, max_chars=2000)
@@ -769,11 +887,11 @@ def run_shadow_comparison(
                 source_id=sid,
                 kind=str(getattr(h, "kind", "") or ""),
                 content=text,
-                score=float(getattr(h, "rrf_score", 0.0) or 0.0),
+                score=eff_score,
                 rerank_score=float(rr) if rr is not None else None,
                 source_family=fam,
                 source_status=src_st,
-                part_key=sid,
+                part_key=hit_part_key(h),
                 validity_status=val_st,
                 scope_status=sc_st,
                 is_authoritative=(getattr(h, "kind", "") in ("qa", "active_memory")),
@@ -783,7 +901,7 @@ def run_shadow_comparison(
 
     baseline_ids = [c.source_id for c in cands[:cap]]
     outcome = select_effective_evidence(
-        cands, limit=cap, dedupe_sources=dedupe_sources, suppress_stale=True
+        cands, limit=cap, dedupe_sources=dedupe_sources, suppress_stale=not is_historical
     )
     shadow_ids = [c.source_id for c in outcome.selected]
     return {

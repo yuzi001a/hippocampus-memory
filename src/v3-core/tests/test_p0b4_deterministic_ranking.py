@@ -93,19 +93,20 @@ _TOTAL_QA = 5
 # primary score inside its lane.
 _KW_TIED = (1001, 1002, 1003, 1004)   # identical QA text, highest kw score
 _KW_LOW = (1005,)                     # no matching query term, lowest score
+_KW_TOPICS = ("kw_t1", "kw_t2")       # identical non-QA topic keyword rows, tied kw_rank
 
 _QA_VEC = (2001, 2002)                                        # cosine tie
-_VEC_TOPIC = ("tv1", "tv2")                                   # cosine tie
+_VEC_TOPIC = ("tv1", "tv2")                                   # mid-cosine tie (vec_rank only)
 _MSG = ("msg_1", "msg_2")                                     # cosine tie
 _EFF = ("eff_1", "eff_2")                                     # cosine tie
-_TOPIC = ("tt1", "tt2")                                       # cosine tie
+_TOPIC = ("tt1", "tt2")                                       # high-cosine tie (topic_rank only)
 _YIN = (("v1", "s1"), ("v1", "s2"))                            # cosine tie
 _NOTES = ((7, 1, "2026-01-01T00:00:00+00:00"),
           (8, 2, "2026-01-02T00:00:00+00:00"))               # cosine tie
 
 _MSG_COSINE = 0.55
 _EFF_COSINE = 0.50
-_VEC_TOPIC_COSINE = 0.70
+_VEC_TOPIC_COSINE = 0.45
 _TOPIC_COSINE = 0.66
 _QA_VEC_COSINE = 0.62
 _YIN_SCORE = 0.45
@@ -314,15 +315,18 @@ class _StubTopicRecaller:
 
     def match(self, query, *args, threshold=None, top_k=0,
               query_embedding=None, deadline=None, **kwargs):
-        if self._threshold_marker:
-            ids, cosine = _VEC_TOPIC, _VEC_TOPIC_COSINE
-        else:
-            ids, cosine = _TOPIC, _TOPIC_COSINE
-        return [
-            (cosine, {"id": tid, "title": f"t {tid}",
-                      "body": f"body {tid}", "summary": ""})
-            for tid in ids
+        all_rows = [
+            (_TOPIC_COSINE, {"id": tid, "title": f"t {tid}",
+                             "body": f"body {tid}", "summary": ""})
+            for tid in _TOPIC
+        ] + [
+            (_VEC_TOPIC_COSINE, {"id": tid, "title": f"t {tid}",
+                                 "body": f"body {tid}", "summary": ""})
+            for tid in _VEC_TOPIC
         ]
+        if threshold is not None:
+            all_rows = [(c, t) for c, t in all_rows if c >= float(threshold)]
+        return all_rows
 
 
 class _ModulePatcher:
@@ -378,7 +382,12 @@ def _build_payload() -> dict:
         patcher.set(rp, "_topic_snapshot_load", lambda *a, **k: None)
         patcher.set(rp, "_topic_snapshot_lookup", lambda *a, **k: ([], []))
         patcher.set(
-            rp, "_combined_topic_rare_keyword_lookup", lambda *a, **k: []
+            rp,
+            "_combined_topic_rare_keyword_lookup",
+            lambda *a, **k: [
+                (tid, _QUERY, f"summary {_QUERY}", f"body {_QUERY}")
+                for tid in _KW_TOPICS
+            ],
         )
 
         # QA keyword lane: one frozen row list per requested term.

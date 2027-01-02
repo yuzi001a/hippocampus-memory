@@ -44,10 +44,12 @@ def _acquire_lock(lock: threading.Lock, timeout: float | None) -> bool:
         return bool(lock.acquire(False))
     return bool(lock.acquire(timeout=timeout))
 
-_COUNT_SQL = (
-    "SELECT COUNT(*) FROM topics "
+_WATERMARK_SQL = (
+    "SELECT COUNT(*), COALESCE(MAX(updated_at)::text, ''), COALESCE(MAX(topic_id), '') "
+    "FROM topics "
     "WHERE status='active' AND embedding IS NOT NULL"
 )
+_COUNT_SQL = _WATERMARK_SQL
 
 
 class TopicRecallCache:
@@ -62,6 +64,7 @@ class TopicRecallCache:
         self._stale = False
         self._topic_recall: Any | None = None
         self._topic_recall_count = 0
+        self._topic_recall_watermark: tuple[int, str, str] | None = None
         self._stop = threading.Event()
         self.refresher_thread = threading.Thread(
             target=self._refresh_loop,
@@ -114,6 +117,16 @@ class TopicRecallCache:
                     self._topic_recall_count = len(topics)
                 except TypeError:
                     pass
+            if type(self)._count_active is TopicRecallCache._count_active:
+                wm = self._read_watermark_safe()
+                if wm is not None:
+                    self._topic_recall_watermark = wm
+                    if topics is None:
+                        self._topic_recall_count = wm[0]
+                else:
+                    self._topic_recall_watermark = (self._topic_recall_count, "", "")
+            else:
+                self._topic_recall_watermark = (self._topic_recall_count, "", "")
             if self._stale:
                 self._stale = False
             return self._topic_recall
@@ -215,33 +228,59 @@ class TopicRecallCache:
         self._stop.wait(60)
         while not self._stop.is_set():
             try:
-                new_count = self._count_active()
-                if new_count is not None:
+                new_wm = self._read_watermark()
+                if new_wm is not None:
                     with self._lock:
                         if self._closed:
                             break
                         expected_version = self._version
-                        current = self._topic_recall_count
+                        current_wm = (
+                            self._topic_recall_watermark
+                            if self._topic_recall_watermark is not None
+                            else (self._topic_recall_count, "", "")
+                        )
                         stale = self._stale
-                        needs_refresh = stale or new_count != current
+                        watermark_changed = new_wm != current_wm
+                        needs_refresh = stale or watermark_changed
                     if needs_refresh and not self._stop.is_set():
                         recall = self._new_topic_recall()
-                        self._load_snapshot(recall, stale=stale)
+                        # Bypass on-disk NPZ cache when watermark changed with same count
+                        # (in-place topic edit or equal-count replacement).
+                        self._load_snapshot(recall, stale=(stale or watermark_changed))
                         with self._lock:
                             if not self._closed and self._version == expected_version:
                                 self._topic_recall = recall
-                                self._topic_recall_count = new_count
+                                self._topic_recall_count = new_wm[0]
+                                self._topic_recall_watermark = new_wm
                                 if stale:
                                     self._stale = False
                                 logger.info(
                                     "topic_recall 缓存已刷新: %d topics",
-                                    new_count,
+                                    new_wm[0],
                                 )
             except Exception:
                 pass
             self._stop.wait(60)
 
-    def _count_active(self) -> int | None:
+    def _read_watermark_safe(self) -> tuple[int, str, str] | None:
+        try:
+            return self._read_watermark()
+        except Exception:
+            return None
+
+    def _read_watermark(self) -> tuple[int, str, str] | None:
+        # Preserve backward compatibility for test subclasses overriding _count_active.
+        if type(self)._count_active is not TopicRecallCache._count_active:
+            cnt = self._count_active()
+            if cnt is None:
+                return None
+            if isinstance(cnt, tuple):
+                c0 = int(cnt[0] or 0)
+                c1 = str(cnt[1] or "") if len(cnt) > 1 and cnt[1] is not None else ""
+                c2 = str(cnt[2] or "") if len(cnt) > 2 and cnt[2] is not None else ""
+                return (c0, c1, c2)
+            return (int(cnt), "", "")
+
         pool = self._pool
         lease_fn = getattr(pool, "lease", None)
         if not callable(lease_fn):
@@ -253,11 +292,14 @@ class TopicRecallCache:
                 return None
             cur = conn.cursor()
             try:
-                cur.execute(_COUNT_SQL)
+                cur.execute(_WATERMARK_SQL)
                 row = cur.fetchone()
                 if row is None:
                     return None
-                return int(row[0])
+                cnt = int(row[0] or 0)
+                max_upd = str(row[1] or "") if len(row) > 1 and row[1] is not None else ""
+                max_tid = str(row[2] or "") if len(row) > 2 and row[2] is not None else ""
+                return (cnt, max_upd, max_tid)
             finally:
                 close = getattr(cur, "close", None)
                 if callable(close):
@@ -266,3 +308,7 @@ class TopicRecallCache:
             close = getattr(lease, "close", None)
             if callable(close):
                 close()
+
+    def _count_active(self) -> int | None:
+        wm = self._read_watermark()
+        return wm[0] if wm is not None else None

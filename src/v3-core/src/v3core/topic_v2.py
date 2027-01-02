@@ -2513,8 +2513,11 @@ def apply_topic_v2_ranking_guard(
                 stale_topic_sids.add(sid)
 
     # First, adjust non-demoted QA recency tie-breaks on current-state queries (pure timestamp recency).
+    # Relaxed from 3.0d to 1h (1/24 day) so sub-72h knowledge updates receive proportional recency tie-breaking.
+    _min_qa_span_days = 1.0 / 24.0
     qa_recency_adjusted = 0
-    if not is_hist and len(qa_timestamps) >= 2 and qa_span_days >= 3.0 and latest_qa_ts is not None:
+    if not is_hist and len(qa_timestamps) >= 2 and qa_span_days >= _min_qa_span_days and latest_qa_ts is not None:
+        decay_tau = 14.0 if qa_span_days >= 3.0 else max(qa_span_days, 0.25)
         for hit in scored:
             if getattr(hit, "kind", "") != "qa":
                 continue
@@ -2525,7 +2528,7 @@ def apply_topic_v2_ranking_guard(
             if qid is not None and qid in superseded_qa_ids:
                 continue
             age_delta_days = max(0.0, (latest_qa_ts - qa_timestamps[sid]).total_seconds() / 86400.0)
-            factor = 0.70 + 0.30 * math.exp(-age_delta_days / 14.0)
+            factor = 0.70 + 0.30 * math.exp(-age_delta_days / decay_tau)
             if factor < 0.9999:
                 hit.rrf_score = round(float(hit.rrf_score) * factor, 6)
                 qa_recency_adjusted += 1
@@ -2534,6 +2537,7 @@ def apply_topic_v2_ranking_guard(
 
     # Compute the lowest score among fresh active candidates so every explicitly demoted hit sorts below it.
     fresh_active_scores: list[float] = []
+    fresh_window_s = 86400.0 if qa_span_days >= 3.0 else min(86400.0, max(3600.0, qa_span_days * 86400.0 * 0.5))
     for hit in scored:
         kind = getattr(hit, "kind", "")
         sid = str(getattr(hit, "source_id", "") or "")
@@ -2543,12 +2547,16 @@ def apply_topic_v2_ranking_guard(
             qid = _parse_qa_id(sid)
             if qid is not None and qid in superseded_qa_ids:
                 continue
-            if not is_hist and len(qa_timestamps) >= 2 and qa_span_days >= 3.0 and latest_qa_ts is not None:
+            if not is_hist and len(qa_timestamps) >= 2 and qa_span_days >= _min_qa_span_days and latest_qa_ts is not None:
                 dt = qa_timestamps.get(sid)
-                if dt is not None and (latest_qa_ts - dt).total_seconds() <= 86400.0:
+                if dt is not None and (latest_qa_ts - dt).total_seconds() <= fresh_window_s:
                     fresh_active_scores.append(float(hit.rrf_score))
-            elif is_hist or len(qa_timestamps) < 2 or qa_span_days < 3.0:
+            elif is_hist or len(qa_timestamps) < 2 or qa_span_days < _min_qa_span_days:
                 fresh_active_scores.append(float(hit.rrf_score))
+        elif not is_hist and kind not in ("topic", "qa"):
+            score_val = float(getattr(hit, "rrf_score", 0.0) or 0.0)
+            if score_val > 0.0:
+                fresh_active_scores.append(score_val)
     min_fresh_score = min(fresh_active_scores, default=0.0)
 
     demoted_topics = 0
@@ -2765,6 +2773,8 @@ def _topic_write_guard(pg: Any, state_dir: str | Path | None = None, *, skip_if_
 
 def _has_pg_claims_tables(cur: Any, *, strict: bool = False) -> bool:
     """Missing both tables is legacy mode; a broken authority is not legacy."""
+    from ._deadline import PrefetchDeadlineExceeded
+
     try:
         cur.execute(
             "SELECT to_regclass('public.topic_claims'), to_regclass('public.topic_claim_evidence')"
@@ -2773,6 +2783,8 @@ def _has_pg_claims_tables(cur: Any, *, strict: bool = False) -> bool:
         if strict and (row is None or len(row) != 2 or bool(row[0]) != bool(row[1])):
             raise RuntimeError("Incomplete Topic V2 claims/evidence schema; refusing to write")
         return bool(row and len(row) >= 2 and row[0] and row[1])
+    except PrefetchDeadlineExceeded:
+        raise
     except Exception:
         if strict:
             raise

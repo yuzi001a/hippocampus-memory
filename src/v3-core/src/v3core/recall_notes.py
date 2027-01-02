@@ -16,9 +16,39 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Collection
 
 from .types import RecallHit
+
+
+def _parse_note_dt_utc(ts: Any) -> datetime | None:
+    if ts is None:
+        return None
+    if isinstance(ts, datetime):
+        return ts.astimezone(timezone.utc) if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+    s = str(ts).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _coerce_suppressed_int_ids(suppressed_ids: Collection[Any] | None) -> list[int]:
+    if not suppressed_ids:
+        return []
+    out: list[int] = []
+    for raw in suppressed_ids:
+        try:
+            out.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    return sorted(set(out))
 
 
 def _resolve_hooks(hooks: Any = None) -> Any:
@@ -56,37 +86,80 @@ def _has_observation_embedding_chunks_table(cur: Any, *, hooks: Any = None) -> b
     return present
 
 
-def _execute_observation_notes_query(cur: Any, emb_str: str, obs_lim: int, *, hooks: Any = None) -> list:
-    """Query newest-per-day observation_notes, using recent_days CTE on real PG."""
+def _execute_observation_notes_query(
+    cur: Any,
+    emb_str: str,
+    obs_lim: int,
+    *,
+    suppressed_ids: Collection[Any] | None = None,
+    hooks: Any = None,
+) -> list:
+    """Query newest-per-day observation_notes, filtering M03-suppressed IDs before capping.
+
+    On real PostgreSQL, decouples the calendar-day pool from ``obs_lim`` so older
+    high-cosine notes are not starved by recent low-cosine days, and picks the
+    newest version per day before ranking by cosine.
+    """
     h = _resolve_hooks(hooks)
+    sup_ints = _coerce_suppressed_int_ids(suppressed_ids)
     if h._is_real_pg_cursor(cur):
-        cur.execute(
-            "WITH recent_days AS ("
-            " SELECT DISTINCT created_at::date AS d"
-            " FROM observation_notes"
-            " WHERE embedding IS NOT NULL"
-            " ORDER BY d DESC LIMIT %s"
-            ") "
-            "SELECT DISTINCT ON (n.created_at::date) n.id, n.version, n.content, "
-            " 1 - (n.embedding <=> %s::vector) AS cosine, n.created_at, n.source_qa_range "
-            "FROM observation_notes n "
-            "JOIN recent_days r ON n.created_at::date = r.d "
-            "WHERE n.embedding IS NOT NULL "
-            "ORDER BY n.created_at::date DESC, n.embedding <=> %s::vector LIMIT %s",
-            (obs_lim, emb_str, emb_str, obs_lim),
-        )
+        day_pool = max(int(obs_lim or 3) * 12, 90)
+        if sup_ints:
+            cur.execute(
+                "WITH latest_per_day AS ("
+                " SELECT DISTINCT ON (created_at::date) id, version, content, "
+                "  1 - (embedding <=> %s::vector) AS cosine, created_at, source_qa_range "
+                " FROM observation_notes WHERE embedding IS NOT NULL AND NOT (id = ANY(%s)) "
+                " ORDER BY created_at::date DESC, created_at DESC, id DESC "
+                " LIMIT %s"
+                ") "
+                "SELECT id, version, content, cosine, created_at, source_qa_range "
+                "FROM latest_per_day "
+                "ORDER BY cosine DESC, created_at DESC, id DESC LIMIT %s",
+                (emb_str, sup_ints, day_pool, obs_lim),
+            )
+        else:
+            cur.execute(
+                "WITH latest_per_day AS ("
+                " SELECT DISTINCT ON (created_at::date) id, version, content, "
+                "  1 - (embedding <=> %s::vector) AS cosine, created_at, source_qa_range "
+                " FROM observation_notes WHERE embedding IS NOT NULL "
+                " ORDER BY created_at::date DESC, created_at DESC, id DESC "
+                " LIMIT %s"
+                ") "
+                "SELECT id, version, content, cosine, created_at, source_qa_range "
+                "FROM latest_per_day "
+                "ORDER BY cosine DESC, created_at DESC, id DESC LIMIT %s",
+                (emb_str, day_pool, obs_lim),
+            )
     else:
-        cur.execute(
-            "SELECT DISTINCT ON (created_at::date) id, version, content, "
-            " 1 - (embedding <=> %s::vector) AS cosine, created_at, source_qa_range "
-            " FROM observation_notes WHERE embedding IS NOT NULL "
-            " ORDER BY created_at::date DESC, embedding <=> %s::vector LIMIT %s",
-            (emb_str, emb_str, obs_lim),
-        )
+        if sup_ints:
+            cur.execute(
+                "SELECT DISTINCT ON (created_at::date) id, version, content, "
+                " 1 - (embedding <=> %s::vector) AS cosine, created_at, source_qa_range "
+                " FROM observation_notes WHERE embedding IS NOT NULL AND NOT (id = ANY(%s)) "
+                " ORDER BY created_at::date DESC, created_at DESC, id DESC LIMIT %s",
+                (emb_str, sup_ints, obs_lim),
+            )
+        else:
+            cur.execute(
+                "SELECT DISTINCT ON (created_at::date) id, version, content, "
+                " 1 - (embedding <=> %s::vector) AS cosine, created_at, source_qa_range "
+                " FROM observation_notes WHERE embedding IS NOT NULL "
+                " ORDER BY created_at::date DESC, created_at DESC, id DESC LIMIT %s",
+                (emb_str, obs_lim),
+            )
     return list(cur.fetchall() or [])
 
 
-def _fetch_observation_child_candidates(cur, emb_str: str, limit: int, *, hooks: Any = None) -> list:
+def _fetch_observation_child_candidates(
+    cur,
+    emb_str: str,
+    limit: int,
+    *,
+    suppressed_ids: Collection[Any] | None = None,
+    hooks: Any = None,
+) -> list:
     """Fetch sidecar child candidates; [] when the table is absent.
 
     Never raises: pre-migration runtimes fall back to the parent-only path.
@@ -98,17 +171,32 @@ def _fetch_observation_child_candidates(cur, emb_str: str, limit: int, *, hooks:
         if not h._has_observation_embedding_chunks_table(cur):
             return []
         _child_limit = max(int(limit or 0), 3) * _OBSERVATION_CHILD_LIMIT_FACTOR
-        cur.execute(
-            "SELECT c.observation_id, n.version, n.content, n.created_at, "
-            " 1 - (c.embedding <=> %s::vector) AS cosine, "
-            " c.source_sha256, c.representation_version, n.source_qa_range "
-            "FROM observation_embedding_chunks c "
-            "JOIN observation_notes n ON n.id = c.observation_id "
-            "WHERE c.embedding IS NOT NULL AND n.embedding IS NOT NULL "
-            "  AND c.observation_version = n.version "
-            "ORDER BY c.embedding <=> %s::vector LIMIT %s",
-            (emb_str, emb_str, _child_limit),
-        )
+        sup_ints = _coerce_suppressed_int_ids(suppressed_ids)
+        if sup_ints:
+            cur.execute(
+                "SELECT c.observation_id, n.version, n.content, n.created_at, "
+                " 1 - (c.embedding <=> %s::vector) AS cosine, "
+                " c.source_sha256, c.representation_version, n.source_qa_range "
+                "FROM observation_embedding_chunks c "
+                "JOIN observation_notes n ON n.id = c.observation_id "
+                "WHERE c.embedding IS NOT NULL AND n.embedding IS NOT NULL "
+                "  AND c.observation_version = n.version "
+                "  AND NOT (c.observation_id = ANY(%s)) "
+                "ORDER BY c.embedding <=> %s::vector LIMIT %s",
+                (emb_str, sup_ints, emb_str, _child_limit),
+            )
+        else:
+            cur.execute(
+                "SELECT c.observation_id, n.version, n.content, n.created_at, "
+                " 1 - (c.embedding <=> %s::vector) AS cosine, "
+                " c.source_sha256, c.representation_version, n.source_qa_range "
+                "FROM observation_embedding_chunks c "
+                "JOIN observation_notes n ON n.id = c.observation_id "
+                "WHERE c.embedding IS NOT NULL AND n.embedding IS NOT NULL "
+                "  AND c.observation_version = n.version "
+                "ORDER BY c.embedding <=> %s::vector LIMIT %s",
+                (emb_str, emb_str, _child_limit),
+            )
         return list(cur.fetchall() or [])
     except Exception:
         return []
@@ -229,34 +317,38 @@ def _merge_observation_note_hits(parent_rows, child_rows, *, limit: int) -> list
         if _prev is None:
             _best[_d] = _e
             continue
-        _prev_kinds = set(_prev.get("source_kinds") or [])
-        _new_kinds = set(_e.get("source_kinds") or [])
-        if "child" in (_prev_kinds | _new_kinds):
-            # A distinctive child hit must not be discarded merely because
-            # a newer same-day observation has a weaker score. Preserve the
-            # existing short-parent path below; long-child retrieval uses max
-            # score, with timestamp only as a tie breaker.
-            try:
-                _prev_score = float(_prev.get("cosine", 0))
-                _new_score = float(_e.get("cosine", 0))
-                if _new_score > _prev_score:
-                    _best[_d] = _e
-                elif _new_score == _prev_score:
-                    _pts = _created.get(
-                        (_prev.get("observation_id"), _prev.get("observation_version")))
-                    if _ts is not None and (_pts is None or _ts >= _pts):
-                        _best[_d] = _e
-            except (TypeError, ValueError):
-                pass
-            continue
+        # Always enforce newest same-day observation version priority regardless
+        # of whether a stale same-day note matched via the child chunk lane.
+        # Cosine and canonical identity only break exact timestamp ties.
         _pts = _created.get(
             (_prev.get("observation_id"), _prev.get("observation_version")))
-        try:
-            if _ts is not None and (_pts is None or _ts >= _pts):
+        _new_dt = _parse_note_dt_utc(_ts)
+        _prev_dt = _parse_note_dt_utc(_pts)
+        if _new_dt is not None and _prev_dt is not None:
+            if _new_dt > _prev_dt:
                 _best[_d] = _e
-        except Exception:
-            if _e.get("cosine", 0) > _prev.get("cosine", 0):
-                _best[_d] = _e
+            elif _new_dt == _prev_dt:
+                _new_tie = (
+                    float(_e.get("cosine", 0) or 0),
+                    str(_e.get("observation_id") or ""),
+                    str(_e.get("observation_version") or ""),
+                )
+                _prev_tie = (
+                    float(_prev.get("cosine", 0) or 0),
+                    str(_prev.get("observation_id") or ""),
+                    str(_prev.get("observation_version") or ""),
+                )
+                if _new_tie > _prev_tie:
+                    _best[_d] = _e
+        elif _new_dt is not None and _prev_dt is None:
+            _best[_d] = _e
+        elif _new_dt is None and _prev_dt is None:
+            try:
+                if _ts is not None and (_pts is None or _ts >= _pts):
+                    _best[_d] = _e
+            except Exception:
+                if float(_e.get("cosine", 0) or 0) > float(_prev.get("cosine", 0) or 0):
+                    _best[_d] = _e
     _daily = sorted(
         list(_best.values()),
         key=lambda _e: (-_e.get("cosine", 0), str(_e.get("observation_id")),

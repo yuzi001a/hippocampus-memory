@@ -26,12 +26,13 @@ from .memory_scope import (
     read_context_cache_key,
     recall_read_context,
 )
-from .config_model import resolve_m2_option, resolve_scoped_qa_recall
+from .config_model import resolve_abstention_config, resolve_m2_option, resolve_scoped_qa_recall
 from .evidence_selection import (
     EvidenceCandidate,
     PgBoundedComplementProvider,
     build_rerank_window,
     fetch_bounded_complements,
+    hit_part_key,
     hit_provenance_tuple,
     run_shadow_comparison,
     select_effective_evidence,
@@ -44,6 +45,7 @@ from ._deadline import (
     coerce_deadline,
 )
 from ._expand_query import _maybe_expand_query
+from .tokenizer import MAX_QUERY_TOKENS, build_query_tokens, is_salient_keyword_token
 from . import config as _config
 from .pg_pool import PgPool
 from .derived_suppression import (
@@ -251,7 +253,14 @@ def _parse_premise_ids(content: str) -> list[str]:
     return [s.strip() for s in raw.split(",") if s.strip()]
 
 
-def _chain_premise_lookup(pg, premise_ids: list[str], limit: int, *, deadline=None) -> list[dict]:
+def _chain_premise_lookup(
+    pg,
+    premise_ids: list[str],
+    limit: int,
+    *,
+    deadline=None,
+    suppressed_topic_ids=None,
+) -> list[dict]:
     """Exact-match lookup: pull topics rows by topic_id (ANY semantics).
 
     2026-08-06: 从 v3_cards 改查 topics (premise ID = 观察者 topic_id)
@@ -263,17 +272,64 @@ def _chain_premise_lookup(pg, premise_ids: list[str], limit: int, *, deadline=No
         return []
     if hasattr(pg, "is_connected") and not _pg_is_connected(pg, deadline):
         return []
+
+    bound = coerce_deadline(deadline)
+    if bound is not None:
+        bound.check(context="_chain_premise_lookup")
+
+    excluded_topic_set: set[str] = set()
+    if suppressed_topic_ids is None:
+        from .chain_recall import _read_chain_topic_suppression
+
+        sup = _read_chain_topic_suppression(
+            pg, deadline=bound, where="recall_pool._chain_premise_lookup"
+        )
+        excluded_topic_set.update(str(x) for x in sup.ids if x is not None)
+    else:
+        excluded_topic_set.update(str(x) for x in suppressed_topic_ids if x is not None)
+
+    filtered_ids = [pid for pid in premise_ids if str(pid) not in excluded_topic_set]
+    if not filtered_ids:
+        return []
+
+    max_limit = max(int(limit), 1)
     try:
-        with _lease_pg_connection(pg, deadline=deadline) as conn:
+        with _lease_pg_connection(pg, deadline=bound) as conn:
             if not conn:
                 return []
+            from .topic_v2 import _has_pg_claims_tables, legacy_candidate_topic_ids
+
+            try:
+                with conn.cursor() as probe_cur:
+                    if _has_pg_claims_tables(probe_cur):
+                        excluded_topic_set.update(
+                            str(x)
+                            for x in legacy_candidate_topic_ids(probe_cur, topic_ids=filtered_ids)
+                            if x is not None
+                        )
+            except PrefetchDeadlineExceeded:
+                raise
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                logger.debug(
+                    "_chain_premise_lookup: legacy_candidate_topic_ids probe failed: %s",
+                    _safe_err(exc)[:120],
+                )
+
+            query_ids = [pid for pid in filtered_ids if str(pid) not in excluded_topic_set]
+            if not query_ids:
+                return []
+
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT topic_id, COALESCE(title, ''), "
                     " COALESCE(summary, '') || COALESCE(body, '')"
                     " FROM topics WHERE topic_id = ANY(%s) AND status='active'"
                     " LIMIT %s",
-                    (list(premise_ids), max(int(limit), 1)),
+                    (list(query_ids), max_limit),
                 )
                 rows = cur.fetchall()
     except PrefetchDeadlineExceeded:
@@ -283,6 +339,8 @@ def _chain_premise_lookup(pg, premise_ids: list[str], limit: int, *, deadline=No
         return []
     out: list[dict] = []
     for row in rows:
+        if row and row[0] is not None and str(row[0]) in excluded_topic_set:
+            continue
         out.append({
             "source_id": row[0],
             "title": row[1] or "",
@@ -292,6 +350,8 @@ def _chain_premise_lookup(pg, premise_ids: list[str], limit: int, *, deadline=No
             "kind": "topic",
             "matched_by": "premise",
         })
+        if len(out) >= max_limit:
+            break
     return out
 
 
@@ -528,6 +588,8 @@ def _rerank(
             return hits
         for h, s in zip(shortlist, scores):
             try:
+                if getattr(h, "pre_rerank_cosine", None) is None:
+                    h.pre_rerank_cosine = float(h.cosine or 0.0)
                 h.cosine = h.rerank_score = float(s)
             except (TypeError, ValueError):
                 pass
@@ -865,7 +927,7 @@ def _qa_legacy_keyword_lookup(
         "AND answer IS NOT NULL "
         "AND session_id NOT LIKE '%%.trajectory%%' "
         f"{scope_and}"
-        "ORDER BY id ASC LIMIT %s",
+        "ORDER BY id DESC LIMIT %s",
         [f'%{term}%', f'%{term}%', *scope_params, head + tail],
     )
     return list(cursor.fetchall())
@@ -928,7 +990,7 @@ def _combined_qa_keyword_lookup(
         ranked AS (
             SELECT m.ord, m.id, m.timestamp,
                    s.freq,
-                   row_number() OVER (PARTITION BY m.ord ORDER BY m.id ASC) AS rn
+                   row_number() OVER (PARTITION BY m.ord ORDER BY m.id DESC) AS rn
             FROM matches AS m
             JOIN stats AS s ON s.ord = m.ord
             WHERE m.answer_present
@@ -948,7 +1010,7 @@ def _combined_qa_keyword_lookup(
         LEFT JOIN stats AS s ON s.ord = t.ord
         LEFT JOIN limited AS r ON r.ord = t.ord
         LEFT JOIN qa_pairs AS q ON q.id = r.id
-        ORDER BY t.ord, r.id
+        ORDER BY t.ord, r.id DESC
     """
     params: list[Any] = []
     for index, term in enumerate(terms):
@@ -975,6 +1037,36 @@ def _combined_qa_keyword_lookup(
     return frequencies, rows_by_term
 
 
+def _execute_topic_ts_query(cursor, sql_with_coalesce: str, params=None) -> None:
+    """Execute a topics SELECT containing COALESCE(updated_at, created_at), falling back if columns are absent."""
+    candidates = (
+        sql_with_coalesce,
+        sql_with_coalesce.replace("COALESCE(updated_at, created_at)", "updated_at"),
+        sql_with_coalesce.replace("COALESCE(updated_at, created_at)", "NULL"),
+    )
+    for idx, sql in enumerate(candidates):
+        try:
+            if params is None:
+                cursor.execute(sql)
+            else:
+                cursor.execute(sql, params)
+            return
+        except Exception as err:
+            is_undef_col = (
+                getattr(err, "pgcode", None) == "42703"
+                or "undefinedcolumn" in str(err).lower()
+                or ("column" in str(err).lower() and "does not exist" in str(err).lower())
+            )
+            if not is_undef_col or idx == len(candidates) - 1:
+                raise
+            conn = getattr(cursor, "connection", None)
+            if conn is not None and not getattr(conn, "autocommit", False):
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+
 def _combined_topic_rare_keyword_lookup(cursor, terms: list[str], limit: int) -> list[tuple]:
     """Return the old per-term topic rare rows in one ordered SQL call."""
     if not terms:
@@ -982,10 +1074,10 @@ def _combined_topic_rare_keyword_lookup(cursor, terms: list[str], limit: int) ->
     values_sql = ",".join("(%s, %s)" for _ in terms)
     sql = f"""
         WITH term_list(ord, term) AS (VALUES {values_sql})
-        SELECT t.ord, r.topic_id, r.title, r.summary, r.body
+        SELECT t.ord, r.topic_id, r.title, r.summary, r.body, r.ts
         FROM term_list AS t
         CROSS JOIN LATERAL (
-            SELECT topic_id, title, summary, body
+            SELECT topic_id, title, summary, body, COALESCE(updated_at, created_at) AS ts
             FROM topics
             WHERE status='active'
               AND (
@@ -1005,7 +1097,7 @@ def _combined_topic_rare_keyword_lookup(cursor, terms: list[str], limit: int) ->
     for index, term in enumerate(terms):
         params.extend((index, term))
     params.append(max(int(limit), 1))
-    cursor.execute(sql, params)
+    _execute_topic_ts_query(cursor, sql, params)
     return [tuple(row[1:]) for row in cursor.fetchall()]
 
 
@@ -2218,16 +2310,19 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                                 _wheres.append("(title ILIKE %s OR body ILIKE %s OR summary ILIKE %s OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE %s))")
                                 _params.extend([f'%{_t}%', f'%{_t}%', f'%{_t}%', f'%{_t}%'])
                             _params.append(max(rerank_top_n or 0, limit * 3))
-                            _fb_cur.execute(
-                                f"SELECT topic_id, title, summary, body FROM topics "
+                            _execute_topic_ts_query(
+                                _fb_cur,
+                                f"SELECT topic_id, title, summary, body, COALESCE(updated_at, created_at) FROM topics "
                                 f"WHERE status='active' AND ({' OR '.join(_wheres)}) LIMIT %s",
-                                _params
+                                _params,
                             )
                             for _r in _fb_cur.fetchall():
                                 _kw_topics.append(_r)
 
                             try:
-                                _topic_rare_terms = [t for t in _terms if len(t) > 3]
+                                _topic_rare_terms = [
+                                    t for t in _terms if is_salient_keyword_token(t, min_ascii_len=4)
+                                ]
                                 _topic_rare_batch = None
                                 if _use_combined_qa and _is_real_pg_cursor(_fb_cur):
                                     try:
@@ -2250,10 +2345,11 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                                             _existing_t.add(_et[0])
                                             _kw_topics.append(_et)
                                 for _rt in ([] if _topic_rare_batch is not None else _topic_rare_terms):
-                                    _fb_cur.execute(
-                                        "SELECT topic_id, title, summary, body FROM topics "
+                                    _execute_topic_ts_query(
+                                        _fb_cur,
+                                        "SELECT topic_id, title, summary, body, COALESCE(updated_at, created_at) FROM topics "
                                         "WHERE status='active' AND (title ILIKE %s OR body ILIKE %s OR summary ILIKE %s OR EXISTS (SELECT 1 FROM unnest(keywords) kw WHERE kw ILIKE %s)) LIMIT %s",
-                                        [f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', max(rerank_top_n or 0, limit * 3)]
+                                        [f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', f'%{_rt}%', max(rerank_top_n or 0, limit * 3)],
                                     )
                                     _extra_t = _fb_cur.fetchall()
                                     _existing_t = {r[0] for r in _kw_topics}
@@ -2545,7 +2641,12 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                                     _lim = max(_qa_per_term_limit, min(_freq, _qa_freq_limit) if _freq else _qa_per_term_limit)
                                 _qa_terms_in_order.append(_t)
                                 _qa_term_limits.append(_lim)
-                                _qa_rows_per_term.append(_combined_qa_rows[len(_qa_rows_per_term)])
+                                _row_idx = len(_qa_rows_per_term)
+                                _qa_rows_per_term.append(
+                                    _combined_qa_rows[_row_idx]
+                                    if _row_idx < len(_combined_qa_rows)
+                                    else []
+                                )
                                 _qa_is_rare_per_term.append(_is_rare)
 
                         _phase1_seen = 0
@@ -2626,7 +2727,10 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                 _t_score = 0.5
                 try:
                     _t_lower = ((_r[1] or '') + ' ' + (_r[2] or '') + ' ' + (_r[3] or '')).lower()
-                    _t_match = [t for t in _terms if len(t) > 2 and t.lower() in _t_lower]
+                    _t_match = [
+                        t for t in _terms
+                        if is_salient_keyword_token(t) and t.lower() in _t_lower
+                    ]
                     _t_score = 0.5 + 0.15 * len(_t_match)
                 except PrefetchDeadlineExceeded:
                     # A8 (G6B Slice B): record the lane timeout BEFORE
@@ -2638,6 +2742,12 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                     raise
                 except Exception:
                     pass
+                _raw_topic_ts = _r[4] if len(_r) > 4 else None
+                _topic_created_at = (
+                    _raw_topic_ts.isoformat()
+                    if hasattr(_raw_topic_ts, "isoformat")
+                    else (str(_raw_topic_ts) if _raw_topic_ts else "")
+                )
                 hits[_sid] = RecallHit(
                     source_id=_sid,
                     title=_r[1] or '',
@@ -2647,7 +2757,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                     tags=[],
                     rrf_score=min(_t_score, 1.5),  # 2026-08-09: 上限 1.5 — 多词命中允许更高
                     kind='topic',
-                    created_at='',
+                    created_at=_topic_created_at,
                 )
 
             # 2026-08-09: QA 原文命中加入结果 (用户: 原文精确匹配就该兜住)
@@ -2655,7 +2765,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
             # 稀有词(charity)命中少但信息量高; 按 query 词在原文的出现数加权,
             # 避免"Melanie"命中 100 条把"charity race"原文挤出 top20
             try:
-                _qa_terms = [t for t in _terms if len(t) > 2]  # 去掉 1-2 字符泛词
+                _qa_terms = [t for t in _terms if is_salient_keyword_token(t)]  # CJK-aware salience (keeps 2-char CJK, drops 1-2 char ASCII & stopwords)
                 # 2026-09-04 P1.3.1 deadline-closure: when the snapshot path
                 # populated ``_qa_matched_terms_by_id`` we reuse it to skip
                 # the second per-candidate ``term in q+a`` substring scan.
@@ -2688,7 +2798,7 @@ def _collect_keyword_and_qa_lanes(state: RecallRunState) -> None:
                         # semantics stay identical to the substring check.
                         _match_terms = [
                             _terms[i] for i in _qa_matched_terms_by_id[_r[0]]
-                            if i < len(_terms) and len(_terms[i]) > 2
+                            if i < len(_terms) and is_salient_keyword_token(_terms[i])
                         ]
                     else:
                         _qa_lower = (_q + ' ' + _a).lower()
@@ -3043,34 +3153,48 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                                                 _emb_s = "[" + ",".join(str(x) for x in q_emb) + "]"
                                                 _obs_lim = max(limit, 3)
                                                 with _yn_conn.cursor() as _ncur:
-                                                    _obs_parent_rows = _execute_observation_notes_query(
-                                                        _ncur, _emb_s, _obs_lim
-                                                    )
-                                                    _obs_child_rows = _fetch_observation_child_candidates(_ncur, _emb_s, limit)
                                                     from .derived_suppression import (
                                                         DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
                                                         read_suppression_cursor as _m03_read_sup_cur,
                                                         table_installed as _m03_inv_table_installed,
                                                     )
+                                                    _obs_sup_ids = frozenset()
                                                     if _m03_inv_table_installed(_ncur):
                                                         _obs_sup = _m03_read_sup_cur(_ncur, _M03_KIND_OBS_NOTE)
                                                         if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
                                                             out["obs_sup_degraded"] = True
-                                                        if _obs_sup.ids:
-                                                            _kept_p = []
-                                                            for _pr in _obs_parent_rows:
-                                                                if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
-                                                                    out["obs_drops"].append(f"note:{_pr[1]}")
-                                                                    continue
-                                                                _kept_p.append(_pr)
-                                                            _obs_parent_rows = _kept_p
-                                                            _kept_c = []
-                                                            for _cr in _obs_child_rows:
-                                                                if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
-                                                                    out["obs_drops"].append(f"note:{_cr[1]}")
-                                                                    continue
-                                                                _kept_c.append(_cr)
-                                                            _obs_child_rows = _kept_c
+                                                        _obs_sup_ids = _obs_sup.ids
+                                                    if _obs_sup_ids:
+                                                        _obs_parent_rows = _execute_observation_notes_query(
+                                                            _ncur, _emb_s, _obs_lim,
+                                                            suppressed_ids=_obs_sup_ids,
+                                                        )
+                                                        _obs_child_rows = _fetch_observation_child_candidates(
+                                                            _ncur, _emb_s, limit,
+                                                            suppressed_ids=_obs_sup_ids,
+                                                        )
+                                                    else:
+                                                        _obs_parent_rows = _execute_observation_notes_query(
+                                                            _ncur, _emb_s, _obs_lim
+                                                        )
+                                                        _obs_child_rows = _fetch_observation_child_candidates(
+                                                            _ncur, _emb_s, limit
+                                                        )
+                                                    if _obs_sup_ids:
+                                                        _kept_p = []
+                                                        for _pr in _obs_parent_rows:
+                                                            if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup_ids:
+                                                                out["obs_drops"].append(f"note:{_pr[1]}")
+                                                                continue
+                                                            _kept_p.append(_pr)
+                                                        _obs_parent_rows = _kept_p
+                                                        _kept_c = []
+                                                        for _cr in _obs_child_rows:
+                                                            if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup_ids:
+                                                                out["obs_drops"].append(f"note:{_cr[1]}")
+                                                                continue
+                                                            _kept_c.append(_cr)
+                                                        _obs_child_rows = _kept_c
                                                 out["obs_hits"] = _merge_observation_note_hits(
                                                     _obs_parent_rows, _obs_child_rows, limit=limit
                                                 )
@@ -3871,35 +3995,48 @@ def _collect_vector_topic_yin_and_notes_lanes(state: RecallRunState) -> None:
                             emb_str = "[" + ",".join(str(x) for x in q_emb) + "]"
                             _obs_lim = max(limit, 3)
                             with _yn_conn.cursor() as cur:
-                                _obs_parent_rows = _execute_observation_notes_query(
-                                    cur, emb_str, _obs_lim
-                                )
-                                _obs_child_rows = _fetch_observation_child_candidates(
-                                    cur, emb_str, limit)
                                 from .derived_suppression import (
                                     DERIVED_KIND_OBSERVER_NOTE as _M03_KIND_OBS_NOTE,
                                     read_suppression_cursor as _m03_read_sup_cur,
                                     table_installed as _m03_inv_table_installed,
                                 )
+                                _obs_sup_ids = frozenset()
                                 if _m03_inv_table_installed(cur):
                                     _obs_sup = _m03_read_sup_cur(cur, _M03_KIND_OBS_NOTE)
                                     if _m03_log_degraded(_obs_sup, "recall_pool observation_notes lane", logger):
                                         _probe(trace, 'warn', 'M03 suppression_degraded=True (recall_pool observation_notes lane)')
-                                    if _obs_sup.ids:
-                                        _kept_parents = []
-                                        for _pr in _obs_parent_rows:
-                                            if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup.ids:
-                                                _probe(trace, 'drop', f"note:{_pr[1]}", 'M03_INVALIDATED', stage='suppression')
-                                                continue
-                                            _kept_parents.append(_pr)
-                                        _obs_parent_rows = _kept_parents
-                                        _kept_children = []
-                                        for _cr in _obs_child_rows:
-                                            if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup.ids:
-                                                _probe(trace, 'drop', f"note:{_cr[1]}", 'M03_INVALIDATED', stage='suppression')
-                                                continue
-                                            _kept_children.append(_cr)
-                                        _obs_child_rows = _kept_children
+                                    _obs_sup_ids = _obs_sup.ids
+                                if _obs_sup_ids:
+                                    _obs_parent_rows = _execute_observation_notes_query(
+                                        cur, emb_str, _obs_lim,
+                                        suppressed_ids=_obs_sup_ids,
+                                    )
+                                    _obs_child_rows = _fetch_observation_child_candidates(
+                                        cur, emb_str, limit,
+                                        suppressed_ids=_obs_sup_ids,
+                                    )
+                                else:
+                                    _obs_parent_rows = _execute_observation_notes_query(
+                                        cur, emb_str, _obs_lim
+                                    )
+                                    _obs_child_rows = _fetch_observation_child_candidates(
+                                        cur, emb_str, limit
+                                    )
+                                if _obs_sup_ids:
+                                    _kept_parents = []
+                                    for _pr in _obs_parent_rows:
+                                        if _pr and _pr[0] is not None and str(_pr[0]) in _obs_sup_ids:
+                                            _probe(trace, 'drop', f"note:{_pr[1]}", 'M03_INVALIDATED', stage='suppression')
+                                            continue
+                                        _kept_parents.append(_pr)
+                                    _obs_parent_rows = _kept_parents
+                                    _kept_children = []
+                                    for _cr in _obs_child_rows:
+                                        if _cr and _cr[0] is not None and str(_cr[0]) in _obs_sup_ids:
+                                            _probe(trace, 'drop', f"note:{_cr[1]}", 'M03_INVALIDATED', stage='suppression')
+                                            continue
+                                        _kept_children.append(_cr)
+                                    _obs_child_rows = _kept_children
                             for _obs_hit in _merge_observation_note_hits(
                                     _obs_parent_rows, _obs_child_rows, limit=limit):
                                 _sid = _obs_hit.source_id
@@ -4139,10 +4276,11 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
     # ends in the canonical ``(kind, source_id)`` identity, which decides the
     # order only when the primary score is exactly equal.  All score
     # comparisons, weights and the rank arithmetic are unchanged.
-    kw_rank = {sid: i + 1 for i, sid in enumerate(sorted(kw_ids, key=lambda s: (-hits[s].rrf_score, _stable_sid_key(hits, s))))} if kw_ids else {}
+    kw_rank = {sid: i + 1 for i, sid in enumerate(sorted([s for s in kw_ids if hits[s].kind != 'qa'],
+                                                         key=lambda s: (-hits[s].rrf_score, _stable_sid_key(hits, s))))} if kw_ids else {}
     qa_kw_rank = {sid: i + 1 for i, sid in enumerate(sorted([s for s in kw_ids if hits[s].kind == 'qa'],
                                                            key=lambda s: (-hits[s].rrf_score, _stable_sid_key(hits, s))))} if kw_ids else {}
-    vec_rank = {sid: i + 1 for i, sid in enumerate(sorted([s for s in vec_ids if hits[s].kind != 'qa'],
+    vec_rank = {sid: i + 1 for i, sid in enumerate(sorted([s for s in vec_ids if hits[s].kind != 'qa' and s not in topic_ids],
                                                            key=lambda s: (-hits[s].cosine, _stable_sid_key(hits, s))))} if vec_ids else {}
     # 2026-08-12 A-2: vec_rank 排除 QA — QA 向量命中只走 qa_vec_rank 一条路径, 消除双计分
     # (之前 QA 同时参与 vec_rank(1.0) + qa_vec_rank(1.0) = 无关语义 QA 双倍虚高 0.022-0.025,
@@ -4275,6 +4413,14 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
         except Exception:
             pass
 
+    _temporal_mode = "normal"
+    try:
+        from .claim_recall import classify_temporal_intent as _classify_temporal_intent
+        _temporal_mode = _classify_temporal_intent(query).mode
+    except Exception:
+        _temporal_mode = "normal"
+
+    _now_utc = datetime.now(timezone.utc)
     scored = []
     for sid, hit in hits.items():
         rrf = 0.0
@@ -4282,39 +4428,47 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
             if sid in rank_map:
                 rrf += w / (K + rank_map[sid])
         hit.rrf_score = round(rrf, 6)
-        # Apply exponential time decay — half_life from config (P3) or default
-        # 2026-08-09: 原文精确命中 (kind='qa') 跳过衰减 —
-        # 关键词精确匹配 = 用户明确要找的信号, 时间衰减是语义召回(近的优先)的工具,
-        # 不该惩罚"用户明确要的原文" (否则 3 年前的关键信息永远召不回)
-        if hit.created_at and hit.kind != 'qa':
-            try:
-                cat_str = hit.created_at.replace("Z", "+00:00")
-                card_time = datetime.fromisoformat(cat_str)
-                if card_time.tzinfo is None:
-                    card_time = card_time.replace(tzinfo=timezone.utc)
-                else:
-                    card_time = card_time.astimezone(timezone.utc)
-                age_days = max(0, (datetime.now(timezone.utc) - card_time).days)
-                decay = math.exp(-age_days / half_life)
-                hit.rrf_score = round(hit.rrf_score * max(decay, 0.05), 6)
-                # A2 (G6B Slice B): record the temporal half-life decay
-                # in the trace when a real decay was applied.  Only emits
-                # when the ``try`` succeeded (no ValueError / TypeError).
+        # Intent-aware recency weighting:
+        # - historical queries skip time decay so older exact-match context stays intact;
+        # - latest (current-state) queries apply bounded recency weighting to QA hits
+        #   ([0.70, 1.0]) and half-life decay to non-QA hits;
+        # - normal / time_range queries preserve exact-match QA hits while decaying non-QA hits.
+        if hit.created_at and _temporal_mode != "historical":
+            if hit.kind != 'qa' or _temporal_mode == "latest":
                 try:
-                    _probe(
-                        trace,
-                        'score',
-                        hit.source_id,
-                        'temporal',
-                        hit.rrf_score,
-                        operation='half_life_decay',
-                        decay=round(decay, 6),
-                        age_days=age_days,
-                    )
-                except Exception:
+                    cat_str = hit.created_at.replace("Z", "+00:00")
+                    card_time = datetime.fromisoformat(cat_str)
+                    if card_time.tzinfo is None:
+                        card_time = card_time.replace(tzinfo=timezone.utc)
+                    else:
+                        card_time = card_time.astimezone(timezone.utc)
+                    if hit.kind == 'qa':
+                        age_days_f = max(0.0, (_now_utc - card_time).total_seconds() / 86400.0)
+                        decay = 0.70 + 0.30 * math.exp(-age_days_f / max(float(half_life), 14.0))
+                        hit.rrf_score = round(hit.rrf_score * max(decay, 0.70), 6)
+                        age_days = int(age_days_f)
+                    else:
+                        age_days = max(0, (_now_utc - card_time).days)
+                        decay = math.exp(-age_days / half_life)
+                        hit.rrf_score = round(hit.rrf_score * max(decay, 0.05), 6)
+                    # A2 (G6B Slice B): record the temporal half-life decay
+                    # in the trace when a real decay was applied.  Only emits
+                    # when the ``try`` succeeded (no ValueError / TypeError).
+                    try:
+                        _probe(
+                            trace,
+                            'score',
+                            hit.source_id,
+                            'temporal',
+                            hit.rrf_score,
+                            operation='half_life_decay',
+                            decay=round(decay, 6),
+                            age_days=age_days,
+                        )
+                    except Exception:
+                        pass
+                except (ValueError, TypeError):
                     pass
-            except (ValueError, TypeError):
-                pass
         scored.append(hit)
 
     # A1 (G6B Slice B): emit a fusion (rrf) score record for every scored
@@ -4535,7 +4689,7 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
         _timings["fusion_ms"] = round((time.perf_counter() - _t_fus0) * 1000.0, 2)
     _t_rr0 = time.perf_counter()
     ranked = scored
-    wants_rerank = bool(rerank_top_n and len(ranked) > rerank_top_n and rerank_cfg)
+    wants_rerank = bool(rerank_top_n and len(ranked) > 1 and rerank_cfg)
     rerank_candidates = ranked[:rerank_top_n] if wants_rerank else []
     rerank_allowed = wants_rerank and _rerank_allowed(rerank_candidates, rerank_cfg, read_context)
     if rerank_allowed:
@@ -4668,11 +4822,17 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                 _skip_reason = 'scope_policy'
                 logger.debug("rerank skipped by scope policy")
             else:
-                # len(ranked) <= rerank_top_n
-                _skip_reason = 'len_le_rerank_top_n'
+                # len(ranked) <= 1
+                _skip_reason = 'len_le_1'
             _probe(trace, 'warn', 'rerank skipped: ' + _skip_reason)
         except Exception:
             pass
+
+    _is_historical = (
+        bool(_tv2_guard_info.get("is_historical"))
+        if isinstance(_tv2_guard_info, dict)
+        else False
+    )
 
     if trace is not None and resolve_m2_option(config, "m2_shadow_mode", False):
         try:
@@ -4684,10 +4844,29 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                 rerank_window=True,
                 dedupe_sources=True,
                 demoted_sids=_demoted_sids,
+                is_historical=_is_historical,
             )
             _probe(trace, "shadow_diff", "m2_shadow", _shadow_summary)
         except Exception:
             pass
+
+    # Capture pre-rerank vector cosine for every candidate before _rerank can overwrite h.cosine.
+    for _h in ranked:
+        if getattr(_h, "pre_rerank_cosine", None) is None:
+            try:
+                _h.pre_rerank_cosine = float(_h.cosine or 0.0)
+            except (TypeError, ValueError):
+                _h.pre_rerank_cosine = 0.0
+
+    _abs_cfg = resolve_abstention_config(config)
+    _abs_enabled = bool(_abs_cfg["abstention_enabled"])
+    _min_rerank = float(_abs_cfg["min_rerank_score"])
+    _min_rrf = float(_abs_cfg["min_rrf_score"])
+    _min_vec_cos = float(_abs_cfg["min_vector_cosine"])
+    _min_claim_lex = float(_abs_cfg["min_claim_lex_score"]) if _abs_enabled else 0.0
+
+    _rerank_ran = any(getattr(_h, "rerank_score", None) is not None for _h in ranked)
+    _abs_dropped_count = 0
 
     if resolve_m2_option(config, "m2_source_dedupe", False) and ranked:
         try:
@@ -4697,16 +4876,17 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                     _h, demoted_sids=_demoted_sids
                 )
                 _rr = getattr(_h, "rerank_score", None)
+                _eff_score = float(_rr) if _rr is not None else float(_h.rrf_score or 0.0)
                 _ev_cands.append(
                     EvidenceCandidate(
                         source_id=_h.source_id,
                         kind=_h.kind,
                         content=str(_h.content or _h.content_preview or ""),
-                        score=float(_h.rrf_score or 0.0),
+                        score=_eff_score,
                         rerank_score=float(_rr) if _rr is not None else None,
                         source_family=_fam,
                         source_status=_src_st,
-                        part_key=_h.source_id,
+                        part_key=hit_part_key(_h),
                         validity_status=_val_st,
                         scope_status=_sc_st,
                         is_authoritative=(_h.kind in ("qa", "active_memory")),
@@ -4714,25 +4894,93 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                     )
                 )
             _sel_out = select_effective_evidence(
-                _ev_cands, limit=len(_ev_cands), dedupe_sources=True, suppress_stale=False
+                _ev_cands,
+                limit=len(_ev_cands),
+                dedupe_sources=True,
+                suppress_stale=not _is_historical,
+                abstention_enabled=_abs_enabled,
+                min_rerank_score=_min_rerank,
             )
             for _dropped_cand, _drop_reason in _sel_out.dropped:
                 if _drop_reason == "same_source_duplicate":
                     _probe(trace, "drop", _dropped_cand.source_id, "DUPLICATE", stage="m2_source_dedupe")
+                elif _drop_reason in ("superseded", "invalidated_or_withdrawn"):
+                    _probe(
+                        trace,
+                        "drop",
+                        _dropped_cand.source_id,
+                        "INVALID",
+                        detail=_drop_reason,
+                        stage="m2_source_dedupe",
+                    )
+                elif _drop_reason == "below_threshold":
+                    _abs_dropped_count += 1
+                    _probe(trace, "drop", _dropped_cand.source_id, "BELOW_THRESHOLD", stage="selection")
             ranked = [c.payload for c in _sel_out.selected if c.payload is not None]
         except Exception:
             pass
 
-    final = ranked[:limit]
-    if resolve_m2_option(config, "m2_bounded_complement", False) and pg is not None and final:
+    if _abs_enabled and ranked:
+        _surviving: list[RecallHit] = []
+        for _h in ranked:
+            _rr = getattr(_h, "rerank_score", None)
+            _rrf = float(getattr(_h, "rrf_score", 0.0) or 0.0)
+            _pre_cos_raw = getattr(_h, "pre_rerank_cosine", None)
+            _pre_cos = float(_pre_cos_raw if _pre_cos_raw is not None else (getattr(_h, "cosine", 0.0) or 0.0))
+            _drop_below = False
+            if _rerank_ran and _rr is not None:
+                if float(_rr) < _min_rerank:
+                    _drop_below = True
+            else:
+                if _rrf < _min_rrf and _pre_cos < _min_vec_cos:
+                    _drop_below = True
+            if _drop_below:
+                _abs_dropped_count += 1
+                _probe(trace, "drop", _h.source_id, "BELOW_THRESHOLD", stage="selection")
+                continue
+            _surviving.append(_h)
+        ranked = _surviving
+
+    _abstained = bool(_abs_enabled and _abs_dropped_count > 0 and not ranked)
+    if _meta is not None:
+        _meta["abstention"] = {
+            "enabled": _abs_enabled,
+            "dropped_count": _abs_dropped_count,
+            "surviving_count": len(ranked),
+            "abstained": _abstained,
+            "rerank_ran": _rerank_ran,
+        }
+    _probe(
+        trace,
+        "abstention",
+        enabled=_abs_enabled,
+        dropped_count=_abs_dropped_count,
+        surviving_count=len(ranked),
+        abstained=_abstained,
+        rerank_ran=_rerank_ran,
+    )
+
+    cap = max(int(limit or 0), 0)
+    final = ranked[:cap]
+    if not final and injection_passages is not None:
+        injection_passages.clear()
+
+    if (
+        resolve_m2_option(config, "m2_bounded_complement", False)
+        and pg is not None
+        and final
+        and len(final) < cap
+    ):
         try:
             _comp_cands, _ = fetch_bounded_complements(
                 final,
                 reader=read_context,
                 provider=PgBoundedComplementProvider(pg, read_context),
                 max_hops=1,
-                max_complements=2,
+                max_complements=min(2, cap - len(final)),
             )
+            _comp_hits: list[RecallHit] = []
+            _comp_meta_by_sid: dict[str, Any] = {}
             for _cc in _comp_cands:
                 _comp_hit = RecallHit(
                     source_id=_cc.source_id,
@@ -4745,18 +4993,98 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
                     kind=_cc.kind,
                     memory_scope=_cc.memory_scope,
                 )
-                final.append(_comp_hit)
-                _probe(
-                    trace,
-                    "candidate_status",
-                    _comp_hit.source_id,
-                    source_family=_cc.source_family,
-                    source_status="ok",
-                    validity_status=_cc.validity_status,
-                    scope_status="verified" if _cc.memory_scope is not None else "unscoped",
-                )
+                _comp_hits.append(_comp_hit)
+                _comp_meta_by_sid[_cc.source_id] = _cc
+
+            if _comp_hits:
+                if (
+                    _rerank_ran
+                    and rerank_cfg
+                    and _rerank_allowed(_comp_hits, rerank_cfg, read_context)
+                ):
+                    try:
+                        _comp_hits = _rerank(
+                            query,
+                            _comp_hits,
+                            top_n=len(_comp_hits),
+                            rerank_cfg=rerank_cfg,
+                            deadline=deadline,
+                        )
+                    except PrefetchDeadlineExceeded:
+                        raise
+                    except Exception:
+                        pass
+
+                from .tokenizer import build_query_tokens
+
+                _raw_q_tokens = [t.lower() for t in build_query_tokens(str(query or "")) if t]
+                _q_tokens = [t for t in _raw_q_tokens if any(ch.isalnum() for ch in t)]
+                _ascii_token_res = {
+                    t: re.compile(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])")
+                    for t in _q_tokens
+                    if t.isascii() and t.isalnum()
+                }
+                _q_bigrams = {
+                    s[i : i + 2]
+                    for s in re.findall(r"[\u4e00-\u9fff]{2,}", str(query or ""))
+                    for i in range(len(s) - 1)
+                }
+                _accepted_comps: list[RecallHit] = []
+                for _ch in _comp_hits:
+                    _ch_rr = getattr(_ch, "rerank_score", None)
+                    if _ch_rr is not None:
+                        _ch_ok = (not _abs_enabled) or (float(_ch_rr) >= _min_rerank)
+                    else:
+                        _ch_text = f"{_ch.title or ''} {_ch.content or ''}".lower()
+                        _thits = 0
+                        for _tok in _q_tokens:
+                            _rx = _ascii_token_res.get(_tok)
+                            if _rx is not None:
+                                if _rx.search(_ch_text):
+                                    _thits += 1
+                            elif _tok in _ch_text:
+                                _thits += 1
+                        _lex = (
+                            _thits / max(1, len(_q_tokens))
+                            if _q_tokens
+                            else 0.0
+                        )
+                        if _q_bigrams:
+                            _c_bi = {
+                                s[i : i + 2]
+                                for s in re.findall(r"[\u4e00-\u9fff]{2,}", _ch_text)
+                                for i in range(len(s) - 1)
+                            }
+                            if _c_bi:
+                                _lex = max(_lex, len(_q_bigrams & _c_bi) / max(1, len(_q_bigrams)))
+                        _ch.rrf_score = round(float(_lex), 6)
+                        _ch_ok = (not _abs_enabled) or (
+                            _lex > 0.0 and _lex >= _min_claim_lex
+                        )
+                    if not _ch_ok:
+                        _probe(trace, "drop", _ch.source_id, "BELOW_THRESHOLD", stage="selection")
+                        continue
+                    _accepted_comps.append(_ch)
+
+                _remaining_slots = max(0, cap - len(final))
+                for _comp_hit in _accepted_comps[:_remaining_slots]:
+                    final.append(_comp_hit)
+                    _cc = _comp_meta_by_sid.get(_comp_hit.source_id)
+                    if _cc is not None:
+                        _probe(
+                            trace,
+                            "candidate_status",
+                            _comp_hit.source_id,
+                            source_family=_cc.source_family,
+                            source_status="ok",
+                            validity_status=_cc.validity_status,
+                            scope_status="verified" if _cc.memory_scope is not None else "unscoped",
+                        )
+        except PrefetchDeadlineExceeded:
+            raise
         except Exception:
             pass
+    final = final[:cap]
     if _timings is not None:
         _timings["rerank_ms"] = (
             round((time.perf_counter() - _t_rr0) * 1000.0, 2)
@@ -4808,7 +5136,12 @@ def _rerank_select_and_enrich(state: RecallRunState) -> tuple[list[RecallHit], b
             from .claim_recall import enrich_topic_hits_with_claims
 
             enrich_topic_hits_with_claims(
-                query, final, pg, deadline=deadline, read_context=read_context
+                query,
+                final,
+                pg,
+                deadline=deadline,
+                read_context=read_context,
+                min_lex_score=_min_claim_lex,
             )
         except PrefetchDeadlineExceeded:
             raise
@@ -4899,7 +5232,7 @@ def _recall_pool_impl(
                 ``warn('rerank skipped: <reason>')``, reason 严格从
                 ``rerank_cfg`` / ``rerank_top_n`` / 长度比较三个真实条件
                 之一派生 ('no_rerank_cfg' / 'rerank_top_n_disabled' /
-                'len_le_rerank_top_n');
+                'len_le_1');
               * selection 阶段: ``final`` 里的 hit 发出
                 ``select(source_id)``; ``ranked[limit:]`` 里的 hit 发出
                 ``drop(source_id, 'OUTSIDE_LIMIT', stage='selection')``;
@@ -4964,7 +5297,7 @@ def _recall_pool_impl(
             if _pg_pool is not None
             else _maybe_expand_query(query, deadline=deadline)
         )
-    if expanded != query:
+    if expanded and expanded != query:
         from .reliability.redaction import query_fingerprint
 
         logger.info(
@@ -4972,16 +5305,22 @@ def _recall_pool_impl(
             query_fingerprint(query),
             query_fingerprint(expanded),
         )
-        query = expanded
 
-    from .tokenizer import build_query_tokens
     query_terms = build_query_tokens(query)
     if not query_terms:
         query_terms = [t.lower() for t in query.strip().split() if len(t) > 1]
     if not query_terms and query.strip():
         query_terms = [query.strip().lower()]
 
-    cjk_bigrams = _cjk_bigrams(query)
+    if expanded and expanded != query:
+        _seen_qt = {t.lower() for t in query_terms}
+        for _et in build_query_tokens(expanded):
+            if len(query_terms) >= MAX_QUERY_TOKENS:
+                break
+            _et_low = _et.lower()
+            if _et_low not in _seen_qt:
+                _seen_qt.add(_et_low)
+                query_terms.append(_et)
 
     state = RecallRunState(
         query=query,
