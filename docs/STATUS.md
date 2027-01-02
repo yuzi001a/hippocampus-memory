@@ -6,7 +6,7 @@ This page is the maintained public snapshot of what Hippocampus currently suppor
 
 ## Project stage
 
-Hippocampus is a **public beta (`v4.27.0`)**. It is self-hosted, local-first software with strong automated CI coverage (Linux/PG16+pgvector, Node 22, Windows, and macOS), though first-party interactive use is still primarily developer-focused.
+Hippocampus is a **public beta (`v4.27.1`)**. It is self-hosted, local-first software with strong automated CI coverage (Linux/PG16+pgvector, Node 22, Windows, and macOS), though first-party interactive use is still primarily developer-focused.
 
 The project has completed its first major host-adapter phase:
 
@@ -145,11 +145,12 @@ The host-adapter milestone is complete enough to stop making integrations the de
 - **Universal Scoped MCP Gateway (`v4.26.0`–`v4.26.1`)**:
   - **Focused 7-Tool Kernel (`v4.26.0`)**: `v3core.mcp_gateway` exposes `memory_recall`, `memory_remember`, `memory_correct`, `memory_checkpoint`, `memory_handoff`, `memory_timeline`, and `memory_status` with server-pinned `body_id`/`project_id`/`permission_tier` (`read_only` / `scoped_write` / `full`) and anti-echo provenance envelopes.
   - **Streamable HTTP Transport (`v4.26.1`)**: `v3core.mcp_http` adds zero-dependency Streamable HTTP (`POST /mcp`, `DELETE /mcp`, `GET /health`) with SHA-256 Bearer token-to-identity binding, `Mcp-Session-Id` ownership enforcement, and Host/Origin CSRF protection so multiple hosts share one `V3Core` + `PgPool`.
-- **Public Beta Hardening (`v4.27.0`, PR #169–#220)**:
+- **Public Beta Hardening (`v4.27.0`–`v4.27.1`, PR #169–#221)**:
   - **Reliability & Zero Silent Loss**: fixed history-import SQL `%` escaping & multi-profile DB routing, canonical provider `event_id` shadow anchoring, periodic disk outbox redrive sweep (15s), per-job LiveBuffer fallback deduplication, and 6-stage PG16+pgvector E2E lifecycle acceptance tests.
   - **Security, Isolation & Anti-Echo**: centralized `v3core.anti_echo` (fail-closed unclosed-tag truncation + adapter recall banner detection across all write paths), symmetric `session` owner checks across read paths, fail-closed blocking of scoped access to `topic_timeline`/`handbook`/`MOC`/checkpoints/legacy deletes, Host/Origin guards on `v3core.serve`, pinned MCP session conflict checks, substantive-quote `revision_guard`, post-commit cache invalidation + invalidated-topic merge blocking, and centralized error/traceback/home-path log redaction across 20 core modules.
   - **Concurrency & Host Stability**: single-flight snapshot coalescing with monotonic `write_seq`/`invalidation_epoch`, lock-free `PgPool` closes, non-blocking vector executor teardown with reservation-token callbacks, bounded HTTP/MCP servers (503 shedding, socket/chunked timeouts, timed drain), Hermes lifecycle deadlock prevention, and Pi/DSH handshake scope gating + 5xx/timeout transport classification.
   - **Unified Release Tagging & Cross-Platform CI**: `main` push triggers enabled; Linux/PG16/Node, Windows, and macOS packaging/smoke checks all green.
+  - **Existing-DB Upgrade Hotfix (`v4.27.1`)**: placed `ALTER TABLE public.derived_memory_invalidations ADD COLUMN IF NOT EXISTS rebuilt_from_memory_id TEXT` before its partial index in `derived_memory_invalidations.sql` so `hippocampus upgrade --apply` succeeds cleanly on pre-`v4.27.0` databases.
 
 **Next milestone:**
 
