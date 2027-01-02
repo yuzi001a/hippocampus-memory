@@ -671,6 +671,8 @@ class LegacySink:
         rrf_contribution: Any = None,
         *,
         path: str | None = None,
+        weight: Any = None,
+        intent_profile: str | None = None,
     ) -> None:
         """Record one physical retrieval path under its canonical lane."""
         if self._trace is None or not candidate_id or lane not in _VALID_LANES:
@@ -688,6 +690,28 @@ class LegacySink:
             raw_score=raw_score,
             rrf_contribution=rrf_contribution,
             path=path,
+            weight=weight,
+            intent_profile=intent_profile,
+        )
+
+    def query_intent(
+        self,
+        profile: str,
+        *,
+        weights: dict[str, Any] | None = None,
+        temporal_mode: str | None = None,
+    ) -> None:
+        """Record the selected query-intent profile and effective RRF weights."""
+        if self._trace is None or not profile:
+            return
+        record = getattr(self._trace, "record_query_intent", None)
+        if record is None:
+            return
+        self._safe(
+            record,
+            profile,
+            weights=weights,
+            temporal_mode=temporal_mode,
         )
 
     def fusion_position(
