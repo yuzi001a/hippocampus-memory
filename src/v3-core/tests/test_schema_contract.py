@@ -412,8 +412,15 @@ def test_diagnostics_are_never_weaker_than_the_writer():
         )
         assert set(columns) <= set(dc._UPGRADE_TABLE_REQUIRED_COLUMNS[table])
 
-    # health canonical tables / ledger revision
+    # health canonical tables / indexes / ledger revision
     assert set(contract.required_tables()) <= set(health.CANONICAL_TABLES)
+    assert set(contract.required_indexes()) == set(health.CANONICAL_INDEXES)
+    assert "only" not in contract.indexes
+    assert len(contract.required_indexes()) >= 44
+    assert len(contract.vector_tables()) >= 10
+    assert "explicit_memories" in contract.vector_tables()
+    assert "qa_embedding_chunks" in contract.vector_tables()
+    assert "observation_embedding_chunks" in contract.vector_tables()
     assert health.EXPECTED_SCHEMA_VERSION == sc.CONTRACT_VERSION
 
     # the write-critical columns specifically

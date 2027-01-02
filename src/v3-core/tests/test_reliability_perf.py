@@ -65,6 +65,9 @@ class _FakeCursor:
             self._result = (1,) if params and params[0] in self.pg.tables else None
             return
         if "from pg_indexes" in s:
+            if "indexname" in s and not params:
+                self._rows = [(idx,) for idx in sorted(self.pg.indexes)]
+                return
             self._result = (1,) if params and params[0] in self.pg.indexes else None
             return
         if "from pg_extension" in s and "extname" in s:
@@ -105,6 +108,9 @@ class _FakeCursor:
 
     def fetchone(self):
         return self._result
+
+    def fetchall(self):
+        return list(getattr(self, "_rows", ()))
 
     def close(self):
         pass
