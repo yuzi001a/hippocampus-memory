@@ -397,12 +397,17 @@ def fetch_claims_for_topics(
     """Fetch active (and optionally superseded) claims + QA evidence for topics.
 
     Whenever ``public.topic_claim_evidence`` exists, enforces fail-closed scope
-    isolation for both scoped and unscoped callers by INNER JOINing
+    isolation for both scoped and unscoped callers by joining
     ``public.topic_claim_evidence`` to ``public.qa_pairs`` with
-    ``qa_scope_sql_filter(read_context, alias="q")``; claims without visible
-    supporting QA rows are excluded. When ``public.derived_memory_invalidations``
-    exists, invalidated supporting ``qa_id`` rows are also excluded via
-    ``NOT EXISTS``.
+    ``qa_scope_sql_filter(read_context, alias="q")``; evidence-backed claims
+    without visible supporting QA rows are excluded. For scoped callers,
+    ``INNER JOIN`` requires verified in-scope supporting QA evidence; for
+    unscoped callers, ``LEFT JOIN`` + ``HAVING COUNT(e.qa_id) = 0 OR COUNT(q.id) > 0``
+    preserves authorized ``manual_unlinked`` claims (e.g. created via
+    ``v3_topic_correct(action="correct_claim")`` without a ``source_qa_id``)
+    while still excluding any claim backed only by non-global or invalidated QA
+    rows. When ``public.derived_memory_invalidations`` exists, invalidated
+    supporting ``qa_id`` rows are excluded via ``NOT EXISTS``.
     """
     tids = [str(t).strip() for t in (topic_ids or ()) if str(t).strip()]
     if not tids or pg is None:
@@ -453,6 +458,27 @@ def fetch_claims_for_topics(
                         if has_invalidations
                         else ""
                     )
+                    if scoped:
+                        join_sql = (
+                            "INNER JOIN public.topic_claim_evidence e "
+                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
+                            "INNER JOIN public.qa_pairs q "
+                            f"  ON q.id = e.qa_id AND ({scope_sql}) "
+                        )
+                        where_inv_sql = inv_sql
+                        having_sql = ""
+                        ev_col = "e.qa_id"
+                    else:
+                        join_sql = (
+                            "LEFT JOIN public.topic_claim_evidence e "
+                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
+                            "LEFT JOIN public.qa_pairs q "
+                            f"  ON q.id = e.qa_id AND ({scope_sql}){inv_sql} "
+                        )
+                        where_inv_sql = ""
+                        having_sql = " HAVING COUNT(e.qa_id) = 0 OR COUNT(q.id) > 0"
+                        ev_col = "q.id"
+
                     if include_superseded:
                         cur.execute(
                             "SELECT c.claim_id, c.topic_id, c.claim_text, "
@@ -461,18 +487,16 @@ def fetch_claims_for_topics(
                             "COALESCE(c.replaced_by_claim_id, ''), "
                             "COALESCE(c.supersede_reason, ''), "
                             "c.superseded_at, "
-                            "COALESCE(array_agg(DISTINCT e.qa_id) "
-                            "  FILTER (WHERE e.qa_id IS NOT NULL), ARRAY[]::bigint[]) "
+                            f"COALESCE(array_agg(DISTINCT {ev_col}) "
+                            f"  FILTER (WHERE {ev_col} IS NOT NULL), ARRAY[]::bigint[]) "
                             "FROM public.topic_claims c "
-                            "INNER JOIN public.topic_claim_evidence e "
-                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
-                            "INNER JOIN public.qa_pairs q "
-                            f"  ON q.id = e.qa_id AND ({scope_sql}) "
+                            f"{join_sql}"
                             "WHERE c.topic_id = ANY(%s) AND c.status = ANY(%s) "
-                            f"AND c.kind <> 'candidate'{inv_sql} "
+                            f"AND c.kind <> 'candidate'{where_inv_sql} "
                             "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
                             "  c.status, c.effective_at, c.updated_at, "
-                            "  c.replaced_by_claim_id, c.supersede_reason, c.superseded_at "
+                            "  c.replaced_by_claim_id, c.supersede_reason, "
+                            f"  c.superseded_at{having_sql} "
                             "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
                             "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
                             (*scope_params, tids, list(allowed_statuses)),
@@ -482,17 +506,14 @@ def fetch_claims_for_topics(
                             "SELECT c.claim_id, c.topic_id, c.claim_text, "
                             "COALESCE(c.kind, 'fact'), COALESCE(c.status, 'active'), "
                             "c.effective_at, c.updated_at, "
-                            "COALESCE(array_agg(DISTINCT e.qa_id) "
-                            "  FILTER (WHERE e.qa_id IS NOT NULL), ARRAY[]::bigint[]) "
+                            f"COALESCE(array_agg(DISTINCT {ev_col}) "
+                            f"  FILTER (WHERE {ev_col} IS NOT NULL), ARRAY[]::bigint[]) "
                             "FROM public.topic_claims c "
-                            "INNER JOIN public.topic_claim_evidence e "
-                            "  ON e.claim_id = c.claim_id AND e.relation = 'supports' "
-                            "INNER JOIN public.qa_pairs q "
-                            f"  ON q.id = e.qa_id AND ({scope_sql}) "
+                            f"{join_sql}"
                             "WHERE c.topic_id = ANY(%s) AND c.status = 'active' "
-                            f"AND c.kind <> 'candidate'{inv_sql} "
+                            f"AND c.kind <> 'candidate'{where_inv_sql} "
                             "GROUP BY c.claim_id, c.topic_id, c.claim_text, c.kind, "
-                            "  c.status, c.effective_at, c.updated_at "
+                            f"  c.status, c.effective_at, c.updated_at{having_sql} "
                             "ORDER BY c.topic_id ASC, c.effective_at DESC NULLS LAST, "
                             "  c.updated_at DESC NULLS LAST, c.claim_id ASC",
                             (*scope_params, tids),

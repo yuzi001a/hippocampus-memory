@@ -130,7 +130,10 @@ class _SimulatedClaimDB:
                     return
 
                 check_invalidation = "derived_memory_invalidations" in low and "not exists" in low
-                joins_qa = "inner join public.qa_pairs q" in low
+                inner_joins_qa = "inner join public.qa_pairs q" in low
+                left_joins_qa = "left join public.qa_pairs q" in low
+                joins_qa = inner_joins_qa or left_joins_qa
+                allow_unlinked = "having count(e.qa_id) = 0 or count(q.id) > 0" in low
                 include_superseded = "c.status = any(%s)" in low
                 tids = ptup[-2] if include_superseded else ptup[-1]
                 allowed_statuses = set(ptup[-1]) if include_superseded else {"active"}
@@ -144,10 +147,12 @@ class _SimulatedClaimDB:
                         continue
                     if c.get("kind", "fact") == "candidate":
                         continue
+                    raw_ev_count = 0
                     ev_qas: list[int] = []
                     for ev in db.evidence:
                         if ev["claim_id"] != c["claim_id"] or ev.get("relation", "supports") != "supports":
                             continue
+                        raw_ev_count += 1
                         qid = int(ev["qa_id"])
                         if joins_qa:
                             qa = db.qa_pairs.get(qid)
@@ -156,7 +161,9 @@ class _SimulatedClaimDB:
                         if check_invalidation and qid in db.invalidated_qa_ids:
                             continue
                         ev_qas.append(qid)
-                    if joins_qa and not ev_qas:
+                    if inner_joins_qa and not ev_qas:
+                        continue
+                    if left_joins_qa and allow_unlinked and raw_ev_count > 0 and not ev_qas:
                         continue
                     if include_superseded:
                         out.append(
@@ -218,9 +225,9 @@ def test_unscoped_fetch_claims_joins_qa_pairs_with_unscoped_predicate_and_invali
     assert "to_regclass('public.derived_memory_invalidations')" in probe_sql
 
     claim_sql, params = cur.executed[1]
-    assert "INNER JOIN public.topic_claim_evidence e" in claim_sql
-    assert "INNER JOIN public.qa_pairs q ON q.id = e.qa_id AND ((q.scope IS NULL OR btrim(q.scope) = '' OR lower(btrim(q.scope)) = 'global'))" in claim_sql
-    assert "LEFT JOIN public.topic_claim_evidence" not in claim_sql
+    assert "LEFT JOIN public.topic_claim_evidence e" in claim_sql
+    assert "LEFT JOIN public.qa_pairs q ON q.id = e.qa_id AND ((q.scope IS NULL OR btrim(q.scope) = '' OR lower(btrim(q.scope)) = 'global'))" in claim_sql
+    assert "HAVING COUNT(e.qa_id) = 0 OR COUNT(q.id) > 0" in claim_sql
     assert (
         "NOT EXISTS (SELECT 1 FROM public.derived_memory_invalidations d WHERE d.canonical_qa_id = e.qa_id)"
         in claim_sql
@@ -262,6 +269,7 @@ def test_fetch_claims_excludes_private_and_invalidated_claims_end_to_end():
     db = _SimulatedClaimDB(
         claims=[
             {"claim_id": "cl_global", "topic_id": "t_1", "claim_text": "Global fact"},
+            {"claim_id": "cl_manual_unlinked", "topic_id": "t_1", "claim_text": "Manual correction without QA link"},
             {"claim_id": "cl_proj", "topic_id": "t_1", "claim_text": "Project A secret"},
             {"claim_id": "cl_agent", "topic_id": "t_1", "claim_text": "Agent 1 secret"},
             {"claim_id": "cl_sess", "topic_id": "t_1", "claim_text": "Session 1 secret"},
@@ -290,14 +298,18 @@ def test_fetch_claims_excludes_private_and_invalidated_claims_end_to_end():
         invalidated_qa_ids={5, 6},
     )
 
-    # Unscoped caller sees only non-invalidated global claims; zero private or retracted claims leak.
+    # Unscoped caller sees non-invalidated global claims + authorized manual_unlinked claims;
+    # zero private or retracted claims leak.
     unscoped = fetch_claims_for_topics(db, ["t_1"], read_context=None)
     unscoped_ids = {c["claim_id"] for c in unscoped.get("t_1", [])}
-    assert unscoped_ids == {"cl_global", "cl_mixed"}
+    assert unscoped_ids == {"cl_global", "cl_manual_unlinked", "cl_mixed"}
     mixed_claim = next(c for c in unscoped["t_1"] if c["claim_id"] == "cl_mixed")
     assert mixed_claim["evidence_qa_ids"] == [1]
+    manual_claim = next(c for c in unscoped["t_1"] if c["claim_id"] == "cl_manual_unlinked")
+    assert manual_claim["evidence_qa_ids"] == []
 
-    # Scoped project caller sees global + proj-a active claims, excluding retracted proj-a & global claims.
+    # Scoped project caller sees global + proj-a active claims with verified in-scope evidence,
+    # excluding manual_unlinked, retracted proj-a, and retracted global claims.
     scoped = fetch_claims_for_topics(db, ["t_1"], read_context=ReadContext(project_id="proj-a"))
     scoped_ids = {c["claim_id"] for c in scoped.get("t_1", [])}
     assert scoped_ids == {"cl_global", "cl_proj", "cl_mixed"}
