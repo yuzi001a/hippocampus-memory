@@ -679,7 +679,8 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
                 pg_connected = bool(pg_obj and pg_obj.is_connected())
             except Exception:
                 pg_connected = False
-            self._send_json(200, {
+            cfg = getattr(self.core, "config", None) if self.core is not None else None
+            payload: dict[str, Any] = {
                 "ok": True,
                 "transport": "streamable_http",
                 "endpoint": "/mcp",
@@ -688,7 +689,18 @@ class _MCPHTTPHandler(BaseHTTPRequestHandler):
                 "pg_connected": pg_connected,
                 "active_sessions": self.dispatcher.active_sessions if self.dispatcher else 0,
                 "token_count": self.registry.token_count if self.registry else 0,
-            })
+            }
+            try:
+                from .tools.health import collect_sanitized_recall_observability
+
+                obs = collect_sanitized_recall_observability(cfg)
+                payload["m2"] = obs["m2"]
+                payload["abstention"] = obs["abstention"]
+                payload["delivery_baseline"] = obs["delivery_baseline"]
+                payload["recall_latency"] = obs["recall_latency"]
+            except Exception as exc:
+                logger.warning("MCP HTTP /health recall observability failed: %s", _safe_err(exc))
+            self._send_json(200, payload)
             return
         if path == "/mcp":
             self._send_json(

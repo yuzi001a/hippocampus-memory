@@ -2029,6 +2029,7 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                 # fmt branching — is left untouched so dedupe/PDE/legacy
                 # semantics remain byte-for-byte identical).
                 _timed_out = False
+                _recall_meta: dict[str, Any] = {}
                 try:
                     ret, _ = recall_pool(
                         query,
@@ -2055,6 +2056,7 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                         outer_admitted=outer_token is not None,
                         fast_lane=fast_lane,
                         stage_timings=_stage_timings,
+                        recall_meta=_recall_meta,
                         telemetry_source="",
                         **({"trace": trace} if trace is not None else {}),
                         **scope_args,
@@ -2065,6 +2067,11 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                 finally:
                     if record_telemetry:
                         try:
+                            _abs_meta = (
+                                _recall_meta.get("abstention")
+                                if isinstance(_recall_meta.get("abstention"), dict)
+                                else {}
+                            )
                             get_recall_telemetry().record(
                                 RecallTimingRecord(
                                     total_ms=round((_t.perf_counter() - _t_total0) * 1000.0, 2),
@@ -2079,6 +2086,10 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                                     hit_count=len(ret) if not _timed_out and "ret" in locals() else 0,
                                     timed_out=_timed_out,
                                     rerank_skipped=bool(fast_lane or not _rerank_endpoint),
+                                    abstained=bool(_abs_meta.get("abstained", False)),
+                                    abstention_dropped_count=max(
+                                        0, int(_abs_meta.get("dropped_count", 0) or 0)
+                                    ),
                                     source="crl" if fast_lane else "prefetch",
                                 )
                             )

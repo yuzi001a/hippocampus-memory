@@ -1839,6 +1839,7 @@ def recall_pool(
     injection_passages: list[RecallHit] | None = None,
     q_emb_future: Optional[AsyncQueryEmbed] = None,
     embed_ms: Optional[float] = None,
+    recall_meta: Optional[dict[str, Any]] = None,
 ):
     """Multi-path recall + RRF + optional rerank + facts enrichment.
 
@@ -1850,11 +1851,10 @@ def recall_pool(
     _timings: dict[str, float] = stage_timings if stage_timings is not None else {}
     if embed_ms is not None:
         _timings["embed_ms"] = round(float(embed_ms), 2)
-    _meta: dict[str, Any] = {
-        "hit_count": 0,
-        "rerank_skipped": False,
-        "timed_out": False,
-    }
+    _meta: dict[str, Any] = recall_meta if recall_meta is not None else {}
+    _meta["hit_count"] = 0
+    _meta["rerank_skipped"] = False
+    _meta["timed_out"] = False
     eff_yin = False if fast_lane else include_yin
     eff_notes = False if fast_lane else include_notes
     eff_rerank_top_n = None if fast_lane else rerank_top_n
@@ -1898,6 +1898,11 @@ def recall_pool(
             try:
                 from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
 
+                _abs_meta = (
+                    _meta.get("abstention")
+                    if isinstance(_meta.get("abstention"), dict)
+                    else {}
+                )
                 get_recall_telemetry().record(
                     RecallTimingRecord(
                         total_ms=float(_timings.get("total_ms", 0.0)),
@@ -1912,6 +1917,10 @@ def recall_pool(
                         hit_count=int(_meta.get("hit_count", 0)),
                         timed_out=bool(_meta.get("timed_out", False)),
                         rerank_skipped=bool(_meta.get("rerank_skipped", False)),
+                        abstained=bool(_abs_meta.get("abstained", False)),
+                        abstention_dropped_count=max(
+                            0, int(_abs_meta.get("dropped_count", 0) or 0)
+                        ),
                         source=str(telemetry_source),
                     )
                 )

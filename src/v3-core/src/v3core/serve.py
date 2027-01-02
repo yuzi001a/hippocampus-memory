@@ -274,6 +274,7 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path == "/health" or self.path.startswith("/health?"):
                 pg_ok = _check_pg(self.core)
                 embed_ok = _check_embed(self.core)
+                cfg = getattr(self.core, "config", None) if self.core is not None else None
                 payload = {
                     "ok": True,
                     "pg": pg_ok,
@@ -287,7 +288,6 @@ class _Handler(BaseHTTPRequestHandler):
                         if (self.core is not None and callable(getattr(self.core, "_get_base_path", None)))
                         else None
                     )
-                    cfg = getattr(self.core, "config", None) if self.core is not None else None
                     live_pending = collect_live_pending_health(base, config=cfg)
                     payload["pending_live_markers"] = live_pending["pending_live_markers"]
                     payload["oldest_pending_live_age_s"] = live_pending["oldest_pending_live_age_s"]
@@ -302,6 +302,15 @@ class _Handler(BaseHTTPRequestHandler):
                     payload.update(get_bridge_capabilities())
                 except Exception as e:
                     logger.warning("/health capability 注入失败: %s", _safe_err(e))
+                try:
+                    from .tools.health import collect_sanitized_recall_observability
+                    obs = collect_sanitized_recall_observability(cfg)
+                    payload["m2"] = obs["m2"]
+                    payload["abstention"] = obs["abstention"]
+                    payload["delivery_baseline"] = obs["delivery_baseline"]
+                    payload["recall_latency"] = obs["recall_latency"]
+                except Exception as e:
+                    logger.warning("/health recall observability 采集失败: %s", _safe_err(e))
                 self._send_json(200, payload)
                 return
             if self.path == "/status" or self.path.startswith("/status?"):

@@ -107,7 +107,42 @@ storage:
 # Negative/malformed values fall back to the default.
 # prefetch:
 #   qa_tail_quota: 3
+#   abstention_enabled: true
+#   min_rerank_score: 0.15
+#   min_rrf_score: 0.005
+#   min_vector_cosine: 0.30
+#   min_claim_lex_score: 0.05
+#   m2_shadow_mode: false
+#   m2_rerank_window: false
+#   m2_source_dedupe: false
+#   m2_bounded_complement: false
+#   m2_last_slot_rerank: true
+#   m2_extra_injection_passage: true
+#   m2_qa_tail_reclaim: true
 ```
+
+### Recall abstention & M2 evidence selection (`prefetch.*`)
+
+All keys below live under the `prefetch:` mapping in `config.yaml` and default
+to the values defined in `v3core.config_model.PrefetchConfig`. Boolean flags
+can be toggled atomically via `v3core config set-toggle <key> on|off` and
+inspected via `v3core config show` as well as `/health` / `v3_health` /
+`memory_status(include_health=True)`.
+
+| Key | Type | Default | CLI `set-toggle` | Purpose |
+|---|---|---|---|---|
+| `prefetch.abstention_enabled` | bool | `true` | Yes | Master switch for confidence-gated abstention across recall selection and claim filtering. |
+| `prefetch.min_rerank_score` | float | `0.15` | No (YAML) | Minimum reranker score required to retain a candidate when reranking ran. |
+| `prefetch.min_rrf_score` | float | `0.005` | No (YAML) | Minimum RRF fusion score when reranking did not run (evaluated alongside `min_vector_cosine`). |
+| `prefetch.min_vector_cosine` | float | `0.30` | No (YAML) | Minimum pre-rerank vector cosine similarity when reranking did not run. |
+| `prefetch.min_claim_lex_score` | float | `0.05` | No (YAML) | Minimum lexical relevance score for claim-aware topic recall. |
+| `prefetch.m2_shadow_mode` | bool | `false` | Yes | Run M2 evidence selection in shadow mode and record aggregate diff metrics without altering returned hits. |
+| `prefetch.m2_rerank_window` | bool | `false` | Yes | Enable M2 long-document rerank windowing before scoring. |
+| `prefetch.m2_source_dedupe` | bool | `false` | Yes | Enable M2 same-source deduplication during candidate selection. |
+| `prefetch.m2_bounded_complement` | bool | `false` | Yes | Enable M2 bounded complement retrieval for top selected evidence. |
+| `prefetch.m2_last_slot_rerank` | bool | `true` | Yes | Enable M2 last-slot rerank refinement (ablation toggle). |
+| `prefetch.m2_extra_injection_passage` | bool | `true` | Yes | Allow one extra matched passage in unscoped context injection (ablation toggle). |
+| `prefetch.m2_qa_tail_reclaim` | bool | `true` | Yes | Enable M2 QA tail reclaim during candidate selection (ablation toggle). |
 
 > The config schema is owned by `v3core.config` / `v3core.config_model`. If
 > a key is renamed upstream, the template in `examples/` is updated; this

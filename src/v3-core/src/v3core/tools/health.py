@@ -1008,20 +1008,9 @@ def handle_v3_health(args: dict, **kw) -> str:
             "error": _safe_err(e)[:160],
         }
     # 21. M2 evidence selection config visibility (informational)
-    try:
-        from ..config_model import resolve_m2_option
-
-        result["checks"]["m2"] = {
-            "shadow_mode": bool(resolve_m2_option(cfg, "m2_shadow_mode", False)),
-            "rerank_window": bool(resolve_m2_option(cfg, "m2_rerank_window", False)),
-            "source_dedupe": bool(resolve_m2_option(cfg, "m2_source_dedupe", False)),
-            "bounded_complement": bool(resolve_m2_option(cfg, "m2_bounded_complement", False)),
-            "last_slot_rerank": bool(resolve_m2_option(cfg, "m2_last_slot_rerank", True)),
-            "extra_injection_passage": bool(resolve_m2_option(cfg, "m2_extra_injection_passage", True)),
-            "qa_tail_reclaim": bool(resolve_m2_option(cfg, "m2_qa_tail_reclaim", True)),
-        }
-    except Exception as e:
-        result["checks"]["m2"] = {"error": _safe_err(e)[:160]}
+    result["checks"]["m2"] = _collect_m2_check(cfg)
+    # 22. Confidence-gated abstention config visibility (informational)
+    result["checks"]["abstention"] = _collect_abstention_check(cfg)
     from ..pipeline_progress import collect_live_pending_health, collect_pipeline_progress
 
     try:
@@ -1096,3 +1085,189 @@ def handle_v3_health(args: dict, **kw) -> str:
     else:
         result["summary"] = "OK"
     return json.dumps(result, ensure_ascii=False)
+
+
+def _collect_m2_check(cfg: Any = None) -> dict[str, Any]:
+    """Collect M2 evidence selection config flags (PII-free, fail-safe)."""
+    try:
+        from ..config_model import resolve_m2_option
+
+        return {
+            "shadow_mode": bool(resolve_m2_option(cfg, "m2_shadow_mode", False)),
+            "rerank_window": bool(resolve_m2_option(cfg, "m2_rerank_window", False)),
+            "source_dedupe": bool(resolve_m2_option(cfg, "m2_source_dedupe", False)),
+            "bounded_complement": bool(resolve_m2_option(cfg, "m2_bounded_complement", False)),
+            "last_slot_rerank": bool(resolve_m2_option(cfg, "m2_last_slot_rerank", True)),
+            "extra_injection_passage": bool(resolve_m2_option(cfg, "m2_extra_injection_passage", True)),
+            "qa_tail_reclaim": bool(resolve_m2_option(cfg, "m2_qa_tail_reclaim", True)),
+        }
+    except Exception as e:
+        return {"error": _safe_err(e)[:160]}
+
+
+def _collect_abstention_check(cfg: Any = None) -> dict[str, Any]:
+    """Collect confidence-gated abstention config settings (PII-free, fail-safe)."""
+    try:
+        from ..config_model import resolve_abstention_config
+
+        abs_cfg = resolve_abstention_config(cfg)
+        return {
+            "abstention_enabled": bool(abs_cfg["abstention_enabled"]),
+            "min_rerank_score": float(abs_cfg["min_rerank_score"]),
+            "min_rrf_score": float(abs_cfg["min_rrf_score"]),
+            "min_vector_cosine": float(abs_cfg["min_vector_cosine"]),
+            "min_claim_lex_score": float(abs_cfg["min_claim_lex_score"]),
+        }
+    except Exception as e:
+        return {"error": _safe_err(e)[:160]}
+
+
+def sanitize_m2_check(raw: Any) -> dict[str, Any]:
+    """Return a sanitized M2 flag dict containing only booleans or a safe error."""
+    if not isinstance(raw, dict):
+        return {}
+    if "error" in raw:
+        return {"error": str(raw["error"])[:160]}
+    keys = (
+        "shadow_mode",
+        "rerank_window",
+        "source_dedupe",
+        "bounded_complement",
+        "last_slot_rerank",
+        "extra_injection_passage",
+        "qa_tail_reclaim",
+    )
+    return {k: bool(raw[k]) for k in keys if k in raw}
+
+
+def sanitize_abstention_check(raw: Any) -> dict[str, Any]:
+    """Return a sanitized abstention config dict containing only flags/thresholds or a safe error."""
+    if not isinstance(raw, dict):
+        return {}
+    if "error" in raw:
+        return {"error": str(raw["error"])[:160]}
+    out: dict[str, Any] = {}
+    if "abstention_enabled" in raw:
+        out["abstention_enabled"] = bool(raw["abstention_enabled"])
+    for k in (
+        "min_rerank_score",
+        "min_rrf_score",
+        "min_vector_cosine",
+        "min_claim_lex_score",
+    ):
+        if k in raw:
+            out[k] = float(raw[k])
+    return out
+
+
+def sanitize_delivery_baseline_check(raw: Any) -> dict[str, Any]:
+    """Return aggregate-only delivery baseline counters (no session/host/source IDs)."""
+    if not isinstance(raw, dict):
+        return {"sample_count": 0}
+    if "error" in raw:
+        return {
+            "sample_count": int(raw.get("sample_count", 0) or 0),
+            "error": str(raw["error"])[:160],
+        }
+    admitted_raw = raw.get("admitted_layers")
+    admitted_layers = (
+        {str(k)[:64]: int(v or 0) for k, v in admitted_raw.items()}
+        if isinstance(admitted_raw, dict)
+        else {}
+    )
+    dropped_raw = raw.get("dropped_by_reason")
+    dropped_by_reason = (
+        {str(k)[:64]: int(v or 0) for k, v in dropped_raw.items()}
+        if isinstance(dropped_raw, dict)
+        else {}
+    )
+    m2_raw = raw.get("m2_shadow") if isinstance(raw.get("m2_shadow"), dict) else {}
+    m2_shadow = {
+        "sample_count": int(m2_raw.get("sample_count", 0) or 0),
+        "changed_count": int(m2_raw.get("changed_count", 0) or 0),
+        "deduped_total": int(m2_raw.get("deduped_total", 0) or 0),
+        "stale_suppressed_total": int(m2_raw.get("stale_suppressed_total", 0) or 0),
+        "window_rescued_total": int(m2_raw.get("window_rescued_total", 0) or 0),
+        "long_docs_in_rerank_total": int(m2_raw.get("long_docs_in_rerank_total", 0) or 0),
+        "avg_same_source_ratio": float(m2_raw.get("avg_same_source_ratio", 0.0) or 0.0),
+        "avg_valid_state_ratio": float(m2_raw.get("avg_valid_state_ratio", 0.0) or 0.0),
+    }
+    return {
+        "sample_count": int(raw.get("sample_count", 0) or 0),
+        "empty_delivery_count": int(raw.get("empty_delivery_count", 0) or 0),
+        "timeout_count": int(raw.get("timeout_count", 0) or 0),
+        "degraded_count": int(raw.get("degraded_count", 0) or 0),
+        "derived_suspensions_count": int(raw.get("derived_suspensions_count", 0) or 0),
+        "avg_delivered_chars": float(raw.get("avg_delivered_chars", 0.0) or 0.0),
+        "max_delivered_chars": int(raw.get("max_delivered_chars", 0) or 0),
+        "avg_budget_utilization": float(raw.get("avg_budget_utilization", 0.0) or 0.0),
+        "admitted_layers": admitted_layers,
+        "dropped_by_reason": dropped_by_reason,
+        "m2_shadow": m2_shadow,
+    }
+
+
+def sanitize_recall_latency_check(raw: Any) -> dict[str, Any]:
+    """Return aggregate-only recall latency counters and per-stage percentiles."""
+    if not isinstance(raw, dict):
+        return {"sample_count": 0, "stages": {}}
+    if "error" in raw:
+        return {
+            "sample_count": int(raw.get("sample_count", 0) or 0),
+            "error": str(raw["error"])[:160],
+        }
+    stages_raw = raw.get("stages")
+    stages: dict[str, dict[str, float]] = {}
+    if isinstance(stages_raw, dict):
+        for stage_name, stats in stages_raw.items():
+            if not isinstance(stats, dict):
+                continue
+            stages[str(stage_name)[:32]] = {
+                stat: float(stats[stat])
+                for stat in ("p50_ms", "p95_ms", "avg_ms", "max_ms")
+                if stat in stats
+            }
+    return {
+        "sample_count": int(raw.get("sample_count", 0) or 0),
+        "fast_lane_count": int(raw.get("fast_lane_count", 0) or 0),
+        "timeout_count": int(raw.get("timeout_count", 0) or 0),
+        "rerank_skipped_count": int(raw.get("rerank_skipped_count", 0) or 0),
+        "abstention_count": int(raw.get("abstention_count", 0) or 0),
+        "abstention_dropped_total": int(raw.get("abstention_dropped_total", 0) or 0),
+        "abstention_rate": float(raw.get("abstention_rate", 0.0) or 0.0),
+        "stages": stages,
+    }
+
+
+def collect_sanitized_recall_observability(cfg: Any = None) -> dict[str, Any]:
+    """Collect sanitized m2, abstention, delivery_baseline, and recall_latency blocks.
+
+    Safe for unauthenticated ``GET /health`` endpoints: contains only aggregate
+    counters, stage latency summaries, and config flags/thresholds with zero
+    secrets, query text, PII, or tenant/session identifiers.
+    """
+    m2 = sanitize_m2_check(_collect_m2_check(cfg))
+    abstention = sanitize_abstention_check(_collect_abstention_check(cfg))
+
+    try:
+        from ..delivery_baseline import get_delivery_baseline_tracker
+
+        raw_delivery = get_delivery_baseline_tracker().summary(window=50)
+    except Exception as e:
+        raw_delivery = {"sample_count": 0, "error": _safe_err(e)[:160]}
+    delivery_baseline = sanitize_delivery_baseline_check(raw_delivery)
+
+    try:
+        from ..recall_telemetry import get_recall_telemetry
+
+        raw_latency = get_recall_telemetry().snapshot()
+    except Exception as e:
+        raw_latency = {"sample_count": 0, "error": _safe_err(e)[:160]}
+    recall_latency = sanitize_recall_latency_check(raw_latency)
+
+    return {
+        "m2": m2,
+        "abstention": abstention,
+        "delivery_baseline": delivery_baseline,
+        "recall_latency": recall_latency,
+    }

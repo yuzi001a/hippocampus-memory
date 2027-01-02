@@ -1530,7 +1530,13 @@ class MCPGateway:
 
         if include_health:
             try:
-                from .tools.health import handle_v3_health
+                from .tools.health import (
+                    handle_v3_health,
+                    sanitize_abstention_check,
+                    sanitize_delivery_baseline_check,
+                    sanitize_m2_check,
+                    sanitize_recall_latency_check,
+                )
 
                 raw_health = handle_v3_health(
                     {},
@@ -1553,6 +1559,12 @@ class MCPGateway:
                     "scope_rollout_readiness": scope_chk.get("rollout_readiness"),
                     "data_hygiene_status": hygiene_chk.get("status"),
                     "recall_latency_total_ms": stages.get("total_ms"),
+                    "m2": sanitize_m2_check(checks.get("m2")),
+                    "abstention": sanitize_abstention_check(checks.get("abstention")),
+                    "delivery_baseline": sanitize_delivery_baseline_check(
+                        checks.get("delivery_baseline")
+                    ),
+                    "recall_latency": sanitize_recall_latency_check(latency_chk),
                 }
             except Exception as exc:
                 payload["health_error"] = _safe_err(exc)
