@@ -116,6 +116,9 @@ from .contracts import (
 )
 from .trace import RecallTrace
 
+_UNSET: Any = object()
+_DEFAULT_LEGACY_RERANK_TOP_N = 10
+
 # Re-export the build helpers at module scope so tests can monkey-patch
 # ``engine.build_default_query_plan`` / ``engine.build_effective_query_plan``
 # without going through ``adapters.build_query_context`` indirection.
@@ -668,6 +671,8 @@ class LegacySink:
         rrf_contribution: Any = None,
         *,
         path: str | None = None,
+        weight: Any = None,
+        intent_profile: str | None = None,
     ) -> None:
         """Record one physical retrieval path under its canonical lane."""
         if self._trace is None or not candidate_id or lane not in _VALID_LANES:
@@ -685,6 +690,28 @@ class LegacySink:
             raw_score=raw_score,
             rrf_contribution=rrf_contribution,
             path=path,
+            weight=weight,
+            intent_profile=intent_profile,
+        )
+
+    def query_intent(
+        self,
+        profile: str,
+        *,
+        weights: dict[str, Any] | None = None,
+        temporal_mode: str | None = None,
+    ) -> None:
+        """Record the selected query-intent profile and effective RRF weights."""
+        if self._trace is None or not profile:
+            return
+        record = getattr(self._trace, "record_query_intent", None)
+        if record is None:
+            return
+        self._safe(
+            record,
+            profile,
+            weights=weights,
+            temporal_mode=temporal_mode,
         )
 
     def fusion_position(
@@ -1127,7 +1154,7 @@ class RecallV2Engine:
         deadline: Any,
         effective_include_flags: Optional[Mapping[str, Any]] = None,
         rerank_cfg: Any = None,
-        rerank_top_n: Any = None,
+        rerank_top_n: Any = _UNSET,
     ) -> _BuiltContext:
         ctx = adapters.build_query_context(
             query,
@@ -1154,11 +1181,16 @@ class RecallV2Engine:
                 # No execution semantics are touched here — the
                 # kwargs are forwarded to the legacy call separately
                 # via ``_build_legacy_kwargs`` further below.
+                effective_rerank_top_n = (
+                    _DEFAULT_LEGACY_RERANK_TOP_N
+                    if rerank_top_n is _UNSET
+                    else rerank_top_n
+                )
                 plan = build_effective_query_plan(
                     ctx,
                     **dict(effective_include_flags),
                     rerank_cfg=rerank_cfg,
-                    rerank_top_n=rerank_top_n,
+                    rerank_top_n=effective_rerank_top_n,
                 )
             except Exception:
                 # Defensive: if the effective builder raises, fall back
@@ -1189,7 +1221,7 @@ class RecallV2Engine:
         conversation_id: Optional[str] = None,
         profile: Optional[str] = None,
         agent_id: Optional[str] = None,
-        rerank_top_n: Optional[int] = None,
+        rerank_top_n: Any = _UNSET,
         rerank_cfg: Any = None,
         # PART 3 (G6B Slice I): when the facade (prefetch) supplies
         # these explicitly, the engine builds the typed QueryPlan
@@ -1332,7 +1364,8 @@ class RecallV2Engine:
                     effective_include_flags, passthrough
                 ),
             )
-            hits, pg_fail = self._call_legacy_no_trace(**legacy_kwargs)
+            validated_kwargs, _ = self._validate_kwargs_for_callable(legacy_kwargs)
+            hits, pg_fail = self._call_legacy_no_trace(query, **validated_kwargs)
             return RecallV2Result(
                 hits=list(hits or []),
                 trace=None,
@@ -1425,12 +1458,10 @@ class RecallV2Engine:
         if self._trace_enabled and accepts_trace is not False:
             call_kwargs = dict(base_kwargs)
             if caller_supplied_trace:
-                # Forward the caller's sink verbatim.  ``passthrough``
-                # is already merged into ``base_kwargs`` by
-                # ``_build_legacy_kwargs`` (via ``kwargs.update(passthrough)``),
-                # so the caller's ``trace=`` is already in
-                # ``call_kwargs`` — do NOT override it.
-                pass
+                # Forward the caller's sink verbatim.  ``base_kwargs`` was
+                # built with ``include_trace=False`` so re-attach the
+                # caller's ``trace=`` here before pre-execution validation.
+                call_kwargs["trace"] = passthrough["trace"]
             else:
                 call_kwargs["trace"] = built.sink
         else:
@@ -1551,10 +1582,11 @@ class RecallV2Engine:
             "config": config,
             "sqlite_store": sqlite_store,
             "core": core,
-            "rerank_top_n": rerank_top_n,
             "rerank_cfg": rerank_cfg,
             "deadline": deadline,
         }
+        if rerank_top_n is not _UNSET:
+            kwargs["rerank_top_n"] = rerank_top_n
         # Apply passthrough overrides (e.g. include_* flags) first so the
         # adaptive filter still runs over the union.
         kwargs.update(passthrough)
@@ -1601,9 +1633,9 @@ class RecallV2Engine:
             kwargs.pop("trace", None)
         return kwargs
 
-    def _call_legacy_no_trace(self, **kwargs: Any) -> tuple[list[Any], bool]:
+    def _call_legacy_no_trace(self, query: Any, **kwargs: Any) -> tuple[list[Any], bool]:
         """Single fallback invocation — never threaded, no retry."""
-        return self._recall_fn(**kwargs)
+        return self._recall_fn(query, **kwargs)
 
     def _finalize(
         self,

@@ -1817,13 +1817,19 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                     cache = getattr(self, "topic_recall_cache", None)
                     getter = getattr(cache, "get_topic_recall", None)
                     if callable(getter):
-                        getter()
+                        try:
+                            getter(deadline=deadline)
+                        except TypeError:
+                            getter()
                         report["topic_recall_warmed"] = True
                     else:
                         tr = getattr(self, "_topic_recall", None)
                         ensure = getattr(tr, "_ensure_loaded", None)
                         if callable(ensure):
-                            ensure()
+                            try:
+                                ensure(deadline=deadline)
+                            except TypeError:
+                                ensure()
                             report["topic_recall_warmed"] = True
                 except PrefetchDeadlineExceeded as exc:
                     _record_stage_skip("topic_recall", exc)

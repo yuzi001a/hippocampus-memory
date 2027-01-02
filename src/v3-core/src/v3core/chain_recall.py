@@ -547,8 +547,8 @@ def chain_recall(query, pg=None, q_emb=None,
                  cards_top_n=_CHAIN_CARDS_TOP_N,
                  traces_per_card=_CHAIN_TRACES_PER_CARD,
                  config=None, core=None, *, deadline=None, hooks=None,
-                 anchor_top_n=None,
-                 read_context: ReadContext | None = None):
+                 read_context: ReadContext | None = None,
+                 anchor_top_n=None):
     """Path A three-layer diffusion recall -- segment -> bei -> trace.
 
     Args:
