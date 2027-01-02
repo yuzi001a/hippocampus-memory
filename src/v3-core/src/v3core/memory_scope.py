@@ -231,7 +231,19 @@ def is_visible(record_scope: MemoryScope, reader: ReadContext | None) -> bool:
     if s == "agent":
         return bool(reader.agent_id) and reader.agent_id == record_scope.agent_id
     if s == "session":
-        return bool(reader.session_id) and reader.session_id == record_scope.session_id
+        rec_session = str(record_scope.session_id or "").strip()
+        reader_session = str(reader.session_id or "").strip()
+        if not (rec_session and reader_session and reader_session == rec_session):
+            return False
+        rec_project = str(record_scope.project_id or "").strip()
+        reader_project = str(reader.project_id or "").strip()
+        if rec_project and reader_project != rec_project:
+            return False
+        rec_agent = str(record_scope.agent_id or "").strip()
+        reader_agent = str(reader.agent_id or "").strip()
+        if rec_agent and reader_agent != rec_agent:
+            return False
+        return True
     return False
 
 
@@ -843,6 +855,48 @@ def has_table_scope_columns(cur: Any, table: str) -> bool:
         return False
 
 
+def session_scope_sql_predicate(
+    reader: ReadContext,
+    *,
+    scope_expr: str,
+    session_expr: str,
+    project_expr: str,
+    agent_expr: str,
+    already_trimmed_null: bool = False,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build a parameterized SQL predicate for ``scope = 'session'`` rows.
+
+    Requires ``session_expr = reader.session_id`` plus owner equality whenever
+    ``project_expr`` or ``agent_expr`` is populated on the row. Fails closed
+    when ``reader`` omits ``project_id`` or ``agent_id`` while the row carries
+    one, while preserving visibility for unattributed legacy session-only rows.
+    """
+    reader_session = str(getattr(reader, "session_id", "") or "").strip()
+    if not reader_session:
+        return ("FALSE", ())
+    reader_project = str(getattr(reader, "project_id", "") or "").strip()
+    reader_agent = str(getattr(reader, "agent_id", "") or "").strip()
+
+    parts = [f"{scope_expr} = 'session'", f"{session_expr} = %s"]
+    params: list[Any] = [reader_session]
+
+    for col_expr, reader_val in ((project_expr, reader_project), (agent_expr, reader_agent)):
+        if already_trimmed_null:
+            if reader_val:
+                parts.append(f"({col_expr} IS NULL OR {col_expr} = %s)")
+                params.append(reader_val)
+            else:
+                parts.append(f"{col_expr} IS NULL")
+        else:
+            if reader_val:
+                parts.append(f"({col_expr} IS NULL OR btrim({col_expr}) = '' OR {col_expr} = %s)")
+                params.append(reader_val)
+            else:
+                parts.append(f"({col_expr} IS NULL OR btrim({col_expr}) = '')")
+
+    return ("(" + " AND ".join(parts) + ")", tuple(params))
+
+
 def qa_scope_sql_filter(reader: ReadContext | None, *, alias: str = "") -> tuple[str, tuple[Any, ...]]:
     """Build a parameterized SQL predicate enforcing QA visibility for ``reader``.
 
@@ -873,9 +927,17 @@ def qa_scope_sql_filter(reader: ReadContext | None, *, alias: str = "") -> tuple
     if "agent" in allowed and reader.agent_id:
         clauses.append(f"({p}scope = 'agent' AND {p}agent_id = %s)")
         params.append(reader.agent_id)
-    if "session" in allowed and reader.session_id:
-        clauses.append(f"({p}scope = 'session' AND {p}session_id = %s)")
-        params.append(reader.session_id)
+    if "session" in allowed and str(reader.session_id or "").strip():
+        sess_sql, sess_params = session_scope_sql_predicate(
+            reader,
+            scope_expr=f"{p}scope",
+            session_expr=f"{p}session_id",
+            project_expr=f"{p}project_id",
+            agent_expr=f"{p}agent_id",
+            already_trimmed_null=False,
+        )
+        clauses.append(sess_sql)
+        params.extend(sess_params)
     if not clauses:
         return ("FALSE", ())
     return ("(" + " OR ".join(clauses) + ")", tuple(params))
@@ -899,6 +961,7 @@ __all__ = [
     "pg_advisory_lock",
     "read_context_cache_key",
     "has_table_scope_columns",
+    "session_scope_sql_predicate",
     "qa_scope_sql_filter",
     "resolve_scoped_write_scope",
     "enforce_read_scope",

@@ -118,7 +118,12 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ._deadline import DeadlinePoolView, PrefetchDeadlineExceeded
-from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, MemoryScope, ReadContext
+from .memory_scope import (
+    ERR_SCOPE_OWNERSHIP_CONFLICT,
+    MemoryScope,
+    ReadContext,
+    session_scope_sql_predicate,
+)
 from .pg_pool import DEFAULT_LEASE_TIMEOUT, PgPool
 
 logger = logging.getLogger("v3core.active_memory_store")
@@ -2879,9 +2884,9 @@ def _row_visible_for_read_context(row: Any, reader: Any) -> bool:
             return False
         proj = str(prov.get("project_id") or prov.get("project") or "").strip()
         ag = str(prov.get("agent_id") or prov.get("agent") or "").strip()
-        if proj and reader_proj and proj != reader_proj:
+        if proj and proj != reader_proj:
             return False
-        if ag and reader_ag and ag != reader_ag:
+        if ag and ag != reader_ag:
             return False
         return True
     return False
@@ -2924,11 +2929,10 @@ def _read_scope_filter(reader: Any) -> tuple[str, list[Any]]:
         return "", []
 
     raw_scope = "NULLIF(LOWER(BTRIM(provenance->>'scope')), '')"
-    is_scoped_reader = bool(
-        getattr(reader, "project_id", "")
-        or getattr(reader, "agent_id", "")
-        or getattr(reader, "session_id", "")
-    )
+    reader_proj = str(getattr(reader, "project_id", "") or "").strip()
+    reader_ag = str(getattr(reader, "agent_id", "") or "").strip()
+    reader_sess = str(getattr(reader, "session_id", "") or "").strip()
+    is_scoped_reader = bool(reader_proj or reader_ag or reader_sess)
     if is_scoped_reader:
         scope = raw_scope
     else:
@@ -2944,15 +2948,33 @@ def _read_scope_filter(reader: Any) -> tuple[str, list[Any]]:
         clauses.append(f"{scope} = ANY(%s::text[])")
         params.append(list(reader.include_scopes))
     if not reader.unrestricted:
+        proj_owner = (
+            "COALESCE(NULLIF(BTRIM(provenance->>'project_id'), ''), "
+            "NULLIF(BTRIM(provenance->>'project'), ''))"
+        )
+        ag_owner = (
+            "COALESCE(NULLIF(BTRIM(provenance->>'agent_id'), ''), "
+            "NULLIF(BTRIM(provenance->>'agent'), ''))"
+        )
+        sess_owner = "NULLIF(BTRIM(provenance->>'session_id'), '')"
         allowed = [f"{scope} = 'global'"]
-        for kind, value in (("project", reader.project_id), ("agent", reader.agent_id),
-                            ("session", reader.session_id)):
-            if value:
-                owner = f"NULLIF(BTRIM(provenance->>'{kind}_id'), '')"
-                if kind != "session":
-                    owner = f"COALESCE({owner}, NULLIF(BTRIM(provenance->>'{kind}'), ''))"
-                allowed.append(f"({scope} = '{kind}' AND {owner} = %s)")
-                params.append(value)
+        if reader_proj:
+            allowed.append(f"({scope} = 'project' AND {proj_owner} = %s)")
+            params.append(reader_proj)
+        if reader_ag:
+            allowed.append(f"({scope} = 'agent' AND {ag_owner} = %s)")
+            params.append(reader_ag)
+        if reader_sess:
+            sess_sql, sess_params = session_scope_sql_predicate(
+                reader,
+                scope_expr=scope,
+                session_expr=sess_owner,
+                project_expr=proj_owner,
+                agent_expr=ag_owner,
+                already_trimmed_null=True,
+            )
+            allowed.append(sess_sql)
+            params.extend(sess_params)
         clauses.append("(" + " OR ".join(allowed) + ")")
     return "".join(f" AND {clause}" for clause in clauses), params
 
