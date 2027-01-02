@@ -1918,6 +1918,67 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
             )
         return report
 
+    @staticmethod
+    def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+        import inspect as _inspect
+        try:
+            params = _inspect.signature(fn).parameters
+            return kwarg in params or any(
+                p.kind is _inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def get_last_recall_meta(self) -> dict[str, Any]:
+        """Return a shallow copy of the most recent recall_pool metadata."""
+        meta = getattr(self, "_last_recall_meta", None)
+        return dict(meta) if isinstance(meta, dict) else {}
+
+    @staticmethod
+    def _serialize_recall_hit(h: Any, *, read_context: Any = None) -> dict[str, Any]:
+        d = {
+            "source_id": h.source_id,
+            "title": h.title,
+            "score": h.rrf_score,
+            "kind": h.kind,
+            "content_preview": (h.content_preview or "")[:200],
+        }
+        t_intent = getattr(h, "temporal_intent", None)
+        if t_intent:
+            d["temporal_intent"] = str(t_intent)
+        act_claims = getattr(h, "active_claims", None)
+        if act_claims:
+            d["active_claims"] = [
+                {
+                    "claim_id": str(c.get("claim_id") or ""),
+                    "claim_text": str(c.get("claim_text") or ""),
+                    "effective_at": c.get("effective_at"),
+                    "evidence_qa_ids": list(c.get("evidence_qa_ids") or ()),
+                }
+                for c in act_claims
+                if isinstance(c, dict)
+            ]
+        sup_claims = getattr(h, "superseded_claims", None)
+        if sup_claims:
+            d["superseded_claims"] = [
+                {
+                    "claim_id": str(s.get("claim_id") or ""),
+                    "claim_text": str(s.get("claim_text") or ""),
+                    "supersede_reason": str(s.get("supersede_reason") or ""),
+                    "superseded_at": s.get("superseded_at"),
+                }
+                for s in sup_claims
+                if isinstance(s, dict)
+            ]
+        scoped_memory = read_context is not None and h.kind in ("active_memory", "qa")
+        if act_claims or sup_claims or scoped_memory:
+            full_content = str(getattr(h, "content", "") or "")
+            if full_content:
+                # recall_pool already selected the passage. The context
+                # formatter must budget this whole unit, including its tail.
+                d["content"] = full_content if scoped_memory else full_content[:1200]
+        return d
+
     def prefetch(
         self,
         query: str,
@@ -1929,6 +1990,7 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
         record_telemetry: bool = True,
         read_context: ReadContext | None = None,
         trace: Any = None,
+        recall_meta: dict[str, Any] | None = None,
     ):
         """Recall — topic 卡优先，不足时走印→topic→原始对话链式召回"""
         deadline = coerce_deadline(deadline)
@@ -1945,6 +2007,7 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                 record_telemetry=record_telemetry,
                 read_context=read_context,
                 **({"trace": trace} if trace is not None else {}),
+                **({"recall_meta": recall_meta} if recall_meta is not None else {}),
             )
 
     def _prefetch_impl(
@@ -1958,7 +2021,9 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
         record_telemetry: bool = True,
         read_context: ReadContext | None = None,
         trace: Any = None,
+        recall_meta: dict[str, Any] | None = None,
     ):
+        self._last_recall_meta = {}
         if read_context is None:
             read_context = recall_read_context(getattr(self, "config", None))
         scope_args = {} if read_context is None else {"read_context": read_context}
@@ -2029,7 +2094,13 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                 # fmt branching — is left untouched so dedupe/PDE/legacy
                 # semantics remain byte-for-byte identical).
                 _timed_out = False
+                _pool_meta: dict[str, Any] = {}
                 try:
+                    _rp_extra: dict[str, Any] = {}
+                    if trace is not None:
+                        _rp_extra["trace"] = trace
+                    if V3Core._callable_accepts_kwarg(recall_pool, "recall_meta"):
+                        _rp_extra["recall_meta"] = _pool_meta
                     ret, _ = recall_pool(
                         query,
                         config=self.config,
@@ -2056,13 +2127,17 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                         fast_lane=fast_lane,
                         stage_timings=_stage_timings,
                         telemetry_source="",
-                        **({"trace": trace} if trace is not None else {}),
+                        **_rp_extra,
                         **scope_args,
                     )
                 except PrefetchDeadlineExceeded:
                     _timed_out = True
                     raise
                 finally:
+                    if _pool_meta:
+                        self._last_recall_meta = dict(_pool_meta)
+                        if recall_meta is not None:
+                            recall_meta.update(_pool_meta)
                     if record_telemetry:
                         try:
                             get_recall_telemetry().record(
@@ -2085,51 +2160,7 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                         except Exception:
                             pass
 
-            def _hit_dict(h):
-                d = {
-                    "source_id": h.source_id,
-                    "title": h.title,
-                    "score": h.rrf_score,
-                    "kind": h.kind,
-                    "content_preview": (h.content_preview or "")[:200],
-                }
-                t_intent = getattr(h, "temporal_intent", None)
-                if t_intent:
-                    d["temporal_intent"] = str(t_intent)
-                act_claims = getattr(h, "active_claims", None)
-                if act_claims:
-                    d["active_claims"] = [
-                        {
-                            "claim_id": str(c.get("claim_id") or ""),
-                            "claim_text": str(c.get("claim_text") or ""),
-                            "effective_at": c.get("effective_at"),
-                            "evidence_qa_ids": list(c.get("evidence_qa_ids") or ()),
-                        }
-                        for c in act_claims
-                        if isinstance(c, dict)
-                    ]
-                sup_claims = getattr(h, "superseded_claims", None)
-                if sup_claims:
-                    d["superseded_claims"] = [
-                        {
-                            "claim_id": str(s.get("claim_id") or ""),
-                            "claim_text": str(s.get("claim_text") or ""),
-                            "supersede_reason": str(s.get("supersede_reason") or ""),
-                            "superseded_at": s.get("superseded_at"),
-                        }
-                        for s in sup_claims
-                        if isinstance(s, dict)
-                    ]
-                scoped_memory = read_context is not None and h.kind in ("active_memory", "qa")
-                if act_claims or sup_claims or scoped_memory:
-                    full_content = str(getattr(h, "content", "") or "")
-                    if full_content:
-                        # recall_pool already selected the passage. The context
-                        # formatter must budget this whole unit, including its tail.
-                        d["content"] = full_content if scoped_memory else full_content[:1200]
-                return d
-
-            cards = [_hit_dict(h) for h in ret]
+            cards = [V3Core._serialize_recall_hit(h, read_context=read_context) for h in ret]
             if fmt == "chain":
                 # 2026-08-06: _chain_yin_segments 退役 — v3_effective yin_segment 是
                 # 观察者 v2 前死数据 (155 条不更新)。链式溯源走:
@@ -2177,7 +2208,8 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
     def prefetch_to_context_block(self, query: str, session_id: str = "",
                                     max_chars: int | None = None, *, deadline=None,
                                     read_context: ReadContext | None = None,
-                                    trace: Any = None) -> str:
+                                    trace: Any = None,
+                                    recall_meta: dict[str, Any] | None = None) -> str:
         """格式化召回为上下文块 — topic 卡优先
 
         session_id 传进来时自动判断是否新 session，新 session 追加尾巴原文补漏。
@@ -2193,6 +2225,7 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
             最终 ≤ max_chars;
           - 兼容旧调用: max_chars=None / 缺参 → 走 config budget (旧行为).
         """
+        self._last_recall_meta = {}
         deadline = coerce_deadline(deadline)
         if deadline is not None:
             deadline.check(context="core context")
@@ -2202,7 +2235,23 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                 config, session_id=session_id or getattr(self, "_active_session_id", "")
             )
         if read_context is not None:
-            hits = self.prefetch(query, limit=8, deadline=deadline, read_context=read_context, trace=trace)
+            _scoped_meta: dict[str, Any] = {}
+            _pf_kwargs: dict[str, Any] = {
+                "limit": 8,
+                "deadline": deadline,
+                "read_context": read_context,
+                "trace": trace,
+            }
+            if V3Core._callable_accepts_kwarg(self.prefetch, "recall_meta"):
+                _pf_kwargs["recall_meta"] = _scoped_meta
+            hits = self.prefetch(query, **_pf_kwargs)
+            if not _scoped_meta and isinstance(getattr(self, "_last_recall_meta", None), dict):
+                _scoped_meta.update(self._last_recall_meta)
+            _scoped_meta["hits"] = list(hits) if isinstance(hits, list) else []
+            _scoped_meta.setdefault("hit_count", len(_scoped_meta["hits"]))
+            self._last_recall_meta = dict(_scoped_meta)
+            if recall_meta is not None:
+                recall_meta.update(_scoped_meta)
             return format_scoped_recall(hits, max_chars, config=config, trace=trace)
         dedupe_context = None
         dedupe_snapshot = None
@@ -2321,6 +2370,12 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                         # recall_pool finishes. The wider block is left
                         # untouched so existing dedupe/PDE/legacy semantics
                         # remain byte-for-byte identical.
+                        _ctx_pool_meta: dict[str, Any] = {}
+                        _ctx_rp_extra: dict[str, Any] = {}
+                        if trace is not None:
+                            _ctx_rp_extra["trace"] = trace
+                        if V3Core._callable_accepts_kwarg(recall_pool, "recall_meta"):
+                            _ctx_rp_extra["recall_meta"] = _ctx_pool_meta
                         hits, _ = recall_pool(
                             query, config=self.config, pg=self.pg, q_emb=q_emb,
                             q_emb_future=_ctx_q_emb_future,
@@ -2331,13 +2386,21 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                             deadline=deadline,
                             rerank_top_n=_resolve_rerank_top_n(_rerank_cfg, default=30),
                             rerank_cfg=_rerank_cfg,
-                            **({"trace": trace} if trace is not None else {}),
+                            **_ctx_rp_extra,
                             # P1.3 + A2 follow-up: own outer-reader token
                             # already admitted above → tell recall_pool so
                             # the prefill worker reservation does not
                             # double-count it.
                             outer_admitted=outer_token is not None,
                         )
+                        _ctx_serialized_hits = [
+                            V3Core._serialize_recall_hit(h) for h in (hits or [])
+                        ]
+                        _ctx_pool_meta["hits"] = _ctx_serialized_hits
+                        _ctx_pool_meta["hit_count"] = len(_ctx_serialized_hits)
+                        self._last_recall_meta = dict(_ctx_pool_meta)
+                        if recall_meta is not None:
+                            recall_meta.update(_ctx_pool_meta)
                     if _ctx_q_emb_future is not None:
                         q_emb, _ = _ctx_q_emb_future.resolve(deadline=deadline)
                     if hits:
@@ -3121,7 +3184,8 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
         return self._injector
 
     def build_memory_context(self, query: str = "", strategy: str | None = None,
-                             session_id: str = "", *, deadline=None) -> str:
+                             session_id: str = "", *, deadline=None,
+                             recall_meta: dict[str, Any] | None = None) -> str:
         """统一注入入口——替换手动调 prefetch + system_prompt_block
 
         Args:
@@ -3134,6 +3198,8 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
         Returns:
             合并后的注入字符串 (identity + recall + 首轮召回)
         """
+        self._last_recall_meta = {}
+        _bmc_meta: dict[str, Any] = {}
         deadline = coerce_deadline(deadline)
         session_id = session_id or getattr(self, "_active_session_id", "")
         read_context = recall_read_context(getattr(self, "config", None), session_id=session_id)
@@ -3238,12 +3304,16 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                     _scoped_timed_out = False
                     _scoped_timeout_ctx = ""
                     if query and query.strip() and recall_budget > 0:
+                        _scoped_extra: dict[str, Any] = {}
+                        if V3Core._callable_accepts_kwarg(self.prefetch_to_context_block, "recall_meta"):
+                            _scoped_extra["recall_meta"] = _bmc_meta
                         try:
                             try:
                                 recall_block = self.prefetch_to_context_block(
                                     query, session_id, max_chars=recall_budget,
                                     deadline=deadline, read_context=read_context,
                                     trace=_trace_sink,
+                                    **_scoped_extra,
                                 )
                             except TypeError:
                                 try:
@@ -3299,6 +3369,12 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                                     )
                                 except Exception:
                                     pass
+                    if not _bmc_meta and isinstance(getattr(self, "_last_recall_meta", None), dict):
+                        _bmc_meta.update(self._last_recall_meta)
+                    if _bmc_meta:
+                        self._last_recall_meta = dict(_bmc_meta)
+                        if recall_meta is not None:
+                            recall_meta.update(_bmc_meta)
                     _record_delivery(
                         delivered_chars=len(_out or ""),
                         timed_out=_scoped_timed_out,
@@ -3315,11 +3391,20 @@ class V3Core(_CardStoreMixin, _CheckpointsCrlMixin, _TopicV2WorkerMixin, _QaFlus
                     _call_kw["deadline"] = deadline
                 if _trace_sink is not None:
                     _call_kw["trace"] = _trace_sink
+                if V3Core._callable_accepts_kwarg(_inj_ref.build_context, "recall_meta"):
+                    _call_kw["recall_meta"] = _bmc_meta
                 try:
                     _out = _inj_ref.build_context(query, **_call_kw)
                 except TypeError:
                     _call_kw.pop("trace", None)
+                    _call_kw.pop("recall_meta", None)
                     _out = _inj_ref.build_context(query, **_call_kw)
+                if not _bmc_meta and isinstance(getattr(self, "_last_recall_meta", None), dict):
+                    _bmc_meta.update(self._last_recall_meta)
+                if _bmc_meta:
+                    self._last_recall_meta = dict(_bmc_meta)
+                    if recall_meta is not None:
+                        recall_meta.update(_bmc_meta)
                 _inj_timed_out = bool(getattr(_inj_ref, "last_recall_timed_out", False))
                 _inj_timeout_ctx = (
                     str(getattr(_inj_ref, "last_recall_timeout_context", "") or "")

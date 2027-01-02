@@ -284,3 +284,68 @@ test("RecallLatch throttles repeated warnings and resets warning latches after s
   }), undefined);
   assert.equal(warnings.length, 3);
 });
+
+test("confidence abstention suppresses no-block warning while retaining lastDiagnostics", async () => {
+  const warnings = [];
+  const latch = new RecallLatch({ warn: (m) => warnings.push(m) });
+
+  const abstainedDiagByReason = {
+    hit_count: 0,
+    empty_reason: "confidence_abstained",
+    temporal_mode: "latest",
+    abstention: { enabled: true, dropped_count: 2, surviving_count: 0, abstained: true, rerank_ran: true },
+  };
+  const clientAbstain1 = {
+    async prefetch() {
+      return { ok: true, block: "", references: [], diagnostics: abstainedDiagByReason };
+    },
+  };
+  const res1 = await latch.recallFor({
+    sessionId: "sess-abs", turn: 1, messages: claimed("latest?"),
+    client: clientAbstain1, memoryBudgetChars: 8000,
+  });
+  assert.equal(res1, undefined);
+  assert.deepEqual(warnings, [], "abstained turn must not emit no-block warning");
+  assert.deepEqual(latch.lastDiagnostics, abstainedDiagByReason);
+
+  const abstainedDiagByFlag = {
+    hit_count: 0,
+    empty_reason: "",
+    temporal_mode: "normal",
+    abstention: { enabled: true, dropped_count: 1, surviving_count: 0, abstained: true, rerank_ran: false },
+  };
+  const clientAbstain2 = {
+    async prefetch() {
+      return { ok: true, block: "   ", references: [], diagnostics: abstainedDiagByFlag };
+    },
+  };
+  const res2 = await latch.recallFor({
+    sessionId: "sess-abs", turn: 2, messages: claimed("status?"),
+    client: clientAbstain2, memoryBudgetChars: 8000,
+  });
+  assert.equal(res2, undefined);
+  assert.deepEqual(warnings, [], "abstention.abstained=true must suppress no-block warning");
+  assert.deepEqual(latch.lastDiagnostics, abstainedDiagByFlag);
+
+  // Genuine zero-match miss still emits the no-block warning.
+  const missDiag = {
+    hit_count: 0,
+    empty_reason: "no_matching_evidence",
+    temporal_mode: "normal",
+    abstention: { enabled: true, dropped_count: 0, surviving_count: 0, abstained: false, rerank_ran: false },
+  };
+  const clientMiss = {
+    async prefetch() {
+      return { ok: true, block: "", references: [], diagnostics: missDiag };
+    },
+  };
+  const res3 = await latch.recallFor({
+    sessionId: "sess-abs", turn: 3, messages: claimed("unknown?"),
+    client: clientMiss, memoryBudgetChars: 8000,
+  });
+  assert.equal(res3, undefined);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /no memory to recall/);
+  assert.deepEqual(latch.lastDiagnostics, missDiag);
+});
+

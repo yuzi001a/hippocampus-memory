@@ -177,7 +177,15 @@ class MemoryInjector:
             context = getter(session_id)
         return context if hasattr(context, "injection_dedupe") else None
 
-    def build_context(self, query: str = "", session_id: str = "", *, deadline=None, trace=None) -> str:
+    def build_context(
+        self,
+        query: str = "",
+        session_id: str = "",
+        *,
+        deadline=None,
+        trace=None,
+        recall_meta: dict[str, Any] | None = None,
+    ) -> str:
         """为当前 query 构建统一注入上下文（含总预算 + 首轮注入）。
 
         流程（设计 3.2）：
@@ -317,6 +325,8 @@ class MemoryInjector:
                 recall_kwargs["deadline"] = deadline
             if trace is not None:
                 recall_kwargs["trace"] = trace
+            if recall_meta is not None:
+                recall_kwargs["recall_meta"] = recall_meta
             try:
                 recall = self._get_recall(query, **recall_kwargs)
                 if deadline is not None:
@@ -843,7 +853,16 @@ class MemoryInjector:
         self._last_identity_injected = block
         return block
 
-    def _get_recall(self, query: str, session_id: str = "", max_chars: int | None = None, *, deadline=None, trace=None) -> str:
+    def _get_recall(
+        self,
+        query: str,
+        session_id: str = "",
+        max_chars: int | None = None,
+        *,
+        deadline=None,
+        trace=None,
+        recall_meta: dict[str, Any] | None = None,
+    ) -> str:
         """获取事实回忆，并尽量把调用方上下文预算/会话传给旧实现。"""
         deadline = coerce_deadline(deadline)
         if deadline is not None:
@@ -859,6 +878,8 @@ class MemoryInjector:
                 kwargs["deadline"] = deadline
             if trace is not None:
                 kwargs["trace"] = trace
+            if recall_meta is not None:
+                kwargs["recall_meta"] = recall_meta
 
             # 旧 V3Core 可能只支持其中一个 kwarg；先按真实签名过滤，
             # 避免 TypeError 后把两个上下文参数一起丢掉。

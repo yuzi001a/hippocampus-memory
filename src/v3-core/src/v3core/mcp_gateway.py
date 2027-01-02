@@ -483,6 +483,7 @@ MCP_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "session_id": {"type": "string", "description": "Optional session identifier for session-scoped recall and checkpoint lookup."},
                 "include_checkpoint": {"type": "boolean", "description": "Whether to attach the latest visible checkpoint (default true)."},
                 "max_chars": {"type": "integer", "description": "Maximum character budget for formatted recall block (500-20000, default 8000)."},
+                "include_diagnostics": {"type": "boolean", "description": "Whether to include recall diagnostics (empty_reason, abstention, temporal_mode) in envelope/json output (default false)."},
             },
             "required": ["query"],
         },
@@ -683,6 +684,7 @@ class MCPGateway:
         session_id: str = "",
         include_checkpoint: bool = True,
         max_chars: int = 8000,
+        include_diagnostics: bool = False,
     ) -> str:
         q = str(query or "").strip()
         if not q:
@@ -706,12 +708,27 @@ class MCPGateway:
         read_ctx = self.identity.to_read_context(session_id=eff_sid)
         _, _, cfg = self._pool_pg_cfg()
 
+        recall_meta: dict[str, Any] = {}
         try:
+            import inspect as _inspect
+
             prefetch_kwargs: dict[str, Any] = {}
             if read_ctx is not None:
                 prefetch_kwargs["read_context"] = read_ctx
+            try:
+                _pf_params = _inspect.signature(self.core.prefetch).parameters
+                if "recall_meta" in _pf_params or any(
+                    p.kind is _inspect.Parameter.VAR_KEYWORD for p in _pf_params.values()
+                ):
+                    prefetch_kwargs["recall_meta"] = recall_meta
+            except (TypeError, ValueError):
+                pass
             raw_hits = self.core.prefetch(q, lim, **prefetch_kwargs)
             hits = list(raw_hits) if isinstance(raw_hits, Sequence) and not isinstance(raw_hits, (str, bytes)) else []
+            if not recall_meta:
+                _last_meta = getattr(self.core, "_last_recall_meta", None)
+                if isinstance(_last_meta, dict):
+                    recall_meta.update(_last_meta)
         except Exception as exc:
             return _json_err(ERR_INTERNAL, f"memory_recall failed: {_safe_err(exc)}")
 
@@ -752,7 +769,7 @@ class MCPGateway:
         if fmt == "context":
             return envelope_text
 
-        return _json_ok({
+        payload: dict[str, Any] = {
             "read_only": True,
             "do_not_re_store": True,
             "anti_echo_version": ANTI_ECHO_VERSION,
@@ -763,7 +780,33 @@ class MCPGateway:
             "items": hits,
             "checkpoint": cp_dict,
             "envelope_text": envelope_text,
-        })
+        }
+        if include_diagnostics is True:
+            abstention_meta = (
+                dict(recall_meta["abstention"])
+                if isinstance(recall_meta.get("abstention"), dict)
+                else {
+                    "enabled": False,
+                    "dropped_count": 0,
+                    "surviving_count": len(hits),
+                    "abstained": False,
+                    "rerank_ran": False,
+                }
+            )
+            abstained = bool(abstention_meta.get("abstained"))
+            temporal_mode = str(recall_meta.get("temporal_mode") or "normal")
+            if hits:
+                empty_reason = ""
+            elif abstained:
+                empty_reason = "confidence_abstained"
+            else:
+                empty_reason = "no_matching_evidence"
+            payload["diagnostics"] = {
+                "empty_reason": empty_reason,
+                "abstention": abstention_meta,
+                "temporal_mode": temporal_mode,
+            }
+        return _json_ok(payload)
 
     # ── Tool 2: memory_remember ──────────────────────────────────────────────
 
@@ -1575,6 +1618,7 @@ def build_typed_tool_handlers(
         session_id: str = "",
         include_checkpoint: bool = True,
         max_chars: int = 8000,
+        include_diagnostics: bool = False,
     ) -> str:
         return gateway.memory_recall(
             query=query,
@@ -1583,6 +1627,7 @@ def build_typed_tool_handlers(
             session_id=session_id,
             include_checkpoint=include_checkpoint,
             max_chars=max_chars,
+            include_diagnostics=include_diagnostics,
         )
 
     def memory_remember(

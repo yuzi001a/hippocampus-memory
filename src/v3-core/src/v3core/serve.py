@@ -714,7 +714,19 @@ class _Handler(BaseHTTPRequestHandler):
                 opts["deadline"] = PrefetchDeadline(
                     budget_s=resolve_internal_prefetch_budget(getattr(self.core, "config", None)), foreground=True,
                 )
+            import inspect as _inspect
+
+            def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+                try:
+                    params = _inspect.signature(fn).parameters
+                    return kwarg in params or any(
+                        p.kind is _inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    )
+                except (TypeError, ValueError):
+                    return False
+
             hits: list[Any] = []
+            recall_meta: dict[str, Any] = {}
             if read_ctx is not None:
                 if not callable(getattr(self.core, "prefetch", None)):
                     raise ScopeEnforcementError(
@@ -723,7 +735,10 @@ class _Handler(BaseHTTPRequestHandler):
                         http_status=500,
                     )
                 try:
-                    hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx, **opts) or []
+                    pf_opts = dict(opts)
+                    if _accepts_kwarg(self.core.prefetch, "recall_meta"):
+                        pf_opts["recall_meta"] = recall_meta
+                    hits = self.core.prefetch(query, limit=int(body.get("limit") or 5), read_context=read_ctx, **pf_opts) or []
                     from .prefetch import format_scoped_recall
                     block = format_scoped_recall(hits, config=getattr(self.core, "config", None))
                 except TypeError as exc:
@@ -734,19 +749,65 @@ class _Handler(BaseHTTPRequestHandler):
                         http_status=500,
                     ) from exc
             else:
-                block = self.core.prefetch_to_context_block(query, session_id, **opts)
+                ctx_opts = dict(opts)
+                if _accepts_kwarg(self.core.prefetch_to_context_block, "recall_meta"):
+                    ctx_opts["recall_meta"] = recall_meta
+                block = self.core.prefetch_to_context_block(query, session_id, **ctx_opts)
+                if not recall_meta:
+                    last_meta = getattr(self.core, "_last_recall_meta", None)
+                    if isinstance(last_meta, dict):
+                        recall_meta.update(last_meta)
+                if isinstance(recall_meta.get("hits"), list):
+                    hits = list(recall_meta["hits"])
+
+            if not recall_meta:
+                last_meta = getattr(self.core, "_last_recall_meta", None)
+                if isinstance(last_meta, dict):
+                    recall_meta.update(last_meta)
 
             if not include_diagnostics:
                 self._send_json(200, {"ok": True, "block": block})
                 return
 
-            references: list[dict[str, str]] = []
+            references: list[dict[str, Any]] = []
             for h in hits:
                 sid = str(getattr(h, "source_id", "") or (h.get("source_id") if isinstance(h, dict) else "") or "")
                 kind = str(getattr(h, "kind", "") or (h.get("kind") if isinstance(h, dict) else "") or "")
                 title = str(getattr(h, "title", "") or (h.get("title") if isinstance(h, dict) else "") or "")
                 if sid:
-                    references.append({"sourceId": sid, "kind": kind or "memory", "label": title})
+                    ref: dict[str, Any] = {"sourceId": sid, "kind": kind or "memory", "label": title}
+                    t_intent = h.get("temporal_intent") if isinstance(h, dict) else getattr(h, "temporal_intent", None)
+                    if t_intent:
+                        ref["temporal_intent"] = str(t_intent)
+                    act_claims = h.get("active_claims") if isinstance(h, dict) else getattr(h, "active_claims", None)
+                    if act_claims:
+                        ref["active_claims"] = list(act_claims)
+                    sup_claims = h.get("superseded_claims") if isinstance(h, dict) else getattr(h, "superseded_claims", None)
+                    if sup_claims:
+                        ref["superseded_claims"] = list(sup_claims)
+                    references.append(ref)
+
+            hit_count = len(hits) if hits else int(recall_meta.get("hit_count") or 0)
+            abstention_meta = (
+                dict(recall_meta["abstention"])
+                if isinstance(recall_meta.get("abstention"), dict)
+                else {
+                    "enabled": False,
+                    "dropped_count": 0,
+                    "surviving_count": hit_count,
+                    "abstained": False,
+                    "rerank_ran": False,
+                }
+            )
+            abstained = bool(abstention_meta.get("abstained"))
+            temporal_mode = str(recall_meta.get("temporal_mode") or "normal")
+            if block.strip():
+                empty_reason = ""
+            elif abstained:
+                empty_reason = "confidence_abstained"
+            else:
+                empty_reason = "no_matching_evidence"
+
             self._send_json(
                 200,
                 {
@@ -759,8 +820,10 @@ class _Handler(BaseHTTPRequestHandler):
                         "project_id": configured.project_id,
                         "agent_id": configured.agent_id,
                         "block_chars": len(block),
-                        "hit_count": len(hits),
-                        "empty_reason": "" if block.strip() else "no_matching_evidence",
+                        "hit_count": hit_count,
+                        "empty_reason": empty_reason,
+                        "abstention": abstention_meta,
+                        "temporal_mode": temporal_mode,
                     },
                 },
             )

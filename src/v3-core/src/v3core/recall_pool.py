@@ -1839,6 +1839,7 @@ def recall_pool(
     injection_passages: list[RecallHit] | None = None,
     q_emb_future: Optional[AsyncQueryEmbed] = None,
     embed_ms: Optional[float] = None,
+    recall_meta: Optional[dict[str, Any]] = None,
 ):
     """Multi-path recall + RRF + optional rerank + facts enrichment.
 
@@ -1854,6 +1855,7 @@ def recall_pool(
         "hit_count": 0,
         "rerank_skipped": False,
         "timed_out": False,
+        "temporal_mode": "normal",
     }
     eff_yin = False if fast_lane else include_yin
     eff_notes = False if fast_lane else include_notes
@@ -1894,6 +1896,11 @@ def recall_pool(
         raise
     finally:
         _timings["total_ms"] = round((time.perf_counter() - _t0) * 1000.0, 2)
+        if recall_meta is not None:
+            try:
+                recall_meta.update(_meta)
+            except Exception:
+                pass
         if telemetry_source:
             try:
                 from .recall_telemetry import RecallTimingRecord, get_recall_telemetry
@@ -4262,6 +4269,26 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
     # 用户明确要找的原文 (charity race) 必须排前面, 不能淹没在语义路径里
     paths_count = sum(bool(x) for x in (kw_ids, vec_ids, msg_ids, eff_ids, topic_ids, yin_ids, notes_ids))
     if paths_count == 0:
+        _empty_temporal_mode = "normal"
+        try:
+            from .claim_recall import classify_temporal_intent as _classify_temporal_intent
+            _empty_temporal_mode = _classify_temporal_intent(query).mode
+        except Exception:
+            _empty_temporal_mode = "normal"
+        if state.meta is not None:
+            state.meta["temporal_mode"] = _empty_temporal_mode
+            if "abstention" not in state.meta:
+                try:
+                    _empty_abs_enabled = bool(resolve_abstention_config(config)["abstention_enabled"])
+                except Exception:
+                    _empty_abs_enabled = False
+                state.meta["abstention"] = {
+                    "enabled": _empty_abs_enabled,
+                    "dropped_count": 0,
+                    "surviving_count": 0,
+                    "abstained": False,
+                    "rerank_ran": False,
+                }
         return False
 
     KW_RRF_WEIGHT = 0.5
@@ -4419,6 +4446,8 @@ def _apply_suppression_rrf_and_freshness(state: RecallRunState) -> bool:
         _temporal_mode = _classify_temporal_intent(query).mode
     except Exception:
         _temporal_mode = "normal"
+    if state.meta is not None:
+        state.meta["temporal_mode"] = _temporal_mode
 
     _now_utc = datetime.now(timezone.utc)
     scored = []
