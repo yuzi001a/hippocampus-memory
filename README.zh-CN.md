@@ -6,7 +6,7 @@
 
 **基于 PostgreSQL + pgvector 的 Local-first、可追溯 AI Agent 长期记忆引擎 — 支持多项目强隔离与通用 Scoped MCP Gateway。**
 
-[![Release](https://img.shields.io/badge/release-v4.27.0-blue)](https://github.com/yuzi001a/hippocampus-memory/releases/tag/v4.27.0)
+[![Release](https://img.shields.io/badge/release-v4.27.1-blue)](https://github.com/yuzi001a/hippocampus-memory/releases/tag/v4.27.1)
 [![Status](https://img.shields.io/badge/status-public%20beta-brightgreen)](docs/STATUS.md)
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20MIT-blue)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20Streamable%20HTTP-purple)](docs/FUTURE-UNIVERSAL-MCP-GATEWAY.md)
@@ -91,7 +91,7 @@ Hippocampus 不希望长期记忆最后变成一堆“看起来像真的总结�
 
 ---
 
-## v4.27.0 核心能力一览
+## v4.27.1 核心能力一览
 
 - **严格多项目 / 多 Agent 隔离（fail-closed）** — scoped 读者绝不可读取 `default` 无 scope 历史、跨项目数据或同 `session_id` 碰撞的检查点与记忆。
 - **统一防回声引擎 & 零 PII / 密钥日志脱敏** — `v3core.anti_echo` 对未闭合标签执行 fail-closed 截断并在全写入口拦截回声再写入（`ECHO_RECAPTURE_REJECTED`）；集中式脱敏护栏覆盖 20 个核心模块，屏蔽 DSN、Token、密钥与 OS 用户名。
@@ -160,7 +160,7 @@ Hippocampus 最重要的区分其实就一句话：
 
 ## 怎么开始
 
-Hippocampus 现已进入 **Public Beta（`v4.27.0`）**，通过全平台 CI（Linux/PG16+pgvector、Node 22、Windows、macOS），并在 [GitHub Releases](https://github.com/yuzi001a/hippocampus-memory/releases/tag/v4.27.0) 提供与包版本一致的发布包。
+Hippocampus 现已进入 **Public Beta（`v4.27.1`）**，通过全平台 CI（Linux/PG16+pgvector、Node 22、Windows、macOS），并在 [GitHub Releases](https://github.com/yuzi001a/hippocampus-memory/releases/tag/v4.27.1) 提供与包版本一致的发布包。
 
 **第一步：安装 Core**
 
@@ -224,7 +224,7 @@ Hippocampus 现已进入 **Public Beta（`v4.27.0`）**，通过全平台 CI（L
 
 ## 项目现在走到哪了
 
-**已经完成（`v4.27.0`）：**PostgreSQL + pgvector 核心持久化 · 通用 Scoped MCP Gateway（`stdio` & Streamable HTTP） · pi 与 DSH 自动记忆 · Hermes 插件 · 多项目/多 Agent 强隔离 · 统一防回声与全局脱敏 · Topic V2 与 M03 派生失效传播 · 跨会话 Checkpoint / Task Handoff · 一键旧历史导入 · 磁盘 outbox 自动补写 · 6 阶段 PG16 端到端验收测试。
+**已经完成（`v4.27.1`）：**PostgreSQL + pgvector 核心持久化 · 通用 Scoped MCP Gateway（`stdio` & Streamable HTTP） · pi 与 DSH 自动记忆 · Hermes 插件 · 多项目/多 Agent 强隔离 · 统一防回声与全局脱敏 · Topic V2 与 M03 派生失效传播 · 跨会话 Checkpoint / Task Handoff · 一键旧历史导入 · 磁盘 outbox 自动补写 · 6 阶段 PG16 端到端验收测试。
 
 新的[开发计划草案](docs/MEMORY-ROADMAP.zh-CN.md)从跨会话任务验收开始，覆盖重复转述、自动纠错和跨宿主隔离。[研究笔记](docs/MEMORY-RESEARCH.zh-CN.md)记录了同类系统的做法、评测结果和技术取舍。
 
@@ -258,7 +258,7 @@ Benchmark 不等于真实长期使用质量。完整协议和限制见 [LoCoMo �
 
 ## Public Beta
 
-Hippocampus `v4.27.0` 仍在持续迭代，已具备 Linux（PostgreSQL 16 + pgvector + Node 22）、Windows 与 macOS 全平台自动 CI。当前自托管部署仍偏开发者向，也不是仓库里所有实验性路径都已经属于对外支持能力。
+Hippocampus `v4.27.1` 仍在持续迭代，已具备 Linux（PostgreSQL 16 + pgvector + Node 22）、Windows 与 macOS 全平台自动 CI。当前自托管部署仍偏开发者向，也不是仓库里所有实验性路径都已经属于对外支持能力。
 
 这个首页只写我们目前愿意承担的产品承诺，不把“代码里存在”自动等同于“已经支持”。
 

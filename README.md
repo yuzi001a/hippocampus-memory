@@ -6,7 +6,7 @@
 
 **Local-first, source-traceable long-term memory for AI agents — powered by PostgreSQL + pgvector, built for multi-agent isolation and universal MCP access.**
 
-[![Release](https://img.shields.io/badge/release-v4.27.0-blue)](https://github.com/yuzi001a/hippocampus-memory/releases/tag/v4.27.0)
+[![Release](https://img.shields.io/badge/release-v4.27.1-blue)](https://github.com/yuzi001a/hippocampus-memory/releases/tag/v4.27.1)
 [![Status](https://img.shields.io/badge/status-public%20beta-brightgreen)](docs/STATUS.md)
 [![License](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20MIT-blue)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%26%20Streamable%20HTTP-purple)](docs/FUTURE-UNIVERSAL-MCP-GATEWAY.md)
@@ -87,7 +87,7 @@ The current tested versions and exact evidence boundaries live in [STATUS.md](do
 
 ---
 
-## Core capabilities in v4.27.0
+## Core capabilities in v4.27.1
 
 - **Strict multi-project & multi-agent isolation (fail-closed)** — scoped readers never leak default unscoped history, cross-project records, or colliding `session_id` checkpoints/memories.
 - **Centralized anti-echo & zero-PII log redaction** — `v3core.anti_echo` strips unclosed envelopes fail-closed and rejects recaptured memories across write paths (`ECHO_RECAPTURE_REJECTED`); centralized redaction masks DSNs, bearer tokens, secrets, and OS home-directory paths across logs and error responses.
@@ -156,7 +156,7 @@ That distinction is the foundation of the project.
 
 ## Try it
 
-Hippocampus is in **public beta (`v4.27.0`)** with cross-platform CI (Linux/PG16+pgvector, Node 22, Windows, macOS) and versioned release wheels attached to [GitHub Releases](https://github.com/yuzi001a/hippocampus-memory/releases/tag/v4.27.0).
+Hippocampus is in **public beta (`v4.27.1`)** with cross-platform CI (Linux/PG16+pgvector, Node 22, Windows, macOS) and versioned release wheels attached to [GitHub Releases](https://github.com/yuzi001a/hippocampus-memory/releases/tag/v4.27.1).
 
 **1. Install the core**
 
@@ -220,7 +220,7 @@ Read the longer story in [Why Hippocampus](docs/WHY_HIPPOCAMPUS.md).
 
 ## Where the project is now
 
-**Done (`v4.27.0`):** durable PostgreSQL + pgvector core · universal Scoped MCP Gateway (`stdio` & Streamable HTTP) · pi & DSH automatic memory · Hermes plugin · multi-project/agent fail-closed isolation · centralized anti-echo & error/log redaction · Topic V2 & M03 derived invalidation · cross-session checkpoints & task handoff · one-command history import · crash-resilient outbox redrive · 6-stage PG16 E2E acceptance suite.
+**Done (`v4.27.1`):** durable PostgreSQL + pgvector core · universal Scoped MCP Gateway (`stdio` & Streamable HTTP) · pi & DSH automatic memory · Hermes plugin · multi-project/agent fail-closed isolation · centralized anti-echo & error/log redaction · Topic V2 & M03 derived invalidation · cross-session checkpoints & task handoff · one-command history import · crash-resilient outbox redrive · 6-stage PG16 E2E acceptance suite.
 
 The [proposed roadmap (中文)](docs/MEMORY-ROADMAP.zh-CN.md) starts with cross-session task evaluation and covers repeated evidence, automatic correction and isolation across hosts. The [research notes (中文)](docs/MEMORY-RESEARCH.zh-CN.md) explain the design choices and their limits.
 
@@ -254,7 +254,7 @@ Benchmark score is not treated as a substitute for real product behavior. Protoc
 
 ## Public beta
 
-Hippocampus `v4.27.0` is under active development with full automated CI across Linux (PostgreSQL 16 + pgvector + Node 22), Windows, and macOS. Self-hosted setup is still developer-oriented, and not every internal experimental memory path is part of the supported surface.
+Hippocampus `v4.27.1` is under active development with full automated CI across Linux (PostgreSQL 16 + pgvector + Node 22), Windows, and macOS. Self-hosted setup is still developer-oriented, and not every internal experimental memory path is part of the supported surface.
 
 Claims on this page are intentionally narrower than “everything the repository can theoretically do.”
 

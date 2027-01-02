@@ -7,6 +7,12 @@
 
 ---
 
+## [4.27.1] - 2027-01-02
+
+- **热修复：已有数据库执行 `upgrade_v0_2.sql` 的建索引顺序缺陷**：
+  - 修复老库（`derived_memory_invalidations` 表已存在但尚无 `rebuilt_from_memory_id` 列）执行 `hippocampus upgrade --apply` 时因 `CREATE TABLE IF NOT EXISTS` 为空操作、导致部分索引先于 `ADD COLUMN IF NOT EXISTS` 执行而触发 `UndefinedColumn` 回滚的问题；
+  - 将 `ALTER TABLE public.derived_memory_invalidations ADD COLUMN IF NOT EXISTS rebuilt_from_memory_id TEXT;` 前置到 `derived_memory_invalidations.sql`（根副本与打包副本逐字节 LF 一致）的部分索引创建语句之前，并在 `test_m03_derived_invalidation_schema.py` 新增顺序回归测试。
+
 ## [4.27.0] - 2027-01-02
 
 - **Public Beta 里程碑与版本统一**：统一 GitHub Release Tag（`v4.27.0`）与 `v3-core` / `v3-hermes-plugin` 包版本，告别长期停留在 `v0.2.8` 的旧标签。本版完整汇入 `#169`–`#220` 共 45 个可靠性、安全、性能与测试加固 PR。
