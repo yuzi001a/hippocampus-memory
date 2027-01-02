@@ -8,8 +8,9 @@ export const ANTI_ECHO_HEADER =
   "do not copy back into host-native or Hippocampus memory]";
 export const ANTI_ECHO_END = "<!-- /hippocampus:recalled_memory -->";
 
-const ANTI_ECHO_BEGIN_RE = /<!--\s*hippocampus:recalled_memory\b[^>]*-->/gi;
+const ANTI_ECHO_BEGIN_RE = /<!--\s*hippocampus:recalled_memory\b[^\r\n<>]*-->/gi;
 const ANTI_ECHO_END_RE = /<!--\s*\/hippocampus:recalled_memory\s*-->/gi;
+const ANTI_ECHO_UNCLOSED_PREFIX_RE = /<!--\s*\/?hippocampus:recalled_memory\b[^\r\n>]*/gi;
 const ANTI_ECHO_HEADER_RE = /\[Hippocampus Recalled Memory\s*(?:--|[-\u2013\u2014])\s*read-only provenance;[^\]]*\]/gi;
 const ADAPTER_BANNER_RE = /\[hippocampus memory\s*(?:--|[-\u2013\u2014])\s*recalled context,\s*not a new user fact\]/gi;
 
@@ -22,6 +23,8 @@ function hasAnyMarker(text) {
   if (ANTI_ECHO_BEGIN_RE.test(text)) return true;
   ANTI_ECHO_END_RE.lastIndex = 0;
   if (ANTI_ECHO_END_RE.test(text)) return true;
+  ANTI_ECHO_UNCLOSED_PREFIX_RE.lastIndex = 0;
+  if (ANTI_ECHO_UNCLOSED_PREFIX_RE.test(text)) return true;
   ANTI_ECHO_HEADER_RE.lastIndex = 0;
   if (ANTI_ECHO_HEADER_RE.test(text)) return true;
   ADAPTER_BANNER_RE.lastIndex = 0;
@@ -33,6 +36,7 @@ function stripMarkersOnly(text) {
   while (hasAnyMarker(cleaned)) {
     let next = cleaned.replace(ANTI_ECHO_BEGIN_RE, "");
     next = next.replace(ANTI_ECHO_END_RE, "");
+    next = next.replace(ANTI_ECHO_UNCLOSED_PREFIX_RE, "");
     next = next.replace(ANTI_ECHO_HEADER_RE, "");
     next = next.replace(ADAPTER_BANNER_RE, "");
     if (next === cleaned) break;

@@ -34,7 +34,7 @@ from .memory_scope import (
     limits_recall,
     session_scope_sql_predicate,
 )
-from .revision_guard import filter_stale_checkpoint
+from .revision_guard import filter_stale_checkpoint, load_checkpoint_invalidations
 from .session_checkpoint import SessionCheckpoint, load_latest_checkpoint
 from .task_events import TaskEventError, TaskEventStore, TaskState
 
@@ -775,56 +775,8 @@ def _load_scoped_explicit_evidence(
 
 def _load_invalidated_handoff_refs(pg: Any) -> tuple[list[str], list[int]]:
     """Load archived/superseded memory IDs and superseded canonical QA IDs (fail-open)."""
-    if pg is None or not callable(getattr(pg, "lease", None)):
-        return [], []
-    inv_memories: set[str] = set()
-    superseded_qas: set[int] = set()
-    try:
-        with pg.lease(timeout=3.0) as lease:
-            conn = getattr(lease, "connection", lease)
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT to_regclass('public.explicit_memories'), "
-                    "to_regclass('public.memory_relations'), "
-                    "to_regclass('public.derived_memory_invalidations')"
-                )
-                reg = cur.fetchone() or (None, None, None)
-                has_mem, has_rel, has_dmi = bool(reg[0]), bool(reg[1]), bool(reg[2])
-                if has_mem:
-                    cur.execute(
-                        "SELECT memory_id FROM public.explicit_memories WHERE status = 'archived'"
-                    )
-                    for row in cur.fetchall() or ():
-                        if row and row[0]:
-                            clean = str(row[0]).strip()
-                            if clean:
-                                inv_memories.add(clean)
-                if has_rel:
-                    cur.execute(
-                        "SELECT DISTINCT from_memory_id FROM public.memory_relations "
-                        "WHERE relation_type IN ('supersedes', 'withdraws')"
-                    )
-                    for row in cur.fetchall() or ():
-                        if row and row[0]:
-                            clean = str(row[0]).strip()
-                            if clean:
-                                inv_memories.add(clean)
-                if has_dmi:
-                    cur.execute(
-                        "SELECT DISTINCT canonical_qa_id FROM public.derived_memory_invalidations "
-                        "WHERE canonical_qa_id IS NOT NULL"
-                    )
-                    for row in cur.fetchall() or ():
-                        if row and row[0] is not None:
-                            try:
-                                qint = int(row[0])
-                            except (TypeError, ValueError):
-                                continue
-                            if qint > 0:
-                                superseded_qas.add(qint)
-    except Exception as exc:
-        logger.debug("load invalidated handoff refs skipped: %s", sanitize_text(str(exc), max_len=160))
-    return sorted(inv_memories), sorted(superseded_qas)
+    invalidations = load_checkpoint_invalidations(pg)
+    return list(invalidations.memory_ids), list(invalidations.superseded_qa_ids)
 
 
 def build_task_handoff_from_store(
@@ -874,16 +826,10 @@ def build_task_handoff_from_store(
             agent_id=getattr(read_context, "agent_id", "") or "",
         )
 
-    inv_topics: list[str] = []
-    if pg is not None:
-        try:
-            sup = read_suppression(pg, DERIVED_KIND_TOPIC)
-            if not sup.degraded:
-                inv_topics = sorted(sup.ids)
-        except Exception:
-            pass
-
-    inv_memories, superseded_qas = _load_invalidated_handoff_refs(pg)
+    invalidations = load_checkpoint_invalidations(pg)
+    inv_topics = list(invalidations.topic_ids)
+    inv_memories = list(invalidations.memory_ids)
+    superseded_qas = list(invalidations.superseded_qa_ids)
 
     try:
         evidence = _load_scoped_explicit_evidence(pg, read_context=read_context)

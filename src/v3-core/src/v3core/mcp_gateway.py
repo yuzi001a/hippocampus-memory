@@ -48,6 +48,7 @@ from .anti_echo import (
     wrap_anti_echo_envelope,
 )
 from .memory_scope import ERR_SCOPE_OWNERSHIP_CONFLICT, ReadContext
+from .reliability.redaction import sanitize_text
 
 logger = logging.getLogger("v3core.mcp_gateway")
 
@@ -259,9 +260,18 @@ def _is_explicit_memory_visible(
     session_id: str = "",
 ) -> bool:
     """Return True iff explicit memory with ``provenance`` is visible to ``identity``."""
-    if identity.is_unscoped:
-        return True
     raw_scope, proj, ag, sess = _extract_raw_scope_fields(provenance)
+    if identity.is_unscoped:
+        if raw_scope == "global":
+            return True
+        if not raw_scope:
+            prov = _parse_provenance_dict(provenance)
+            if "corrected_from" in prov:
+                return False
+            if proj or ag or sess:
+                return False
+            return True
+        return False
     if not raw_scope:
         return False
     if raw_scope == "global":
@@ -438,7 +448,7 @@ def _json_err(error_code: str, error: str, **extra: Any) -> str:
         "success": False,
         "error_code": error_code,
         "code": error_code,
-        "error": error,
+        "error": sanitize_text(error, max_len=None),
     }
     payload.update(extra)
     return json.dumps(payload, ensure_ascii=False)
@@ -934,10 +944,16 @@ class MCPGateway:
             "project_id": self.identity.project_id,
             "agent_id": self.identity.effective_agent_id,
             "body_id": self.identity.body_id,
-            "warnings": list(getattr(res, "warnings", []) or []),
+            "warnings": [
+                sanitize_text(w, max_len=None) if isinstance(w, str) else w
+                for w in (getattr(res, "warnings", []) or [])
+            ],
         }
         if not success:
-            payload["error"] = str(getattr(res, "error", "") or "store_card failed")
+            payload["error"] = sanitize_text(
+                str(getattr(res, "error", "") or "store_card failed"),
+                max_len=None,
+            )
             return json.dumps({"success": False, **payload}, ensure_ascii=False)
         return _json_ok(payload)
 
@@ -1054,6 +1070,13 @@ class MCPGateway:
             res.setdefault("error_code", code)
             res.setdefault("code", code)
             res.setdefault("durable", False)
+            if isinstance(res.get("error"), str):
+                res["error"] = sanitize_text(res["error"], max_len=None)
+            if isinstance(res.get("warnings"), list):
+                res["warnings"] = [
+                    sanitize_text(w, max_len=None) if isinstance(w, str) else w
+                    for w in res["warnings"]
+                ]
             return json.dumps(res, ensure_ascii=False)
 
         if self.core is not None:
@@ -1461,13 +1484,9 @@ class MCPGateway:
         if pool is None and pg is None:
             return _json_err(ERR_SCOPE_UNAVAILABLE, "PG pool/connection unavailable for memory_timeline")
 
-        visibility_check = (
-            (lambda row: _is_explicit_memory_visible(
-                row.get("provenance") if isinstance(row, Mapping) else None,
-                self.identity,
-            ))
-            if not self.identity.is_unscoped
-            else None
+        visibility_check = lambda row: _is_explicit_memory_visible(  # noqa: E731
+            row.get("provenance") if isinstance(row, Mapping) else None,
+            self.identity,
         )
 
         try:
@@ -1481,48 +1500,53 @@ class MCPGateway:
                 "basis": basis,
                 "from_ts": from_ts,
                 "to_ts": to_ts,
+                "visibility_check": visibility_check,
             }
-            if visibility_check is not None:
-                read_kwargs["visibility_check"] = visibility_check
             raw_res = reader.read_version(mid, **read_kwargs)
             res = dict(raw_res) if isinstance(raw_res, Mapping) else {"success": False, "error": str(raw_res)}
         except Exception as exc:
             return _json_err(ERR_INTERNAL, f"memory_timeline failed: {_safe_err(exc)}", memory_id=mid)
 
-        if not self.identity.is_unscoped:
-            candidates = _collect_timeline_memory_candidates(res)
-            for cand in candidates:
-                if not _is_explicit_memory_visible(cand.get("provenance"), self.identity):
-                    return _json_err(
-                        ERR_SCOPE_OWNERSHIP_CONFLICT,
-                        "memory is outside caller scope",
-                        memory_id=mid,
-                    )
-            if res.get("success") and not candidates:
+        candidates = _collect_timeline_memory_candidates(res)
+        for cand in candidates:
+            if not _is_explicit_memory_visible(cand.get("provenance"), self.identity):
+                return _json_err(
+                    ERR_SCOPE_OWNERSHIP_CONFLICT,
+                    "memory is outside caller scope",
+                    memory_id=mid,
+                )
+        if res.get("success") and not candidates:
+            return _json_err(
+                ERR_SCOPE_OWNERSHIP_CONFLICT,
+                "memory provenance cannot be verified for scoped caller",
+                memory_id=mid,
+            )
+        if not res.get("success"):
+            code = str(res.get("error_code") or res.get("code") or ERR_INTERNAL)
+            if code == ERR_SCOPE_OWNERSHIP_CONFLICT:
+                return _json_err(
+                    ERR_SCOPE_OWNERSHIP_CONFLICT,
+                    str(res.get("error") or "memory is outside caller scope"),
+                    memory_id=mid,
+                )
+            if code == "EFFECTIVE_TIME_INDETERMINATE" and not candidates:
                 return _json_err(
                     ERR_SCOPE_OWNERSHIP_CONFLICT,
                     "memory provenance cannot be verified for scoped caller",
                     memory_id=mid,
                 )
-            if not res.get("success"):
-                code = str(res.get("error_code") or res.get("code") or ERR_INTERNAL)
-                if code == ERR_SCOPE_OWNERSHIP_CONFLICT:
-                    return _json_err(
-                        ERR_SCOPE_OWNERSHIP_CONFLICT,
-                        str(res.get("error") or "memory is outside caller scope"),
-                        memory_id=mid,
-                    )
-                if code == "EFFECTIVE_TIME_INDETERMINATE" and not candidates:
-                    return _json_err(
-                        ERR_SCOPE_OWNERSHIP_CONFLICT,
-                        "memory provenance cannot be verified for scoped caller",
-                        memory_id=mid,
-                    )
 
         if not res.get("success"):
             code = str(res.get("error_code") or res.get("code") or ERR_INTERNAL)
             res.setdefault("error_code", code)
             res.setdefault("code", code)
+            if isinstance(res.get("error"), str):
+                res["error"] = sanitize_text(res["error"], max_len=None)
+            if isinstance(res.get("warnings"), list):
+                res["warnings"] = [
+                    sanitize_text(w, max_len=None) if isinstance(w, str) else w
+                    for w in res["warnings"]
+                ]
             return json.dumps(res, ensure_ascii=False)
 
         return _json_ok({

@@ -35,15 +35,19 @@ ANTI_ECHO_HEADER: str = (
 ANTI_ECHO_END: str = "<!-- /hippocampus:recalled_memory -->"
 
 _ANTI_ECHO_BEGIN_RE = re.compile(
-    r"<!--\s*hippocampus:recalled_memory\b[^>]*-->",
+    r"<!--\s*hippocampus:recalled_memory\b[^\r\n<>]*-->",
     re.IGNORECASE,
 )
 _ANTI_ECHO_END_RE = re.compile(
     r"<!--\s*/hippocampus:recalled_memory\s*-->",
     re.IGNORECASE,
 )
+_ANTI_ECHO_UNCLOSED_PREFIX_RE = re.compile(
+    r"<!--\s*/?hippocampus:recalled_memory\b[^\r\n>]*",
+    re.IGNORECASE,
+)
 _ANTI_ECHO_MARKER_RE = re.compile(
-    r"(?P<begin><!--\s*hippocampus:recalled_memory\b[^>]*-->)"
+    r"(?P<begin><!--\s*hippocampus:recalled_memory\b[^\r\n<>]*-->)"
     r"|(?P<end><!--\s*/hippocampus:recalled_memory\s*-->)",
     re.IGNORECASE,
 )
@@ -81,6 +85,7 @@ def contains_anti_echo_envelope(text: Any) -> bool:
     return bool(
         _ANTI_ECHO_BEGIN_RE.search(s)
         or _ANTI_ECHO_END_RE.search(s)
+        or _ANTI_ECHO_UNCLOSED_PREFIX_RE.search(s)
         or _ANTI_ECHO_HEADER_RE.search(s)
         or _ADAPTER_BANNER_RE.search(s)
     )
@@ -91,6 +96,7 @@ def _strip_anti_echo_markers_only(text: str) -> str:
     while contains_anti_echo_envelope(cleaned):
         next_cleaned = _ANTI_ECHO_BEGIN_RE.sub("", cleaned)
         next_cleaned = _ANTI_ECHO_END_RE.sub("", next_cleaned)
+        next_cleaned = _ANTI_ECHO_UNCLOSED_PREFIX_RE.sub("", next_cleaned)
         next_cleaned = _ANTI_ECHO_HEADER_RE.sub("", next_cleaned)
         next_cleaned = _ADAPTER_BANNER_RE.sub("", next_cleaned)
         if next_cleaned == cleaned:

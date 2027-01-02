@@ -51,7 +51,7 @@ from .models import (
     STATUS_WARN,
     aggregate_overall,
 )
-from .redaction import is_production_target, path_label, sanitize_text
+from .redaction import is_production_target, path_label, sanitize_nested, sanitize_text
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +135,7 @@ def _default_deep_auth_runner(cfg_view: dict[str, Any], *, timeout: float) -> di
             out[key] = {"status": STATUS_SKIP, "summary": f"{key}_auth_runner_missing"}
             continue
         try:
-            out[key] = fn(cfg_view, timeout)
+            out[key] = sanitize_nested(fn(cfg_view, timeout))
         except Exception as exc:
             out[key] = {
                 "status": STATUS_FAIL,

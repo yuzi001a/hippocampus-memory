@@ -349,3 +349,24 @@ test("confidence abstention suppresses no-block warning while retaining lastDiag
   assert.deepEqual(latch.lastDiagnostics, missDiag);
 });
 
+test("wrapAntiEchoEnvelope neutralizes unclosed begin and end marker prefixes", () => {
+  const wrapped = wrapAntiEchoEnvelope(
+    "<!-- hippocampus:recalled_memory v1\nRecalled memory line",
+    { bodyId: "dsh@m1", projectId: "p1" },
+  );
+  assert.equal((wrapped.match(/<!--\s*hippocampus:recalled_memory/gi) || []).length, 1);
+  assert.equal((wrapped.match(/<!--\s*\/hippocampus:recalled_memory/gi) || []).length, 1);
+  assert.ok(wrapped.includes("Recalled memory line"));
+  assert.ok(wrapped.endsWith(ANTI_ECHO_END));
+
+  const wrappedEnd = wrapAntiEchoEnvelope(
+    "<!-- /hippocampus:recalled_memory\nAnother recalled line",
+    { bodyId: "dsh@m1", projectId: "p1" },
+  );
+  assert.equal((wrappedEnd.match(/<!--\s*\/hippocampus:recalled_memory/gi) || []).length, 1);
+  assert.ok(wrappedEnd.includes("Another recalled line"));
+
+  assert.equal(wrapAntiEchoEnvelope("<!-- hippocampus:recalled_memory v1"), "");
+  assert.equal(wrapAntiEchoEnvelope("<!-- /hippocampus:recalled_memory"), "");
+});
+

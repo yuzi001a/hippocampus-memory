@@ -1072,31 +1072,57 @@ def test_mcp_gateway_memory_timeline_scope_isolation_and_interval_modes(monkeypa
     assert missing["success"] is False
     assert missing["error_code"] == "NOT_FOUND"
 
-    # 5) Unscoped full-tier caller receives unchanged EFFECTIVE_TIME_INDETERMINATE diagnostics
-    for target_id, rel_id in (("mem_b_v1", "rel_b_12"), ("mem_legacy_v1", "rel_legacy_12")):
-        u_as_of = json.loads(unscoped_gw.call_tool("memory_timeline", {
+    # 5) Unscoped full-tier caller is denied project-scoped mem_b_v1 (fail-closed)
+    #    while still receiving EFFECTIVE_TIME_INDETERMINATE diagnostics for legacy unscoped mem_legacy_v1
+    for args in (
+        {
             "target": "memory",
-            "memory_id": target_id,
+            "memory_id": "mem_b_v1",
             "as_of": "2026-01-18T00:00:00+00:00",
             "basis": "effective",
-        }))
-        assert u_as_of["success"] is False
-        assert u_as_of["error_code"] == ERR_EFFECTIVE_TIME_INDETERMINATE
-        assert u_as_of["requested"]["memory_id"] == target_id
-        assert u_as_of["indeterminate_edge"]["relation_id"] == rel_id
-        assert u_as_of["timeline"]["versions"]
-
-        u_iv = json.loads(unscoped_gw.call_tool("memory_timeline", {
+        },
+        {
             "target": "memory",
-            "memory_id": target_id,
+            "memory_id": "mem_b_v1",
             "from_ts": "2026-01-05T00:00:00+00:00",
             "to_ts": "2026-01-25T00:00:00+00:00",
             "basis": "effective",
-        }))
-        assert u_iv["success"] is False
-        assert u_iv["error_code"] == ERR_EFFECTIVE_TIME_INDETERMINATE
-        assert u_iv["requested"]["memory_id"] == target_id
-        assert u_iv["indeterminate_edge"]["relation_id"] == rel_id
+        },
+    ):
+        raw_ub = unscoped_gw.call_tool("memory_timeline", args)
+        res_ub = json.loads(raw_ub)
+        assert res_ub["success"] is False
+        assert res_ub["error_code"] == ERR_SCOPE_OWNERSHIP_CONFLICT
+        assert "requested" not in res_ub
+        assert "segments" not in res_ub
+        assert "timeline" not in res_ub
+        assert "indeterminate_edge" not in res_ub
+        for tok in ("BetaSecretTitle", "beta confidential", "tag-mem_b_v1", "rel_b_12"):
+            assert tok not in raw_ub
+
+    u_as_of = json.loads(unscoped_gw.call_tool("memory_timeline", {
+        "target": "memory",
+        "memory_id": "mem_legacy_v1",
+        "as_of": "2026-01-18T00:00:00+00:00",
+        "basis": "effective",
+    }))
+    assert u_as_of["success"] is False
+    assert u_as_of["error_code"] == ERR_EFFECTIVE_TIME_INDETERMINATE
+    assert u_as_of["requested"]["memory_id"] == "mem_legacy_v1"
+    assert u_as_of["indeterminate_edge"]["relation_id"] == "rel_legacy_12"
+    assert u_as_of["timeline"]["versions"]
+
+    u_iv = json.loads(unscoped_gw.call_tool("memory_timeline", {
+        "target": "memory",
+        "memory_id": "mem_legacy_v1",
+        "from_ts": "2026-01-05T00:00:00+00:00",
+        "to_ts": "2026-01-25T00:00:00+00:00",
+        "basis": "effective",
+    }))
+    assert u_iv["success"] is False
+    assert u_iv["error_code"] == ERR_EFFECTIVE_TIME_INDETERMINATE
+    assert u_iv["requested"]["memory_id"] == "mem_legacy_v1"
+    assert u_iv["indeterminate_edge"]["relation_id"] == "rel_legacy_12"
 
 
 def test_mcp_gateway_memory_timeline_post_read_defense_in_depth(monkeypatch):
