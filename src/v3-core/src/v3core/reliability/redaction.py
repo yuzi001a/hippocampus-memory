@@ -23,7 +23,10 @@ both files agree.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
+import sys
+import traceback
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -100,10 +103,29 @@ _KV_RE = re.compile(
 # HTTP Authorization header style: Bearer <token>
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._\-+/=]+)")
 
+# Home-directory path prefixes carrying OS usernames (Unix/macOS and Windows).
+_UNIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^/\s'\"<>:,;)\]]+")
+_WIN_HOME_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s'\"<>:,;)\]]+"
+)
+
+
+def mask_home_paths(text: str | None) -> str:
+    """Mask OS home-directory prefixes (``/Users/<name>``, ``/home/<name>``,
+    ``C:\\Users\\<name>``, ``C:/Users/<name>``) with ``~`` so personal OS
+    usernames do not leak in error messages or tracebacks.
+    """
+    if text is None:
+        return ""
+    s = str(text)
+    s = _UNIX_HOME_RE.sub("~", s)
+    s = _WIN_HOME_RE.sub("~", s)
+    return s
+
 
 def sanitize_text(text: str, max_len: int = 240) -> str:
-    """Scrub DSN userinfo (full or partial), bearer tokens, and secret key/value
-    patterns (both unquoted and JSON-quoted).
+    """Scrub DSN userinfo (full or partial), bearer tokens, secret key/value
+    patterns (both unquoted and JSON-quoted), and OS home-directory prefixes.
 
     Always scrubs the full input string before truncating to ``max_len``
     (default 240 chars). Trailing ``...`` sentinel is appended to mark
@@ -117,12 +139,158 @@ def sanitize_text(text: str, max_len: int = 240) -> str:
     s = _JSON_KV_RE.sub(r"\1\2\1: \1<redacted>\1", s)
     s = _BEARER_RE.sub(r"bearer=<redacted>", s)
     s = _KV_RE.sub(r"\1=<redacted>", s)
+    s = mask_home_paths(s)
     if max_len is not None and len(s) > max_len:
         if max_len <= 3:
             s = s[: max(0, max_len)]
         else:
             s = s[: max_len - 3] + "..."
     return s
+
+
+def format_safe_exception(
+    exc: BaseException | str | None,
+    *,
+    max_len: int = 240,
+    include_type: bool = True,
+) -> str:
+    """Format an exception into a sanitized summary without leaking secrets or
+    OS home-directory usernames.
+
+    When ``include_type`` is ``True`` and ``exc`` is a ``BaseException``,
+    formats as ``<ExcType>: <sanitized message>``. Full text is always scrubbed
+    before truncation to ``max_len``. Fail-open: never raises.
+    """
+    if exc is None:
+        return ""
+    try:
+        if isinstance(exc, BaseException):
+            raw_msg = str(exc)
+            if include_type:
+                prefix = f"{type(exc).__name__}: " if raw_msg else type(exc).__name__
+                if not raw_msg:
+                    return sanitize_text(prefix, max_len=max_len)
+                if max_len is not None:
+                    budget = max(0, max_len - len(prefix))
+                    if budget == 0:
+                        return sanitize_text(prefix, max_len=max_len)
+                    return prefix + sanitize_text(raw_msg, max_len=budget)
+                return prefix + sanitize_text(raw_msg, max_len=None)
+            return sanitize_text(raw_msg, max_len=max_len)
+        return sanitize_text(str(exc), max_len=max_len)
+    except Exception:
+        return type(exc).__name__ if isinstance(exc, BaseException) else "<redacted>"
+
+
+def sanitize_traceback(
+    tb_text: str | None = None,
+    *,
+    max_len: int = 2000,
+    limit: int | None = None,
+) -> str:
+    """Capture (when ``tb_text`` is ``None``) and scrub a Python traceback.
+
+    Scrubs DSN userinfo, bearer tokens, secret key/value pairs, and OS
+    home-directory prefixes before truncating to ``max_len``. Fail-open: never
+    raises.
+    """
+    try:
+        raw = traceback.format_exc(limit=limit) if tb_text is None else str(tb_text)
+        return sanitize_text(raw, max_len=max_len)
+    except Exception:
+        return "<traceback redacted>"
+
+
+class RedactingLogFilter(logging.Filter):
+    """Stdlib ``logging.Filter`` that scrubs emitted log messages, exception
+    info, and stack info using ``sanitize_text`` / ``sanitize_traceback``.
+
+    Fail-open: always returns ``True`` and never raises from ``filter()`` so
+    logging guardrails can never crash request handling or host startup.
+    """
+
+    def __init__(self, name: str = "", *, max_len: int = 4000) -> None:
+        super().__init__(name)
+        self.max_len = max_len
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if record.args:
+                try:
+                    rendered = record.getMessage()
+                except Exception:
+                    rendered = str(record.msg)
+                record.msg = sanitize_text(rendered, max_len=self.max_len)
+                record.args = None
+            elif record.msg is not None:
+                record.msg = sanitize_text(str(record.msg), max_len=self.max_len)
+
+            if record.exc_info:
+                exc_info = record.exc_info
+                if exc_info is True:
+                    exc_info = sys.exc_info()
+                if (
+                    isinstance(exc_info, tuple)
+                    and len(exc_info) == 3
+                    and exc_info[0] is not None
+                ):
+                    raw_tb = "".join(traceback.format_exception(*exc_info))
+                    record.exc_text = sanitize_traceback(raw_tb, max_len=self.max_len)
+                record.exc_info = None
+            elif record.exc_text:
+                record.exc_text = sanitize_traceback(record.exc_text, max_len=self.max_len)
+
+            if record.stack_info:
+                record.stack_info = sanitize_traceback(record.stack_info, max_len=self.max_len)
+        except Exception:
+            pass
+        return True
+
+
+def install_redacting_log_filter(
+    logger_or_name: logging.Logger | str | None = None,
+    *,
+    max_len: int = 4000,
+) -> RedactingLogFilter:
+    """Idempotently attach ``RedactingLogFilter`` to root handlers, the root
+    logger, the ``v3core`` logger, and an optional target logger.
+
+    Attaching to root handlers ensures propagated child-logger records are also
+    scrubbed at runtime. Fail-open: never raises.
+    """
+    flt = RedactingLogFilter(max_len=max_len)
+
+    def _attach(target: Any) -> None:
+        if target is None:
+            return
+        filters = getattr(target, "filters", None)
+        if filters is not None and any(isinstance(f, RedactingLogFilter) for f in filters):
+            return
+        add_filter = getattr(target, "addFilter", None)
+        if callable(add_filter):
+            add_filter(flt)
+
+    try:
+        root = logging.getLogger()
+        _attach(root)
+        for handler in list(root.handlers):
+            _attach(handler)
+        v3_logger = logging.getLogger("v3core")
+        _attach(v3_logger)
+        for handler in list(v3_logger.handlers):
+            _attach(handler)
+        if logger_or_name is not None:
+            target_logger = (
+                logging.getLogger(logger_or_name)
+                if isinstance(logger_or_name, str)
+                else logger_or_name
+            )
+            _attach(target_logger)
+            for handler in list(getattr(target_logger, "handlers", [])):
+                _attach(handler)
+    except Exception:
+        pass
+    return flt
 
 
 def sanitize_url(url: str | None) -> str:
@@ -204,9 +372,14 @@ __all__ = [
     "LOOPBACK_HOSTS",
     "PROD_PORT",
     "PROD_LOCAL_DB",
+    "RedactingLogFilter",
+    "format_safe_exception",
+    "install_redacting_log_filter",
+    "mask_home_paths",
     "path_label",
     "query_fingerprint",
     "sanitize_text",
+    "sanitize_traceback",
     "sanitize_url",
     "is_production_target",
 ]

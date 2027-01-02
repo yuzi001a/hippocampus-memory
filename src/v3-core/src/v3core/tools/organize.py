@@ -287,5 +287,11 @@ def handle_v3_organize_memory(args, **kw):
         }, ensure_ascii=False)
 
     except Exception as e:
-        logger.exception("[v3_organize_memory] 失败")
+        from ..reliability.redaction import format_safe_exception, sanitize_traceback
+
+        logger.error(
+            "[v3_organize_memory] 失败: %s\n%s",
+            format_safe_exception(e),
+            sanitize_traceback(),
+        )
         return json.dumps({"success": False, "error": _safe_err(e)}, ensure_ascii=False)

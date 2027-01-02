@@ -69,10 +69,15 @@ from .redaction import (
     LOOPBACK_HOSTS,
     PROD_LOCAL_DB,
     PROD_PORT,
+    RedactingLogFilter,
+    format_safe_exception,
+    install_redacting_log_filter,
     is_production_target,
+    mask_home_paths,
     path_label,
     query_fingerprint,
     sanitize_text,
+    sanitize_traceback,
     sanitize_url,
 )
 from .repair import (
@@ -132,9 +137,14 @@ __all__ = [
     "STATUS_PENDING",
     "STATUS_UNRESOLVED",
     # redaction helpers
+    "RedactingLogFilter",
+    "format_safe_exception",
+    "install_redacting_log_filter",
+    "mask_home_paths",
     "path_label",
     "query_fingerprint",
     "sanitize_text",
+    "sanitize_traceback",
     "sanitize_url",
     "is_production_target",
 ]

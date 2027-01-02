@@ -1031,7 +1031,14 @@ def handle_v3_import_seed(args: dict, **kw) -> str:
                 entry["success"] = False
                 entry["error"] = _safe_err(e)
                 err_count += 1
-                logger.exception("seed import 失败: %s", fpath)
+                from ..reliability.redaction import format_safe_exception, mask_home_paths, sanitize_traceback
+
+                logger.error(
+                    "seed import 失败: %s: %s\n%s",
+                    mask_home_paths(str(fpath)),
+                    format_safe_exception(e),
+                    sanitize_traceback(),
+                )
             results.append(entry)
 
         return json.dumps({
@@ -1048,7 +1055,13 @@ def handle_v3_import_seed(args: dict, **kw) -> str:
             "results": results,
         }, ensure_ascii=False)
     except Exception as e:
-        logger.exception("handle_v3_import_seed 顶层异常")
+        from ..reliability.redaction import format_safe_exception, sanitize_traceback
+
+        logger.error(
+            "handle_v3_import_seed 顶层异常: %s\n%s",
+            format_safe_exception(e),
+            sanitize_traceback(),
+        )
         return json.dumps(
             {"success": False, "error": _safe_err(e), "tool": "v3_import_seed"},
             ensure_ascii=False,
@@ -1190,7 +1203,14 @@ def handle_v3_import_full(args: dict, **kw) -> str:
                     "timed_out": False,
                 }, ensure_ascii=False)
             except Exception as exc:
-                logger.exception("%s 导入失败", source)
+                from ..reliability.redaction import format_safe_exception, sanitize_traceback
+
+                logger.error(
+                    "%s 导入失败: %s\n%s",
+                    source,
+                    format_safe_exception(exc),
+                    sanitize_traceback(),
+                )
                 return json.dumps({
                     "success": False,
                     "tool": "v3_import_full",
@@ -1334,7 +1354,14 @@ def handle_v3_import_full(args: dict, **kw) -> str:
                 entry["success"] = False
                 entry["error"] = _safe_err(e)[:300]
                 err_count += 1
-                logger.exception("import_full 写卡失败: %s", card.get("_source_file"))
+                from ..reliability.redaction import format_safe_exception, mask_home_paths, sanitize_traceback
+
+                logger.error(
+                    "import_full 写卡失败: %s: %s\n%s",
+                    mask_home_paths(str(card.get("_source_file") or "")),
+                    format_safe_exception(e),
+                    sanitize_traceback(),
+                )
             results.append(entry)
 
             # 软超时检查 (每条后)
@@ -1384,7 +1411,13 @@ def handle_v3_import_full(args: dict, **kw) -> str:
             out["pg_note"] = pg_note
         return json.dumps(out, ensure_ascii=False)
     except Exception as e:
-        logger.exception("handle_v3_import_full 顶层异常")
+        from ..reliability.redaction import format_safe_exception, sanitize_traceback
+
+        logger.error(
+            "handle_v3_import_full 顶层异常: %s\n%s",
+            format_safe_exception(e),
+            sanitize_traceback(),
+        )
         return json.dumps(
             {"success": False, "error": _safe_err(e), "tool": "v3_import_full"},
             ensure_ascii=False,
