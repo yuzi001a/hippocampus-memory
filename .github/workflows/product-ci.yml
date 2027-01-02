@@ -713,6 +713,96 @@ jobs:
           verify_report(Path("/tmp/pg-schema-upgrade-junit.xml"), tagged_modules("pg_schema_upgrade"), "pg_schema_upgrade")
           PY
 
+      - name: live-pg16-unified-doctor
+        working-directory: src/v3-core
+        env:
+          V3CORE_PG_PASSWORD: ""
+          OPENAI_API_KEY: ""
+          OPENAI_API_BASE: ""
+          V3_LLM_API_KEY: ""
+          V3_LLM_BASE_URL: ""
+          V3CORE_PG_HOST: ""
+          V3CORE_PG_PORT: ""
+          V3CORE_PG_DB: ""
+          V3CORE_PG_USER: ""
+          V3_LLM_PROVIDER: ""
+          V3CORE_TEST_MODE: ""
+          V3CORE_CONFIG: ""
+        run: |
+          set -euo pipefail
+          for target_spec in \
+            "fresh_bootstrap|postgresql://v3test:v3test_disposable_ci@127.0.0.1:55432/v3test_isolated" \
+            "post_upgrade|postgresql://v3test:v3test_disposable_ci@127.0.0.1:55432/hpmig_ci"
+          do
+            label="${target_spec%%|*}"
+            dsn="${target_spec#*|}"
+            doctor_rc=0
+            doctor_out="$(hippocampus doctor --all --dsn "${dsn}")" || doctor_rc=$?
+            echo "[live-doctor:${label}] exit_code=${doctor_rc}"
+            DOCTOR_LABEL="${label}" DOCTOR_RC="${doctor_rc}" python -c '
+          import json, os, sys
+
+          label = os.environ["DOCTOR_LABEL"]
+          rc = int(os.environ["DOCTOR_RC"])
+          report = json.loads(sys.stdin.read())
+          assert report.get("command") == "doctor", report
+          assert report.get("mode") == "unified", report
+          summary = report.get("summary") or {}
+          checks = report.get("checks") or []
+          by_id = {c["id"]: c for c in checks}
+
+          # Core live PG16 database, schema, index, and DB backlog checks must be strictly ok.
+          REQUIRED_OK_CHECKS = (
+              "db_reachable",
+              "pg_version",
+              "pgvector_available",
+              "schema_tables",
+              "schema_columns_and_ledger",
+              "pg_indexes_valid",
+              "db_backlogs",
+          )
+          for cid in REQUIRED_OK_CHECKS:
+              assert cid in by_id, f"[{label}] missing required check: {cid}"
+              assert by_id[cid]["status"] == "ok", (
+                  f"[{label}] required check {cid} expected ok, got {by_id[cid]}"
+              )
+
+          # Explicit allowlist for environment-only CI optional adapters/config warnings
+          # and baseline scope_tables schema alignment warning.
+          ALLOWED_CI_WARNS = {
+              "scope_tables",
+              "mcp_http_auth",
+              "host_adapters",
+              "hermes_adapter",
+              "runtime_integrity",
+              "providers_config",
+          }
+
+          fails = [c for c in checks if c.get("status") == "fail"]
+          skips = [c for c in checks if c.get("status") == "skip"]
+          warns = [c for c in checks if c.get("status") == "warn"]
+          unexpected_warns = [c for c in warns if c.get("id") not in ALLOWED_CI_WARNS]
+
+          assert summary.get("fail", -1) == 0 and not fails, (
+              f"[{label}] doctor --all reported fail checks: {fails}"
+          )
+          assert not skips, f"[{label}] doctor --all reported unexpected skip checks: {skips}"
+          assert not unexpected_warns, (
+              f"[{label}] doctor --all reported unallowlisted warn checks: {unexpected_warns}"
+          )
+          assert rc in (0, 1), f"[{label}] unexpected doctor exit code: {rc}"
+          if rc == 0:
+              assert not warns, f"[{label}] rc=0 with warnings: {warns}"
+          else:
+              assert warns, f"[{label}] rc=1 without warnings"
+
+          print(
+              "[live-doctor:%s] OK: total=%s ok=%s allowlisted_warn=%d fail=0 skip=0"
+              % (label, summary.get("total"), summary.get("ok"), len(warns))
+          )
+          ' <<< "${doctor_out}"
+          done
+
       - name: live-dsh-adapter-pg16-smoke
         working-directory: packages/dsh-adapter
         env:
