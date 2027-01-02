@@ -258,6 +258,7 @@ class LiveBuffer:
         # (never persisted into j/pending_live_buffer/<job_id>.json).
         self._backoff_schedule: dict[str, dict[str, Any]] = {}
         self._queued_jobs: set[str] = set()
+        self._fallback_written_jobs: set[str] = set()
         self._pending_jobs_lock = threading.Lock()
 
         # 从 config 提取 (V3Config / dict / None)
@@ -330,6 +331,26 @@ class LiveBuffer:
             ib = {
                 "batch": config.ingest.live_buffer_batch,
                 "flush_sec": config.ingest.live_buffer_flush_sec,
+                "redrive_base_backoff_sec": getattr(
+                    config.ingest,
+                    "live_buffer_redrive_base_backoff_sec",
+                    LIVE_REDRIVE_BASE_BACKOFF_SEC,
+                ),
+                "redrive_max_backoff_sec": getattr(
+                    config.ingest,
+                    "live_buffer_redrive_max_backoff_sec",
+                    LIVE_REDRIVE_MAX_BACKOFF_SEC,
+                ),
+                "redrive_reconcile_sec": getattr(
+                    config.ingest,
+                    "live_buffer_redrive_reconcile_sec",
+                    LIVE_REDRIVE_RECONCILE_SEC,
+                ),
+                "redrive_jitter_ratio": getattr(
+                    config.ingest,
+                    "live_buffer_redrive_jitter_ratio",
+                    LIVE_REDRIVE_JITTER_RATIO,
+                ),
             }
             return embed_cfg, ib
         # dict
@@ -902,6 +923,7 @@ class LiveBuffer:
                     self._pending_jobs.discard(job_id)
                     self._queued_jobs.discard(job_id)
                     self._backoff_schedule.pop(job_id, None)
+                    self._fallback_written_jobs.discard(job_id)
                     self._pending_identities.pop(_ident, None)
                     _jset = self._pending_identity_jobs.get(_ident)
                     if _jset is not None:
@@ -1376,15 +1398,35 @@ class LiveBuffer:
         if not items:
             return
         try:
-            # group by session_id
-            sessions: dict[str, list] = {}
+            from .assistant_delivery import BOUNDARY_KINDS, kind_from_role
+
+            # group by session_id, skipping empty non-boundary rows and duplicate job_ids
+            sessions: dict[str, list[tuple[str | None, Any]]] = {}
+            seen_in_batch: set[str] = set()
+            with self._pending_jobs_lock:
+                already_written = set(self._fallback_written_jobs)
             for item in items:
                 if not isinstance(item, (tuple, list)) or len(item) < 2:
                     continue
                 sid = item[0]
                 if not sid:
                     continue
-                sessions.setdefault(sid, []).append(item)
+                content = item[2] if len(item) > 2 else ""
+                role = item[3] if len(item) > 3 else ""
+                if not content and kind_from_role(role) not in BOUNDARY_KINDS:
+                    continue
+                try:
+                    job_id: str | None = self._live_job_id(item)
+                except Exception:
+                    job_id = None
+                if job_id is not None:
+                    if job_id in already_written or job_id in seen_in_batch:
+                        continue
+                    seen_in_batch.add(job_id)
+                sessions.setdefault(sid, []).append((job_id, item))
+
+            if not sessions:
+                return
 
             resolved_base = self._resolve_live_base_dir()
             if resolved_base is None:
@@ -1392,27 +1434,30 @@ class LiveBuffer:
             base = resolved_base / "j" / "_lost"
             base.mkdir(parents=True, exist_ok=True)
 
-            for sid, session_items in sessions.items():
+            for sid, session_entries in sessions.items():
                 # 把 sid 中的不安全字符替换成下划线,避免路径遍历
                 safe_sid = str(sid).replace("..", "_").replace("/", "_").replace("\\", "_")
                 session_dir = base / safe_sid
                 session_dir.mkdir(parents=True, exist_ok=True)
                 path = session_dir / "turns.md"
                 ts = datetime.now().isoformat(timespec="seconds")
+                written_job_ids: list[str] = []
                 with open(path, "a", encoding="utf-8") as f:
-                    for it in session_items:
+                    for job_id, it in session_entries:
                         msg_id = it[1] if len(it) > 1 else "?"
                         content = it[2] if len(it) > 2 else ""
                         role = it[3] if len(it) > 3 else ""
-                        from .assistant_delivery import BOUNDARY_KINDS, kind_from_role
-                        if not content and kind_from_role(role) not in BOUNDARY_KINDS:
-                            continue
                         # 与旧 turns.md 一致的 raw 格式: role + content, msg_id 写在 header 上
                         f.write(f"\n## {role or 'unknown'} ({msg_id}) {ts}\n")
                         f.write(f"{content}\n")
+                        if job_id is not None:
+                            written_job_ids.append(job_id)
+                if written_job_ids:
+                    with self._pending_jobs_lock:
+                        self._fallback_written_jobs.update(written_job_ids)
                 logger.warning(
                     "LiveBuffer fallback 写入 %d 条原始消息到 %s",
-                    len(session_items), path,
+                    len(session_entries), path,
                 )
         except Exception as e:
             logger.warning("LiveBuffer fallback 写原始消息失败: %s", _safe_err(e)[:200])
@@ -1429,10 +1474,20 @@ class LiveBuffer:
             if not self._try_reconnect():
                 self._last_flush_ts = time.time()
                 # 仍写不了 PG → 调度退避重驱并写 j/ 文件兜底（fallback）
+                fallback_items = []
+                with self._pending_jobs_lock:
+                    written_jobs = set(self._fallback_written_jobs)
                 for _it in (items or []):
                     if isinstance(_it, (tuple, list)) and len(_it) >= 2:
                         self._schedule_backoff(_it, error_class="PgUnavailable")
-                self._write_fallback(items or [])
+                        try:
+                            _jid = self._live_job_id(_it)
+                        except Exception:
+                            _jid = None
+                        if _jid is None or _jid not in written_jobs:
+                            fallback_items.append(_it)
+                if fallback_items:
+                    self._write_fallback(fallback_items)
                 return
         if not items:
             items = []
@@ -1596,6 +1651,7 @@ class LiveBuffer:
                                 self._pending_jobs.discard(_jid)
                                 self._queued_jobs.discard(_jid)
                                 self._backoff_schedule.pop(_jid, None)
+                                self._fallback_written_jobs.discard(_jid)
                                 self._pending_identities.pop(ident, None)
                                 self._promoted_event_ids.pop(ident, None)
                                 _jset = self._pending_identity_jobs.get(ident)

@@ -458,6 +458,10 @@ class V3Core:
         self._core_shutdown_handoff = False
         self._flush_queue: queue.Queue = queue.Queue()
         self._flush_worker: threading.Thread | None = None
+        self._qa_active_lock = threading.Lock()
+        self._qa_active_jobs: set[str] = set()
+        self._qa_redrive_interval_s: float = 15.0
+        self._qa_redrive_batch_limit: int = 50
         self._qa_durability_lock = threading.RLock()
         self._core_lock = threading.RLock()
         self._user_recall_lock = threading.Lock()
@@ -1202,60 +1206,225 @@ class V3Core:
         )
         return True
 
-    def _recover_pending_qa(self):
-        try:
-            dirp = self._qa_pending_dir()
-            if dirp is None or not dirp.exists():
-                return
-            files = sorted(dirp.glob("*.json"))
-            seen: set[str] = set()
-            for p in files:
+    def _qa_active_state(self) -> tuple[threading.Lock, set[str]]:
+        lock = getattr(self, "_qa_active_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._qa_active_lock = lock
+        jobs = getattr(self, "_qa_active_jobs", None)
+        if jobs is None:
+            jobs = set()
+            self._qa_active_jobs = jobs
+        return lock, jobs
+
+    def _try_mark_qa_job_active(self, job_id: str) -> bool:
+        if not job_id:
+            return True
+        lock, jobs = self._qa_active_state()
+        with lock:
+            if job_id in jobs:
+                return False
+            jobs.add(job_id)
+            return True
+
+    def _mark_qa_job_inactive(self, job_id: str) -> None:
+        if not job_id:
+            return
+        lock, jobs = self._qa_active_state()
+        with lock:
+            jobs.discard(job_id)
+
+    def _is_qa_job_active(self, job_id: str) -> bool:
+        if not job_id:
+            return False
+        lock, jobs = self._qa_active_state()
+        with lock:
+            return job_id in jobs
+
+    def _ensure_flush_worker_started(self, *, allow_shutdown_handoff: bool = False) -> bool:
+        if self._is_core_fenced():
+            return False
+        qa_stop = getattr(self, "_qa_stop", None)
+        if qa_stop is not None and qa_stop.is_set():
+            return False
+        accepting = getattr(self, "_core_accepting", True)
+        handoff = allow_shutdown_handoff and getattr(self, "_core_shutdown_handoff", False)
+        if not accepting and not handoff:
+            return False
+        if getattr(self, "_flush_queue", None) is None:
+            self._flush_queue = queue.Queue()
+        core_lock = getattr(self, "_core_lock", None)
+        if core_lock is None:
+            core_lock = threading.RLock()
+            self._core_lock = core_lock
+        with core_lock:
+            if self._is_core_fenced():
+                return False
+            if qa_stop is not None and qa_stop.is_set():
+                return False
+            accepting = getattr(self, "_core_accepting", True)
+            handoff = allow_shutdown_handoff and getattr(self, "_core_shutdown_handoff", False)
+            if not accepting and not handoff:
+                return False
+            wk = getattr(self, "_flush_worker", None)
+            if wk is None or not wk.is_alive():
+                self._flush_worker = threading.Thread(
+                    target=self._flush_worker_loop,
+                    name="v3-qa-flush",
+                    daemon=True,
+                )
+                self._flush_worker.start()
+        return True
+
+    def _sweep_pending_qa_markers(
+        self,
+        *,
+        max_enqueue: int | None = None,
+        start_worker: bool = False,
+        source: str = "redrive",
+    ) -> bool:
+        """Bounded O(n) scan of ``j/pending_qa`` to enqueue due markers.
+
+        Returns True if any future-due retryable markers remain on disk.
+        """
+        qa_stop = getattr(self, "_qa_stop", None)
+        if (
+            self._is_core_fenced()
+            or (qa_stop is not None and qa_stop.is_set())
+            or not getattr(self, "_core_accepting", True)
+        ):
+            return False
+        dirp = self._qa_pending_dir()
+        if dirp is None or not dirp.exists():
+            return False
+        if max_enqueue is None:
+            try:
+                max_enqueue = int(getattr(self, "_qa_redrive_batch_limit", 50))
+            except Exception:
+                max_enqueue = 50
+        files = sorted(dirp.glob("*.json"))
+        seen: set[str] = set()
+        now = time.time()
+        scanned = 0
+        enqueued = 0
+        skipped_active = 0
+        skipped_future = 0
+        skipped_poisoned = 0
+        revived = 0
+        has_future_due = False
+
+        for p in files:
+            if (
+                self._is_core_fenced()
+                or (qa_stop is not None and qa_stop.is_set())
+                or not getattr(self, "_core_accepting", True)
+            ):
+                break
+            try:
+                scanned += 1
+                data = json.loads(p.read_text(encoding="utf-8"))
+                session_id = str(data.get("session_id", ""))
+                pending = data.get("pending")
+                if not isinstance(pending, dict) or not pending.get("q"):
+                    continue
+                # P0-A: pre-fix durable markers have no a_event_ids; keep
+                # them loadable (flush also reads it via .get()).
+                pending.setdefault("a_event_ids", [])
+                canonical_job_id = self._qa_job_id(session_id, pending)
+                marker_job_id = str(data.get("job_id") or canonical_job_id)
+                if canonical_job_id in seen or marker_job_id in seen:
+                    continue
+                if self._is_qa_job_active(canonical_job_id) or (
+                    marker_job_id != canonical_job_id and self._is_qa_job_active(marker_job_id)
+                ):
+                    skipped_active += 1
+                    continue
+                if data.get("embedding_status") == "recovered":
+                    continue
+                attempts = int(data.get("embedding_attempts", 0) or 0)
+                if attempts >= 3 or data.get("retryable") is False or data.get("embedding_status") == "poisoned":
+                    if not self._revive_structural_marker(p, data):
+                        skipped_poisoned += 1
+                        if source == "recover":
+                            logger.warning(
+                                "QA embedding marker quarantined: %s class=%s",
+                                p.name,
+                                data.get("error_class"),
+                            )
+                        continue
+                    revived += 1
+                retry_at = data.get("embedding_next_retry_at")
+                if retry_at is not None and float(retry_at) > now:
+                    skipped_future += 1
+                    has_future_due = True
+                    continue
+                if max_enqueue > 0 and enqueued >= max_enqueue:
+                    break
+                if (
+                    self._is_core_fenced()
+                    or (qa_stop is not None and qa_stop.is_set())
+                    or not getattr(self, "_core_accepting", True)
+                ):
+                    break
+                seen.add(canonical_job_id)
+                seen.add(marker_job_id)
+                if not self._try_mark_qa_job_active(canonical_job_id):
+                    skipped_active += 1
+                    continue
+                q = getattr(self, "_flush_queue", None)
+                if q is None:
+                    q = queue.Queue()
+                    self._flush_queue = q
                 try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    session_id = str(data.get("session_id", ""))
-                    pending = data.get("pending")
-                    if not isinstance(pending, dict) or not pending.get("q"):
-                        continue
-                    # P0-A: pre-fix durable markers have no a_event_ids; keep
-                    # them loadable (flush also reads it via .get()).
-                    pending.setdefault("a_event_ids", [])
-                    job_id = str(data.get("job_id") or self._qa_job_id(session_id, pending))
-                    attempts = int(data.get("embedding_attempts", 0) or 0)
-                    if attempts >= 3 or data.get("retryable") is False or data.get("embedding_status") == "poisoned":
-                        if not self._revive_structural_marker(p, data):
-                            logger.warning("QA embedding marker quarantined: %s class=%s", p.name, data.get("error_class"))
-                            continue
-                    retry_at = data.get("embedding_next_retry_at")
-                    if retry_at is not None and float(retry_at) > time.time():
-                        continue
-                    if job_id in seen:
-                        continue
-                    seen.add(job_id)
-                    # use internal submit without re-persist duplication check
-                    # directly put into queue if accepting
-                    if getattr(self, '_core_fenced', False) or not getattr(self, '_core_accepting', True):
-                        continue
-                    # ensure worker exists
-                    q = getattr(self, '_flush_queue', None)
-                    if q is None:
-                        q = queue.Queue()
-                        self._flush_queue = q
-                    # persist already exists, just enqueue
-                    try:
-                        q.put((session_id, pending))
-                    except Exception:
-                        pass
-                    # also ensure worker running
-                    with self._core_lock:
-                        if not getattr(self, '_core_fenced', False) and getattr(self, '_core_accepting', True):
-                            wk = getattr(self, '_flush_worker', None)
-                            if wk is None or not wk.is_alive():
-                                self._flush_worker = threading.Thread(target=self._flush_worker_loop, name="v3-qa-flush", daemon=True)
-                                self._flush_worker.start()
-                except Exception as e:
-                    logger.warning("QA recover skip %s: %s", p.name, _safe_err(e)[:80])
+                    q.put((session_id, pending))
+                    enqueued += 1
+                    logger.debug(
+                        "QA %s enqueued marker: job_id=%s error_class=%s error_phase=%s",
+                        source,
+                        marker_job_id,
+                        data.get("error_class"),
+                        data.get("error_phase"),
+                    )
+                except Exception:
+                    self._mark_qa_job_inactive(canonical_job_id)
+            except Exception as e:
+                logger.warning("QA %s skip %s: %s", source, p.name, _safe_err(e)[:80])
+
+        if start_worker and (enqueued > 0 or has_future_due):
+            self._ensure_flush_worker_started()
+
+        if enqueued > 0 or revived > 0:
+            logger.info(
+                "QA %s sweep: scanned=%d enqueued=%d revived=%d future_due=%d active=%d poisoned=%d",
+                source,
+                scanned,
+                enqueued,
+                revived,
+                skipped_future,
+                skipped_active,
+                skipped_poisoned,
+            )
+        elif skipped_future > 0 or skipped_poisoned > 0 or skipped_active > 0:
+            logger.debug(
+                "QA %s sweep: scanned=%d enqueued=0 future_due=%d active=%d poisoned=%d",
+                source,
+                scanned,
+                skipped_future,
+                skipped_active,
+                skipped_poisoned,
+            )
+        return has_future_due
+
+    def _recover_pending_qa(self) -> bool:
+        try:
+            limit = getattr(self, "_qa_redrive_batch_limit", 50)
+            return self._sweep_pending_qa_markers(
+                max_enqueue=limit,
+                start_worker=True,
+                source="recover",
+            )
         except Exception:
-            pass
+            return False
 
     def _spill_all_pending_qa_to_durable(self):
         items: list = []
@@ -1385,9 +1554,14 @@ class V3Core:
                 try:
                     while True:
                         try:
-                            q.get_nowait()
+                            drained = q.get_nowait()
                         except queue.Empty:
                             break
+                        try:
+                            if isinstance(drained, tuple) and len(drained) == 2:
+                                self._mark_qa_job_inactive(self._qa_job_id(drained[0], drained[1]))
+                        except Exception:
+                            pass
                         try:
                             q.task_done()
                         except Exception:
@@ -5637,20 +5811,28 @@ class V3Core:
             _known_reliable_session_fps: set[tuple[str, str, str]] = set(
                 _session_digest_map.get(session_id) or ()
             )
-            _known_provider_user_ts_epochs: dict[tuple[str, str], list[float]] = {
-                k: list(v) for k, v in (_session_provider_u_ts_map.get(session_id) or {}).items()
+            _known_provider_user_ts_epochs: dict[tuple[str, str], list[tuple[float, str]]] = {
+                k: [
+                    (float(item[0]), str(item[1] or ""))
+                    if isinstance(item, tuple)
+                    else (float(item), "")
+                    for item in v
+                ]
+                for k, v in (_session_provider_u_ts_map.get(session_id) or {}).items()
             }
-            _known_provider_user_digests: set[tuple[str, str]] = set(
-                _session_provider_u_digest_map.get(session_id) or ()
-            )
+            _raw_known_pu_dig = _session_provider_u_digest_map.get(session_id)
+            if isinstance(_raw_known_pu_dig, dict):
+                _known_provider_user_digests: dict[tuple[str, str], str] = dict(_raw_known_pu_dig)
+            else:
+                _known_provider_user_digests = {k: "" for k in (_raw_known_pu_dig or ())}
             _known_fallback_fps: dict[tuple[str, str, str, str], str] = dict(
                 _session_fb_fps_map.get(session_id) or {}
             )
         _snapshot_reliable_fps: set[tuple[str, str, str, str]] = set()
         _snapshot_reliable_user_fps: set[tuple[str, str, str, str]] = set()
         _snapshot_reliable_session_fps: set[tuple[str, str, str]] = set()
-        _snapshot_provider_user_ts_epochs: dict[tuple[str, str], list[float]] = {}
-        _snapshot_provider_user_digests: set[tuple[str, str]] = set()
+        _snapshot_provider_user_ts_epochs: dict[tuple[str, str], list[tuple[float, str]]] = {}
+        _snapshot_provider_user_digests: dict[tuple[str, str], str] = {}
         _snapshot_fallback_fps: dict[tuple[str, str, str, str], str] = {}
         _promoted_fallback_fps: set[tuple[str, str, str, str]] = set()
         _scan_anchor = ""
@@ -5679,12 +5861,12 @@ class V3Core:
                     _last_real_user_idx = _sidx
                     if _is_provider_event_key(_skey, _srel):
                         _su_host = str(_smsg.get("host") or _call_host or _BC_LEGACY_HOST).strip()
-                        _snapshot_provider_user_digests.add((_su_host, _scan_user_digest))
+                        _snapshot_provider_user_digests[(_su_host, _scan_user_digest)] = _skey
                         _su_dt = _parse_msg_timestamp(_smsg.get("timestamp"))
                         if _su_dt is not None:
                             _snapshot_provider_user_ts_epochs.setdefault(
                                 (_su_host, _scan_user_digest), []
-                            ).append(_su_dt.timestamp())
+                            ).append((_su_dt.timestamp(), _skey))
             elif _skind in (HOST_EVENT_ASYNC_BOUNDARY, HOST_EVENT_NEW_ROOT):
                 _scan_anchor = f"b:{_skey}"
                 _scan_user_digest = ""
@@ -5698,7 +5880,10 @@ class V3Core:
         _reliable_segment_fps = _known_reliable_fps | _snapshot_reliable_fps
         _reliable_user_fps = _known_reliable_user_fps | _snapshot_reliable_user_fps
         _reliable_session_fps = _known_reliable_session_fps | _snapshot_reliable_session_fps
-        _provider_user_digests_all = _known_provider_user_digests | _snapshot_provider_user_digests
+        _provider_user_digests_all: dict[tuple[str, str], str] = {
+            **_known_provider_user_digests,
+            **_snapshot_provider_user_digests,
+        }
         _segment_anchor = ""
         _segment_user_digest = ""
         _segment_user_content = ""
@@ -5747,54 +5932,101 @@ class V3Core:
                         and cursor_key not in processed_this_call
                     ):
                         _u_suppressed = False
+                        _u_canonical_id = ""
                         _u_dt = _parse_msg_timestamp(msg.get("timestamp"))
                         if key.startswith("ts:") and _u_dt is not None:
                             _u_ep = _u_dt.timestamp()
                             _ep_key = (_row_host, _u_digest)
-                            _u_suppressed = any(
-                                abs(ep - _u_ep) <= 0.01
-                                for ep in (
-                                    *_known_provider_user_ts_epochs.get(_ep_key, ()),
-                                    *_snapshot_provider_user_ts_epochs.get(_ep_key, ()),
-                                )
-                            )
+                            for _cand_ep, _cand_eid in reversed((
+                                *_known_provider_user_ts_epochs.get(_ep_key, ()),
+                                *_snapshot_provider_user_ts_epochs.get(_ep_key, ()),
+                            )):
+                                if abs(_cand_ep - _u_ep) <= 0.01:
+                                    _u_suppressed = True
+                                    _u_canonical_id = str(_cand_eid or "").strip()
+                                    break
                             if not _u_suppressed:
                                 _pg_chk = getattr(self, "_pg", None) or getattr(self, "pg", None)
-                                if _pg_chk is not None and callable(getattr(_pg_chk, "has_reliable_user_message", None)):
-                                    try:
-                                        _u_suppressed = bool(
-                                            _pg_chk.has_reliable_user_message(
+                                if _pg_chk is not None:
+                                    _find_u_fn = getattr(_pg_chk, "find_reliable_user_event_id", None)
+                                    if callable(_find_u_fn):
+                                        try:
+                                            _found_u_eid = _find_u_fn(
                                                 session_id,
                                                 _content,
                                                 host=_row_host,
                                                 timestamp=_u_dt,
                                             )
-                                        )
-                                    except Exception:
-                                        _u_suppressed = False
+                                            _found_u_eid_str = str(_found_u_eid or "").strip()
+                                            if _found_u_eid_str:
+                                                _u_suppressed = True
+                                                _u_canonical_id = _found_u_eid_str
+                                                _snapshot_provider_user_ts_epochs.setdefault(
+                                                    _ep_key, []
+                                                ).append((_u_ep, _u_canonical_id))
+                                                _snapshot_provider_user_digests[_ep_key] = _u_canonical_id
+                                                _provider_user_digests_all[_ep_key] = _u_canonical_id
+                                        except Exception:
+                                            _u_suppressed = False
+                                            _u_canonical_id = ""
+                                    elif callable(getattr(_pg_chk, "has_reliable_user_message", None)):
+                                        try:
+                                            _u_suppressed = bool(
+                                                _pg_chk.has_reliable_user_message(
+                                                    session_id,
+                                                    _content,
+                                                    host=_row_host,
+                                                    timestamp=_u_dt,
+                                                )
+                                            )
+                                        except Exception:
+                                            _u_suppressed = False
                         elif not _reliable and _msg_idx < _last_real_user_idx:
-                            _u_suppressed = (_row_host, _u_digest) in _provider_user_digests_all
+                            _dig_key = (_row_host, _u_digest)
+                            if _dig_key in _provider_user_digests_all:
+                                _u_suppressed = True
+                                _u_canonical_id = str(_provider_user_digests_all.get(_dig_key) or "").strip()
                             if not _u_suppressed:
                                 _pg_chk = getattr(self, "_pg", None) or getattr(self, "pg", None)
-                                if _pg_chk is not None and callable(getattr(_pg_chk, "has_reliable_user_message", None)):
-                                    try:
-                                        _u_suppressed = bool(
-                                            _pg_chk.has_reliable_user_message(
+                                if _pg_chk is not None:
+                                    _find_u_fn = getattr(_pg_chk, "find_reliable_user_event_id", None)
+                                    if callable(_find_u_fn):
+                                        try:
+                                            _found_u_eid = _find_u_fn(
                                                 session_id,
                                                 _content,
                                                 host=_row_host,
                                                 timestamp=None,
                                             )
-                                        )
-                                    except Exception:
-                                        _u_suppressed = False
+                                            _found_u_eid_str = str(_found_u_eid or "").strip()
+                                            if _found_u_eid_str:
+                                                _u_suppressed = True
+                                                _u_canonical_id = _found_u_eid_str
+                                                _snapshot_provider_user_digests[_dig_key] = _u_canonical_id
+                                                _provider_user_digests_all[_dig_key] = _u_canonical_id
+                                        except Exception:
+                                            _u_suppressed = False
+                                            _u_canonical_id = ""
+                                    elif callable(getattr(_pg_chk, "has_reliable_user_message", None)):
+                                        try:
+                                            _u_suppressed = bool(
+                                                _pg_chk.has_reliable_user_message(
+                                                    session_id,
+                                                    _content,
+                                                    host=_row_host,
+                                                    timestamp=None,
+                                                )
+                                            )
+                                        except Exception:
+                                            _u_suppressed = False
                         if _u_suppressed:
+                            _resolved_anchor_id = _u_canonical_id or key
                             _struct_anchor = {
-                                "msg_id": key,
+                                "msg_id": _resolved_anchor_id,
                                 "turn": str(msg.get("turn_id") or ""),
                             }
                             _struct_boundary = False
-                            _segment_anchor = f"u:{key}"
+                            _segment_anchor = f"u:{_resolved_anchor_id}"
                             _segment_user_digest = _u_digest
                             _segment_user_content = _content
                             _segment_is_new_user = False
@@ -5807,12 +6039,33 @@ class V3Core:
                             processed_this_call.add(cursor_key)
                             processed_attributions[cursor_key] = _u_attr
                             continue
+                    _anchor_msg_id = key
+                    if not _is_provider_event_key(key, _reliable):
+                        _u_dt_seen = _parse_msg_timestamp(msg.get("timestamp"))
+                        if key.startswith("ts:") and _u_dt_seen is not None:
+                            _u_ep_seen = _u_dt_seen.timestamp()
+                            _ep_key_seen = (_row_host, _u_digest)
+                            for _cand_ep, _cand_eid in reversed((
+                                *_known_provider_user_ts_epochs.get(_ep_key_seen, ()),
+                                *_snapshot_provider_user_ts_epochs.get(_ep_key_seen, ()),
+                            )):
+                                if abs(_cand_ep - _u_ep_seen) <= 0.01:
+                                    _cand_eid_str = str(_cand_eid or "").strip()
+                                    if _cand_eid_str:
+                                        _anchor_msg_id = _cand_eid_str
+                                    break
+                        elif not _reliable and _msg_idx < _last_real_user_idx:
+                            _cand_eid_str = str(
+                                _provider_user_digests_all.get((_row_host, _u_digest)) or ""
+                            ).strip()
+                            if _cand_eid_str:
+                                _anchor_msg_id = _cand_eid_str
                     _struct_anchor = {
-                        "msg_id": key,
+                        "msg_id": _anchor_msg_id,
                         "turn": str(msg.get("turn_id") or ""),
                     }
                     _struct_boundary = False
-                    _segment_anchor = f"u:{key}"
+                    _segment_anchor = f"u:{_anchor_msg_id}"
                     _segment_user_digest = _u_digest
                     _segment_user_content = _content
                     _segment_is_new_user = (
@@ -6462,15 +6715,28 @@ class V3Core:
                 _cur_pu_ts = _session_provider_u_ts_map.setdefault(session_id, {})
                 if len(_cur_pu_ts) > 512:
                     _cur_pu_ts.clear()
-                for _pu_k, _pu_eps in _snapshot_provider_user_ts_epochs.items():
-                    _dst_eps = _cur_pu_ts.setdefault(_pu_k, [])
-                    for _pu_ep in _pu_eps:
-                        if not any(abs(x - _pu_ep) <= 0.01 for x in _dst_eps):
-                            _dst_eps.append(_pu_ep)
-                    if len(_dst_eps) > 32:
-                        _cur_pu_ts[_pu_k] = _dst_eps[-32:]
+                for _pu_k, _pu_entries in _snapshot_provider_user_ts_epochs.items():
+                    _dst_entries = _cur_pu_ts.setdefault(_pu_k, [])
+                    for _pu_ep, _pu_eid in _pu_entries:
+                        _matched_idx = next(
+                            (
+                                i
+                                for i, _item in enumerate(_dst_entries)
+                                if abs((float(_item[0]) if isinstance(_item, tuple) else float(_item)) - _pu_ep) <= 0.01
+                            ),
+                            None,
+                        )
+                        if _matched_idx is None:
+                            _dst_entries.append((_pu_ep, _pu_eid))
+                        elif _pu_eid:
+                            _dst_entries[_matched_idx] = (_pu_ep, _pu_eid)
+                    if len(_dst_entries) > 32:
+                        _cur_pu_ts[_pu_k] = _dst_entries[-32:]
             if _snapshot_provider_user_digests:
-                _cur_pu_dig = _session_provider_u_digest_map.setdefault(session_id, set())
+                _cur_pu_dig = _session_provider_u_digest_map.get(session_id)
+                if not isinstance(_cur_pu_dig, dict):
+                    _cur_pu_dig = {}
+                    _session_provider_u_digest_map[session_id] = _cur_pu_dig
                 if len(_cur_pu_dig) > 512:
                     _cur_pu_dig.clear()
                 _cur_pu_dig.update(_snapshot_provider_user_digests)
@@ -6633,19 +6899,22 @@ class V3Core:
                 q = queue.Queue()
                 self._flush_queue = q
             # ensure worker running
-            wk = getattr(self, '_flush_worker', None)
-            if wk is None or not wk.is_alive():
-                with self._core_lock:
-                    if not self._is_core_fenced():
-                        if getattr(self, '_core_accepting', True) or getattr(self, '_core_shutdown_handoff', False):
-                            self._flush_worker = threading.Thread(target=self._flush_worker_loop, name="v3-qa-flush", daemon=True)
-                            self._flush_worker.start()
+            if not self._ensure_flush_worker_started(allow_shutdown_handoff=True):
+                return False
+            q = self._flush_queue
             # check fence again after acquiring lock
             if self._is_core_fenced():
                 return False
             if not getattr(self, '_core_accepting', True) and not getattr(self, '_core_shutdown_handoff', False):
                 return False
-            q.put((session_id, pending))
+            job_id = self._qa_job_id(session_id, pending)
+            if not self._try_mark_qa_job_active(job_id):
+                return True
+            try:
+                q.put((session_id, pending))
+            except Exception:
+                self._mark_qa_job_inactive(job_id)
+                raise
             return True
         except Exception as e:
             logger.warning("_submit_flush 入队失败: %s", _safe_err(e))
@@ -6654,11 +6923,36 @@ class V3Core:
             return False
 
     def _flush_worker_loop(self) -> None:
-        """后台 worker — 顺序处理 flush 队列 (FIFO) with stop signal and fence"""
+        """后台 worker — 顺序处理 flush 队列 (FIFO) with stop signal, fence, and periodic disk redrive"""
         import queue as _queue
+        last_redrive_mono = time.monotonic()
         while not self._qa_stop.is_set() and not self._is_core_fenced():
             try:
-                item = self._flush_queue.get(timeout=0.2)
+                interval_s = float(getattr(self, "_qa_redrive_interval_s", 15.0))
+            except Exception:
+                interval_s = 15.0
+            if interval_s <= 0:
+                interval_s = 15.0
+            now_mono = time.monotonic()
+            if (now_mono - last_redrive_mono) >= interval_s:
+                last_redrive_mono = now_mono
+                if (
+                    not self._qa_stop.is_set()
+                    and not self._is_core_fenced()
+                    and getattr(self, "_core_accepting", True)
+                ):
+                    try:
+                        limit = getattr(self, "_qa_redrive_batch_limit", 50)
+                        self._sweep_pending_qa_markers(
+                            max_enqueue=limit,
+                            start_worker=False,
+                            source="redrive",
+                        )
+                    except Exception as e:
+                        logger.warning("_flush_worker redrive sweep failed: %s", _safe_err(e))
+            try:
+                wait_s = min(0.2, max(0.01, interval_s - (time.monotonic() - last_redrive_mono)))
+                item = self._flush_queue.get(timeout=wait_s)
             except _queue.Empty:
                 continue
             except Exception:
@@ -6677,8 +6971,13 @@ class V3Core:
                 except Exception:
                     pass
                 continue
+            job_id = self._qa_job_id(session_id, pending)
             # fence check before processing: if fenced after dequeue, keep durable marker and skip PG
             if self._is_core_fenced():
+                try:
+                    self._mark_qa_job_inactive(job_id)
+                except Exception:
+                    pass
                 try:
                     self._flush_queue.task_done()
                 except Exception:
@@ -6689,6 +6988,10 @@ class V3Core:
             except Exception as e:
                 logger.warning("_flush_worker 处理失败: %s", _safe_err(e))
             finally:
+                try:
+                    self._mark_qa_job_inactive(job_id)
+                except Exception:
+                    pass
                 try:
                     self._flush_queue.task_done()
                 except Exception:
@@ -7154,6 +7457,15 @@ class V3Core:
         # fence check before any remote work
         if self._is_core_fenced():
             return
+        job_id = self._qa_job_id(session_id, pending) if isinstance(pending, dict) else ""
+        added_active = self._try_mark_qa_job_active(job_id) if job_id else False
+        try:
+            self._flush_pending_qa_impl(session_id, pending)
+        finally:
+            if added_active:
+                self._mark_qa_job_inactive(job_id)
+
+    def _flush_pending_qa_impl(self, session_id: str, pending: dict) -> None:
         from .embedding import embed_batch
         q = (pending.get("q") or "").strip()
         a = (pending.get("a") or "").strip()
@@ -7328,13 +7640,12 @@ class V3Core:
             with _lease_pg_store(pg) as conn:
                 if not conn:
                     logger.debug("_flush_pending_qa PG 不可用, 跳过写入 (q_turn=%s)", q_turn)
-                    if embed_cfg is not None:
-                        self._mark_qa_embedding_failure(
-                            session_id,
-                            pending,
-                            RuntimeError("PG connection unavailable"),
-                            phase="db_unavailable",
-                        )
+                    self._mark_qa_embedding_failure(
+                        session_id,
+                        pending,
+                        RuntimeError("PG connection unavailable"),
+                        phase="db_unavailable",
+                    )
                     return
                 # fence re-check after lease acquired? if fenced, skip PG use
                 if self._is_core_fenced():
@@ -7606,10 +7917,9 @@ class V3Core:
             # proven. Keep the marker and classify the DB write failure so a
             # repair planner can distinguish it from provider failures.
             logger.warning("_flush_pending_qa 写 qa_pairs 失败: %s", _safe_err(e))
-            if embed_cfg is not None:
-                self._mark_qa_embedding_failure(
-                    session_id, pending, e, phase="db_write"
-                )
+            self._mark_qa_embedding_failure(
+                session_id, pending, e, phase="db_write"
+            )
             should_ack = False
             return
         finally:

@@ -490,3 +490,464 @@ def test_pg_promote_fallback_event_id_no_tombstone_when_unpromoted(tmp_path):
     buf = LiveBuffer(pg=None, config=cfg)
     assert buf.event_status("s-pg-none", canon_eid, host="hermes") == "absent"
     buf.shutdown(timeout=0.1)
+
+
+def test_in_memory_ts_user_shadow_suppression_resolves_canonical_event_id_and_merges_late_assistant(
+    tmp_path, monkeypatch
+):
+    """In-memory replay suppression of a ts: user shadow must resolve the canonical
+    provider event_id with zero extra PG queries, preserve the shadow key in receipt
+    duplicates, and allow _resolve_late_assistant_derivation to merge the late
+    assistant reply into qa_pairs.
+    """
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    t1 = "2026-12-21T16:40:00.000000+00:00"
+    t2 = "2026-12-21T16:45:00.000000+00:00"
+    find_calls: list[tuple] = []
+    has_calls: list[tuple] = []
+    qa_updates: list[tuple[str, tuple]] = []
+
+    class _FakeCur:
+        def __init__(self):
+            self._result = None
+            self.rowcount = 0
+
+        def execute(self, sql, params=None):
+            p = tuple(params or ())
+            if "FROM conversation_stream" in sql and "event_id=%s" in sql:
+                # Only persisted canonical provider event_id "2001" exists
+                if p[2] == "2001":
+                    self._result = (10, "2001", "2", "Q2-canonical", t2, [], [])
+                else:
+                    self._result = None
+            elif "FROM qa_pairs" in sql:
+                self._result = (42, "A2-initial", ["2002"], "Q2-canonical")
+            elif "UPDATE qa_pairs" in sql:
+                qa_updates.append((sql, p))
+                self.rowcount = 1
+                self._result = None
+            else:
+                self._result = None
+
+        def fetchone(self):
+            return self._result
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _FakeConn:
+        autocommit = False
+
+        def cursor(self):
+            return _FakeCur()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    class _FakePg:
+        pool = object()
+
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            return True
+
+        @contextmanager
+        def lease(self, timeout=None):
+            yield _FakeConn()
+
+        def find_reliable_user_event_id(self, session_id, content, *, host="", timestamp=None):
+            find_calls.append((session_id, content, host, timestamp))
+            return None
+
+        def has_reliable_user_message(self, session_id, content, *, host="", timestamp=None):
+            has_calls.append((session_id, content, host, timestamp))
+            return False
+
+        def has_reliable_assistant_content(self, *_a, **_kw):
+            return False
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pend: True)
+
+    # Turn 1: canonical provider user turn U2 (2001) + initial assistant reply A2 (2002)
+    r1 = core.sync_turn(
+        "s-mem-canon",
+        [
+            {"_row_id": 1001, "role": "user", "content": "Q1", "timestamp": t1},
+            {"_row_id": 1002, "role": "assistant", "content": "A1", "timestamp": t1},
+            {"_row_id": 2001, "role": "user", "content": "Q2-canonical", "timestamp": t2},
+            {"_row_id": 2002, "role": "assistant", "content": "A2-initial", "timestamp": t2},
+        ],
+        host="hermes",
+    )
+    assert r1["ok"] is True
+
+    # Simulate watchdog flush clearing pending
+    ctx = core.get_session_context("s-mem-canon", create=False)
+    with core._qa_lock:
+        core._set_context_pending(ctx, "hermes", None)
+
+    # Turn 2: replay where U2 arrives as ts: shadow (no _row_id) followed by late assistant 2003
+    r2 = core.sync_turn(
+        "s-mem-canon",
+        [
+            {"_row_id": 1001, "role": "user", "content": "Q1", "timestamp": t1},
+            {"_row_id": 1002, "role": "assistant", "content": "A1", "timestamp": t1},
+            {"role": "user", "content": "Q2-canonical", "timestamp": t2},
+            {"_row_id": 2002, "role": "assistant", "content": "A2-initial", "timestamp": t2},
+            {"_row_id": 2003, "role": "assistant", "content": "A2-late-merged", "timestamp": t2},
+        ],
+        host="hermes",
+    )
+    buf.shutdown(timeout=0.2)
+
+    assert r2["ok"] is True
+    # Zero extra PG user-lookup queries because in-memory cache resolved canonical ID "2001"
+    assert find_calls == []
+    assert has_calls == []
+    # Suppressed shadow key stays in duplicate/events for delta cursor idempotency
+    ts_dups = [k for k in r2["duplicate"] if k.startswith("ts:")]
+    assert len(ts_dups) == 1
+    assert r2["events"][ts_dups[0]] == "duplicate"
+    # Late assistant reply merged into qa_pairs via canonical event_id "2001"
+    assert r2.get("derivation", {}).get("2003") == "completed_late"
+    assert r2["held"] == []
+    assert len(qa_updates) == 1
+    assert "A2-late-merged" in qa_updates[0][1][0]
+
+
+def test_cold_cache_pg_user_shadow_suppression_resolves_canonical_event_id_and_merges_late_assistant(
+    tmp_path, monkeypatch
+):
+    """After process restart (cold in-memory caches), suppressing a ts: user shadow
+    must call PgEmbedStore.find_reliable_user_event_id once (not has_reliable_user_message),
+    anchor _struct_anchor and _segment_anchor to the returned canonical provider event_id,
+    merge the late assistant reply into qa_pairs, and retain canonical anchoring on
+    subsequent replays without extra PG queries.
+    """
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    t1 = "2026-12-21T16:40:00.000000+00:00"
+    t2 = "2026-12-21T16:45:00.000000+00:00"
+    find_calls: list[tuple] = []
+    has_calls: list[tuple] = []
+    assistant_anchor_checks: list[str] = []
+    qa_updates: list[tuple[str, tuple]] = []
+
+    class _FakeCur:
+        def __init__(self):
+            self._result = None
+            self.rowcount = 0
+
+        def execute(self, sql, params=None):
+            p = tuple(params or ())
+            if "FROM conversation_stream" in sql and "event_id=%s" in sql:
+                if p[2] == "3001":
+                    self._result = (20, "3001", "3", "Q-restart", t2, [], [])
+                else:
+                    self._result = None
+            elif "FROM qa_pairs" in sql:
+                self._result = (99, "A-before-restart", ["3002"], "Q-restart")
+            elif "UPDATE qa_pairs" in sql:
+                qa_updates.append((sql, p))
+                self.rowcount = 1
+                self._result = None
+            else:
+                self._result = None
+
+        def fetchone(self):
+            return self._result
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _FakeConn:
+        autocommit = False
+
+        def cursor(self):
+            return _FakeCur()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    class _ColdRestartPg:
+        pool = object()
+
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            return True
+
+        @contextmanager
+        def lease(self, timeout=None):
+            yield _FakeConn()
+
+        def find_reliable_user_event_id(self, session_id, content, *, host="", timestamp=None):
+            find_calls.append((session_id, content, host, timestamp))
+            if content.strip() == "Q-restart":
+                return "3001"
+            return None
+
+        def has_reliable_user_message(self, session_id, content, *, host="", timestamp=None):
+            has_calls.append((session_id, content, host, timestamp))
+            raise AssertionError("has_reliable_user_message should not be called when find_reliable_user_event_id exists")
+
+        def has_reliable_assistant_content(
+            self, session_id, content, *, host="", anchor_user_event_id="", anchor_user_content=""
+        ):
+            assistant_anchor_checks.append(anchor_user_event_id)
+            return content.strip() == "A-before-restart"
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _ColdRestartPg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pend: True)
+
+    # Cold-cache replay after restart: ts: user shadow + fb assistant shadow + late reliable assistant
+    r1 = core.sync_turn(
+        "s-cold-canon",
+        [
+            {"role": "user", "content": "Q-restart", "timestamp": t2},
+            {"role": "assistant", "content": "A-before-restart"},
+            {"_row_id": 3003, "role": "assistant", "content": "A-late-after-restart", "timestamp": t2},
+        ],
+        host="hermes",
+    )
+    assert r1["ok"] is True
+    # Exactly one PG lookup via find_reliable_user_event_id; zero calls to has_reliable_user_message
+    assert len(find_calls) == 1
+    assert has_calls == []
+    # _segment_anchor passed canonical user event_id "3001" to assistant shadow suppression
+    assert assistant_anchor_checks == ["3001"]
+    # Suppressed ts: user shadow key preserved in duplicate/events
+    ts_dups = [k for k in r1["duplicate"] if k.startswith("ts:")]
+    assert len(ts_dups) == 1
+    assert r1["events"][ts_dups[0]] == "duplicate"
+    # Late assistant merged via canonical event_id "3001"
+    assert r1.get("derivation", {}).get("3003") == "completed_late"
+    assert r1["held"] == []
+    assert len(qa_updates) == 1
+
+    # Second replay with another late assistant (ts: shadow is now in prior_seen):
+    # must still anchor to "3001" with zero additional PG user lookups.
+    r2 = core.sync_turn(
+        "s-cold-canon",
+        [
+            {"role": "user", "content": "Q-restart", "timestamp": t2},
+            {"role": "assistant", "content": "A-before-restart"},
+            {"_row_id": 3003, "role": "assistant", "content": "A-late-after-restart", "timestamp": t2},
+            {"_row_id": 3004, "role": "assistant", "content": "A-late-second", "timestamp": t2},
+        ],
+        host="hermes",
+    )
+    buf.shutdown(timeout=0.2)
+
+    assert r2["ok"] is True
+    assert len(find_calls) == 1
+    assert r2.get("derivation", {}).get("3004") == "completed_late"
+    assert len(qa_updates) == 2
+
+
+def test_unreliable_user_shadow_before_newer_user_resolves_canonical_event_id(tmp_path, monkeypatch):
+    """An unreliable user turn (no _row_id, no timestamp) preceding a newer real user turn
+    must resolve the canonical provider event_id from _provider_user_digests (in-memory)
+    or find_reliable_user_event_id(timestamp=None) (cold-cache), keeping both late
+    assistant derivation and assistant shadow suppression anchored to that canonical ID.
+    """
+    from v3core import V3Core
+    from v3core.ingest import LiveBuffer
+
+    t1 = "2026-12-21T16:40:00.000000+00:00"
+    t2 = "2026-12-21T16:50:00.000000+00:00"
+    late_calls: list[dict] = []
+    find_calls: list[tuple] = []
+    assistant_anchors: list[str] = []
+
+    class _FakePg:
+        def is_connected(self):
+            return True
+
+        def insert_message(self, source_id, content, embedding=None, metadata=None):
+            return True
+
+        def find_reliable_user_event_id(self, session_id, content, *, host="", timestamp=None):
+            find_calls.append((session_id, content, host, timestamp))
+            if content.strip() == "Q-unrel-cold" and timestamp is None:
+                return "4001"
+            return None
+
+        def has_reliable_assistant_content(
+            self, session_id, content, *, host="", anchor_user_event_id="", anchor_user_content=""
+        ):
+            assistant_anchors.append(anchor_user_event_id)
+            return content.strip() == "A-unrel-shadow"
+
+    core = V3Core(effective_config={"basePath": str(tmp_path)})
+    core._pg = _FakePg()
+    buf = LiveBuffer(pg=core._pg, config={"basePath": str(tmp_path)})
+    monkeypatch.setattr(buf, "_start_writer", lambda: None)
+    core._live_buffer = buf
+    monkeypatch.setattr(core, "_submit_flush", lambda sid, pend: True)
+    monkeypatch.setattr(
+        core,
+        "_resolve_late_assistant_derivation",
+        lambda **kw: late_calls.append(dict(kw)) or "completed_late",
+    )
+
+    # 1. In-memory path: first ingest canonical user 4000, clear pending
+    core.sync_turn(
+        "s-unrel",
+        [
+            {"_row_id": 4000, "role": "user", "content": "Q-unrel-mem", "timestamp": t1},
+            {"_row_id": 4002, "role": "assistant", "content": "A-mem", "timestamp": t1},
+        ],
+        host="hermes",
+    )
+    ctx = core.get_session_context("s-unrel", create=False)
+    with core._qa_lock:
+        core._set_context_pending(ctx, "hermes", None)
+
+    # Replay unreliable Q-unrel-mem (no _row_id, no timestamp) + late assistant 4003 before newer user 4010
+    r_mem = core.sync_turn(
+        "s-unrel",
+        [
+            {"role": "user", "content": "Q-unrel-mem"},
+            {"_row_id": 4003, "role": "assistant", "content": "A-mem-late", "timestamp": t1},
+            {"_row_id": 4010, "role": "user", "content": "Q-newer", "timestamp": t2},
+        ],
+        host="hermes",
+    )
+    assert r_mem["ok"] is True
+    assert find_calls == []
+    assert len(late_calls) == 1
+    assert late_calls[0]["anchor_event_id"] == "4000"
+
+    # 2. Cold-cache path: unreliable Q-unrel-cold resolved via find_reliable_user_event_id(timestamp=None)
+    with core._qa_lock:
+        core._set_context_pending(ctx, "hermes", None)
+    r_cold = core.sync_turn(
+        "s-unrel",
+        [
+            {"role": "user", "content": "Q-unrel-cold"},
+            {"role": "assistant", "content": "A-unrel-shadow"},
+            {"_row_id": 4004, "role": "assistant", "content": "A-cold-late", "timestamp": t1},
+            {"_row_id": 4010, "role": "user", "content": "Q-newer", "timestamp": t2},
+        ],
+        host="hermes",
+    )
+    buf.shutdown(timeout=0.2)
+
+    assert r_cold["ok"] is True
+    assert len(find_calls) == 1
+    assert find_calls[0][3] is None
+    assert assistant_anchors == ["4001"]
+    assert len(late_calls) == 2
+    assert late_calls[1]["anchor_event_id"] == "4001"
+
+
+def test_pg_find_reliable_user_event_id_and_single_has_reliable_user_message_definition(tmp_path):
+    """PgEmbedStore must define has_reliable_user_message only once (delegating to
+    find_reliable_user_event_id), and find_reliable_user_event_id must query newest
+    matching provider event_id scoped by session_id and COALESCE(host, 'legacy').
+    """
+    import ast
+    from pathlib import Path
+    from v3core.pg_store import PgEmbedStore
+
+    pg_store_src = Path(PgEmbedStore.__module__.replace(".", "/") + ".py")
+    # Locate actual pg_store.py via inspect
+    import inspect
+    tree = ast.parse(Path(inspect.getsourcefile(PgEmbedStore)).read_text(encoding="utf-8"))
+    pg_cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PgEmbedStore"
+    )
+    has_defs = [
+        n for n in pg_cls.body if isinstance(n, ast.FunctionDef) and n.name == "has_reliable_user_message"
+    ]
+    find_defs = [
+        n for n in pg_cls.body if isinstance(n, ast.FunctionDef) and n.name == "find_reliable_user_event_id"
+    ]
+    assert len(has_defs) == 1, f"Expected 1 has_reliable_user_message definition, found {len(has_defs)}"
+    assert len(find_defs) == 1, f"Expected 1 find_reliable_user_event_id definition, found {len(find_defs)}"
+
+    executed: list[tuple[str, tuple]] = []
+    next_row: dict[str, object] = {"val": ("1211702",)}
+
+    class _FakeCur:
+        def execute(self, sql, params=None):
+            executed.append((sql, tuple(params or ())))
+
+        def fetchone(self):
+            return next_row["val"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _FakeConn:
+        autocommit = False
+
+        def cursor(self):
+            return _FakeCur()
+
+        def rollback(self):
+            pass
+
+    store = PgEmbedStore(config={"basePath": str(tmp_path)})
+
+    @contextmanager
+    def _fake_lease(timeout=None):
+        yield _FakeConn()
+
+    store.lease = _fake_lease  # type: ignore[method-assign]
+
+    ts = datetime(2026, 12, 21, 16, 45, 0, tzinfo=timezone.utc)
+    assert store.find_reliable_user_event_id("s-1", "hello", host="hermes", timestamp=ts) == "1211702"
+    sql_ts, params_ts = executed[-1]
+    assert "SELECT event_id" in sql_ts
+    assert "ORDER BY id DESC" in sql_ts
+    assert "LIMIT 1" in sql_ts
+    assert "COALESCE(host, 'legacy') = %s" in sql_ts
+    assert params_ts[0] == "s-1"
+    assert params_ts[1] == "hermes"
+
+    # No-timestamp branch
+    next_row["val"] = ("1211799",)
+    assert store.find_reliable_user_event_id("s-1", "hello", host="", timestamp=None) == "1211799"
+    sql_nots, params_nots = executed[-1]
+    assert "SELECT recent.event_id" in sql_nots
+    assert "ORDER BY recent.id DESC" in sql_nots
+    assert params_nots[1] == "legacy"
+
+    # has_reliable_user_message delegates to find_reliable_user_event_id
+    assert store.has_reliable_user_message("s-1", "hello", host="hermes", timestamp=ts) is True
+    next_row["val"] = None
+    assert store.find_reliable_user_event_id("s-1", "hello", host="hermes", timestamp=ts) is None
+    assert store.has_reliable_user_message("s-1", "hello", host="hermes", timestamp=ts) is False
+
