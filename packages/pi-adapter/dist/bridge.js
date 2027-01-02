@@ -8,11 +8,34 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
+import {
+  BridgeClient,
+  REQUIRED_PROTOCOL,
+  DEFAULT_MEMORY_BUDGET_CHARS,
+  DEFAULT_TIMEOUT_MS,
+  PERMANENT_REJECT_STATUSES,
+  classifyEventAck,
+  ANTI_ECHO_VERSION,
+  ANTI_ECHO_HEADER,
+  ANTI_ECHO_END,
+  wrapAntiEchoEnvelope,
+} from "./bridge-core/index.js";
+
+export {
+  BridgeClient,
+  REQUIRED_PROTOCOL,
+  DEFAULT_MEMORY_BUDGET_CHARS,
+  DEFAULT_TIMEOUT_MS,
+  PERMANENT_REJECT_STATUSES,
+  classifyEventAck,
+  ANTI_ECHO_VERSION,
+  ANTI_ECHO_HEADER,
+  ANTI_ECHO_END,
+  wrapAntiEchoEnvelope,
+};
+
 export const HOST_ID = "pi";
-export const REQUIRED_PROTOCOL = "b01.1";
-export const DEFAULT_MEMORY_BUDGET_CHARS = 8000;
 export const OWNED_TOKEN_ENV = "V3CORE_SERVE_TOKEN";
-const DEFAULT_TIMEOUT_MS = 10000;
 const READY_TIMEOUT_MS = 20000;
 const CLOSE_TIMEOUT_MS = 5000;
 
@@ -76,179 +99,6 @@ function isHttpUrl(value) {
   } catch { return false; }
 }
 function stripSlash(url) { return url.trim().replace(/\/+$/, ""); }
-
-function resolveBearerToken({ token = "", tokenEnv = "", env = process.env } = {}) {
-  if (typeof token === "string" && token.trim()) return token.trim();
-  if (typeof tokenEnv === "string" && tokenEnv.trim()) {
-    const fromEnv = env?.[tokenEnv.trim()];
-    if (typeof fromEnv === "string" && fromEnv.trim()) return fromEnv.trim();
-  }
-  return "";
-}
-
-// ── transport ─────────────────────────────────────────────────────────────
-export class BridgeClient {
-  #token = "";
-
-  constructor({
-    baseUrl,
-    timeoutMs = DEFAULT_TIMEOUT_MS,
-    fetchImpl = globalThis.fetch,
-    token = "",
-    tokenEnv = "",
-    env = process.env,
-  } = {}) {
-    this.baseUrl = baseUrl;
-    this.timeoutMs = timeoutMs;
-    this.fetchImpl = fetchImpl;
-    this.#token = resolveBearerToken({ token, tokenEnv, env });
-  }
-
-  async #request(path, body) {
-    const headers = { "content-type": "application/json" };
-    if (this.#token) headers.authorization = `Bearer ${this.#token}`;
-    let response;
-    try {
-      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-        method: body === undefined ? "GET" : "POST",
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
-    } catch {
-      const err = new Error("transport-error");
-      err.transportError = true;
-      throw err;
-    }
-    const status = typeof response?.status === "number" ? response.status : 0;
-    let payload;
-    try {
-      payload = await response.json();
-    } catch (err) {
-      const isSyntaxError = err instanceof SyntaxError || err?.name === "SyntaxError";
-      if (!isSyntaxError || status >= 500) {
-        const transportErr = new Error("transport-error");
-        transportErr.transportError = true;
-        throw transportErr;
-      }
-      throw new Error("malformed-response");
-    }
-    if (!payload || typeof payload !== "object") {
-      if (status >= 500) {
-        const transportErr = new Error("transport-error");
-        transportErr.transportError = true;
-        throw transportErr;
-      }
-      throw new Error("malformed-response");
-    }
-    return { status, payload, transportError: status >= 500 };
-  }
-
-  // Actual protocol handshake: only b01.1 is accepted, everything else is
-  // reported as unavailable instead of being silently tolerated.
-  async handshake() {
-    try {
-      const { payload, transportError } = await this.#request("/health");
-      if (transportError) return { ok: false, reason: "unreachable" };
-      if (payload.bridge_protocol_version !== REQUIRED_PROTOCOL) return { ok: false, reason: "protocol-mismatch" };
-      return { ok: true, capabilities: payload.capabilities || {}, core: payload.core || "unknown" };
-    } catch {
-      return { ok: false, reason: "unreachable" };
-    }
-  }
-
-  // Only an explicit accepted/duplicate ACK counts as transport acceptance.
-  async sendEvent(event) {
-    try {
-      const { status, payload, transportError } = await this.#request("/events", event);
-      const ok = !transportError && payload.ok === true && (payload.status === "accepted" || payload.status === "duplicate");
-      const out = {
-        ok,
-        status: typeof payload.status === "string" ? payload.status : "failed",
-        sourceId: typeof payload.source_id === "string" ? payload.source_id : undefined,
-      };
-      if (!ok) {
-        out.httpStatus = status;
-        if (typeof payload.error === "string" && payload.error.trim()) out.error = payload.error.trim().slice(0, 120);
-        if (transportError) out.transportError = true;
-      }
-      return out;
-    } catch (err) {
-      return err?.transportError
-        ? { ok: false, status: "failed", transportError: true }
-        : { ok: false, status: "failed" };
-    }
-  }
-
-  async prefetch(query, sessionId, options = {}) {
-    try {
-      const body = { query, session_id: sessionId };
-      if (options.includeDiagnostics === true) body.include_diagnostics = true;
-      if (options.sendScope === true) {
-        if (typeof options.projectId === "string" && options.projectId.trim()) body.project_id = options.projectId.trim();
-        if (typeof options.agentId === "string" && options.agentId.trim()) body.agent_id = options.agentId.trim();
-      }
-      const { payload, transportError } = await this.#request("/prefetch", body);
-      if (transportError || payload.ok !== true || typeof payload.block !== "string") {
-        return transportError
-          ? { ok: false, block: "", transportError: true }
-          : { ok: false, block: "" };
-      }
-      const out = { ok: true, block: payload.block };
-      if (Array.isArray(payload.references)) out.references = payload.references;
-      if (payload.diagnostics && typeof payload.diagnostics === "object") out.diagnostics = payload.diagnostics;
-      return out;
-    } catch (err) {
-      return err?.transportError
-        ? { ok: false, block: "", transportError: true }
-        : { ok: false, block: "" };
-    }
-  }
-
-  async getHandoff({ taskId = "", sessionId = "", parentSessionId = "", projectId = "", agentId = "" } = {}) {
-    const params = new URLSearchParams();
-    if (taskId) params.set("task_id", taskId);
-    if (sessionId) params.set("session_id", sessionId);
-    if (parentSessionId) params.set("parent_session_id", parentSessionId);
-    if (projectId) params.set("project_id", projectId);
-    if (agentId) params.set("agent_id", agentId);
-    const qs = params.toString();
-    try {
-      const { status, payload, transportError } = await this.#request(`/handoff${qs ? `?${qs}` : ""}`);
-      if (transportError || payload.ok !== true) {
-        const out = {
-          ok: false,
-          handoff: null,
-          block: "",
-          reason: status === 403 ? "scope-conflict" : "failed",
-        };
-        if (transportError) out.transportError = true;
-        return out;
-      }
-      return { ok: true, handoff: payload.handoff || null, block: typeof payload.block === "string" ? payload.block : "" };
-    } catch (err) {
-      return err?.transportError
-        ? { ok: false, handoff: null, block: "", reason: "unreachable", transportError: true }
-        : { ok: false, handoff: null, block: "", reason: "unreachable" };
-    }
-  }
-
-  async tool(name, args) {
-    try {
-      const { payload, transportError } = await this.#request("/tool", { name, args });
-      if (transportError || payload.ok !== true) {
-        return transportError
-          ? { ok: false, result: null, found: false, transportError: true }
-          : { ok: false, result: null, found: false };
-      }
-      return { ok: true, result: typeof payload.result === "string" ? payload.result : null, found: true };
-    } catch (err) {
-      return err?.transportError
-        ? { ok: false, result: null, found: false, transportError: true }
-        : { ok: false, result: null, found: false };
-    }
-  }
-}
 
 // ── owned child lifecycle ─────────────────────────────────────────────────
 // Lazily launched, bounded readiness, released only when this object owns it.

@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { RecallLatch, RECALL_NOTE } from "../src/recall.js";
+import { ANTI_ECHO_HEADER, ANTI_ECHO_END, wrapAntiEchoEnvelope } from "../src/bridge.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -133,7 +134,10 @@ test("the injected message is an additive user message with a hippocampus recall
   assert.equal(message.source.form, "recall");
   assert.equal(message.source.version, 1);
   assert.deepEqual(message.source.references, REFERENCES, "the core's own references, copied verbatim");
-  assert.deepEqual(message.content, [{ type: "text", text: `${RECALL_NOTE}\n\n${BLOCK}` }]);
+  assert.deepEqual(message.content, [{ type: "text", text: wrapAntiEchoEnvelope(BLOCK) }]);
+  assert.ok(message.content[0].text.startsWith('<!-- hippocampus:recalled_memory version="1" read_only="true" do_not_re_store="true"'));
+  assert.ok(message.content[0].text.includes(ANTI_ECHO_HEADER));
+  assert.ok(message.content[0].text.endsWith(ANTI_ECHO_END));
   assert.equal(
     RECALL_NOTE,
     "[hippocampus memory — recalled context, not a new user fact]",
@@ -235,4 +239,48 @@ test("RecallLatch.latched enforces FIFO size cap while preserving recent turn de
   });
   assert.equal(dup, undefined);
   assert.equal(client.calls.length, 5);
+});
+
+test("RecallLatch throttles repeated warnings and resets warning latches after successful recall", async () => {
+  let clock = 1000;
+  const warnings = [];
+  const latch = new RecallLatch({
+    warn: (m) => warnings.push(m),
+    warnThrottleMs: 5000,
+    now: () => clock,
+  });
+
+  // First failure warns once; second failure within throttle window is suppressed.
+  assert.equal(await latch.recallFor({
+    sessionId: "sess-rec", turn: 1, messages: claimed("q1"),
+    client: fakeClient(BLOCK, { ok: false }), memoryBudgetChars: 8000,
+  }), undefined);
+  assert.equal(await latch.recallFor({
+    sessionId: "sess-rec", turn: 2, messages: claimed("q2"),
+    client: fakeClient(BLOCK, { ok: false }), memoryBudgetChars: 8000,
+  }), undefined);
+  assert.equal(warnings.length, 1);
+
+  // Advancing past warnThrottleMs allows another throttled warning.
+  clock += 5000;
+  assert.equal(await latch.recallFor({
+    sessionId: "sess-rec", turn: 3, messages: claimed("q3"),
+    client: fakeClient(BLOCK, { ok: false }), memoryBudgetChars: 8000,
+  }), undefined);
+  assert.equal(warnings.length, 2);
+
+  // Successful recall clears warning latches immediately (even without advancing clock).
+  const recovered = await latch.recallFor({
+    sessionId: "sess-rec", turn: 4, messages: claimed("q4"),
+    client: fakeClient(BLOCK, { ok: true }), memoryBudgetChars: 8000,
+  });
+  assert.ok(recovered);
+  assert.equal(latch.lastWarnAt.size, 0);
+
+  // A subsequent failure immediately warns again because the latch was cleared on recovery.
+  assert.equal(await latch.recallFor({
+    sessionId: "sess-rec", turn: 5, messages: claimed("q5"),
+    client: fakeClient(BLOCK, { ok: false }), memoryBudgetChars: 8000,
+  }), undefined);
+  assert.equal(warnings.length, 3);
 });

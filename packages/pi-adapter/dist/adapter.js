@@ -4,14 +4,12 @@
 // It never invents identity (no hashed ids, no synthetic turn/branch ids, no
 // timers), never replaces host context, and never reports a failed send as
 // "remembered".
-import { BridgeClient, OwnedBackend, HOST_ID } from "./bridge.js";
+import { BridgeClient, OwnedBackend, HOST_ID, classifyEventAck, wrapAntiEchoEnvelope } from "./bridge.js";
 
 export const MEMORY_CUSTOM_TYPE = "hippocampus-memory";
-const TEXT_ONLY_NOTE = "[hippocampus memory — recalled context, not a new user fact]";
 const MAX_SEEN = 10000;
 const MAX_SESSIONS = 256;
 const DEFAULT_HANDSHAKE_RETRY_MS = 5000;
-const PERMANENT_REJECT_STATUSES = new Set([400, 409]);
 
 // Only these two roles are recordable; custom/system/toolResult entries and
 // compaction/branch summaries are structurally not messages we own.
@@ -280,19 +278,14 @@ export class MemoryAdapter {
         const key = `${sessionId}::${event.event_id}`;
         if (!this.seen.has(key)) {
           const ack = await client.sendEvent(event);
-          if (!ack.ok) {
-            if (ack.httpStatus === 403) {
-              this.#warnThrottled("scope-conflict", "hippocampus: event rejected due to scope conflict; paused");
-              this.#tripBackoff();
-              return;
-            }
-            if (PERMANENT_REJECT_STATUSES.has(ack.httpStatus)) {
-              this.#warnThrottled("permanent-reject", "hippocampus: event rejected by memory backend; skipped");
+          const decision = classifyEventAck(ack);
+          if (decision.outcome !== "accepted") {
+            this.#warnThrottled(decision.warningKey, decision.warningMessage);
+            if (decision.skip) {
               this.#rememberCursor(sessionId, i + 1, event.event_id);
               continue;
             }
-            this.#warnThrottled("event-retry", "hippocampus: event not acknowledged; will retry");
-            this.#tripBackoff();
+            if (decision.tripBackoff) this.#tripBackoff();
             return;
           }
           this.#rememberSeen(key);
@@ -361,10 +354,12 @@ export class MemoryAdapter {
         this.warn(`hippocampus: recalled block exceeds budget (${result.block.length} > ${budget} chars); skipped`);
         return undefined;
       }
+      const wrapped = wrapAntiEchoEnvelope(result.block, { bodyId: agentId, projectId });
+      if (!wrapped) return undefined;
       const details = { host: HOST_ID, sessionId, chars: result.block.length, budgetChars: budget, origin: "prefetch" };
       if (result.diagnostics) details.diagnostics = result.diagnostics;
       return { message: { customType: MEMORY_CUSTOM_TYPE, display: false,
-        content: `${TEXT_ONLY_NOTE}\n\n${result.block}`,
+        content: wrapped,
         details } };
     });
   }
@@ -387,6 +382,73 @@ export class MemoryAdapter {
       parentSessionId,
       projectId,
       agentId,
+    });
+    if (!result?.ok && result?.transportError) this.#tripBackoff();
+    return result;
+  }
+
+  async saveCheckpoint(options = {}) {
+    const sessionId = (typeof options.sessionId === "string" && options.sessionId.trim())
+      ? options.sessionId.trim()
+      : this.#sessionId(options.ctx);
+    if (!sessionId) {
+      return { ok: false, reason: "missing-session", checkpoint: null };
+    }
+    const client = await this.#ensureClient();
+    if (!client) {
+      const reason = (this.config && this.sessionEnabled && !this.closed && this.handshake?.reason === "scopes-unsupported")
+        ? "scopes-unsupported"
+        : "unavailable";
+      return { ok: false, reason, checkpoint: null };
+    }
+    if (!this.handshake?.capabilities?.checkpoints) {
+      return { ok: false, reason: "unsupported", checkpoint: null };
+    }
+    let messages = options.messages;
+    if (messages === undefined && options.ctx) {
+      const snapshot = this.#capture(options.ctx);
+      if (snapshot?.events?.length) {
+        messages = snapshot.events.map((e) => ({ role: e.role, content: e.content }));
+      }
+    }
+    const { projectId, agentId } = this.#resolveScope();
+    const { ctx: _ctx, ...rest } = options;
+    const result = await client.saveCheckpoint({
+      ...rest,
+      sessionId,
+      messages,
+      host: HOST_ID,
+      projectId,
+      agentId,
+    });
+    if (!result?.ok && result?.transportError) this.#tripBackoff();
+    return result;
+  }
+
+  async getCheckpoints({ sessionId = "", parentSessionId = "", limit, ctx } = {}) {
+    const resolvedSessionId = (typeof sessionId === "string" && sessionId.trim())
+      ? sessionId.trim()
+      : this.#sessionId(ctx);
+    if (!resolvedSessionId) {
+      return { ok: false, reason: "missing-session", checkpoint: null, checkpoints: null };
+    }
+    const client = await this.#ensureClient();
+    if (!client) {
+      const reason = (this.config && this.sessionEnabled && !this.closed && this.handshake?.reason === "scopes-unsupported")
+        ? "scopes-unsupported"
+        : "unavailable";
+      return { ok: false, reason, checkpoint: null, checkpoints: null };
+    }
+    if (!this.handshake?.capabilities?.checkpoints) {
+      return { ok: false, reason: "unsupported", checkpoint: null, checkpoints: null };
+    }
+    const { projectId, agentId } = this.#resolveScope();
+    const result = await client.getCheckpoints({
+      sessionId: resolvedSessionId,
+      parentSessionId,
+      projectId,
+      agentId,
+      limit,
     });
     if (!result?.ok && result?.transportError) this.#tripBackoff();
     return result;

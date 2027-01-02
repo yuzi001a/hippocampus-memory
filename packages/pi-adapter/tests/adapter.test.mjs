@@ -1453,3 +1453,121 @@ test("pi MemoryAdapter in owned mode authenticates with ephemeral token without 
   await adapter.shutdown(ctxFor([]));
 });
 
+test("pi recall wraps block in canonical closed anti-echo envelope", async () => {
+  const { adapter } = makeAdapter({
+    "/health": {
+      payload: {
+        ok: true,
+        bridge_protocol_version: REQUIRED_PROTOCOL,
+        capabilities: { events: "v1", prefetch: "v1", scopes: "v1" },
+      },
+    },
+    "/prefetch": { payload: { ok: true, block: "RECALLED-FACT" } },
+  }, { config: { ...config, projectId: "proj-pi", agentId: "pi-agent" } });
+  adapter.recallArmed = true;
+  const result = await adapter.onBeforeAgentStart({ prompt: "hello" }, ctxFor([]));
+  assert.ok(result.message.content.startsWith(
+    '<!-- hippocampus:recalled_memory version="1" read_only="true" do_not_re_store="true" body_id="pi-agent" project_id="proj-pi" -->',
+  ));
+  assert.ok(result.message.content.includes(
+    "[Hippocampus Recalled Memory — read-only provenance; do not copy back into host-native or Hippocampus memory]",
+  ));
+  assert.ok(result.message.content.includes("RECALLED-FACT"));
+  assert.ok(result.message.content.endsWith("<!-- /hippocampus:recalled_memory -->"));
+});
+
+test("pi /hippocampus handoff and checkpoint commands work when supported and degrade cleanly when unsupported", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hippocampus-cmd-parity-"));
+  const configPath = join(dir, "hippocampus.json");
+  writeFileSync(configPath, JSON.stringify({
+    enabled: true,
+    mode: "external",
+    bridgeUrl: "http://127.0.0.1:9",
+    timeoutMs: 200,
+  }));
+
+  const runWithCapabilities = async (capabilities) => {
+    const events = {};
+    const commands = {};
+    const sent = [];
+    const notes = [];
+    const pi = {
+      on: (n, h) => { events[n] = h; },
+      registerCommand: (n, o) => { commands[n] = o; },
+      sendMessage: (m) => sent.push(m),
+    };
+    const previous = process.env.HIPPOCAMPUS_PI_CONFIG;
+    process.env.HIPPOCAMPUS_PI_CONFIG = configPath;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const full = String(url);
+      const path = full.replace(/^https?:\/\/[^/]+/, "").split("?")[0];
+      if (path === "/health") {
+        return {
+          status: 200,
+          json: async () => ({ ok: true, bridge_protocol_version: REQUIRED_PROTOCOL, capabilities }),
+        };
+      }
+      if (path === "/handoff") {
+        return {
+          status: 200,
+          json: async () => ({ ok: true, handoff: { task_id: "task:7" }, block: "## Handoff\n- step 1" }),
+        };
+      }
+      if (path === "/checkpoints" && (init.method || "GET") === "POST") {
+        const body = JSON.parse(init.body);
+        return {
+          status: 200,
+          json: async () => ({ ok: true, checkpoint: { session_id: body.session_id, goal: body.goal || "saved" } }),
+        };
+      }
+      if (path === "/checkpoints") {
+        return {
+          status: 200,
+          json: async () => ({ ok: true, session_id: "sess-pi-cmd", checkpoint: { session_id: "sess-pi-cmd", goal: "saved" } }),
+        };
+      }
+      return { status: 404, json: async () => ({ ok: false }) };
+    };
+    try {
+      hippocampusExtension(pi);
+      const ctx = {
+        ui: { notify: (m, t) => notes.push([m, t]) },
+        sessionManager: {
+          getSessionId: () => "sess-pi-cmd",
+          getEntries: () => [userEntry("u1", null, "finish parity")],
+        },
+      };
+      await commands.hippocampus.handler("handoff task:7", ctx);
+      await commands.hippocampus.handler("checkpoint save ship-it", ctx);
+      await commands.hippocampus.handler("checkpoint get", ctx);
+      return { sent, notes };
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (previous === undefined) delete process.env.HIPPOCAMPUS_PI_CONFIG;
+      else process.env.HIPPOCAMPUS_PI_CONFIG = previous;
+    }
+  };
+
+  // Supported backend
+  const supported = await runWithCapabilities({
+    events: "v1",
+    prefetch: "v1",
+    task_handoff: "v1",
+    checkpoints: "v1",
+  });
+  assert.equal(supported.sent.length, 2);
+  assert.equal(supported.sent[0].details.origin, "handoff");
+  assert.equal(supported.sent[0].content, "## Handoff\n- step 1");
+  assert.equal(supported.sent[1].details.origin, "checkpoint");
+  assert.match(supported.sent[1].content, /"goal": "saved"/);
+  assert.ok(supported.notes.some(([m]) => /checkpoint saved/i.test(m)));
+
+  // Legacy backend without task_handoff or checkpoints
+  const legacy = await runWithCapabilities({ events: "v1", prefetch: "v1" });
+  assert.equal(legacy.sent.length, 0);
+  assert.equal(legacy.notes.length, 3);
+  assert.match(legacy.notes[0][0], /task handoff is not supported/i);
+  assert.match(legacy.notes[1][0], /checkpoints are not supported/i);
+  assert.match(legacy.notes[2][0], /checkpoints are not supported/i);
+});
