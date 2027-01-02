@@ -233,7 +233,7 @@ class UnifiedMetricBlock:
     def from_mapping(cls, data: Mapping[str, Any], *, item_count: int | None = None) -> "UnifiedMetricBlock":
         count = item_count
         if count is None:
-            for k in ("item_count", "scenario_count", "questions_total"):
+            for k in ("item_count", "scenario_count", "question_count", "questions_total"):
                 if k in data and data[k] is not None:
                     count = int(data[k])
                     break

@@ -10,7 +10,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 12.94454300031066,
+      "elapsed_ms": 13.69159399997443,
       "notes": "",
       "per_query": [
         {
@@ -25,7 +25,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4000380001962185,
+          "elapsed_ms": 0.4077589998487383,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -37,7 +37,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.8821139996871352,
+      "elapsed_ms": 1.752699000062421,
       "notes": "",
       "per_query": [
         {
@@ -53,7 +53,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5184180000796914,
+          "elapsed_ms": 0.5202240000944585,
           "failure_label": "PASS"
         }
       ]
@@ -65,7 +65,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.7877740003168583,
+      "elapsed_ms": 2.7381599999498576,
       "notes": "",
       "per_query": [
         {
@@ -80,7 +80,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.2612810004502535,
+          "elapsed_ms": 0.2534630000591278,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -92,7 +92,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.453284999821335,
+      "elapsed_ms": 1.5010659999679774,
       "notes": "",
       "per_query": [
         {
@@ -106,7 +106,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.2464250000193715,
+          "elapsed_ms": 0.2483949998859316,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -118,7 +118,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.8601879994384944,
+      "elapsed_ms": 2.8965410001110286,
       "notes": "",
       "per_query": [
         {
@@ -135,7 +135,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5467150001786649,
+          "elapsed_ms": 0.5658650000113994,
           "failure_label": "PASS"
         }
       ]
@@ -147,7 +147,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.5895770001225173,
+      "elapsed_ms": 1.5832279999740422,
       "notes": "",
       "per_query": [
         {
@@ -161,7 +161,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.25813799956813455,
+          "elapsed_ms": 0.33913000021129847,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -173,7 +173,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.9055840000510216,
+      "elapsed_ms": 1.6524340000469238,
       "notes": "",
       "per_query": [
         {
@@ -189,7 +189,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.43571999995037913,
+          "elapsed_ms": 0.45216600014828146,
           "failure_label": "PASS"
         }
       ]
@@ -201,7 +201,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.5672860005870461,
+      "elapsed_ms": 1.4949590000323951,
       "notes": "",
       "per_query": [
         {
@@ -215,7 +215,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.3368199998512864,
+          "elapsed_ms": 0.29659399995580316,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -227,7 +227,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.938736999873072,
+      "elapsed_ms": 2.9763289999682456,
       "notes": "",
       "per_query": [
         {
@@ -244,7 +244,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5923649999313056,
+          "elapsed_ms": 0.4746350001078099,
           "failure_label": "PASS"
         }
       ]
@@ -256,7 +256,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.7907330002635717,
+      "elapsed_ms": 1.798388000112027,
       "notes": "",
       "per_query": [
         {
@@ -272,7 +272,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5477399998344481,
+          "elapsed_ms": 0.5684209999162704,
           "failure_label": "PASS"
         }
       ]
@@ -284,7 +284,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.5679859998635948,
+      "elapsed_ms": 1.4557880000211298,
       "notes": "",
       "per_query": [
         {
@@ -298,7 +298,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.2503969999961555,
+          "elapsed_ms": 0.25180900003761053,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -310,7 +310,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.6145190000534058,
+      "elapsed_ms": 1.7694170002359897,
       "notes": "",
       "per_query": [
         {
@@ -326,7 +326,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.44344899989664555,
+          "elapsed_ms": 0.5126930000260472,
           "failure_label": "PASS"
         }
       ]
@@ -338,7 +338,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.5105790002271533,
+      "elapsed_ms": 1.5213519998360425,
       "notes": "",
       "per_query": [
         {
@@ -352,7 +352,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.31004099966958165,
+          "elapsed_ms": 0.2628499998245388,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -364,7 +364,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.866945999674499,
+      "elapsed_ms": 1.6854170002043247,
       "notes": "",
       "per_query": [
         {
@@ -380,7 +380,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.46252499986439943,
+          "elapsed_ms": 0.4561819997616112,
           "failure_label": "PASS"
         }
       ]
@@ -392,7 +392,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.6240829997695982,
+      "elapsed_ms": 1.8479919999372214,
       "notes": "",
       "per_query": [
         {
@@ -408,7 +408,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4522849996574223,
+          "elapsed_ms": 0.4662580001167953,
           "failure_label": "PASS"
         }
       ]
@@ -420,7 +420,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.230666999705136,
+      "elapsed_ms": 2.0985979998949915,
       "notes": "",
       "per_query": [
         {
@@ -436,7 +436,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.45811000000685453,
+          "elapsed_ms": 0.46015299996361136,
           "failure_label": "PASS"
         }
       ]
@@ -448,7 +448,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.0864710002206266,
+      "elapsed_ms": 2.1993419998325408,
       "notes": "",
       "per_query": [
         {
@@ -464,7 +464,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4979900000616908,
+          "elapsed_ms": 0.472410999936983,
           "failure_label": "PASS"
         }
       ]
@@ -476,7 +476,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.173361999448389,
+      "elapsed_ms": 2.083008000161499,
       "notes": "",
       "per_query": [
         {
@@ -492,7 +492,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5181680000387132,
+          "elapsed_ms": 0.5117859998717904,
           "failure_label": "PASS"
         }
       ]
@@ -504,7 +504,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 4.163315999787301,
+      "elapsed_ms": 4.297321000369266,
       "notes": "",
       "per_query": [
         {
@@ -523,7 +523,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6321059996262193,
+          "elapsed_ms": 0.6423669999931008,
           "failure_label": "PASS"
         }
       ]
@@ -535,7 +535,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.1342809996567667,
+      "elapsed_ms": 3.061776999849826,
       "notes": "",
       "per_query": [
         {
@@ -552,7 +552,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6226519998162985,
+          "elapsed_ms": 0.5313330001663417,
           "failure_label": "PASS"
         }
       ]
@@ -564,7 +564,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 4.043585000094026,
+      "elapsed_ms": 4.14191300002858,
       "notes": "",
       "per_query": [
         {
@@ -582,7 +582,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5677930000238121,
+          "elapsed_ms": 0.5242550000548363,
           "failure_label": "PASS"
         }
       ]
@@ -594,7 +594,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.2780369999818504,
+      "elapsed_ms": 3.244900999823585,
       "notes": "",
       "per_query": [
         {
@@ -613,7 +613,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.8398959999904037,
+          "elapsed_ms": 0.8546009997371584,
           "failure_label": "PASS"
         }
       ]
@@ -625,7 +625,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 17.582081999629736,
+      "elapsed_ms": 17.505621999735013,
       "notes": "",
       "per_query": [
         {
@@ -641,7 +641,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5614070002920926,
+          "elapsed_ms": 0.6936210000421852,
           "failure_label": "PASS"
         }
       ]
@@ -653,7 +653,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.8381260000169277,
+      "elapsed_ms": 2.80356299970299,
       "notes": "",
       "per_query": [
         {
@@ -668,7 +668,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.33139399997889996,
+          "elapsed_ms": 0.37957500014454126,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -680,7 +680,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.08581000007689,
+      "elapsed_ms": 1.8454489998985082,
       "notes": "",
       "per_query": [
         {
@@ -692,7 +692,7 @@
           "must_recall_hit_ranks": [],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.3953979997895658,
+          "elapsed_ms": 0.3074900000356138,
           "failure_label": "PASS"
         }
       ]
@@ -704,7 +704,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.7096910001710057,
+      "elapsed_ms": 1.629185999976471,
       "notes": "",
       "per_query": [
         {
@@ -718,7 +718,7 @@
           "must_recall_hit_ranks": [],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5058759995736182,
+          "elapsed_ms": 0.5432840001303703,
           "failure_label": "PASS"
         }
       ]
@@ -730,7 +730,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.954454000107944,
+      "elapsed_ms": 2.001248999964446,
       "notes": "",
       "per_query": [
         {
@@ -742,7 +742,7 @@
           "must_recall_hit_ranks": [],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.30032100016251206,
+          "elapsed_ms": 0.3440110001247376,
           "failure_label": "PASS"
         }
       ]
@@ -754,7 +754,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.9074800005182624,
+      "elapsed_ms": 1.787250000052154,
       "notes": "",
       "per_query": [
         {
@@ -768,7 +768,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4803300001658499,
+          "elapsed_ms": 0.3190489998087287,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -780,7 +780,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 24.167084999848157,
+      "elapsed_ms": 22.900649999734014,
       "notes": "",
       "per_query": [
         {
@@ -815,7 +815,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.7031670003198087,
+          "elapsed_ms": 0.7210579998791218,
           "failure_label": "PASS"
         }
       ]
@@ -827,7 +827,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 19.528582999948412,
+      "elapsed_ms": 19.04875300009735,
       "notes": "",
       "per_query": [
         {
@@ -858,7 +858,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.7697680001147091,
+          "elapsed_ms": 0.7490149999503046,
           "failure_label": "PASS"
         }
       ]
@@ -870,7 +870,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.77305500023067,
+      "elapsed_ms": 3.1188750001601875,
       "notes": "",
       "per_query": [
         {
@@ -888,7 +888,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.9879939998500049,
+          "elapsed_ms": 0.8248280000407249,
           "failure_label": "PASS"
         }
       ]
@@ -900,7 +900,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.809059999883175,
+      "elapsed_ms": 3.7238459999207407,
       "notes": "",
       "per_query": [
         {
@@ -915,7 +915,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.38158300006762147,
+          "elapsed_ms": 0.5429820001590997,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -927,7 +927,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 4.969339000061154,
+      "elapsed_ms": 5.085959000047296,
       "notes": "",
       "per_query": [
         {
@@ -949,7 +949,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 1.3817690000869334,
+          "elapsed_ms": 1.3697649999521673,
           "failure_label": "PASS"
         }
       ]
@@ -961,7 +961,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.811515999957919,
+      "elapsed_ms": 2.7758329999633133,
       "notes": "",
       "per_query": [
         {
@@ -976,7 +976,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.37508800020441413,
+          "elapsed_ms": 0.420458999928087,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -988,7 +988,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.6105860001407564,
+      "elapsed_ms": 3.787195000099018,
       "notes": "",
       "per_query": [
         {
@@ -1009,7 +1009,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 1.3155420003458858,
+          "elapsed_ms": 1.3493510000407696,
           "failure_label": "PASS"
         }
       ]
@@ -1021,7 +1021,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.6216180003248155,
+      "elapsed_ms": 3.5072210000362247,
       "notes": "",
       "per_query": [
         {
@@ -1041,7 +1041,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 1.167442999780178,
+          "elapsed_ms": 1.146451000124216,
           "failure_label": "PASS"
         }
       ]
@@ -1053,7 +1053,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.2090039998292923,
+      "elapsed_ms": 3.200834000017494,
       "notes": "",
       "per_query": [
         {
@@ -1070,7 +1070,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6392970001325011,
+          "elapsed_ms": 0.7093460001051426,
           "failure_label": "PASS"
         }
       ]
@@ -1082,7 +1082,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.9578119996003807,
+      "elapsed_ms": 3.0497040001209825,
       "notes": "",
       "per_query": [
         {
@@ -1099,7 +1099,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6851510000415146,
+          "elapsed_ms": 0.6398490001447499,
           "failure_label": "PASS"
         }
       ]
@@ -1111,7 +1111,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.8873649998568,
+      "elapsed_ms": 2.9436919998843223,
       "notes": "",
       "per_query": [
         {
@@ -1128,7 +1128,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6250100000761449,
+          "elapsed_ms": 0.6315809998195618,
           "failure_label": "PASS"
         }
       ]
@@ -1140,7 +1140,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.047683000098914,
+      "elapsed_ms": 2.9251230000518262,
       "notes": "",
       "per_query": [
         {
@@ -1157,7 +1157,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6870610001496971,
+          "elapsed_ms": 0.6287899999879301,
           "failure_label": "PASS"
         }
       ]
@@ -1169,7 +1169,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 3.03106899978593,
+      "elapsed_ms": 2.975992999970913,
       "notes": "",
       "per_query": [
         {
@@ -1184,7 +1184,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4507609996944666,
+          "elapsed_ms": 0.4447069999296218,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1196,7 +1196,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.7708490006625652,
+      "elapsed_ms": 1.8941810000687838,
       "notes": "",
       "per_query": [
         {
@@ -1212,7 +1212,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6025429996661842,
+          "elapsed_ms": 0.6229779999703169,
           "failure_label": "PASS"
         }
       ]
@@ -1224,7 +1224,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.6831539999693632,
+      "elapsed_ms": 1.6466979999095201,
       "notes": "",
       "per_query": [
         {
@@ -1238,7 +1238,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.42624699929729104,
+          "elapsed_ms": 0.43243799987249076,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1250,7 +1250,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 3.06456800037995,
+      "elapsed_ms": 2.9679350000806153,
       "notes": "",
       "per_query": [
         {
@@ -1265,7 +1265,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.38772600004449487,
+          "elapsed_ms": 0.445183000061661,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1277,7 +1277,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 3.6829389994964004,
+      "elapsed_ms": 2.8284310000017285,
       "notes": "",
       "per_query": [
         {
@@ -1292,7 +1292,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.7128559998236597,
+          "elapsed_ms": 0.3861269997432828,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1304,7 +1304,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.8496909998357296,
+      "elapsed_ms": 2.8412730002310127,
       "notes": "",
       "per_query": [
         {
@@ -1319,7 +1319,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4078810000792146,
+          "elapsed_ms": 0.4211460000369698,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1331,7 +1331,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.688813999760896,
+      "elapsed_ms": 1.652340000262484,
       "notes": "",
       "per_query": [
         {
@@ -1345,7 +1345,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.39603499975055456,
+          "elapsed_ms": 0.3994930002372712,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1357,7 +1357,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.050699000712484,
+      "elapsed_ms": 2.0140299999620765,
       "notes": "",
       "per_query": [
         {
@@ -1374,7 +1374,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.8373389998450875,
+          "elapsed_ms": 0.8197719999589026,
           "failure_label": "PASS"
         }
       ]
@@ -1386,7 +1386,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.7502980004064739,
+      "elapsed_ms": 2.6023819998372346,
       "notes": "",
       "per_query": [
         {
@@ -1400,7 +1400,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4168980005197227,
+          "elapsed_ms": 0.4686339998152107,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1412,7 +1412,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.9645610000006855,
+      "elapsed_ms": 4.865993000101298,
       "notes": "",
       "per_query": [
         {
@@ -1428,7 +1428,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6597580001689494,
+          "elapsed_ms": 0.7171209999360144,
           "failure_label": "PASS"
         }
       ]
@@ -1440,7 +1440,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.9001569994725287,
+      "elapsed_ms": 2.903258000034839,
       "notes": "",
       "per_query": [
         {
@@ -1455,7 +1455,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4637410002760589,
+          "elapsed_ms": 0.47501500020734966,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1467,7 +1467,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.8578200000338256,
+      "elapsed_ms": 1.8672529999166727,
       "notes": "",
       "per_query": [
         {
@@ -1483,7 +1483,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6574590001255274,
+          "elapsed_ms": 0.6625950001180172,
           "failure_label": "PASS"
         }
       ]
@@ -1495,7 +1495,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.912185000255704,
+      "elapsed_ms": 2.863359000068158,
       "notes": "",
       "per_query": [
         {
@@ -1510,7 +1510,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.42727799946442246,
+          "elapsed_ms": 0.42846400011330843,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1522,7 +1522,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.72458800021559,
+      "elapsed_ms": 1.587719000177458,
       "notes": "",
       "per_query": [
         {
@@ -1536,7 +1536,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.469372000079602,
+          "elapsed_ms": 0.4158450001850724,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1548,7 +1548,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.7753989999182522,
+      "elapsed_ms": 2.889016999863088,
       "notes": "",
       "per_query": [
         {
@@ -1563,7 +1563,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4188530002720654,
+          "elapsed_ms": 0.4798190000001341,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1575,7 +1575,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.321929999627173,
+      "elapsed_ms": 2.3990889999549836,
       "notes": "",
       "per_query": [
         {
@@ -1591,7 +1591,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6552550005726516,
+          "elapsed_ms": 0.6944049997255206,
           "failure_label": "PASS"
         }
       ]
@@ -1603,7 +1603,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.081400000024587,
+      "elapsed_ms": 2.124269000021741,
       "notes": "",
       "per_query": [
         {
@@ -1617,7 +1617,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.46619500033557415,
+          "elapsed_ms": 0.49703699978999794,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1629,7 +1629,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 2.787683999631554,
+      "elapsed_ms": 2.752299999818206,
       "notes": "",
       "per_query": [
         {
@@ -1647,7 +1647,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 1.0382840000092983,
+          "elapsed_ms": 1.029700000071898,
           "failure_label": "PASS"
         }
       ]
@@ -1659,7 +1659,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 4.062040999997407,
+      "elapsed_ms": 4.5699230001773685,
       "notes": "",
       "per_query": [
         {
@@ -1677,7 +1677,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5963260000571609,
+          "elapsed_ms": 0.6912539999466389,
           "failure_label": "PASS"
         }
       ]
@@ -1689,7 +1689,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 3.674729000311345,
+      "elapsed_ms": 2.9205710000824183,
       "notes": "",
       "per_query": [
         {
@@ -1704,7 +1704,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4253349998034537,
+          "elapsed_ms": 0.4947389999870211,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1716,7 +1716,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.908294999971986,
+      "elapsed_ms": 2.8809709998313338,
       "notes": "",
       "per_query": [
         {
@@ -1731,7 +1731,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.44205200020223856,
+          "elapsed_ms": 0.4995420000050217,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1743,7 +1743,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 4.530247999820858,
+      "elapsed_ms": 4.3526260000653565,
       "notes": "",
       "per_query": [
         {
@@ -1762,7 +1762,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.821148999966681,
+          "elapsed_ms": 0.858528999844566,
           "failure_label": "PASS"
         }
       ]
@@ -1774,7 +1774,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 3.002915999852121,
+      "elapsed_ms": 2.859645999968052,
       "notes": "",
       "per_query": [
         {
@@ -1789,7 +1789,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.543768999632448,
+          "elapsed_ms": 0.44635399989783764,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1801,7 +1801,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.835737000219524,
+      "elapsed_ms": 2.83092899993062,
       "notes": "",
       "per_query": [
         {
@@ -1816,7 +1816,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.4971730001270771,
+          "elapsed_ms": 0.5046699999365956,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1828,7 +1828,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.0776219996623695,
+      "elapsed_ms": 3.082007000222802,
       "notes": "",
       "per_query": [
         {
@@ -1845,7 +1845,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.709494000300765,
+          "elapsed_ms": 0.6902489999774843,
           "failure_label": "PASS"
         }
       ]
@@ -1857,7 +1857,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 2.968659999780357,
+      "elapsed_ms": 2.857312000123784,
       "notes": "",
       "per_query": [
         {
@@ -1872,7 +1872,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5040019997395575,
+          "elapsed_ms": 0.5177280001807958,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -1884,7 +1884,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.1157789998687804,
+      "elapsed_ms": 3.0838979999534786,
       "notes": "",
       "per_query": [
         {
@@ -1901,7 +1901,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.7596250004135072,
+          "elapsed_ms": 0.7149440001230687,
           "failure_label": "PASS"
         }
       ]
@@ -1913,7 +1913,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.2324160002171993,
+      "elapsed_ms": 3.2584120000246912,
       "notes": "",
       "per_query": [
         {
@@ -1929,7 +1929,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.7272999999113381,
+          "elapsed_ms": 0.7097269999794662,
           "failure_label": "PASS"
         }
       ]
@@ -1941,7 +1941,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 1.9230499998666346,
+      "elapsed_ms": 1.9881610001903027,
       "notes": "",
       "per_query": [
         {
@@ -1955,7 +1955,7 @@
           "must_recall_hit_ranks": [],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6825660006143153,
+          "elapsed_ms": 0.7524200000334531,
           "failure_label": "PASS"
         }
       ]
@@ -1967,7 +1967,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 4.493067000061274,
+      "elapsed_ms": 4.554885999998078,
       "notes": "",
       "per_query": [
         {
@@ -1983,7 +1983,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.7378179999068379,
+          "elapsed_ms": 0.7532490000594407,
           "failure_label": "PASS"
         }
       ]
@@ -1995,7 +1995,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 1.939723000396043,
+      "elapsed_ms": 1.986817000200972,
       "notes": "",
       "per_query": [
         {
@@ -2009,7 +2009,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5043519996106625,
+          "elapsed_ms": 0.49199000000953674,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -2021,7 +2021,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 35.83803099999204,
+      "elapsed_ms": 35.10919799981639,
       "notes": "",
       "per_query": [
         {
@@ -2064,7 +2064,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.7231099996715784,
+          "elapsed_ms": 0.6971400000620633,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -2076,7 +2076,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 14.040696000214666,
+      "elapsed_ms": 13.644932000199333,
       "notes": "",
       "per_query": [
         {
@@ -2100,7 +2100,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6936839995905757,
+          "elapsed_ms": 0.6513310000300407,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -2112,7 +2112,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 6.7448410000652075,
+      "elapsed_ms": 7.706591000081971,
       "notes": "",
       "per_query": [
         {
@@ -2130,7 +2130,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6728099999018013,
+          "elapsed_ms": 0.7041529999114573,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -2142,7 +2142,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 4.041093999519944,
+      "elapsed_ms": 4.827710000099614,
       "notes": "",
       "per_query": [
         {
@@ -2158,7 +2158,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5431460002437234,
+          "elapsed_ms": 0.6959059999790043,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -2170,7 +2170,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 4.1643340000882745,
+      "elapsed_ms": 4.231636000098661,
       "notes": "",
       "per_query": [
         {
@@ -2186,7 +2186,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.5531330001540482,
+          "elapsed_ms": 0.7029929999262094,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -2198,7 +2198,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 4.124076000414789,
+      "elapsed_ms": 4.0104989998508245,
       "notes": "",
       "per_query": [
         {
@@ -2218,7 +2218,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 1.3700919998809695,
+          "elapsed_ms": 1.4921880001202226,
           "failure_label": "PASS"
         }
       ]
@@ -2230,7 +2230,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 4.690473000053316,
+      "elapsed_ms": 4.887055999832228,
       "notes": "",
       "per_query": [
         {
@@ -2250,7 +2250,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 1.1429750001989305,
+          "elapsed_ms": 1.3165370002388954,
           "failure_label": "PASS"
         }
       ]
@@ -2262,7 +2262,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.8931359997950494,
+      "elapsed_ms": 4.127720999997109,
       "notes": "",
       "per_query": [
         {
@@ -2283,7 +2283,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 1.478753000497818,
+          "elapsed_ms": 1.607948999851942,
           "failure_label": "PASS"
         }
       ]
@@ -2295,7 +2295,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.368795999791473,
+      "elapsed_ms": 3.4467009999789298,
       "notes": "",
       "per_query": [
         {
@@ -2313,7 +2313,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.93998400028795,
+          "elapsed_ms": 0.9664800001773983,
           "failure_label": "PASS"
         }
       ]
@@ -2325,7 +2325,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.4688240000978112,
+      "elapsed_ms": 3.5811970001086593,
       "notes": "",
       "per_query": [
         {
@@ -2344,7 +2344,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 1.113510999828577,
+          "elapsed_ms": 1.1856339999940246,
           "failure_label": "PASS"
         }
       ]
@@ -2356,7 +2356,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 5.357374000363052,
+      "elapsed_ms": 5.038640000158921,
       "notes": "",
       "per_query": [
         {
@@ -2378,7 +2378,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 1.5586990001611412,
+          "elapsed_ms": 1.5594969999510795,
           "failure_label": "PASS"
         }
       ]
@@ -2390,7 +2390,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.3968690000474453,
+      "elapsed_ms": 3.1762949998956174,
       "notes": "",
       "per_query": [
         {
@@ -2407,7 +2407,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.8887399998493493,
+          "elapsed_ms": 0.742492999881506,
           "failure_label": "PASS"
         }
       ]
@@ -2419,7 +2419,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 4.976796000264585,
+      "elapsed_ms": 3.1816560002043843,
       "notes": "",
       "per_query": [
         {
@@ -2436,7 +2436,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 1.8613709998317063,
+          "elapsed_ms": 0.8541909998748451,
           "failure_label": "PASS"
         }
       ]
@@ -2448,7 +2448,7 @@
       "pipeline_status": "FAIL",
       "failure_label": "NOT_RETRIEVED",
       "unsupported": false,
-      "elapsed_ms": 3.1154179996810853,
+      "elapsed_ms": 3.2187879998236895,
       "notes": "",
       "per_query": [
         {
@@ -2463,7 +2463,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.6571820001117885,
+          "elapsed_ms": 0.658680000109598,
           "failure_label": "NOT_RETRIEVED"
         }
       ]
@@ -2475,7 +2475,7 @@
       "pipeline_status": "PASS",
       "failure_label": "PASS",
       "unsupported": false,
-      "elapsed_ms": 3.2594919996336102,
+      "elapsed_ms": 3.095164999831468,
       "notes": "",
       "per_query": [
         {
@@ -2492,7 +2492,7 @@
           ],
           "must_not_recall_violations": [],
           "archived_returned": [],
-          "elapsed_ms": 0.8155529997311532,
+          "elapsed_ms": 0.7857450000010431,
           "failure_label": "PASS"
         }
       ]
