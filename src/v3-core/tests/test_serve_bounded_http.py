@@ -683,7 +683,7 @@ def test_serve_post_valid_content_length_and_chunked_json_succeed():
 def test_serve_prefetch_deadline_exceeded_fails_open_http_200(caplog):
     import logging
     from v3core._deadline import PrefetchDeadlineExceeded
-    from v3core.serve import make_server
+    from v3core.serve import _BoundedThreadingHTTPServer, build_handler
 
     class _SlowCore:
         config = {"prefetch": {"internal_budget_s": 0.5}}
@@ -691,7 +691,7 @@ def test_serve_prefetch_deadline_exceeded_fails_open_http_200(caplog):
         def prefetch_to_context_block(self, query, session_id="", **kwargs):
             raise PrefetchDeadlineExceeded("slow db query", context="SQL")
 
-    server = make_server("127.0.0.1", 0, _SlowCore())
+    server = _BoundedThreadingHTTPServer(("127.0.0.1", 0), build_handler(_SlowCore(), {}), max_workers=4)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

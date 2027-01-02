@@ -894,7 +894,7 @@ class _Handler(BaseHTTPRequestHandler):
                             http_status=500,
                         )
                     try:
-                        prefetch_opts = dict(opts)
+                        prefetch_opts = dict(opts) if _accepts_kwarg(self.core.prefetch, "deadline") else {}
                         if _trace_sink is not None and _accepts_kwarg(self.core.prefetch, "trace"):
                             prefetch_opts["trace"] = _trace_sink
                         if _accepts_kwarg(self.core.prefetch, "recall_meta"):
@@ -924,7 +924,7 @@ class _Handler(BaseHTTPRequestHandler):
                             http_status=500,
                         ) from exc
                 else:
-                    ctx_opts = dict(opts)
+                    ctx_opts = dict(opts) if _accepts_kwarg(self.core.prefetch_to_context_block, "deadline") else {}
                     if _trace_sink is not None and _accepts_kwarg(self.core.prefetch_to_context_block, "trace"):
                         ctx_opts["trace"] = _trace_sink
                     if _accepts_kwarg(self.core.prefetch_to_context_block, "recall_meta"):

@@ -193,7 +193,8 @@ def fetch_related_topics(pg, topic_ids: list[str], limit: int = 5, *, deadline=N
             suppressed_ids = {str(x) for x in sup.ids if x is not None}
 
             fetch_limit = max(max_limit * 3, max_limit + len(suppressed_ids) + 5)
-            with conn.cursor() as cur:
+            cur = conn.cursor()
+            try:
                 # 1. 找输入 topic 的节点 ID
                 cur.execute(
                     "SELECT node_id FROM v3_graph_nodes "
@@ -265,6 +266,13 @@ def fetch_related_topics(pg, topic_ids: list[str], limit: int = 5, *, deadline=N
                         cur, candidates, suppressed_ids=suppressed_ids, limit=max_limit
                     )
                 return out
+            finally:
+                close_fn = getattr(cur, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
     except PrefetchDeadlineExceeded:
         raise
     except Exception as e:

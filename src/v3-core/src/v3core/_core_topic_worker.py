@@ -460,9 +460,9 @@ class _TopicV2WorkerMixin:
                     ):
                         if max_recovery_cycles > 0 and recovery_cycles >= max_recovery_cycles:
                             self._topic_v2_paused_reason = "recovery_budget_exhausted"
+                            self._topic_v2_pending_recovery = False
                             if paused_probe_interval > 0.0:
                                 pending_retry_at = time.monotonic() + max(0.01, paused_probe_interval)
-                                self._topic_v2_pending_recovery = True
                                 logger.warning(
                                     "_topic_v2_worker exhausted %d recovery cycles; pausing with recovery probe in %.1fs",
                                     max_recovery_cycles,
@@ -470,7 +470,6 @@ class _TopicV2WorkerMixin:
                                 )
                             else:
                                 pending_retry_at = None
-                                self._topic_v2_pending_recovery = False
                                 logger.warning(
                                     "_topic_v2_worker exhausted %d recovery cycles; pausing auto-recovery until manual reset",
                                     max_recovery_cycles,

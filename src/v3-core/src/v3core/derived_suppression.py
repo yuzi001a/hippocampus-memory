@@ -197,13 +197,23 @@ def read_suppression(pg: Any, kind: str) -> DerivedSuppression:
         return _empty(kind)
 
     from ._deadline import PrefetchDeadlineExceeded
+    from .reliability.redaction import format_safe_exception
     try:
         with _lease(pg) as conn:
-            return read_suppression_cursor(conn.cursor(), kind)
+            cur = conn.cursor()
+            try:
+                return read_suppression_cursor(cur, kind)
+            finally:
+                close_fn = getattr(cur, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
     except PrefetchDeadlineExceeded:
         raise
     except Exception as exc:
-        return DerivedSuppression(kind, frozenset(), True, f"{type(exc).__name__}: {exc}"[:200])
+        return DerivedSuppression(kind, frozenset(), True, format_safe_exception(exc, max_len=200))
 
 
 def log_degraded(suppression: Optional[DerivedSuppression], where: str,
