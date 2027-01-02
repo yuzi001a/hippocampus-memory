@@ -346,16 +346,13 @@ def test_select_relevant_claims_ignores_stopwords_and_uses_ascii_word_boundaries
         },
     ]
 
-    # With default abstention floor (#239), zero-hit subword/unrelated claims are dropped.
-    selected_default = cr.select_relevant_claims("Where do I live now?", claims, max_claims=3)
-    assert [c["claim_id"] for c in selected_default] == ["c_live"]
-
-    # With min_lex_score=0.0, verify "c_live" outranks "c_subword"/"c_unrelated" and both get zero lexical hit bonus.
-    selected = cr.select_relevant_claims("Where do I live now?", claims, max_claims=3, min_lex_score=0.0)
-    by_id = {c["claim_id"]: c for c in selected}
-    assert selected[0]["claim_id"] == "c_live"
-    assert by_id["c_live"]["relevance_score"] > by_id["c_subword"]["relevance_score"]
-    assert by_id["c_subword"]["relevance_score"] == by_id["c_unrelated"]["relevance_score"]
+    # "c_live" matches whole word "live", whereas "c_subword" ("olive"/"delivered")
+    # and "c_unrelated" (contains "i" and "in") get zero lexical hit and are filtered out
+    # by the zero-overlap relevance floor (#239/#240).
+    selected = cr.select_relevant_claims("Where do I live now?", claims, max_claims=3)
+    assert [c["claim_id"] for c in selected] == ["c_live"]
+    assert selected[0]["relevance_score"] > 0.5
+    assert cr.select_relevant_claims("Where do I live now?", [claims[0], claims[2]], max_claims=3) == []
 
 
 def test_select_historical_superseded_claims_uses_word_boundaries_and_cjk_matching():
